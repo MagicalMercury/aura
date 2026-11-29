@@ -29,9 +29,9 @@ namespace Aura {
 
 void CodeGenerator::genTryCatchStmt(std::ostream& cpp,
                                      const TryCatchStmt& stmt,
-                                     bool isCoroutine) {
+                                     const bool isCoroutine) {
     // P2：isCoroutine 只用于透传给 try 体/ catchBody（co_await 由下游判定）
-    std::string cv = safeName(stmt.catchVar);
+    const std::string cv = safeName(stmt.catchVar);
 
     cpp << indentStr() << "{\n";
     indentLevel_++;

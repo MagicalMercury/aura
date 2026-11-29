@@ -18,6 +18,7 @@
 #include "builtin/channel.h"
 #include "builtin/mutex.h"
 #include "builtin/optional.h"       // Optional<T>
+#include "builtin/reflect.h"        // feature-21 Phase 5：reflect 模块值类型 + API（R2）
 #include "builtin/variant.h"        // Variant<T...>（P1：含堆联合 GC 堆封装）
 #include "builtin/callable.h"       // CallableObj / CallableErased / CallArg（feature-06 统一可调用对象）
 #include "builtin/iterator.h"       // Iterator<T> / RangeIter / MapIter / FilterIter / FuncIter

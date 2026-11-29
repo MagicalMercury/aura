@@ -14,6 +14,11 @@
 #include "CompileTime/Value.h"
 #include "CompileTime/DeclIndex.h"
 #include "CompileTime/EvalPass.h"
+// feature-21 Phase 4b §6.3：4b 用例要同时建 MetaRegistry / MountTable（`#reflect.collect`），
+// 并按 main.cpp 单文件入口先跑 `#const` 展开（B8 依赖）。
+#include "CompileTime/MetaRegistry.h"
+#include "CompileTime/MountTable.h"
+#include "Module/CompilationDriver.h"
 
 #include <cstdint>
 #include <memory>
@@ -800,4 +805,269 @@ TEST(CompileTimeEvalPassV, StrictEqRuntimeRejected) {
         diag);
     EXPECT_TRUE(diag.hasErrors());
     EXPECT_DIAG_CONTAINS(diag, "'===' is compile-time only");
+}
+
+// bug-123：Optional 无标注 ⇒ Optional 专用文案（不再是 list 提示）
+TEST(CompileTimeEvalPassV, OptionalUnannotatedHint) {
+    DiagnosticEngine diag;
+    analyzeSource(
+        "fun main(io: Io) throws {\n"
+        "    let a = none()\n"
+        "}\n",
+        diag);
+    EXPECT_TRUE(diag.hasErrors());
+    EXPECT_DIAG_CONTAINS(diag, "cannot infer element type of 'Optional'");
+    EXPECT_FALSE(hasErrorContaining(diag, "let x: [int] = []"));
+}
+
+// 对照：空 list 无标注仍走 list 文案（bug-123 修复不误伤）
+TEST(CompileTimeEvalPassV, EmptyListKeepsListHint) {
+    DiagnosticEngine diag;
+    analyzeSource(
+        "fun main(io: Io) throws {\n"
+        "    let xs = []\n"
+        "}\n",
+        diag);
+    EXPECT_TRUE(diag.hasErrors());
+    EXPECT_DIAG_CONTAINS(diag, "let x: [int] = []");
+}
+// bug-120（方案 B，协程化）：**重栈帧**递归不再栈溢出。
+// 改造前该形态在 ~205 层即 0xC00000FD（既有 CallDepthExceeded 用的是简单形态，
+// 无法覆盖）；改造后 210 层必须正常求值。
+TEST(CompileTimeEvalPassV, HeavyFrameRecursionNoCrash) {
+    DiagnosticEngine diag;
+    Aura::ct::EvalPassResult r;
+    auto prog = runEvalPass(
+        "type P = { x: int }\n"
+        "#fun deep(n: int, lim: int) -> int {\n"
+        "    let p = P { x = n }\n"
+        "    let xs = [n, n + 1, n + 2]\n"
+        "    let s = \"x\" + str(n)\n"
+        "    let a = xs[0] + p.x + s.len()\n"
+        "    if n >= lim { return a }\n"
+        "    return #{ let r = #deep(n + 1, lim); return r + a * 0 }\n"
+        "}\n"
+        "let v = #deep(0, 210)\n",
+        "a.aura", diag, &r);
+    ASSERT_TRUE(prog != nullptr);
+    EXPECT_TRUE(r.ok);
+    if (!r.ok) aura_test::fail(__FILE__, __LINE__, "diag: " + allErrorsOf(diag));
+}
+
+// bug-120：重栈帧形态下，超过上限时必须是**编译错误**而不是崩溃。
+TEST(CompileTimeEvalPassV, HeavyFrameRecursionDepthLimit) {
+    DiagnosticEngine diag;
+    Aura::ct::EvalPassResult r;
+    runEvalPass(
+        "type P = { x: int }\n"
+        "#fun deep(n: int, lim: int) -> int {\n"
+        "    let p = P { x = n }\n"
+        "    let xs = [n, n + 1, n + 2]\n"
+        "    let s = \"x\" + str(n)\n"
+        "    let a = xs[0] + p.x + s.len()\n"
+        "    if n >= lim { return a }\n"
+        "    return #{ let r = #deep(n + 1, lim); return r + a * 0 }\n"
+        "}\n"
+        "let v = #deep(0, 300)\n",
+        "a.aura", diag, &r);
+    EXPECT_FALSE(r.ok);
+    EXPECT_DIAG_CONTAINS(diag, "compile-time call depth exceeded");
+}
+
+// bug-120（协程化后）：子协程的 fail 必须穿过 co_await 冒泡到 EvalPass，
+// 不得被协程/默认值吞掉（外审 🔴-1 的验收点在单测层的钉桩）。
+TEST(CompileTimeEvalPassV, ExceptionPropagatesThroughCoroutine) {
+    DiagnosticEngine diag;
+    Aura::ct::EvalPassResult r;
+    runEvalPass(
+        "#fun boom(n: int) -> int {\n"
+        "    let z = 1 / 0\n"
+        "    return n + z\n"
+        "}\n"
+        "let v = #{ return #boom(1) + 1 }\n",
+        "a.aura", diag, &r);
+    EXPECT_FALSE(r.ok);
+    EXPECT_DIAG_CONTAINS(diag, "division by zero");
+}
+
+// ============================================================
+// feature-21 Phase 4b：`#reflect.type_of` / `type_equal` / `collect`
+//
+// 权威：change.md §6.3（B1/B2/B4/B5/B7/B8/B9，`change.md:945-957`）
+// 简报：scripts/s4_p4b_test_brief.md（任务 #3）
+//
+// driver 与 4a 的完整管线同序（main.cpp:155-210），只把 Sema 换成 AST 断言：
+//   parse → `#const` 展开 → DeclIndex + MetaRegistry + MountTable
+//        → `EvalPass(meta).setMetaDeps + runMetadata`（挂载表）
+//        → `EvalPass(expr).setMetaDeps + runExpressions`（求值回写 + 守卫）
+// ============================================================
+namespace {
+
+// 4b driver：返回展开/求值后的 Program（供 AST 字面量断言）；失败时诊断在 diag。
+std::unique_ptr<Program> runMetaEvalPass(const std::string& src,
+                                         const std::string& modulePath,
+                                         DiagnosticEngine& diag,
+                                         bool* metaOk,
+                                         bool* exprOk) {
+    auto prog = parseSource(src, diag);
+    if (!prog) return nullptr;
+
+    // feature-21 Phase 2 §3.7.1：B8 的 `#CFG` 必须先在 ExpandConst 里展开
+    {
+        ModuleManager mgr(diag);
+        CompilationDriver driver(diag);
+        if (!driver.expandSingleFile(*prog, modulePath, mgr)) return prog;
+    }
+
+    ct::DeclIndex index;
+    index.addModule(modulePath, *prog);
+
+    ct::MetaRegistry reg;
+    ct::MountTable mounts;
+    std::vector<std::string> errors;
+    reg.addModule(modulePath, *prog, errors);
+    for (const auto& e : errors) diag.error(0, 0, e);
+
+    ct::EvalPass meta(diag, index, modulePath);
+    meta.setMetaDeps(&reg, &mounts);
+    const bool m = meta.runMetadata(*prog);
+    if (metaOk) *metaOk = m;
+    if (!m) return prog;
+
+    ct::EvalPass expr(diag, index, modulePath);
+    expr.setMetaDeps(&reg, &mounts);
+    if (exprOk) *exprOk = expr.runExpressions(*prog);
+    return prog;
+}
+
+const StringLiteral* letString(const Program& p, const std::string& name) {
+    const auto* ld = topLet(p, name);
+    if (!ld) return nullptr;
+    return as<StringLiteral>(ld->initializer.get());
+}
+
+} // namespace
+
+// B1：`type_of(42).kind()` ⇒ "prim"
+TEST(CompileTimeReflect, B1TypeOfKindPrim) {
+    DiagnosticEngine diag;
+    bool metaOk = false, exprOk = false;
+    auto prog = runMetaEvalPass("let k = #(#reflect.type_of(42).kind())\n", "a.aura", diag,
+                                &metaOk, &exprOk);
+    ASSERT_TRUE(prog != nullptr);
+    EXPECT_TRUE(metaOk);
+    EXPECT_TRUE(exprOk);
+    if (!exprOk) aura_test::fail(__FILE__, __LINE__, "diag: " + allErrorsOf(diag));
+    const auto* sv = letString(*prog, "k");
+    ASSERT_TRUE(sv != nullptr);
+    EXPECT_EQ(sv->value, "prim");
+}
+
+// B2：`type_equal(type_of(1), type_of(2))` ⇒ true
+TEST(CompileTimeReflect, B2TypeEqualSameKind) {
+    DiagnosticEngine diag;
+    bool metaOk = false, exprOk = false;
+    auto prog = runMetaEvalPass(
+        "let e = #(#reflect.type_equal(#reflect.type_of(1), #reflect.type_of(2)))\n",
+        "a.aura", diag, &metaOk, &exprOk);
+    ASSERT_TRUE(prog != nullptr);
+    EXPECT_TRUE(metaOk);
+    EXPECT_TRUE(exprOk);
+    if (!exprOk) aura_test::fail(__FILE__, __LINE__, "diag: " + allErrorsOf(diag));
+    const auto* bv = letBool(*prog, "e");
+    ASSERT_TRUE(bv != nullptr);
+    EXPECT_TRUE(bv->value);
+}
+
+// B4：挂载记录被 `#reflect.collect("Ev").len()` 看到 ⇒ 1
+TEST(CompileTimeReflect, B4CollectMountedCount) {
+    DiagnosticEngine diag;
+    bool metaOk = false, exprOk = false;
+    auto prog = runMetaEvalPass(
+        "#type Ev = { x: int }\n"
+        "#Ev{ x = 1 }\n"
+        "fun f() { }\n"
+        "let n = #(#reflect.collect(\"Ev\").len())\n",
+        "a.aura", diag, &metaOk, &exprOk);
+    ASSERT_TRUE(prog != nullptr);
+    EXPECT_TRUE(metaOk);
+    EXPECT_TRUE(exprOk);
+    if (!exprOk) aura_test::fail(__FILE__, __LINE__, "diag: " + allErrorsOf(diag));
+    const auto* nv = letInt(*prog, "n");
+    ASSERT_TRUE(nv != nullptr);
+    EXPECT_EQ(nv->value, (int64_t)1);
+}
+
+// B5：未挂载的名字 ⇒ 空列表 ⇒ 0
+TEST(CompileTimeReflect, B5CollectUnknownNameEmpty) {
+    DiagnosticEngine diag;
+    bool metaOk = false, exprOk = false;
+    auto prog = runMetaEvalPass(
+        "let n = #(#reflect.collect(\"Nope\").len())\n", "a.aura", diag, &metaOk, &exprOk);
+    ASSERT_TRUE(prog != nullptr);
+    EXPECT_TRUE(metaOk);
+    EXPECT_TRUE(exprOk);
+    if (!exprOk) aura_test::fail(__FILE__, __LINE__, "diag: " + allErrorsOf(diag));
+    const auto* nv = letInt(*prog, "n");
+    ASSERT_TRUE(nv != nullptr);
+    EXPECT_EQ(nv->value, (int64_t)0);
+}
+
+// B7：`#reflect.type` 的实参必须是**类型名**（Phase 5 §7.1）
+//   2026-11-24（P5-4）：原 4b 断言 "'#reflect.type' is not implemented yet (Phase 5)" 随实现失效；
+//   正向路径 `#reflect.type(#T)` 依赖 P5-5 的 ExpandConst 豁免，故本用例只锁定负例文案。
+TEST(CompileTimeReflect, B7ReflectTypeRejectsNonTypeArgument) {
+    DiagnosticEngine diag;
+    bool metaOk = false, exprOk = false;
+    auto prog = runMetaEvalPass("let t = #(#reflect.type(\"Ev\"))\n", "a.aura", diag,
+                                &metaOk, &exprOk);
+    ASSERT_TRUE(prog != nullptr);
+    EXPECT_TRUE(metaOk);
+    EXPECT_FALSE(exprOk);
+    EXPECT_TRUE(diag.hasErrors());
+    EXPECT_DIAG_CONTAINS(diag, "'#reflect.type' expects a type name");
+}
+
+// B8：`#const` 持有编译期类型值 ⇒ 回写运行期被拒（统一文案）
+TEST(CompileTimeReflect, B8ConstOfMetaConstructRejectedAtRuntime) {
+    DiagnosticEngine diag;
+    bool metaOk = false, exprOk = false;
+    auto prog = runMetaEvalPass(
+        "#type Ev = { x: int }\n"
+        "#const CFG = #Ev{ x = 1 }\n"
+        "let x = #(#CFG)\n",
+        "a.aura", diag, &metaOk, &exprOk);
+    ASSERT_TRUE(prog != nullptr);
+    EXPECT_TRUE(metaOk);
+    EXPECT_FALSE(exprOk);
+    EXPECT_TRUE(diag.hasErrors());
+    EXPECT_DIAG_CONTAINS(diag, "cannot be used in runtime code");
+    EXPECT_DIAG_CONTAINS(diag, "compile-time type 'Ev'");
+}
+
+// B9：容器内藏编译期值 ⇒ 递归守卫（不是只看顶层值）
+TEST(CompileTimeReflect, B9NestedComptimeValueInListRejected) {
+    DiagnosticEngine diag;
+    bool metaOk = false, exprOk = false;
+    auto prog = runMetaEvalPass("let xs = #([#reflect.type_of(1)])\n", "a.aura", diag,
+                                &metaOk, &exprOk);
+    ASSERT_TRUE(prog != nullptr);
+    EXPECT_TRUE(metaOk);
+    EXPECT_FALSE(exprOk);
+    EXPECT_TRUE(diag.hasErrors());
+    EXPECT_DIAG_CONTAINS(diag, "compile-time type 'reflect.Type' cannot be used in runtime code");
+}
+
+// A10（4b 侧同源断言）：A 阶段（元数据默认值求值）禁止 `#reflect.collect`
+TEST(CompileTimeReflect, A10CollectRejectedInMetadataPhase) {
+    DiagnosticEngine diag;
+    bool metaOk = false, exprOk = false;
+    auto prog = runMetaEvalPass(
+        "#type X = { n: int = #reflect.collect(\"X\").len() }\n", "a.aura", diag,
+        &metaOk, &exprOk);
+    ASSERT_TRUE(prog != nullptr);
+    EXPECT_FALSE(metaOk);
+    EXPECT_TRUE(diag.hasErrors());
+    EXPECT_DIAG_CONTAINS(diag,
+                         "'#reflect.collect' is not available while evaluating metadata");
 }

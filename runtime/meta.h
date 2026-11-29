@@ -31,6 +31,12 @@ enum class TypeKindBits : uint32_t {
     GenericInst = 1u << 7,
     Interface   = 1u << 8,
     Enum        = 1u << 9,   // enum v1.1（L-2）：enum 壳的元数据身份位（bit9，原空闲）
+    // ---- feature-21 Phase 5（P5-6，change.md §8.1 Y4）：新增两位（与 bit0..bit9 同位）----
+    // ⚠️ Y4 裁定：**不用自由 constexpr** —— 直接在本 `enum class` 内追加，避免两处常量漂移。
+    //   `CodeGen.cpp` 侧照既有惯例写等值字面量（`src/` 不 include runtime 头，见 `CodeGen.cpp`
+    //   的 flags 注：写 `aura_rt::meta::TypeKindBits::…` 会「不完整类型/未声明」编不过）。
+    CompileTime = 1u << 10,  // `#type` 合成记录（D31：`#type` 优先）
+    Fun         = 1u << 11,  // 可调用值（callable/kindNameOf 用）
 };
 
 // ---- SymbolInfo.flags 位定义（change.md §3.1 注：本档新增，写入 meta.h）----
@@ -75,6 +81,26 @@ struct TypeInfo {
     const SymbolInfo*      methods; uint32_t methodCount;
     const TypeInfo* const* typeParams; uint32_t typeParamCount;
 };
+
+// ---- feature-21 Phase 5（P5-6，change.md §8.1）：注解表 ----
+// 🔵 独立表：**不改 `SymbolInfo` 布局**（R4 零成本前提）——注解条目单独成表，`indexKind` 指示
+//    `index` 指向符号表还是类型表。
+//    `fieldNames` / `fieldValues` 是**并列的两个静态字符串数组**（`AnnotEntry` 里存的是
+//    `const char* const*`），因为生成码的聚合初始化不能直接写花括号嵌套（审查 🔴-3）。
+// ⚠️ TU 归属红线同本文件 `:5-8`：**本头只放 `extern` 声明**，定义落生成码（Inline / aura.meta.cpp），
+//    测试 exe 由 `runtime/builtin/reflect_tables.cpp` 的 **weak 默认表**兜底。
+// ⚠️ 命名空间：声明在本命名空间内 ⇒ 生成码的**定义**也必须写在 `namespace aura_rt::meta` 块内
+//    （CodeGen 内写全限定 `aura_rt::meta::kAnnotTable`，审查 🟡-2 / M12）。
+struct AnnotEntry {
+    uint8_t  indexKind;              // 0 = symbol, 1 = type
+    uint32_t index;                  // 对应全局 index
+    const char* annotator;           // 注解器（`#type`）名
+    const char* const* fieldNames;   // 字段名数组（0 字段 ⇒ 生成码发 `{ nullptr }` 占位，R10）
+    const char* const* fieldValues;  // 字段值原值文本数组（同上）
+    uint32_t fieldCount;             // 字段数（0 = 无字段）
+};
+extern const AnnotEntry kAnnotTable[];
+extern const uint32_t   kAnnotCount;
 
 // ---- 索引访问（下标化；索引由汇总段统一分配）----
 extern const FrameDesc   kFrameTable[];

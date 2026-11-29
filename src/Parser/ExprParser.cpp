@@ -121,34 +121,34 @@ std::unique_ptr<ASTNode> Parser::parseBinaryLevel(ParseFn next, const TokType* o
 }
 
 std::unique_ptr<ASTNode> Parser::parseOr() {
-    static const TokType ops[] = {TokType::Or};
+    static constexpr TokType ops[] = {TokType::Or};
     return parseBinaryLevel(&Parser::parseAnd, ops, 1);
 }
 
 std::unique_ptr<ASTNode> Parser::parseAnd() {
-    static const TokType ops[] = {TokType::And};
+    static constexpr TokType ops[] = {TokType::And};
     return parseBinaryLevel(&Parser::parseEquality, ops, 1);
 }
 
 std::unique_ptr<ASTNode> Parser::parseEquality() {
     // bug-121：`===` 与 `==` / `!=` 同级（op 串由 token lexeme 给出，即 "==="）
-    static const TokType ops[] = {TokType::EqEq, TokType::StrictEq, TokType::NotEq};
+    static constexpr TokType ops[] = {TokType::EqEq, TokType::StrictEq, TokType::NotEq};
     return parseBinaryLevel(&Parser::parseComparison, ops, 3);
 }
 
 std::unique_ptr<ASTNode> Parser::parseComparison() {
-    static const TokType ops[] = {TokType::Less, TokType::LessEq,
+    static constexpr TokType ops[] = {TokType::Less, TokType::LessEq,
                                   TokType::Greater, TokType::GreaterEq};
     return parseBinaryLevel(&Parser::parseAddSub, ops, 4);
 }
 
 std::unique_ptr<ASTNode> Parser::parseAddSub() {
-    static const TokType ops[] = {TokType::Plus, TokType::Minus};
+    static constexpr TokType ops[] = {TokType::Plus, TokType::Minus};
     return parseBinaryLevel(&Parser::parseMulDiv, ops, 2);
 }
 
 std::unique_ptr<ASTNode> Parser::parseMulDiv() {
-    static const TokType ops[] = {TokType::Star, TokType::Slash, TokType::Percent};
+    static constexpr TokType ops[] = {TokType::Star, TokType::Slash, TokType::Percent};
     return parseBinaryLevel(&Parser::parseUnary, ops, 3);
 }
 
@@ -249,7 +249,7 @@ std::unique_ptr<ASTNode> Parser::parseCall() {
             // 解析：typeName + typeArgs + body）。
             auto rec = std::make_unique<RecordExpr>();
             setNodePos(rec.get(), peek());
-            rec->typeName = static_cast<Identifier*>(expr.get())->name;
+            rec->typeName = dynamic_cast<Identifier*>(expr.get())->name;
             advance(); // <
             do {
                 rec->typeArgs.push_back(parseType());
@@ -593,7 +593,7 @@ bool Parser::skipTypeTokens(size_t& i) const {
     return true;
 }
 
-bool Parser::lookaheadTypeArgsBeforeCall() {
+bool Parser::lookaheadTypeArgsBeforeCall() const {
     // 调用方已确认 peek() 是 '<'（currentIdx_ 指向 '<'）。跳过 '<' 后逐个类型实参，
     // 必须以 '>' 收尾且紧跟 '(' 才判定为显式类型实参；任何其他 token 都判定为
     // 比较运算（交给 parseComparison）。
@@ -611,7 +611,7 @@ bool Parser::lookaheadTypeArgsBeforeCall() {
     return false;
 }
 
-bool Parser::lookaheadTypeArgsBeforeRecord() {
+bool Parser::lookaheadTypeArgsBeforeRecord() const {
     // bug-51：`Box<int> { value = 7 }` record 字面量形态（N2 的 lookaheadTypeArgsBeforeCall
     // 只认 `>` 后 `(`）。调用方已确认 peek() 是 '<'（currentIdx_ 指向 '<'）。跳过 '<'
     // 后逐个类型实参，必须以 '>' 收尾且紧跟 `{ Ident =` / `{}` 才判定为 record 字面量

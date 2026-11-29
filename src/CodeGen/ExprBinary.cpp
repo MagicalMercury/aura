@@ -1,3 +1,5 @@
+#include <algorithm>
+
 #include "CodeGen.h"
 #include "../Sema/BuiltinRegistry.h"
 #include "../Sema/SemType.h"
@@ -10,7 +12,7 @@ namespace Aura {
 // ============================================================
 
 std::vector<std::string> CodeGenerator::collectStringChain(const BinaryExpr& e,
-                                                           bool isCoroutine) {
+                                                           const bool isCoroutine) {
     std::vector<std::string> parts;
 
     // 递归左子树：仅当左子是 BinaryExpr(+) 时继续收集
@@ -49,7 +51,7 @@ bool CodeGenerator::isStringExprInChain(const std::string& s) const {
             return in.substr(0, in.size() - 6);
         return in;
     };
-    return stringVarNames_.count(stripGet(s)) > 0;
+    return stringVarNames_.contains(stripGet(s));
 }
 
 // ============================================================
@@ -94,13 +96,13 @@ std::string CodeGenerator::genBinaryExpr(const BinaryExpr& e, bool isCoroutine) 
             && lt->canonicalName == rt->canonicalName) {
             auto recIt = interfaceImplementations_.find(lt->canonicalName);
             if (recIt != interfaceImplementations_.end()
-                && recIt->second.count("Comparable") > 0) {
+                && recIt->second.contains("Comparable")) {
                 static const std::map<std::string, std::string> kOpToMethod = {
                     {"<",  "less"}, {"<=", "le"}, {">", "greater"}, {">=", "ge"},
                     {"==", "equal"}, {"!=", "ne"},
                 };
                 std::string adapter = safeName(lt->canonicalName) + "Comparable";
-                std::string method = kOpToMethod.at(e.op);
+                const std::string& method = kOpToMethod.at(e.op);
                 std::vector<std::pair<std::string, const SemType*>> cmpArgs;
                 cmpArgs.emplace_back(left, e.left->inferredType);
                 cmpArgs.emplace_back(right, e.right->inferredType);
@@ -131,9 +133,9 @@ std::string CodeGenerator::genBinaryExpr(const BinaryExpr& e, bool isCoroutine) 
             if (!type) return false;
             auto* g = dynamic_cast<const GenericSemType*>(type);
             if (!g || !g->resolvedName.empty()) return false;
-            for (const auto& tp : currentTParams_)
-                if (tp == g->name) return true;
-            return false;
+            return std::ranges::any_of(currentTParams_, [&](const auto& tp) {
+                return tp == g->name;
+            });
         };
         if (isUnboundGenericInScope(e.left->inferredType)
             || isUnboundGenericInScope(e.right->inferredType)) {
@@ -164,8 +166,8 @@ std::string CodeGenerator::genBinaryExpr(const BinaryExpr& e, bool isCoroutine) 
                 return s.substr(0, s.size() - 6);
             return s;
         };
-        if (!leftIsStr && stringVarNames_.count(stripGet(left))) leftIsStr = true;
-        if (!rightIsStr && stringVarNames_.count(stripGet(right))) rightIsStr = true;
+        if (!leftIsStr && stringVarNames_.contains(stripGet(left))) leftIsStr = true;
+        if (!rightIsStr && stringVarNames_.contains(stripGet(right))) rightIsStr = true;
 
         // 兜底：基于 Sema 推断类型识别 string（最可靠）
         // 覆盖从函数参数、字段赋值等路径流入的 string 变量，
@@ -239,8 +241,8 @@ std::string CodeGenerator::genBinaryExpr(const BinaryExpr& e, bool isCoroutine) 
                 return s.substr(0, s.size() - 6);
             return s;
         };
-        if (!leftIsStr && stringVarNames_.count(stripGet70(left))) leftIsStr = true;
-        if (!rightIsStr && stringVarNames_.count(stripGet70(right))) rightIsStr = true;
+        if (!leftIsStr && stringVarNames_.contains(stripGet70(left))) leftIsStr = true;
+        if (!rightIsStr && stringVarNames_.contains(stripGet70(right))) rightIsStr = true;
 
         auto isStringSemType70 = [](const SemType* type) -> bool {
             if (!type) return false;
@@ -270,7 +272,7 @@ std::string CodeGenerator::genBinaryExpr(const BinaryExpr& e, bool isCoroutine) 
 }
 
 std::string CodeGenerator::genUnaryExpr(const UnaryExpr& e, bool isCoroutine) {
-    std::string operand = genExpr(*e.operand, isCoroutine);
+    const std::string operand = genExpr(*e.operand, isCoroutine);
     if (e.op == "not") return "!(" + operand + ")";
     return "(" + e.op + operand + ")";
 }

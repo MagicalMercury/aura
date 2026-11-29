@@ -21,7 +21,7 @@ struct NamedType : TypeExpr {
         n->name = name;
         n->namespacePrefix = namespacePrefix;
         for (auto& a : typeArgs)
-            n->typeArgs.emplace_back(a ? std::unique_ptr<TypeExpr>(static_cast<TypeExpr*>(a->clone().release())) : nullptr);
+            n->typeArgs.emplace_back(a ? std::unique_ptr<TypeExpr>(dynamic_cast<TypeExpr*>(a->clone().release())) : nullptr);
         n->line = line; n->col = col;
         return n;
     }
@@ -32,7 +32,7 @@ struct ListType : TypeExpr {
     void print(std::ostream& os, int indent) const override;
     [[nodiscard]] std::unique_ptr<ASTNode> clone() const override {
         auto n = std::make_unique<ListType>();
-        if (elementType) n->elementType.reset(static_cast<TypeExpr*>(elementType->clone().release()));
+        if (elementType) n->elementType.reset(dynamic_cast<TypeExpr*>(elementType->clone().release()));
         n->line = line; n->col = col;
         return n;
     }
@@ -51,7 +51,7 @@ struct RecordType : TypeExpr {
         for (auto& f : fields) {
             RecordFieldType rf;
             rf.name = f.name;
-            if (f.type) rf.type.reset(static_cast<TypeExpr*>(f.type->clone().release()));
+            if (f.type) rf.type.reset(dynamic_cast<TypeExpr*>(f.type->clone().release()));
             n->fields.push_back(std::move(rf));
         }
         n->line = line; n->col = col;
@@ -66,7 +66,7 @@ struct TupleTypeExpr : TypeExpr {
     [[nodiscard]] std::unique_ptr<ASTNode> clone() const override {
         auto n = std::make_unique<TupleTypeExpr>();
         for (auto& e : elementTypes) {
-            if (e) n->elementTypes.emplace_back(static_cast<TypeExpr*>(e->clone().release()));
+            if (e) n->elementTypes.emplace_back(dynamic_cast<TypeExpr*>(e->clone().release()));
             else n->elementTypes.push_back(nullptr);
         }
         n->line = line; n->col = col;
@@ -80,7 +80,7 @@ struct UnionType : TypeExpr {
     [[nodiscard]] std::unique_ptr<ASTNode> clone() const override {
         auto n = std::make_unique<UnionType>();
         for (auto& t : types) {
-            if (t) n->types.emplace_back(static_cast<TypeExpr*>(t->clone().release()));
+            if (t) n->types.emplace_back(dynamic_cast<TypeExpr*>(t->clone().release()));
             else n->types.push_back(nullptr);
         }
         n->line = line; n->col = col;
@@ -96,10 +96,10 @@ struct FunctionType : TypeExpr {
     [[nodiscard]] std::unique_ptr<ASTNode> clone() const override {
         auto n = std::make_unique<FunctionType>();
         for (auto& p : paramTypes) {
-            if (p) n->paramTypes.emplace_back(static_cast<TypeExpr*>(p->clone().release()));
+            if (p) n->paramTypes.emplace_back(dynamic_cast<TypeExpr*>(p->clone().release()));
             else n->paramTypes.push_back(nullptr);
         }
-        if (returnType) n->returnType.reset(static_cast<TypeExpr*>(returnType->clone().release()));
+        if (returnType) n->returnType.reset(dynamic_cast<TypeExpr*>(returnType->clone().release()));
         n->throws = throws;
         n->line = line; n->col = col;
         return n;
@@ -128,7 +128,7 @@ struct EnumVariantDecl {
         auto n = std::make_unique<EnumVariantDecl>();
         n->name = name;
         n->line = line; n->col = col;
-        if (value) n->value.reset(value->clone().release());
+        if (value) n->value = value->clone();
         return n;
     }
 };
@@ -145,7 +145,7 @@ struct EnumTypeExpr : TypeExpr {
         auto n = std::make_unique<EnumTypeExpr>();
         for (auto& v : variants) n->variants.push_back(std::move(*v.clone()));
         for (auto& b : bindingTypes) {
-            if (b) n->bindingTypes.emplace_back(static_cast<TypeExpr*>(b->clone().release()));
+            if (b) n->bindingTypes.emplace_back(dynamic_cast<TypeExpr*>(b->clone().release()));
             else   n->bindingTypes.push_back(nullptr);
         }
         n->line = line; n->col = col;

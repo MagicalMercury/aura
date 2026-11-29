@@ -12,11 +12,11 @@ static std::string callableObjToStdFunction(const std::string& cbTy) {
     static const std::string prefix = "aura_rt::CallableObj<";
     if (cbTy.rfind(prefix, 0) != 0 || cbTy.size() <= prefix.size() + 2)
         return cbTy;
-    std::string inner = cbTy.substr(prefix.size(), cbTy.size() - prefix.size() - 2);
+    const std::string inner = cbTy.substr(prefix.size(), cbTy.size() - prefix.size() - 2);
     std::vector<std::string> parts;
     std::string cur;
     int depth = 0;
-    for (char c : inner) {
+    for (const char c : inner) {
         if (c == '<') ++depth;
         else if (c == '>') --depth;
         else if (c == ',' && depth == 0) { parts.push_back(cur); cur.clear(); continue; }
@@ -25,11 +25,11 @@ static std::string callableObjToStdFunction(const std::string& cbTy) {
     if (!cur.empty()) parts.push_back(cur);
     if (parts.empty()) return cbTy;
     for (auto& p : parts) {
-        auto b = p.find_first_not_of(" \t");
-        auto en = p.find_last_not_of(" \t");
+        const auto b = p.find_first_not_of(" \t");
+        const auto en = p.find_last_not_of(" \t");
         p = (b == std::string::npos) ? "" : p.substr(b, en - b + 1);
     }
-    std::string ret = parts[0];
+    const std::string ret = parts[0];
     std::string ps;
     for (size_t i = 1; i < parts.size(); ++i) {
         if (i > 1) ps += ", ";
@@ -90,8 +90,7 @@ void CodeGenerator::genLetStmt(std::ostream& cpp, const LetDecl& decl) {
         type = "auto";
         if (auto* rs = dynamic_cast<const RecordSemType*>(decl.inferredType)) {
             std::string baseName = rs->canonicalName;
-            size_t anglePos = baseName.find('<');
-            if (anglePos != std::string::npos)
+            if (size_t anglePos = baseName.find('<'); anglePos != std::string::npos)
                 baseName = baseName.substr(0, anglePos);
             // #57：canonicalName 含 '<' = 已是可拼 C++ 类型串（bug-17 后合法）——
             // 具体实例化 "Tree<aura_rt::GcString*>"（main 内 let 主案）与泛型上下文
@@ -101,7 +100,7 @@ void CodeGenerator::genLetStmt(std::ostream& cpp, const LetDecl& decl) {
             // 坏 C++，历史防御保留）。
             if (!baseName.empty()
                 && (rs->canonicalName.find('<') != std::string::npos
-                    || !typeAliasTemplateParams_.count(baseName)))
+                    || !typeAliasTemplateParams_.contains(baseName)))
                 type = rs->canonicalName + "*";
         } else if (auto* gs = dynamic_cast<const GenericSemType*>(decl.inferredType)) {
             if (!gs->resolvedName.empty()) {
@@ -408,7 +407,7 @@ void CodeGenerator::genLetStmt(std::ostream& cpp, const LetDecl& decl) {
             // 填充，零顺序依赖）。
             if (auto* ce = dynamic_cast<const CallExpr*>(decl.initializer.get()))
                 if (auto* cid = dynamic_cast<const Identifier*>(ce->callee.get()))
-                    if (gcUClosureReturningFns_.count(cid->name)) {
+                    if (gcUClosureReturningFns_.contains(cid->name)) {
                         uClosureVars_.insert(safeName(decl.name));
                         gcULetVarNames_.insert(safeName(decl.name));
                     }
@@ -430,20 +429,18 @@ void CodeGenerator::genLetStmt(std::ostream& cpp, const LetDecl& decl) {
         bool initIsCoroCall = false;
         if (decl.initializer
             && dynamic_cast<const CallExpr*>(decl.initializer.get())) {
-            auto* ce = static_cast<const CallExpr*>(decl.initializer.get());
+            auto* ce = dynamic_cast<const CallExpr*>(decl.initializer.get());
             std::string cName;
             if (auto* cid = dynamic_cast<const Identifier*>(ce->callee.get()))
                 cName = cid->name;
-            std::string cExpr = cName;   // 具名函数/闭包名（不根化，与 ExprCall 判定同源）
-            if (!cName.empty()
-                && (coroutineFunctions_.count(cExpr) > 0
-                    || coroClosureNames_.count(cExpr) > 0
-                    || closureTaskVars_.count(cName) > 0))
+            if (std::string cExpr = cName; !cName.empty()
+                && (coroutineFunctions_.contains(cExpr)
+                    || coroClosureNames_.contains(cExpr)
+                    || closureTaskVars_.contains(cName)))
                 initIsCoroCall = true;
         } else if (decl.initializer
                    && dynamic_cast<const MethodCallExpr*>(decl.initializer.get())) {
-            auto* mc = static_cast<const MethodCallExpr*>(decl.initializer.get());
-            if (mc->object && mc->object->inferredType) {
+            if (auto* mc = dynamic_cast<const MethodCallExpr*>(decl.initializer.get()); mc->object && mc->object->inferredType) {
                 std::string recvKey;
                 if (auto* r = dynamic_cast<const RecordSemType*>(mc->object->inferredType)) {
                     recvKey = r->canonicalName;
@@ -463,7 +460,7 @@ void CodeGenerator::genLetStmt(std::ostream& cpp, const LetDecl& decl) {
                     recvKey = en->name;
                 }
                 if (!recvKey.empty()
-                    && coroutineFunctions_.count(recvKey + "." + mc->method))
+                    && coroutineFunctions_.contains(recvKey + "." + mc->method))
                     initIsCoroCall = true;
             }
         }
@@ -551,8 +548,8 @@ void CodeGenerator::genLetStmt(std::ostream& cpp, const LetDecl& decl) {
         std::string arrType = mapType(*decl.type);
         // arrType 形如 "aura_rt::Array<X>*"，取元素类型 X 并生成 make(0)
         if (arrType.find("aura_rt::Array<") == 0) {
-            size_t start = arrType.find("<") + 1;
-            size_t end = arrType.rfind(">");
+            size_t start = arrType.find('<') + 1;
+            size_t end = arrType.rfind('>');
             std::string elem = arrType.substr(start, end - start);
             init = "aura_rt::Array<" + elem + ">::make(0)";
         }
@@ -598,7 +595,7 @@ void CodeGenerator::genLetStmt(std::ostream& cpp, const LetDecl& decl) {
     //    auto g_raw = <init>;
     //    GcRootHandle<decltype(g_raw)> g(g_raw, ThreadLocal);
     // 而非显式写 `__GcUClosure_N<...>*`（后者需要跨函数传递类型串 = 顺序依赖之源）。
-    if (gcULetVarNames_.count(safeName(decl.name))
+    if (gcULetVarNames_.contains(safeName(decl.name))
         && !decl.type && !init.empty()) {
         // 标记为「按 decltype 定型」——由下方统一生成（见 funValueLetDecltype 之后的尾段）
         gcULetDecltypeVars_.insert(safeName(decl.name));
@@ -622,7 +619,7 @@ void CodeGenerator::genLetStmt(std::ostream& cpp, const LetDecl& decl) {
     bool funValueLetDecltype = false;
     if (!decl.type && decl.inferredType && !init.empty()
         && dynamic_cast<const FuncSemType*>(decl.inferredType)) {
-        auto* fst = static_cast<const FuncSemType*>(decl.inferredType);
+        auto* fst = dynamic_cast<const FuncSemType*>(decl.inferredType);
         // 顶层 CallableObj 闭包 IIFE 前缀（严格前缀——内嵌闭包 IIFE 的
         // "-> aura_rt::CallableObj<" 子串不得误判，防 compose 等包装 IIFE）
         static const std::string kClosurePfx = "[&]() -> aura_rt::CallableObj<";
@@ -645,7 +642,7 @@ void CodeGenerator::genLetStmt(std::ostream& cpp, const LetDecl& decl) {
                 // 判据漏判 → 这里按「函数名在 aliasRetTransparentFns_」补判，
                 // 使其走 CallableObj 静态类型根化（mapSemType），而非 F 的 decltype。
                 if (!initIsCallableObjFnCall
-                    && aliasRetTransparentFns_.count(cid->name))
+                    && aliasRetTransparentFns_.contains(cid->name))
                     initIsCallableObjFnCall = true;
             }
         // record fun 字段读取（let back = box.f → box.get()->f）：值即字段槽内的
@@ -672,7 +669,7 @@ void CodeGenerator::genLetStmt(std::ostream& cpp, const LetDecl& decl) {
                 size_t lt = recKey.find('<');
                 if (lt != std::string::npos) recKey = recKey.substr(0, lt);
                 auto mIt = recordMethods_.find(recKey);
-                if (mIt == recordMethods_.end() || !mIt->second.count(ma->member))
+                if (mIt == recordMethods_.end() || !mIt->second.contains(ma->member))
                     initIsFunFieldRead = true;
             }
         }
@@ -759,7 +756,7 @@ void CodeGenerator::genLetStmt(std::ostream& cpp, const LetDecl& decl) {
         writeLine(cpp, sf + " " + varName + ";");
         writeLine(cpp, varName + " = " + init + ";");
     } else if ((genericListDecl || funValueLetDecltype || taskLetDecltype
-                || gcULetDecltypeVars_.count(varName)) && !init.empty()) {
+                || gcULetDecltypeVars_.contains(varName)) && !init.empty()) {
         // #55：未绑定泛型元素列表 → auto 声明 + GcRootHandle<decltype> 包装。
         // decltype(arr_raw) 在 T 实例化后为 Array<X>*（继承 GcObject），模板实参合法、
         // 无假根；gcRootTypes_ 用 decltype 形态与 DeclFun.cpp:55 / StmtMatch.cpp:186 先例一致。
@@ -806,7 +803,7 @@ void CodeGenerator::genLetStmt(std::ostream& cpp, const LetDecl& decl) {
     // 跟踪值类型变量（如 Path，用 . 而非 ->）
     // 排除 GC 堆指针类型：content=io.read_file(...) 的 init 是 IIFE 包装，
     // 内部可能包含 path::new_(...)，但不能因此把 GcString* 类型的 content 误判为值类型
-    if (!gcRootVarNames_.count(varName) && !init.empty() && (
+    if (!gcRootVarNames_.contains(varName) && !init.empty() && (
         init.find("path::") != std::string::npos ||
         init.find("Path(") != std::string::npos)) {
         valueTypeVarNames_.insert(varName);
@@ -911,15 +908,14 @@ void CodeGenerator::genConstStmt(std::ostream& cpp, const ConstDecl& decl) {
     // CallableObj 值按静态类型根化（与 genLetStmt 同机制；旧 lambda 产物保持 auto）。
     if (!decl.type && decl.inferredType && !init.empty()
         && dynamic_cast<const FuncSemType*>(decl.inferredType)) {
-        auto* fst = static_cast<const FuncSemType*>(decl.inferredType);
+        auto* fst = dynamic_cast<const FuncSemType*>(decl.inferredType);
         static const std::string kClosurePfx = "[&]() -> aura_rt::CallableObj<";
-        bool initIsNewClosure = init.rfind(kClosurePfx, 0) == 0;
-        bool initIsOldLambda = init[0] == '[' && !initIsNewClosure;
+        const bool initIsNewClosure = init.rfind(kClosurePfx, 0) == 0;
+        const bool initIsOldLambda = init[0] == '[' && !initIsNewClosure;
         bool initIsCallableObjFnCall = false;
         if (auto* ce = dynamic_cast<const CallExpr*>(decl.initializer.get()))
             if (auto* cid = dynamic_cast<const Identifier*>(ce->callee.get())) {
-                auto rtIt = declaredFunRetTypes_.find(cid->name);
-                if (rtIt != declaredFunRetTypes_.end())
+                if (const auto rtIt = declaredFunRetTypes_.find(cid->name); rtIt != declaredFunRetTypes_.end())
                     initIsCallableObjFnCall = rtIt->second.find("aura_rt::CallableObj<") == 0;
             }
         // record fun 字段读取（const back = box.f）：与 genLetStmt 同——字段槽内
@@ -937,10 +933,8 @@ void CodeGenerator::genConstStmt(std::ostream& cpp, const ConstDecl& decl) {
                 ? dynamic_cast<const RecordSemType*>(ma->object->inferredType) : nullptr;
             if (ro) {
                 std::string recKey = ro->canonicalName;
-                size_t lt = recKey.find('<');
-                if (lt != std::string::npos) recKey = recKey.substr(0, lt);
-                auto mIt = recordMethods_.find(recKey);
-                if (mIt == recordMethods_.end() || !mIt->second.count(ma->member))
+                if (const size_t lt = recKey.find('<'); lt != std::string::npos) recKey = recKey.substr(0, lt);
+                if (const auto mIt = recordMethods_.find(recKey); mIt == recordMethods_.end() || !mIt->second.contains(ma->member))
                     initIsFunFieldRead = true;
             }
         }

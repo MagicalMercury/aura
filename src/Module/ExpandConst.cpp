@@ -2,7 +2,7 @@
 // feature-21 Phase 2 · S4：ConstTable + `#const` 展开 pass + 残留/删除/规模 + unquote
 //
 // 权威：change.md §3.3 / §3.4.1–§3.4.6 / §3.6.1 / §8 附录 A / §11（N-*）
-// 简报：scripts/f21_p2_s4_brief.md
+// 绠€鎶ワ細scripts/f21_p2_s4_brief.md
 //
 // 结构：
 //   1) 路径辅助（dirOfPath：originFile → 定义处目录；路径解析本身走
@@ -23,6 +23,7 @@
 #include <cassert>
 #include <cstddef>
 #include <filesystem>
+#include <ranges>
 #include <string>
 #include <utility>
 
@@ -40,9 +41,9 @@ constexpr int kMaxUnquoteDepth = 64;
 
 // 目录部分（file 为空 ⇒ 空串；无父目录 ⇒ "."）
 std::string dirOfPath(const std::string& file) {
-    if (file.empty()) return std::string();
-    fs::path p = fsPath(file);
-    fs::path parent = p.parent_path();
+    if (file.empty()) return {};
+    const fs::path p = fsPath(file);
+    const fs::path parent = p.parent_path();
     return parent.empty() ? std::string(".") : pathString(parent);
 }
 
@@ -62,17 +63,17 @@ bool isMountableDeclLike(const Decl& d) {
 
 // 诊断用：编译期调用/成员的展示名（`#f` / `#X.m`）
 std::string metaCalleeName(const ASTNode* n) {
-    if (!n) return std::string("?");
+    if (!n) return {"?"};
     if (auto* r = dynamic_cast<const MetaValueRefExpr*>(n)) return r->name;
     if (auto* m = dynamic_cast<const MetaMemberExpr*>(n)) return metaCalleeName(m->base.get()) + "." + m->member;
-    return std::string("?");
+    return {"?"};
 }
 
 std::vector<std::string> sortedFileKeys(const WorkingMap& working) {
     std::vector<std::string> keys;
     keys.reserve(working.size());
-    for (const auto& kv : working) keys.push_back(kv.first);
-    std::sort(keys.begin(), keys.end());   // 诊断顺序确定性（unordered_map 迭代序不可依赖）
+    for (const auto& key : working | std::views::keys) keys.push_back(key);
+    std::ranges::sort(keys);   // 诊断顺序确定性（unordered_map 迭代序不可依赖）
     return keys;
 }
 
@@ -120,7 +121,7 @@ public:
     void program(Program& p) { declVector(p.decls); }
 
     // ---- 槽入口 ----
-    void declSlot(std::unique_ptr<Decl>& slot) {
+    void declSlot(const std::unique_ptr<Decl>& slot) {
         if (!slot) return;
         onVisit(*slot);
         Decl& d = *slot;
@@ -141,7 +142,7 @@ public:
     void stmtSlot(std::unique_ptr<Stmt>& slot) {
         if (!slot) return;
         if (dynamic_cast<Decl*>(slot.get()) != nullptr) {             // N-14：块级 Decl 转 rewriteDecl
-            std::unique_ptr<Decl> tmp(static_cast<Decl*>(slot.release()));
+            std::unique_ptr<Decl> tmp(dynamic_cast<Decl*>(slot.release()));
             declSlot(tmp);
             slot.reset(static_cast<Stmt*>(tmp.release()));
             return;
@@ -154,7 +155,7 @@ public:
         stmtChildren(*slot);
     }
 
-    void blockSlot(std::unique_ptr<BlockStmt>& slot) {
+    void blockSlot(const std::unique_ptr<BlockStmt>& slot) {
         if (!slot) return;
         onVisit(*slot);
         blockBody(*slot);
@@ -172,7 +173,7 @@ public:
         // change.md §4.9（A15）：`#{ ... }` 的 block 是**块作用域**，必须成为新的块入口
         // （作用域栈 / 块内 `#const` 的收集·展开·删除全部在 blockBody 里）。
         // 不能把 EvalBlockExpr 当普通表达式继续下钻 —— 下钻会绕过作用域记账。
-        if (auto* eb = dynamic_cast<EvalBlockExpr*>(slot.get())) {
+        if (const auto* eb = dynamic_cast<EvalBlockExpr*>(slot.get())) {
             if (eb->block) {
                 onVisit(*eb->block);
                 blockBody(*eb->block);
@@ -185,7 +186,21 @@ public:
             }
             // callee 是**编译期调用目标**（`#f` / `#X.m`），不是 `#const` 值引用 ⇒ 两遍都不下钻
             // callee（否则残留检查会误报 `reference '#g' is not defined`），只递归实参。
+            //
+            // P5-5r（主人 2026-11-24 裁定 C）：`#reflect.type(#T)` 的实参是**类型名**而不是
+            // 运行期身份 ⇒ 实参位的裸 `#T` 一律豁免（ExpandConst 不判可见性 / 存在性，
+            // 全部交给 Eval 的 TypeIndex：同模块优先 / 跨模块仅 pub / 多 pub ambiguous）。
+            // 只在实参上生效：callee 不下钻；处理完恢复
+            // （嵌套的其它 `#f(...)` 会自行覆盖/恢复，故外层兄弟实参仍处于豁免态）。
+            bool isReflectType = false;
+            if (auto* mm = dynamic_cast<MetaMemberExpr*>(mc->callee.get())) {
+                if (auto* base = dynamic_cast<MetaValueRefExpr*>(mm->base.get()))
+                    isReflectType = (base->name == "reflect" && mm->member == "type");
+            }
+            const bool saved = inReflectTypeArg_;
+            inReflectTypeArg_ = isReflectType;
             for (auto& a : mc->args) exprSlot(a);
+            inReflectTypeArg_ = saved;
             return;
         }
         exprChildren(slot);
@@ -196,16 +211,16 @@ public:
         // 类型位是叶（§8.5）：走同一入口只为覆盖计数/统一路径；正常不会发生替换。
         std::unique_ptr<ASTNode> proxy(slot.release());
         exprSlot(proxy);
-        slot.reset(static_cast<TypeExpr*>(proxy.release()));
+        slot.reset(dynamic_cast<TypeExpr*>(proxy.release()));
     }
 
-    void patternSlot(std::unique_ptr<Pattern>& p) {
+    void patternSlot(const std::unique_ptr<Pattern>& p) {
         if (!p) return;
         if (auto* c = dynamic_cast<ConstantPattern*>(p.get())) {       // 常量模式的值是表达式位
             exprSlot(c->value);
             return;
         }
-        if (auto* g = dynamic_cast<GroupPattern*>(p.get())) {
+        if (const auto* g = dynamic_cast<GroupPattern*>(p.get())) {
             for (auto& a : g->alts) patternSlot(a);
             return;
         }
@@ -244,6 +259,13 @@ protected:
         }
     }
 
+    // ---- P5-5r（主人 2026-11-24 裁定 C）：`#reflect.type(#T)` 的实参位 ----
+    // ⚠️ 必须放在 **protected** 段：子类 RewriteWalker / ResidualWalker 要读它
+    //    （private 起于下方 `private:`，放那里子类就读不到）。
+    // 只做**语法位识别**：表示「当前正在遍历 `#reflect.type(...)` 的实参」；
+    // 可见性 / 存在性 / 歧义一律不在本 pass 判定（交给 Eval 的 TypeIndex）。
+    bool inReflectTypeArg_ = false;
+
 private:
     // ---- §8.1 Expr：子槽由 AstWalk.h 的 forEachExprChild 产出 ----
     void exprChildren(std::unique_ptr<ASTNode>& slot) {
@@ -252,10 +274,10 @@ private:
             if (dynamic_cast<BlockStmt*>(child.get()) != nullptr) {
                 // AstWalk 的 Block 代理（release → ASTNode → restore）：这里必须接住 BlockStmt，
                 // 否则会落进 forEachExprChild 的「未知节点」分支（AstWalk.h:39 / §8.3）。
-                std::unique_ptr<BlockStmt> tb(static_cast<BlockStmt*>(child.release()));
+                std::unique_ptr<BlockStmt> tb(dynamic_cast<BlockStmt*>(child.release()));
                 onVisit(*tb);
                 blockBody(*tb);
-                child.reset(tb.release());
+                child = std::move(tb);
                 return;
             }
             exprSlot(child);
@@ -270,14 +292,14 @@ private:
         if (auto* i = dynamic_cast<IfStmt*>(&s)) {
             exprSlot(i->condition);
             blockSlot(i->thenBranch);
-            for (auto& ei : i->elseIfs) { exprSlot(ei.condition); blockSlot(ei.body); }
+            for (auto& [condition, body] : i->elseIfs) { exprSlot(condition); blockSlot(body); }
             blockSlot(i->elseBranch);
             return;
         }
         if (auto* w = dynamic_cast<WhileStmt*>(&s)) { exprSlot(w->condition); blockSlot(w->body); return; }
-        if (auto* l = dynamic_cast<LoopStmt*>(&s))  { blockSlot(l->body); return; }
+        if (const auto* l = dynamic_cast<LoopStmt*>(&s))  { blockSlot(l->body); return; }
         if (auto* f = dynamic_cast<ForStmt*>(&s))   { exprSlot(f->iterable); blockSlot(f->body); return; }
-        if (auto* t = dynamic_cast<TryCatchStmt*>(&s)) { blockSlot(t->tryBody); blockSlot(t->catchBody); return; }
+        if (const auto* t = dynamic_cast<TryCatchStmt*>(&s)) { blockSlot(t->tryBody); blockSlot(t->catchBody); return; }
         if (auto* y = dynamic_cast<SyncStmt*>(&s))  { exprSlot(y->maxExpr); blockSlot(y->body); return; }
         if (auto* k = dynamic_cast<LockStmt*>(&s)) {
             for (auto& x : k->lockExprs) exprSlot(x);
@@ -301,14 +323,14 @@ private:
         }
         if (auto* m = dynamic_cast<MatchStmt*>(&s)) {
             exprSlot(m->expr);
-            for (auto& c : m->cases) {
+            for (auto& [pattern, body] : m->cases) {
                 // 偏差 D-2：Pattern 不是 ASTNode（AstWalk 覆盖不到）⇒ 本文件内自建遍历
-                patternSlot(c.pattern);
-                if (auto* b = dynamic_cast<BlockStmt*>(c.body.get())) {
+                patternSlot(pattern);
+                if (auto* b = dynamic_cast<BlockStmt*>(body.get())) {
                     onVisit(*b);
                     blockBody(*b);
                 } else {
-                    exprSlot(c.body);
+                    exprSlot(body);
                 }
             }
             return;
@@ -369,10 +391,10 @@ private:
 // ============================================================
 // 3.1 TableBuilder —— §3.3 建表（块栈 + 重名 + pub 校验）
 // ============================================================
-class TableBuilder : public TreeWalker {
+class TableBuilder final : public TreeWalker {
 public:
-    TableBuilder(const std::string& file, ConstTable& table, DiagnosticEngine& diag, std::size_t& counter)
-        : file_(file), table_(table), diag_(diag), counter_(counter) {}
+    TableBuilder(std::string file, ConstTable& table, DiagnosticEngine& diag, std::size_t& counter)
+        : file_(std::move(file)), table_(table), diag_(diag), counter_(counter) {}
 
     void runFile(Program& prog) {
         blocks_.clear();
@@ -391,7 +413,7 @@ protected:
     }
 
 private:
-    void registerConst(HashConstDecl& hc) {
+    void registerConst(HashConstDecl& hc) const {
         const BlockStmt* scope = blocks_.empty() ? nullptr : blocks_.back();
 
         // §3.3-3：`pub` 只允许模块级
@@ -441,9 +463,9 @@ private:
 // ⚠️ S5 D-3 边界修正：`QuoteExpr` 子树**停止重定位**（stopSubtree）。引述体内容按
 //    定义处捕获（D6'，§3.4.2 末条），把它一起改到 use 位置会破坏
 //    `#const c = Foo{ q = Aura{ #d } }` 里 `#d` 的「定义处解析」语义。
-class RefRepositioner : public TreeWalker {
+class RefRepositioner final : public TreeWalker {
 public:
-    RefRepositioner(int line, int col) : line_(line), col_(col) {}
+    RefRepositioner(const int line, const int col) : line_(line), col_(col) {}
     void run(std::unique_ptr<ASTNode>& root) { exprSlot(root); }
 
 protected:
@@ -457,7 +479,7 @@ private:
     int col_;
 };
 
-class RewriteWalker : public TreeWalker {
+class RewriteWalker final : public TreeWalker {
 public:
     explicit RewriteWalker(RewriteCtx& ctx) : ctx_(ctx) {}
 
@@ -466,7 +488,10 @@ protected:
     void onBlockLeave(const BlockStmt&) override { if (!ctx_.blocks.empty()) ctx_.blocks.pop_back(); }
 
     void onMetaValueRef(std::unique_ptr<ASTNode>& slot) override {
-        auto* ref = static_cast<MetaValueRefExpr*>(slot.get());
+        const auto* ref = dynamic_cast<MetaValueRefExpr*>(slot.get());
+        // P5-5r（裁定 C）：`#reflect.type(#T)` 的实参位**一律**豁免，不当作 `#const`
+        // 值引用参与替换（类型名不是运行期身份；可见性由 Eval 的 TypeIndex 判）。
+        if (inReflectTypeArg_) return;
         bool ambiguous = false;
         const ConstEntry* ce = resolveConst(*ctx_.table, ctx_.file, ctx_.blocks,
                                             ref->name, ref->line, ref->col, &ambiguous);
@@ -511,7 +536,7 @@ private:
 // ============================================================
 // 3.3 ResidualWalker —— §3.4.3 残留检查（删除前）
 // ============================================================
-class ResidualWalker : public TreeWalker {
+class ResidualWalker final : public TreeWalker {
 public:
     ResidualWalker(const ConstTable& table, DiagnosticEngine& diag,
                    const std::unordered_set<const ASTNode*>& reported)
@@ -530,7 +555,11 @@ protected:
     void onBlockLeave(const BlockStmt&) override { if (!blocks_.empty()) blocks_.pop_back(); }
 
     void onMetaValueRef(std::unique_ptr<ASTNode>& slot) override {
-        auto* ref = static_cast<MetaValueRefExpr*>(slot.get());
+        const auto* ref = dynamic_cast<MetaValueRefExpr*>(slot.get());
+        // P5-5r（主人 2026-11-24 裁定 C）：`#reflect.type(#T)` 的实参位**一律**豁免 ——
+        //   不报「未定义 / 未展开」，也不在这里判可见性（跨模块非 pub / 不存在 / 歧义
+        //   全部由 Eval 的 TypeIndex 判定：同模块优先 / 跨模块仅 pub / 多 pub ambiguous）。
+        if (inReflectTypeArg_) return;
         bool ambiguous = false;
         const ConstEntry* ce = resolveConst(table_, file_, blocks_, ref->name, ref->line, ref->col, &ambiguous);
         if (ambiguous) {
@@ -560,7 +589,7 @@ private:
 // ============================================================
 // 3.4 UnquoteWalker —— §3.4.5 unquote 分类（D1/D3）
 // ============================================================
-class UnquoteWalker : public TreeWalker {
+class UnquoteWalker final : public TreeWalker {
 public:
     UnquoteWalker(const ConstTable& table, ModuleManager& mgr, DiagnosticEngine& diag, bool singleFile)
         : table_(table), mgr_(mgr), diag_(diag), singleFile_(singleFile) {}
@@ -578,13 +607,13 @@ protected:
     struct Sink {
         std::vector<std::unique_ptr<Decl>>* decls = nullptr;
         std::vector<std::unique_ptr<Stmt>>* stmts = nullptr;
-        bool isStmt() const { return stmts != nullptr; }
+        [[nodiscard]] bool isStmt() const { return stmts != nullptr; }
     };
 
     void declVector(std::vector<std::unique_ptr<Decl>>& v) override {
         std::vector<std::unique_ptr<Decl>> out;
         out.reserve(v.size() + 4);
-        Sink sink{&out, nullptr};
+        Sink sink{.decls = &out, .stmts = nullptr};
         for (auto& d : v) {
             if (!d) continue;
             deliverDecl(std::move(d), sink, 0);
@@ -595,7 +624,7 @@ protected:
     void stmtVector(std::vector<std::unique_ptr<Stmt>>& v) override {
         std::vector<std::unique_ptr<Stmt>> out;
         out.reserve(v.size() + 4);
-        Sink sink{nullptr, &out};
+        Sink sink{.decls = nullptr, .stmts = &out};
         for (auto& s : v) {
             if (!s) continue;
             deliverStmt(std::move(s), sink, 0);
@@ -618,7 +647,7 @@ private:
         if (!d) return;
         if (depth > kMaxUnquoteDepth) { overflow(d->line, d->col); return; }
 
-        if (auto* g = dynamic_cast<UnquoteGroup*>(d.get())) {     // 顶层独立 unquote 组
+        if (auto* g = dynamic_cast<UnquoteGroup*>(d.get())) {     // 椤跺眰鐙珛 unquote 缁?
             expandGroup(*g, sink, depth);
             return;
         }
@@ -635,7 +664,7 @@ private:
             errors_ = true;
             return;
         }
-        sink.decls ? sink.decls->push_back(std::move(d)) : sink.stmts->push_back(std::unique_ptr<Stmt>(static_cast<Stmt*>(d.release())));
+        sink.decls ? sink.decls->push_back(std::move(d)) : sink.stmts->push_back(std::unique_ptr<Stmt>(d.release()));
         walkLast(sink);
     }
 
@@ -648,7 +677,7 @@ private:
             return;
         }
         if (dynamic_cast<Decl*>(s.get()) != nullptr) {             // 块级 Decl（含裸名前缀）
-            deliverDecl(std::unique_ptr<Decl>(static_cast<Decl*>(s.release())), sink, depth);
+            deliverDecl(std::unique_ptr<Decl>(dynamic_cast<Decl*>(s.release())), sink, depth);
             return;
         }
         if (!sink.stmts) return;                                   // 顶层出现纯语句：无从投递（parser 已拒）
@@ -656,7 +685,7 @@ private:
         stmtSlot(sink.stmts->back());
     }
 
-    void walkLast(Sink& sink) {
+    void walkLast(const Sink& sink) {
         if (sink.decls) declSlot(sink.decls->back());
         else if (sink.stmts) stmtSlot(sink.stmts->back());
     }
@@ -666,12 +695,12 @@ private:
     }
 
     // ---- 引述值取用（删除后只能用刷新过的 entry.value，D6'） ----
-    const QuoteExpr* quoteOf(const ConstEntry& e) {
+    static const QuoteExpr* quoteOf(const ConstEntry& e) {
         if (!e.value) return nullptr;                              // 解析失败防御
         return dynamic_cast<QuoteExpr*>(e.value.get());
     }
 
-    void overflow(int line, int col) {
+    void overflow(const int line, const int col) {
         diag_.error(line, col, "unquote expansion exceeded depth limit (" +
                                    std::to_string(kMaxUnquoteDepth) + ")");
         errors_ = true;
@@ -691,7 +720,7 @@ private:
     void expandDeclPrefixes(Decl& d, Sink& sink, int depth) {
         std::vector<std::size_t> drop;
         for (std::size_t i = 0; i < d.metaPrefixes.size(); ++i) {
-            auto* ref = dynamic_cast<MetaValueRefExpr*>(d.metaPrefixes[i].get());
+            const auto* ref = dynamic_cast<MetaValueRefExpr*>(d.metaPrefixes[i].get());
             if (!ref) continue;
 
             bool ambiguous = false;
@@ -726,12 +755,12 @@ private:
             diag_.error(ref->line, ref->col, "'#" + ref->name + "' cannot be used before a declaration");
             errors_ = true;
         }
-        for (auto it = drop.rbegin(); it != drop.rend(); ++it)
-            d.metaPrefixes.erase(d.metaPrefixes.begin() + static_cast<std::ptrdiff_t>(*it));
+        for (const unsigned long long & it : std::views::reverse(drop))
+            d.metaPrefixes.erase(d.metaPrefixes.begin() + static_cast<std::ptrdiff_t>(it));
     }
 
     // ---- 顶层独立组：逐项展开成声明，整体替换该组 ----
-    void expandGroup(UnquoteGroup& g, Sink& sink, int depth) {
+    void expandGroup(const UnquoteGroup& g, Sink& sink, const int depth) {
         for (auto& it : g.items) {
             if (!it) continue;
             bool ambiguous = false;
@@ -749,7 +778,7 @@ private:
     }
 
     // ---- 语句位裸名 ----
-    void expandStmtUnquote(UnquoteItem& u, Sink& sink, int depth) {
+    void expandStmtUnquote(const UnquoteItem& u, Sink& sink, const int depth) {
         bool ambiguous = false;
         const ConstEntry* ce = resolveConst(table_, file_, blocks_, u.name, u.line, u.col, &ambiguous);
         if (ambiguous) { ambiguousAt(u, u.name); return; }
@@ -769,17 +798,17 @@ private:
         if (!q || !q->block) return;
         for (auto& s : q->block->stmts) {
             if (!s) continue;
-            auto* d = dynamic_cast<Decl*>(s.get());
+            const auto* d = dynamic_cast<Decl*>(s.get());
             if (!d) {
                 if (requireDecls) {                       // N-5：声明位里的纯语句不得静默丢弃
                     diag_.error(s->line, s->col, "declaration expected in unquoted block");
                     errors_ = true;
                 } else if (sink.stmts) {
-                    deliverStmt(std::unique_ptr<Stmt>(static_cast<Stmt*>(s->clone().release())), sink, depth);
+                    deliverStmt(std::unique_ptr<Stmt>(dynamic_cast<Stmt*>(s->clone().release())), sink, depth);
                 }
                 continue;
             }
-            auto cloned = std::unique_ptr<Decl>(static_cast<Decl*>(d->clone().release()));
+            auto cloned = std::unique_ptr<Decl>(dynamic_cast<Decl*>(d->clone().release()));
             if (!sink.isStmt()) {
                 if (auto* imp = dynamic_cast<ImportDecl*>(cloned.get())) fixupSplicedImport(*imp, &e);
             }
@@ -790,9 +819,9 @@ private:
     void spliceStmts(const ConstEntry& e, Sink& sink, int depth) {
         const QuoteExpr* q = quoteOf(e);
         if (!q || !q->block) return;
-        for (auto& s : q->block->stmts) {
+        for (const auto& s : q->block->stmts) {
             if (!s) continue;
-            deliverStmt(std::unique_ptr<Stmt>(static_cast<Stmt*>(s->clone().release())), sink, depth);
+            deliverStmt(std::unique_ptr<Stmt>(dynamic_cast<Stmt*>(s->clone().release())), sink, depth);
         }
     }
 
@@ -831,24 +860,24 @@ private:
 // ============================================================
 // 3.5 ConstRemover —— §3.4.4 删除声明
 // ============================================================
-class ConstRemover : public TreeWalker {
+class ConstRemover final : public TreeWalker {
 public:
     void run(Program& p) { program(p); }
 
 protected:
     void declVector(std::vector<std::unique_ptr<Decl>>& v) override {
-        v.erase(std::remove_if(v.begin(), v.end(),
-                               [](const std::unique_ptr<Decl>& d) {
-                                   return d && dynamic_cast<const HashConstDecl*>(d.get()) != nullptr;
-                               }),
+        v.erase(std::ranges::remove_if(v,
+                                       [](const std::unique_ptr<Decl>& d) {
+                                           return d && dynamic_cast<const HashConstDecl*>(d.get()) != nullptr;
+                                       }).begin(),
                 v.end());
         for (auto& d : v) declSlot(d);
     }
     void stmtVector(std::vector<std::unique_ptr<Stmt>>& v) override {
-        v.erase(std::remove_if(v.begin(), v.end(),
-                               [](const std::unique_ptr<Stmt>& s) {
-                                   return s && dynamic_cast<const HashConstDecl*>(s.get()) != nullptr;
-                               }),
+        v.erase(std::ranges::remove_if(v,
+                                       [](const std::unique_ptr<Stmt>& s) {
+                                           return s && dynamic_cast<const HashConstDecl*>(s.get()) != nullptr;
+                                       }).begin(),
                 v.end());
         for (auto& s : v) stmtSlot(s);
     }
@@ -857,7 +886,7 @@ protected:
 // ============================================================
 // 3.6 CountWalker —— §3.4.4 规模统计
 // ============================================================
-class CountWalker : public TreeWalker {
+class CountWalker final : public TreeWalker {
 public:
     std::size_t count(Program& p) {
         n_ = 1;                       // Program 自身
@@ -890,12 +919,12 @@ bool buildConstTable(const WorkingMap& working, const std::vector<std::string>& 
     }
 
     // 第二遍：pubExports（此阶段 entries 已不再增长，指针稳定）
-    for (auto& kv : out.entries) {
-        for (auto& e : kv.second) {
+    for (auto& [fst, snd] : out.entries) {
+        for (auto& e : snd) {
             if (!e.isPublic || e.scopeBlock != nullptr) continue;
-            auto& ex = out.pubExports[kv.first];
+            auto& ex = out.pubExports[fst];
             if (ex.count(e.name)) {                    // 同作用域重名已报，这里只做防御性去重
-                FileDiagScope scope(diag, kv.first);   // S5-F1：归属定义处文件
+                FileDiagScope scope(diag, fst);   // S5-F1：归属定义处文件
                 scope.engine().error(e.line, e.col, "duplicate pub '#const' '" + e.name + "'");
                 continue;
             }
@@ -912,10 +941,9 @@ bool buildConstTable(const WorkingMap& working, const std::vector<std::string>& 
             if (ii.isBuiltin) continue;
             auto ex = out.pubExports.find(ii.path);
             if (ex == out.pubExports.end()) continue;
-            for (const auto& kv : ex->second) {
-                auto cur = vis.find(kv.first);
-                if (cur == vis.end()) vis.emplace(kv.first, kv.second);
-                else if (cur->second != kv.second) cur->second = nullptr;   // 歧义标记
+            for (const auto& [fst, snd] : ex->second) {
+                if (auto cur = vis.find(fst); cur == vis.end()) vis.emplace(fst, snd);
+                else if (cur->second != snd) cur->second = nullptr;   // 歧义标记
             }
         }
     }
@@ -928,13 +956,11 @@ const ConstEntry* resolveConst(const ConstTable& table, const std::string& file,
                                bool* ambiguous) {
     if (ambiguous) *ambiguous = false;
 
-    auto fit = table.entries.find(file);
-    if (fit != table.entries.end()) {
-        // 1) 块内：由内向外；块级可见性 = 定义点到块末（前向引用不可见）
-        for (auto b = blocks.rbegin(); b != blocks.rend(); ++b) {
+    if (const auto fit = table.entries.find(file); fit != table.entries.end()) {
+        for (const auto block : std::views::reverse(blocks)) {
             const ConstEntry* found = nullptr;
             for (const auto& e : fit->second) {
-                if (e.scopeBlock != *b || e.name != name) continue;
+                if (e.scopeBlock != block || e.name != name) continue;
                 if (e.line > line || (e.line == line && e.col > col)) continue;
                 if (!found) found = &e;           // 同作用域重名已是错误，取定义顺序第一个（确定性）
             }
@@ -948,10 +974,8 @@ const ConstEntry* resolveConst(const ConstTable& table, const std::string& file,
     }
 
     // 3) 跨模块 pub（整文件可见）；nullptr == 歧义
-    auto vis = table.moduleVisible.find(file);
-    if (vis != table.moduleVisible.end()) {
-        auto e = vis->second.find(name);
-        if (e != vis->second.end()) {
+    if (const auto vis = table.moduleVisible.find(file); vis != table.moduleVisible.end()) {
+        if (const auto e = vis->second.find(name); e != vis->second.end()) {
             if (!e->second) { if (ambiguous) *ambiguous = true; return nullptr; }
             return e->second;
         }
@@ -963,14 +987,13 @@ const ConstEntry* resolveConst(const ConstTable& table, const std::string& file,
 // 5) §3.4.2 单遍扫描驱动
 // ============================================================
 bool runConstPasses(WorkingMap& working, const std::vector<std::string>& order,
-                    ConstTable& table, ModuleManager& mgr, DiagnosticEngine& diag,
+                    const ConstTable& table, ModuleManager& mgr, DiagnosticEngine& diag,
                     std::unordered_set<const ASTNode*>& reportedRecursive) {
-    // flattenOrder：按 entry.order 排序的条目指针
     std::vector<const ConstEntry*> flat;
-    for (auto& kv : table.entries)
-        for (auto& e : kv.second) flat.push_back(&e);
-    std::sort(flat.begin(), flat.end(),
-              [](const ConstEntry* a, const ConstEntry* b) { return a->order < b->order; });
+    for (const auto& val : table.entries | std::views::values)
+        for (auto& e : val) flat.push_back(&e);
+    std::ranges::sort(flat,
+                      [](const ConstEntry* a, const ConstEntry* b) { return a->order < b->order; });
 
     for (const ConstEntry* c : flat) {
         if (!c->decl) continue;
@@ -1015,26 +1038,26 @@ bool checkResiduals(WorkingMap& working, const ConstTable& table,
 
 void refreshEntryValues(ConstTable& table) {
     // D6'：pass 改的是 decl->value，不是建表快照 ⇒ unquote 拼内容前必须刷新一次
-    for (auto& kv : table.entries)
-        for (auto& e : kv.second)
+    for (auto& val : table.entries | std::views::values)
+        for (auto& e : val)
             if (e.decl && e.decl->value) e.value = e.decl->value->clone();
 }
 
-void removeConstDecls(WorkingMap& working) {
-    for (auto& kv : working) {
-        if (!kv.second) continue;
+void removeConstDecls(const WorkingMap& working) {
+    for (const auto& val : working | std::views::values) {
+        if (!val) continue;
         ConstRemover r;
-        r.run(*kv.second);
+        r.run(*val);
     }
 }
 
 bool checkNodeBudget(const WorkingMap& working, std::size_t maxNodes, DiagnosticEngine& diag) {
     std::size_t total = 0;
-    for (const auto& kv : working) {
-        if (!kv.second) continue;
+    for (const auto& val : working | std::views::values) {
+        if (!val) continue;
         // 只读计数：遍历器为复用类型化分派而取非 const 引用，但不写任何槽
         CountWalker c;
-        total += c.count(const_cast<Program&>(*kv.second));
+        total += c.count(const_cast<Program&>(*val));
         if (total > maxNodes) break;
     }
     if (total > maxNodes) {

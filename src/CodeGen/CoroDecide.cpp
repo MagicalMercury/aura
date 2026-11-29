@@ -10,7 +10,7 @@ namespace Aura {
 class CodeGenerator::CoroScanner {
 public:
     explicit CoroScanner(const std::set<std::string>& coroFns, bool ioSync = false,
-                         bool skipClosureBody = false,
+                         const bool skipClosureBody = false,
                          const std::set<std::string>* closureTaskVars = nullptr,
                          const std::set<std::string>* coroClosureNames = nullptr)
         : coroFns_(coroFns), ioSync_(ioSync), skipClosureBody_(skipClosureBody),
@@ -24,27 +24,27 @@ public:
     }
 
     // --- Stmt visit ---
-    bool visit(const BlockStmt& n, CoroScanner& self) {
+    static bool visit(const BlockStmt& n, CoroScanner& self) {
         for (auto& s : n.stmts)
             if (s && self.scanStmt(*s)) return true;
         return false;
     }
-    bool visit(const IfStmt& n, CoroScanner& self) {
+    static bool visit(const IfStmt& n, CoroScanner& self) {
         if (n.condition && self.scanExpr(*n.condition)) return true;
         if (n.thenBranch && self.scanStmt(*n.thenBranch)) return true;
-        for (auto& ei : n.elseIfs) {
-            if (ei.condition && self.scanExpr(*ei.condition)) return true;
-            if (ei.body && self.scanStmt(*ei.body)) return true;
+        for (const auto& [condition, body] : n.elseIfs) {
+            if (condition && self.scanExpr(*condition)) return true;
+            if (body && self.scanStmt(*body)) return true;
         }
         if (n.elseBranch && self.scanStmt(*n.elseBranch)) return true;
         return false;
     }
-    bool visit(const WhileStmt& n, CoroScanner& self) {
+    static bool visit(const WhileStmt& n, CoroScanner& self) {
         if (n.condition && self.scanExpr(*n.condition)) return true;
         if (n.body && self.scanStmt(*n.body)) return true;
         return false;
     }
-    bool visit(const ForStmt& n, CoroScanner& self) {
+    static bool visit(const ForStmt& n, CoroScanner& self) {
         if (n.iterable && self.scanExpr(*n.iterable)) return true;
         // bug-11 方向②：for-in 协程 channel（iterable 推断类型 GenericSemType{name=="channel"}）
         // 循环体内 co_await ch->receive() → 函数须标协程，否则 co_await 落非协程函数坏 C++
@@ -58,49 +58,49 @@ public:
         if (n.body && self.scanStmt(*n.body)) return true;
         return false;
     }
-    bool visit(const LoopStmt& n, CoroScanner& self) {
+    static bool visit(const LoopStmt& n, CoroScanner& self) {
         return n.body && self.scanStmt(*n.body);
     }
-    bool visit(const ReturnStmt& n, CoroScanner& self) {
+    static bool visit(const ReturnStmt& n, CoroScanner& self) {
         return n.expr && self.scanExpr(*n.expr);
     }
-    bool visit(const ThrowStmt& n, CoroScanner& self) {
+    static bool visit(const ThrowStmt& n, CoroScanner& self) {
         return n.expr && self.scanExpr(*n.expr);
     }
-    bool visit(const TryCatchStmt& n, CoroScanner& self) {
+    static bool visit(const TryCatchStmt& n, CoroScanner& self) {
         if (n.tryBody && self.scanStmt(*n.tryBody)) return true;
         if (n.catchBody && self.scanStmt(*n.catchBody)) return true;
         return false;
     }
-    bool visit(const SyncStmt&, CoroScanner&) {
+    static bool visit(const SyncStmt&, CoroScanner&) {
         // sync 块要求协程上下文
         return true;
     }
-    bool visit(const SyncForStmt&, CoroScanner&) {
+    static bool visit(const SyncForStmt&, CoroScanner&) {
         // sync for 展开为 sync + spawn → 协程
         return true;
     }
-    bool visit(const SpawnStmt&, CoroScanner&) {
+    static bool visit(const SpawnStmt&, CoroScanner&) {
         // spawn 块要求协程上下文
         return true;
     }
-    bool visit(const MatchStmt& n, CoroScanner& self) {
+    static bool visit(const MatchStmt& n, CoroScanner& self) {
         if (n.expr && self.scanExpr(*n.expr)) return true;
         for (auto& c : n.cases)
             if (c.body && self.scan(*c.body)) return true;
         return false;
     }
-    bool visit(const ExprStmt& n, CoroScanner& self) {
+    static bool visit(const ExprStmt& n, CoroScanner& self) {
         return n.expr && self.scanExpr(*n.expr);
     }
-    bool visit(const LetDecl& n, CoroScanner& self) {
+    static bool visit(const LetDecl& n, CoroScanner& self) {
         return n.initializer && self.scanExpr(*n.initializer);
     }
-    bool visit(const ConstDecl& n, CoroScanner& self) {
+    static bool visit(const ConstDecl& n, CoroScanner& self) {
         return n.initializer && self.scanExpr(*n.initializer);
     }
-    bool visit(const BreakStmt&,    CoroScanner&) { return false; }
-    bool visit(const ContinueStmt&, CoroScanner&) { return false; }
+    static bool visit(const BreakStmt&,    CoroScanner&) { return false; }
+    static bool visit(const ContinueStmt&, CoroScanner&) { return false; }
 
     // --- Expr visit ---
     bool visit(const CallExpr& n, CoroScanner& self) {
@@ -117,58 +117,58 @@ public:
             if (a && self.scanExpr(*a)) return true;
         return false;
     }
-    bool visit(const BinaryExpr& n, CoroScanner& self) {
+    static bool visit(const BinaryExpr& n, CoroScanner& self) {
         return (n.left  && self.scanExpr(*n.left)) ||
                (n.right && self.scanExpr(*n.right));
     }
-    bool visit(const UnaryExpr& n, CoroScanner& self) {
+    static bool visit(const UnaryExpr& n, CoroScanner& self) {
         return n.operand && self.scanExpr(*n.operand);
     }
-    bool visit(const AssignExpr& n, CoroScanner& self) {
+    static bool visit(const AssignExpr& n, CoroScanner& self) {
         return (n.target && self.scanExpr(*n.target)) ||
                (n.value  && self.scanExpr(*n.value));
     }
-    bool visit(const ErrorPropagationExpr& n, CoroScanner& self) {
+    static bool visit(const ErrorPropagationExpr& n, CoroScanner& self) {
         return n.expr && self.scanExpr(*n.expr);
     }
-    bool visit(const PipeExpr& n, CoroScanner& self) {
+    static bool visit(const PipeExpr& n, CoroScanner& self) {
         return (n.left  && self.scanExpr(*n.left)) ||
                (n.right && self.scanExpr(*n.right));
     }
-    bool visit(const ConditionalExpr& n, CoroScanner& self) {
+    static bool visit(const ConditionalExpr& n, CoroScanner& self) {
         if (n.cond       && self.scanExpr(*n.cond)) return true;
         if (n.thenBranch && self.scanExpr(*n.thenBranch)) return true;
         return n.elseBranch && self.scanExpr(*n.elseBranch);
     }
-    bool visit(const ListExpr& n, CoroScanner& self) {
+    static bool visit(const ListExpr& n, CoroScanner& self) {
         for (auto& el : n.elements)
             if (el && self.scanExpr(*el)) return true;
         return false;
     }
-    bool visit(const RecordExpr& n, CoroScanner& self) {
+    static bool visit(const RecordExpr& n, CoroScanner& self) {
         for (auto& f : n.fields)
             if (f.value && self.scanExpr(*f.value)) return true;
         return false;
     }
-    bool visit(const IndexExpr& n, CoroScanner& self) {
+    static bool visit(const IndexExpr& n, CoroScanner& self) {
         return (n.object && self.scanExpr(*n.object)) ||
                (n.index  && self.scanExpr(*n.index));
     }
-    bool visit(const MemberAccessExpr& n, CoroScanner& self) {
+    static bool visit(const MemberAccessExpr& n, CoroScanner& self) {
         return n.object && self.scanExpr(*n.object);
     }
     // 字面量/标识符 — 不产生挂起点
-    bool visit(const IntLiteral&,       CoroScanner&) { return false; }
-    bool visit(const FloatLiteral&,     CoroScanner&) { return false; }
-    bool visit(const StringLiteral&,    CoroScanner&) { return false; }
-    bool visit(const BoolLiteral&,      CoroScanner&) { return false; }
-    bool visit(const NoneLiteral&,      CoroScanner&) { return false; }
-    bool visit(const Identifier&,       CoroScanner&) { return false; }
+    static bool visit(const IntLiteral&,       CoroScanner&) { return false; }
+    static bool visit(const FloatLiteral&,     CoroScanner&) { return false; }
+    static bool visit(const StringLiteral&,    CoroScanner&) { return false; }
+    static bool visit(const BoolLiteral&,      CoroScanner&) { return false; }
+    static bool visit(const NoneLiteral&,      CoroScanner&) { return false; }
+    static bool visit(const Identifier&,       CoroScanner&) { return false; }
 
     // 闭包 — 穿透扫描闭包体：闭包内的 io.xxx / 协程函数调用会传播到外层函数
     // Bug 2-A: 外层函数返回函数类型（fun -> T）时，闭包作为返回值不执行，
     // 闭包体生成普通 lambda（io 走 _sync 路径），其体内挂起点不传播到外层
-    bool visit(const FunExpr& n, CoroScanner& self) {
+    static bool visit(const FunExpr& n, CoroScanner& self) {
         if (!self.skipClosureBody_ && n.body)
             for (auto& s : n.body->stmts)
                 if (s && self.scanStmt(*s)) return true;
@@ -179,7 +179,7 @@ private:
     bool scanStmt(const Stmt& s)  { return StmtWalker<CoroScanner>::walk(s, *this); }
     bool scanExpr(const ASTNode& e) { return ExprWalker<CoroScanner>::walk(e, *this); }
 
-    bool isSuspending(const ASTNode& expr) const {
+    [[nodiscard]] bool isSuspending(const ASTNode& expr) const {
         if (auto* mc = dynamic_cast<const MethodCallExpr*>(&expr)) {
             if (mc->object) {
                 if (auto* id = dynamic_cast<const Identifier*>(mc->object.get())) {
@@ -257,7 +257,7 @@ private:
 //   4. 标记了 throws 的函数若无挂起点 → 保持普通函数
 // ============================================================
 
-CoroDecision CodeGenerator::decideCoro(const FunDecl& decl) {
+CoroDecision CodeGenerator::decideCoro(const FunDecl& decl) const {
     if (!decl.body) return CoroDecision::Plain;
     // Bug 2-A: 外层函数返回函数类型（fun -> T，映射为 std::function）时，
     // 闭包作为返回值生成普通 lambda，闭包体内挂起点不传播（否则外层被误判为协程，
@@ -270,7 +270,7 @@ CoroDecision CodeGenerator::decideCoro(const FunDecl& decl) {
     return CoroDecision::Plain;
 }
 
-CoroDecision CodeGenerator::decideCoro(const MethodDecl& decl) {
+CoroDecision CodeGenerator::decideCoro(const MethodDecl& decl) const {
     if (!decl.body) return CoroDecision::Plain;
     bool skipClosure = decl.returnType
         && dynamic_cast<const FunctionType*>(decl.returnType.get()) != nullptr;
@@ -296,11 +296,11 @@ std::string CodeGenerator::ifaceNameForMethod(const std::string& methodName) con
             if (m.name == methodName) return iface->name;
         }
     }
-    return std::string();
+    return {};
 }
 
-bool CodeGenerator::decideCoro(const BlockStmt& body) {
-    CoroScanner scanner(coroutineFunctions_, ioSync_, /*skipClosure=*/false);
+bool CodeGenerator::decideCoro(const BlockStmt& body) const {
+    CoroScanner scanner(coroutineFunctions_, ioSync_, /*skipClosureBody=*/false);
     return scanner.scan(body);
 }
 
@@ -311,7 +311,7 @@ bool CodeGenerator::decideCoro(const BlockStmt& body) {
 //   - 嵌套 FunExpr 穿透：外层闭包体内定义的协程闭包，其挂起点传播至外层
 //     （CoroScanner::visit(FunExpr) 已递归扫描闭包体）
 // 与旧 IoDetector（仅识别语句级 io.xxx MethodCallExpr）相比，消除全部漏判面。
-bool CodeGenerator::closureBodyIsCoro(const BlockStmt& body) {
+bool CodeGenerator::closureBodyIsCoro(const BlockStmt& body) const {
     CoroScanner scanner(coroutineFunctions_, ioSync_, /*skipClosureBody=*/false,
                         &closureTaskVars_, &coroClosureNames_);
     return scanner.scan(body);

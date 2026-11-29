@@ -13,6 +13,9 @@ SemAnalyzer::SemAnalyzer(DiagnosticEngine& diag) : diag_(diag) {}
 bool SemAnalyzer::analyze(const Program& program) {
     registerBuiltinImportAliases(program);
     declareTopLevel(program);
+    // feature-21 Phase 4a §5.1：挂载字段校验——declare 全遍之后（所有类型名已登记）、
+    // check 全遍之前。
+    if (metaMounts_) checkMetaMounts();
     checkProgram(program);
     // 第 3 遍：feature-14 P3 —— 调用图 + spawn 函数级可达性判定
     // （必须在 checkProgram 之后：判定依赖第 2 遍跑完的 inferredType / 符号表；

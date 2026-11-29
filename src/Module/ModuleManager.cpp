@@ -14,6 +14,7 @@
 #include <filesystem>
 #include <fstream>
 #include <iostream>
+#include <ranges>
 #include <sstream>
 #include <unordered_set>
 
@@ -56,16 +57,16 @@ namespace Aura {
 // ============================================================
 std::filesystem::path fsPath(const std::string& s) {
 #ifdef _WIN32
-    if (s.empty()) return std::filesystem::path();
-    const int n = MultiByteToWideChar(CP_ACP, 0, s.data(), (int)s.size(), nullptr, 0);
+    if (s.empty()) return {};
+    const int n = MultiByteToWideChar(CP_ACP, 0, s.data(), static_cast<int>(s.size()), nullptr, 0);
     if (n <= 0) {
         // 非法字节序列（理论上不会出现，argv/文件系统交互本就用同一页）：
         // 退回原生构造，让上层 main 的兜底 catch 转成干净诊断，绝不 terminate。
-        return std::filesystem::path(s);
+        return {s};
     }
-    std::wstring w((size_t)n, L'\0');
-    MultiByteToWideChar(CP_ACP, 0, s.data(), (int)s.size(), w.data(), n);
-    return std::filesystem::path(w);
+    std::wstring w(static_cast<size_t>(n), L'\0');
+    MultiByteToWideChar(CP_ACP, 0, s.data(), static_cast<int>(s.size()), w.data(), n);
+    return {w};
 #else
     return std::filesystem::path(s);
 #endif
@@ -76,13 +77,13 @@ std::filesystem::path fsPath(const std::string& s) {
 //   对同一 import 名分别按 ACP / UTF-8 试解析。非法 UTF-8 ⇒ 返回空 path（调用方跳过）。
 std::filesystem::path fsPathUtf8(const std::string& s) {
 #ifdef _WIN32
-    if (s.empty()) return std::filesystem::path();
+    if (s.empty()) return {};
     const int n = MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS,
-                                      s.data(), (int)s.size(), nullptr, 0);
-    if (n <= 0) return std::filesystem::path();
-    std::wstring w((size_t)n, L'\0');
-    MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, s.data(), (int)s.size(), w.data(), n);
-    return std::filesystem::path(w);
+                                      s.data(), static_cast<int>(s.size()), nullptr, 0);
+    if (n <= 0) return {};
+    std::wstring w(static_cast<size_t>(n), L'\0');
+    MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, s.data(), static_cast<int>(s.size()), w.data(), n);
+    return {w};
 #else
     return std::filesystem::path(s);
 #endif
@@ -94,11 +95,11 @@ std::string pathString(const std::filesystem::path& p) {
     // ⇒ 一旦混用会出现「读取路径写对了却打不开」。此处统一取 `.native()`（宽）再转 CP_ACP。
     const std::wstring& w = p.native();
     if (w.empty()) return {};
-    const int n = WideCharToMultiByte(CP_ACP, 0, w.data(), (int)w.size(),
+    const int n = WideCharToMultiByte(CP_ACP, 0, w.data(), static_cast<int>(w.size()),
                                       nullptr, 0, nullptr, nullptr);
     if (n <= 0) return {};
-    std::string s((size_t)n, '\0');
-    WideCharToMultiByte(CP_ACP, 0, w.data(), (int)w.size(), s.data(), n,
+    std::string s(static_cast<size_t>(n), '\0');
+    WideCharToMultiByte(CP_ACP, 0, w.data(), static_cast<int>(w.size()), s.data(), n,
                         nullptr, nullptr);
     return s;
 #else
@@ -146,11 +147,11 @@ std::string stemOf(const std::string& path) {
 // ============================================================
 namespace {
 
-void stampStmts(const std::string& file, std::vector<std::unique_ptr<Stmt>>& v);
+void stampStmts(const std::string& file, const std::vector<std::unique_ptr<Stmt>>& v);
 
 // 表达式：引述体与块槽都要下钻（引述体内允许声明与 import，见 §3.2.4）
 void stampExpr(const std::string& file, ASTNode& e) {
-    if (auto* q = dynamic_cast<QuoteExpr*>(&e)) {
+    if (const auto* q = dynamic_cast<QuoteExpr*>(&e)) {
         if (q->block) stampStmts(file, q->block->stmts);
         return;
     }
@@ -158,7 +159,7 @@ void stampExpr(const std::string& file, ASTNode& e) {
         stampStmts(file, b->stmts);
         return;
     }
-    forEachExprChild(e, [&](std::unique_ptr<ASTNode>& child) {
+    forEachExprChild(e, [&](const std::unique_ptr<ASTNode>& child) {
         if (child) stampExpr(file, *child);
     });
 }
@@ -169,32 +170,32 @@ void stampDecl(const std::string& file, Decl& d) {
         if (hc->value) stampExpr(file, *hc->value);
         return;
     }
-    if (auto* f = dynamic_cast<FunDecl*>(&d)) {
+    if (const auto* f = dynamic_cast<FunDecl*>(&d)) {
         for (auto& p : f->params) if (p.defaultExpr) stampExpr(file, *p.defaultExpr);
         if (f->body) stampStmts(file, f->body->stmts);
         return;
     }
-    if (auto* m = dynamic_cast<MethodDecl*>(&d)) {
+    if (const auto* m = dynamic_cast<MethodDecl*>(&d)) {
         for (auto& p : m->params) if (p.defaultExpr) stampExpr(file, *p.defaultExpr);
         if (m->body) stampStmts(file, m->body->stmts);
         return;
     }
-    if (auto* i = dynamic_cast<InterfaceDecl*>(&d)) {          // N-15：默认体也是块
+    if (const auto* i = dynamic_cast<InterfaceDecl*>(&d)) {          // N-15：默认体也是块
         for (auto& sig : i->methods) {
             for (auto& p : sig.params) if (p.defaultExpr) stampExpr(file, *p.defaultExpr);
             if (sig.defaultBody) stampStmts(file, sig.defaultBody->stmts);
         }
         return;
     }
-    if (auto* l = dynamic_cast<LetDecl*>(&d)) {
+    if (const auto* l = dynamic_cast<LetDecl*>(&d)) {
         if (l->initializer) stampExpr(file, *l->initializer);
         return;
     }
-    if (auto* c = dynamic_cast<ConstDecl*>(&d)) {
+    if (const auto* c = dynamic_cast<ConstDecl*>(&d)) {
         if (c->initializer) stampExpr(file, *c->initializer);
         return;
     }
-    if (auto* mt = dynamic_cast<MetaTypeDecl*>(&d)) {
+    if (const auto* mt = dynamic_cast<MetaTypeDecl*>(&d)) {
         for (auto& p : mt->fields) if (p.defaultExpr) stampExpr(file, *p.defaultExpr);
         return;
     }
@@ -204,41 +205,41 @@ void stampDecl(const std::string& file, Decl& d) {
 void stampStmt(const std::string& file, Stmt& s) {
     if (auto* b = dynamic_cast<BlockStmt*>(&s)) { stampStmts(file, b->stmts); return; }
     if (auto* d = dynamic_cast<Decl*>(&s))     { stampDecl(file, *d); return; }   // Decl : Stmt
-    if (auto* e = dynamic_cast<ExprStmt*>(&s))  { if (e->expr) stampExpr(file, *e->expr); return; }
-    if (auto* e = dynamic_cast<ReturnStmt*>(&s)) { if (e->expr) stampExpr(file, *e->expr); return; }
-    if (auto* e = dynamic_cast<ThrowStmt*>(&s))  { if (e->expr) stampExpr(file, *e->expr); return; }
+    if (const auto* e = dynamic_cast<ExprStmt*>(&s))  { if (e->expr) stampExpr(file, *e->expr); return; }
+    if (const auto* e = dynamic_cast<ReturnStmt*>(&s)) { if (e->expr) stampExpr(file, *e->expr); return; }
+    if (const auto* e = dynamic_cast<ThrowStmt*>(&s))  { if (e->expr) stampExpr(file, *e->expr); return; }
     if (auto* i = dynamic_cast<IfStmt*>(&s)) {
         if (i->condition) stampExpr(file, *i->condition);
         if (i->thenBranch) stampStmts(file, i->thenBranch->stmts);
-        for (auto& ei : i->elseIfs) {
-            if (ei.condition) stampExpr(file, *ei.condition);
-            if (ei.body) stampStmts(file, ei.body->stmts);
+        for (auto& [condition, body] : i->elseIfs) {
+            if (condition) stampExpr(file, *condition);
+            if (body) stampStmts(file, body->stmts);
         }
         if (i->elseBranch) stampStmts(file, i->elseBranch->stmts);
         return;
     }
-    if (auto* w = dynamic_cast<WhileStmt*>(&s)) {
+    if (const auto* w = dynamic_cast<WhileStmt*>(&s)) {
         if (w->condition) stampExpr(file, *w->condition);
         if (w->body) stampStmts(file, w->body->stmts);
         return;
     }
-    if (auto* l = dynamic_cast<LoopStmt*>(&s))     { if (l->body) stampStmts(file, l->body->stmts); return; }
-    if (auto* f = dynamic_cast<ForStmt*>(&s)) {
+    if (const auto* l = dynamic_cast<LoopStmt*>(&s))     { if (l->body) stampStmts(file, l->body->stmts); return; }
+    if (const auto* f = dynamic_cast<ForStmt*>(&s)) {
         if (f->iterable) stampExpr(file, *f->iterable);
         if (f->body) stampStmts(file, f->body->stmts);
         return;
     }
-    if (auto* t = dynamic_cast<TryCatchStmt*>(&s)) {
+    if (const auto* t = dynamic_cast<TryCatchStmt*>(&s)) {
         if (t->tryBody) stampStmts(file, t->tryBody->stmts);
         if (t->catchBody) stampStmts(file, t->catchBody->stmts);
         return;
     }
-    if (auto* y = dynamic_cast<SyncStmt*>(&s)) {
+    if (const auto* y = dynamic_cast<SyncStmt*>(&s)) {
         if (y->maxExpr) stampExpr(file, *y->maxExpr);
         if (y->body) stampStmts(file, y->body->stmts);
         return;
     }
-    if (auto* k = dynamic_cast<LockStmt*>(&s)) {
+    if (const auto* k = dynamic_cast<LockStmt*>(&s)) {
         for (auto& x : k->lockExprs) if (x) stampExpr(file, *x);
         if (k->body) stampStmts(file, k->body->stmts);
         return;
@@ -250,35 +251,35 @@ void stampStmt(const std::string& file, Stmt& s) {
         stampStmts(file, sp->body);
         return;
     }
-    if (auto* sf = dynamic_cast<SyncForStmt*>(&s)) {
+    if (const auto* sf = dynamic_cast<SyncForStmt*>(&s)) {
         if (sf->maxExpr) stampExpr(file, *sf->maxExpr);
         if (sf->iterable) stampExpr(file, *sf->iterable);
         if (sf->body) stampStmts(file, sf->body->stmts);
         return;
     }
-    if (auto* m = dynamic_cast<MatchStmt*>(&s)) {
+    if (const auto* m = dynamic_cast<MatchStmt*>(&s)) {
         if (m->expr) stampExpr(file, *m->expr);
-        for (auto& c : m->cases) {
-            if (auto* cp = dynamic_cast<ConstantPattern*>(c.pattern.get()))
+        for (const auto& [pattern, body] : m->cases) {
+            if (const auto* cp = dynamic_cast<ConstantPattern*>(pattern.get()))
                 if (cp->value) stampExpr(file, *cp->value);
-            if (!c.body) continue;
-            if (auto* b = dynamic_cast<BlockStmt*>(c.body.get())) stampStmts(file, b->stmts);
-            else stampExpr(file, *c.body);
+            if (!body) continue;
+            if (auto* b = dynamic_cast<BlockStmt*>(body.get())) stampStmts(file, b->stmts);
+            else stampExpr(file, *body);
         }
         return;
     }
     // BreakStmt / ContinueStmt：无子节点
 }
 
-void stampStmts(const std::string& file, std::vector<std::unique_ptr<Stmt>>& v) {
+void stampStmts(const std::string& file, const std::vector<std::unique_ptr<Stmt>>& v) {
     for (auto& s : v) if (s) stampStmt(file, *s);
 }
 
 } // namespace
 
-void ModuleManager::stampOriginFile(Program& program, const std::string& filePath) {
+void ModuleManager::stampOriginFile(const Program& program, const std::string& filePath) {
     // 与 modules_ / working 的键同一口径：绝对路径（D7 的「定义处目录」基准）
-    const std::string abs = pathString(std::filesystem::absolute(fsPath(filePath)));
+    const std::string abs = pathString(absolute(fsPath(filePath)));
     for (auto& d : program.decls) if (d) stampDecl(abs, *d);
 }
 
@@ -288,7 +289,7 @@ void ModuleManager::stampOriginFile(Program& program, const std::string& filePat
 // N-7 + R-11：`u.imports[].path` 与 `u.deps[]` 同一契约 —— 一律绝对路径。
 // 相对 import 在此解析；解析失败记诊断并跳过（与 parseModule 同语义）。
 // ============================================================
-void ModuleManager::rebuildDeclUnit(const std::string& absPath, Program& ast, DeclUnit& u) {
+void ModuleManager::rebuildDeclUnit(const std::string& absPath, const Program& ast, DeclUnit& u) {
     u.sourcePath = absPath;
     u.imports.clear();
     u.deps.clear();
@@ -298,7 +299,7 @@ void ModuleManager::rebuildDeclUnit(const std::string& absPath, Program& ast, De
         if (!d) continue;
         if (isComptimeDecl(*d)) continue;   // feature-21：`#fun main` 不算入口
 
-        if (auto* imp = dynamic_cast<ImportDecl*>(d.get())) {
+        if (const auto* imp = dynamic_cast<ImportDecl*>(d.get())) {
             ImportInfo ii;
             ii.path      = imp->path;
             ii.alias     = imp->alias;
@@ -314,7 +315,7 @@ void ModuleManager::rebuildDeclUnit(const std::string& absPath, Program& ast, De
                 u.deps.push_back(resolved);
             }
             u.imports.push_back(ii);
-        } else if (auto* fn = dynamic_cast<FunDecl*>(d.get())) {
+        } else if (const auto* fn = dynamic_cast<FunDecl*>(d.get())) {
             if (!fn->isComptime && fn->name == "main") u.hasMain = true;
         }
     }
@@ -325,7 +326,7 @@ void ModuleManager::rebuildDeclUnit(const std::string& absPath, Program& ast, De
 // ============================================================
 std::string ModuleManager::sanitizeId(const std::string& path) {
     std::string result;
-    for (char c : path) {
+    for (const char c : path) {
         if (std::isalnum(static_cast<unsigned char>(c)) || c == '_') {
             result += c;
         } else {
@@ -335,7 +336,7 @@ std::string ModuleManager::sanitizeId(const std::string& path) {
     // 去掉连续下划线
     std::string dedup;
     bool lastUnderscore = false;
-    for (char c : result) {
+    for (const char c : result) {
         if (c == '_') {
             if (!lastUnderscore) dedup += c;
             lastUnderscore = true;
@@ -361,7 +362,7 @@ std::string ModuleManager::sanitizeId(const std::string& path) {
 //     追加哈希（或按 §2.1 报错引导用户补显式 module 声明）。
 std::string ModuleManager::pathToNs(const std::string& path) {
     namespace fs = std::filesystem;
-    std::string stem = pathString(fsPath(path).stem());
+    const std::string stem = pathString(fsPath(path).stem());
     return "aura_mod_" + sanitizeId(stem);
 }
 
@@ -376,24 +377,23 @@ std::string ModuleManager::identityKeyOf(const std::string& baseDir,
                                          const std::string& sourcePath) {
     namespace fs = std::filesystem;
     std::error_code ec;
-    fs::path absSrc = fs::absolute(fsPath(sourcePath), ec);
+    fs::path absSrc = absolute(fsPath(sourcePath), ec);
     if (ec) absSrc = fsPath(sourcePath);
-    fs::path absBase = fs::absolute(fsPath(baseDir), ec);
+    fs::path absBase = absolute(fsPath(baseDir), ec);
     if (ec) absBase = fsPath(baseDir);
 
-    fs::path rel = fs::relative(absSrc, absBase, ec);
-    const std::string relStr = rel.generic_string();            // 统一 '/'
-    if (ec || rel.empty() || relStr.rfind("..", 0) == 0)        // 越界/失败 ⇒ 退路
+    fs::path rel = relative(absSrc, absBase, ec);
+    if (const std::string relStr = rel.generic_string(); ec || rel.empty() || relStr.rfind("..", 0) == 0)  // 越界/失败 ⇒ 退路
         rel = absSrc.filename();
 
-    std::string noExt = rel.replace_extension().generic_string();  // 去扩展名
+    const std::string noExt = rel.replace_extension().generic_string();  // 去扩展名
     return sanitizeId(noExt);   // '/'→'_'；非 [A-Za-z0-9_] → '_'；折叠连续 '_'
 }
 
 std::unordered_map<std::string, std::string>
 ModuleManager::computeModuleKeys(const std::string& entryPath) const {
     namespace fs = std::filesystem;
-    const std::string baseDir = pathString(fs::absolute(fsPath(entryPath)).parent_path());
+    const std::string baseDir = pathString(absolute(fsPath(entryPath)).parent_path());
 
     // ① 收集参与 CodeGen 的非内置模块（有 sourcePath），按 stem 分桶
     std::vector<std::string> paths;
@@ -404,15 +404,15 @@ ModuleManager::computeModuleKeys(const std::string& entryPath) const {
         paths.push_back(info.sourcePath);
         byStem[stemOf(info.sourcePath)].push_back(info.sourcePath);
     }
-    std::sort(paths.begin(), paths.end());                      // 确定性（与调度序无关）
-    for (auto& [stem, group] : byStem) std::sort(group.begin(), group.end());
+    std::ranges::sort(paths);                      // 确定性（与调度序无关）
+    for (auto& group : byStem | std::views::values) std::ranges::sort(group);
 
     // ② 默认键 = 裸 stem（非撞车工程产物名逐字节不变）
     std::unordered_map<std::string, std::string> result;
     for (const auto& p : paths) result[p] = stemOf(p);
 
     // ③ 仅撞车组（同 stem ≥ 2 文件）改派生 slug
-    for (const auto& [stem, group] : byStem) {
+    for (const auto& group : byStem | std::views::values) {
         if (group.size() < 2) continue;
         std::unordered_map<std::string, std::vector<std::string>> bySlug;
         for (const auto& p : group) bySlug[identityKeyOf(baseDir, p)].push_back(p);
@@ -430,27 +430,28 @@ ModuleManager::computeModuleKeys(const std::string& entryPath) const {
 // ============================================================
 // 内置模块白名单
 // ============================================================
-bool ModuleManager::isKnownBuiltin(const std::string& name) const {
+bool ModuleManager::isKnownBuiltin(const std::string& name) {
     // 初始内置模块：path（运行时已提供 aura_rt::path）
     // 未来可扩展：json, http, ...
     static const std::unordered_set<std::string> builtins = {
         "path",
-        "math"
+        "math",
+        "reflect"      // feature-21 Phase 5（P5-7）：reflect 内置模块
     };
-    return builtins.count(name) > 0;
+    return builtins.contains(name);
 }
 
 // ============================================================
 // 解析模块
 // ============================================================
-ModuleInfo ModuleManager::parseModule(const std::string& sourcePath) {
+ModuleInfo ModuleManager::parseModule(const std::string& sourcePath) const {
     ModuleInfo info;
-    info.sourcePath = pathString(std::filesystem::absolute(fsPath(sourcePath)));
+    info.sourcePath = pathString(absolute(fsPath(sourcePath)));
     // 先按「隐式回落 stem」派生（向后兼容：无 module 声明时即为最终值）
     info.moduleName = stemOf(sourcePath);
     info.nsName      = pathToNs(sourcePath);
 
-    std::string source = readFile(sourcePath);
+    const std::string source = readFile(sourcePath);
     if (source.empty()) {
         diag_.error(0, 0, sourcePath + ": cannot read file");
         return info;
@@ -477,7 +478,7 @@ ModuleInfo ModuleManager::parseModule(const std::string& sourcePath) {
     // 与文件路径解耦；同 module 多名文件 → **统一 namespace（无哈希）**；
     // 缺声明 → 保持上面的 stem 派生（现状行为，向后兼容）。
     for (auto& d : info.ast->decls) {
-        if (auto* md = dynamic_cast<ModuleDecl*>(d.get())) {
+        if (const auto* md = dynamic_cast<ModuleDecl*>(d.get())) {
             if (!md->name.empty()) {
                 info.moduleName = md->name;
                 info.nsName     = "aura_mod_" + sanitizeId(md->name);
@@ -492,7 +493,7 @@ ModuleInfo ModuleManager::parseModule(const std::string& sourcePath) {
         if (!d) continue;
         if (isComptimeDecl(*d)) continue;   // feature-21：`#fun main` 不得把模块判成有入口
 
-        if (auto* imp = dynamic_cast<ImportDecl*>(d.get())) {
+        if (const auto* imp = dynamic_cast<ImportDecl*>(d.get())) {
             ImportInfo ii;
             ii.path      = imp->path;
             ii.alias     = imp->alias;
@@ -523,7 +524,7 @@ ModuleInfo ModuleManager::parseModule(const std::string& sourcePath) {
             }
         }
 
-        if (auto* fn = dynamic_cast<FunDecl*>(d.get())) {
+        if (const auto* fn = dynamic_cast<FunDecl*>(d.get())) {
             if (fn->name == "main") {
                 info.hasMain = true;
             }
@@ -560,19 +561,19 @@ static std::string typeStringsImpl(const std::vector<std::unique_ptr<TypeExpr>>&
 }
 
 static std::string typeStringOf(const TypeExpr* t) {
-    if (!t) return std::string();
+    if (!t) return {};
 
     if (auto* n = dynamic_cast<const NamedType*>(t)) {
         std::string s;
-        for (auto& p : n->namespacePrefix) { s += p; s += "."; }
+        for (auto& p : n->namespacePrefix) { s += p; s += '.'; }
         s += n->name;
         if (!n->typeArgs.empty()) {
-            s += "<";
+            s += '<';
             for (size_t i = 0; i < n->typeArgs.size(); ++i) {
                 if (i > 0) s += ", ";
                 s += typeStringOf(n->typeArgs[i].get());
             }
-            s += ">";
+            s += '>';
         }
         return s;
     }
@@ -625,7 +626,7 @@ static std::string typeStringOf(const TypeExpr* t) {
         if (f->returnType) s += " -> " + typeStringOf(f->returnType.get());
         return s;
     }
-    return std::string();   // 未知形态：留空（尽力而为）
+    return {};   // 未知形态：留空（尽力而为）
 }
 
 // 参数表 → 类型串列表（尽力而为：无类型标注的参数留空串）
@@ -636,9 +637,9 @@ static std::vector<std::string> typeStringsOf(const std::vector<Param>& params) 
     return out;
 }
 
-DeclUnit ModuleManager::scanDeclarations(const std::string& sourcePath) {
+DeclUnit ModuleManager::scanDeclarations(const std::string& sourcePath) const {
     DeclUnit unit;
-    unit.sourcePath = pathString(std::filesystem::absolute(fsPath(sourcePath)));
+    unit.sourcePath = pathString(absolute(fsPath(sourcePath)));
     // 先按「隐式回落 stem」派生（与 parseModule 同款，C0 逻辑）
     unit.moduleName = stemOf(sourcePath);
 
@@ -780,19 +781,19 @@ bool ModuleManager::scanAll(const std::string& entryPath) {
     std::vector<std::string> pending;
     std::unordered_set<std::string> visited;
 
-    std::string absEntry = pathString(std::filesystem::absolute(fsPath(entryPath)));
+    const std::string absEntry = pathString(absolute(fsPath(entryPath)));
     pending.push_back(absEntry);
 
     while (!pending.empty()) {
         std::string path = pending.back();
         pending.pop_back();
-        if (visited.count(path)) continue;
+        if (visited.contains(path)) continue;
         visited.insert(path);
 
         DeclUnit u = scanDeclarations(path);
         // scanDeclarations 已把不可解析 import 等错误记入 diag_；继续收集其余依赖
         for (auto& dep : u.deps) {
-            if (!visited.count(dep)) pending.push_back(dep);
+            if (!visited.contains(dep)) pending.push_back(dep);
         }
         scanUnits_.units[path] = std::move(u);
     }
@@ -813,17 +814,17 @@ bool ModuleManager::checkModuleConflicts(DiagnosticEngine& diag) const {
     // moduleName → [(sourcePath, hasExplicitModule)]
     std::unordered_map<std::string, std::vector<std::pair<std::string, bool>>> byName;
     for (auto& [path, u] : scanUnits_.units)
-        byName[u.moduleName].push_back({path, u.hasExplicitModule});
+        byName[u.moduleName].emplace_back(path, u.hasExplicitModule);
 
     for (auto& [name, items] : byName) {
         if (items.size() < 2) continue;
         bool anyImplicit = false;
-        for (auto& [_, ex] : items) if (!ex) { anyImplicit = true; break; }
+        for (const auto& ex : items | std::views::values) if (!ex) { anyImplicit = true; break; }
         if (!anyImplicit) continue;   // 全显式同名：共享 namespace，合法
 
         std::string msg = "module name conflict: '" + name
                         + "' resolves to multiple files without an explicit `module` declaration:\n";
-        for (auto& [p, _] : items) msg += "  " + p + "\n";
+        for (auto& p : items | std::views::keys) msg += "  " + p + "\n";
         msg += "  → 请在上述文件首行添加显式 `module <name>` 声明（显式同名 = 共享命名空间，合法）；"
                "或给模块起不同的名字。";
         diag.error(0, 0, msg);
@@ -836,11 +837,11 @@ bool ModuleManager::checkModuleConflicts(DiagnosticEngine& diag) const {
 bool ModuleManager::hasCycleOn() const {
     enum Color { White, Gray, Black };
     std::unordered_map<std::string, Color> color;
-    for (auto& [path, _] : scanUnits_.units) color[path] = White;
+    for (const auto& path : scanUnits_.units | std::views::keys) color[path] = White;
 
     std::function<bool(const std::string&)> dfs = [&](const std::string& path) -> bool {
         color[path] = Gray;
-        auto it = scanUnits_.units.find(path);
+        const auto it = scanUnits_.units.find(path);
         if (it == scanUnits_.units.end()) { color[path] = Black; return false; }
         for (auto& dep : it->second.deps) {
             auto ci = color.find(dep);
@@ -852,7 +853,7 @@ bool ModuleManager::hasCycleOn() const {
         return false;
     };
 
-    for (auto& [path, _] : scanUnits_.units) {
+    for (const auto& path : scanUnits_.units | std::views::keys) {
         if (color[path] == White && dfs(path)) {
             diag_.error(0, 0, "circular dependency detected involving: " + path);
             return true;
@@ -867,10 +868,10 @@ std::vector<std::vector<std::string>> ModuleManager::topologicalLayersOn() const
     std::unordered_map<std::string, std::vector<std::string>> dependents;
     inDegree.reserve(scanUnits_.units.size());
     dependents.reserve(scanUnits_.units.size());
-    for (auto& [path, _] : scanUnits_.units) inDegree[path] = 0;
+    for (const auto& path : scanUnits_.units | std::views::keys) inDegree[path] = 0;
     for (auto& [path, u] : scanUnits_.units) {
         for (auto& dep : u.deps) {
-            if (scanUnits_.units.count(dep)) {
+            if (scanUnits_.units.contains(dep)) {
                 inDegree[path]++;
                 dependents[dep].push_back(path);
             }
@@ -886,18 +887,17 @@ std::vector<std::vector<std::string>> ModuleManager::topologicalLayersOn() const
     std::unordered_set<std::string> processed;
     while (!queue.empty()) {
         std::vector<std::string> currentLayer;
-        size_t layerSize = queue.size();
+        const size_t layerSize = queue.size();
         for (size_t i = 0; i < layerSize; ++i) {
             std::string path = queue.front();
             queue.pop_front();
-            if (processed.count(path)) continue;
+            if (processed.contains(path)) continue;
             processed.insert(path);
             currentLayer.push_back(path);
 
-            auto dit = dependents.find(path);
-            if (dit != dependents.end()) {
+            if (auto dit = dependents.find(path); dit != dependents.end()) {
                 for (auto& dependent : dit->second) {
-                    if (processed.count(dependent)) continue;
+                    if (processed.contains(dependent)) continue;
                     if (--inDegree[dependent] == 0) queue.push_back(dependent);
                 }
             }
@@ -929,7 +929,7 @@ bool ModuleManager::validateEntryOn(std::string& outEntry) const {
 // ---- 第二段：完整解析扫描表中的每个单元 -> modules_（A2；不递归）----
 bool ModuleManager::loadAllScanned() {
     modules_.clear();
-    for (auto& [path, _] : scanUnits_.units) {
+    for (const auto& path : scanUnits_.units | std::views::keys) {
         ModuleInfo info = parseModule(path);
         if (!info.ast) {
             // parseModule 已把不可解析/读文件失败记入 diag_；继续其余单元
@@ -944,8 +944,8 @@ bool ModuleManager::loadAllScanned() {
 // feature-21 Phase 2 §3.6：宏生成 import 的按需加载 + AST 刷新
 // ============================================================
 bool ModuleManager::ensureModuleLoaded(const std::string& absPath) {
-    const std::string abs = pathString(std::filesystem::absolute(fsPath(absPath)));
-    if (modules_.count(abs)) return true;          // 去重：同一目标只加载一次
+    const std::string abs = pathString(absolute(fsPath(absPath)));
+    if (modules_.contains(abs)) return true;          // 去重：同一目标只加载一次
 
     ModuleInfo info = parseModule(abs);
     if (!info.ast) return false;                   // parseModule 已记诊断
@@ -974,7 +974,7 @@ void ModuleManager::refreshDeclUnitsFromAst() {
 // 路径解析
 // ============================================================
 std::string ModuleManager::resolveImportPath(const std::string& importPath,
-                                              const std::string& importerDir) const {
+                                              const std::string& importerDir) {
     namespace fs = std::filesystem;
 
     // bug-109：目录来自 argv（CP_ACP）；import 名可能含非 ASCII 且来自 **UTF-8 源码内容**
@@ -986,15 +986,15 @@ std::string ModuleManager::resolveImportPath(const std::string& importPath,
 
         // ① 相对导入者目录
         fs::path rel = dir / imp;
-        if (fs::exists(rel)) return pathString(fs::absolute(rel));
+        if (exists(rel)) return pathString(absolute(rel));
         rel += ".aura";                       // 自动补扩展名
-        if (fs::exists(rel)) return pathString(fs::absolute(rel));
+        if (exists(rel)) return pathString(absolute(rel));
 
         // ② 作为绝对路径
         fs::path abs = imp;
-        if (fs::exists(abs)) return pathString(fs::absolute(abs));
+        if (exists(abs)) return pathString(absolute(abs));
         abs += ".aura";
-        if (fs::exists(abs)) return pathString(fs::absolute(abs));
+        if (exists(abs)) return pathString(absolute(abs));
     }
 
     return {};
@@ -1010,7 +1010,7 @@ void ModuleManager::loadAuraiFile(const std::string& baseName) {
     // bug-109：cwd 可能含非 ASCII；`.string()` 在 Windows 返回 UTF-8（≠ argv 的 CP_ACP）
     // ⇒ 用 pathString 保持与 readFile(ifstream) 同口径。
     fs::path auraiPath = fs::current_path() / "builtins" / fsPath(baseName);
-    if (!fs::exists(auraiPath)) return;
+    if (!exists(auraiPath)) return;
     std::string src = readFile(pathString(auraiPath));
     if (src.empty()) return;
 
@@ -1019,8 +1019,7 @@ void ModuleManager::loadAuraiFile(const std::string& baseName) {
 
     DiagnosticEngine dummyDiag;  // .aurai 解析错误不影响主流程
     Parser parser(std::move(tokens), dummyDiag);
-    auto ast = parser.parseAurai();
-    if (ast) {
+    if (auto ast = parser.parseAurai()) {
         auto& reg = BuiltinRegistry::get();
         reg.tryLoadAurai(baseName, *ast);
     }
@@ -1042,14 +1041,14 @@ bool ModuleManager::loadAll(const std::string& entryPath) {
     std::unordered_set<std::string> visited;
 
     // 解析入口文件为绝对路径
-    std::string absEntry = pathString(std::filesystem::absolute(fsPath(entryPath)));
+    const std::string absEntry = pathString(absolute(fsPath(entryPath)));
     pending.push_back(absEntry);
 
     while (!pending.empty()) {
         std::string path = pending.back();
         pending.pop_back();
 
-        if (visited.count(path)) continue;
+        if (visited.contains(path)) continue;
         visited.insert(path);
 
         ModuleInfo info = parseModule(path);
@@ -1060,7 +1059,7 @@ bool ModuleManager::loadAll(const std::string& entryPath) {
 
         // 将未访问的依赖加入待处理队列
         for (auto& dep : info.deps) {
-            if (!visited.count(dep)) {
+            if (!visited.contains(dep)) {
                 pending.push_back(dep);
             }
         }
@@ -1077,11 +1076,11 @@ bool ModuleManager::loadAll(const std::string& entryPath) {
 bool ModuleManager::hasCycle() {
     enum Color { White, Gray, Black };
     std::unordered_map<std::string, Color> color;
-    for (auto& [path, info] : modules_) color[path] = White;
+    for (const auto& path : modules_ | std::views::keys) color[path] = White;
 
     std::function<bool(const std::string&)> dfs = [&](const std::string& path) -> bool {
         color[path] = Gray;
-        auto it = modules_.find(path);
+        const auto it = modules_.find(path);
         if (it == modules_.end()) { color[path] = Black; return false; }
         for (auto& dep : it->second.deps) {
             auto ci = color.find(dep);
@@ -1093,7 +1092,7 @@ bool ModuleManager::hasCycle() {
         return false;
     };
 
-    for (auto& [path, _] : modules_) {
+    for (const auto& path : modules_ | std::views::keys) {
         if (color[path] == White && dfs(path)) {
             diag_.error(0, 0, "circular dependency detected involving: " + path);
             return true;
@@ -1114,10 +1113,10 @@ std::vector<std::vector<ModuleInfo*>> ModuleManager::topologicalLayers() {
     // 替代原先对每个 path 全量扫描 modules_ 找依赖者的 O(n^2) 实现
     std::unordered_map<std::string, std::vector<std::string>> dependents;
     dependents.reserve(modules_.size());
-    for (auto& [path, _] : modules_) inDegree[path] = 0;
+    for (const auto& path : modules_ | std::views::keys) inDegree[path] = 0;
     for (auto& [path, info] : modules_) {
         for (auto& dep : info.deps) {
-            if (modules_.count(dep)) {
+            if (modules_.contains(dep)) {
                 inDegree[path]++;                 // path 依赖 dep → path 入度+1
                 dependents[dep].push_back(path);  // dep 的依赖者集合含 path
             }
@@ -1135,11 +1134,11 @@ std::vector<std::vector<ModuleInfo*>> ModuleManager::topologicalLayers() {
 
     while (!queue.empty()) {
         std::vector<ModuleInfo*> currentLayer;
-        size_t layerSize = queue.size();
+        const size_t layerSize = queue.size();
         for (size_t i = 0; i < layerSize; ++i) {
             std::string path = queue.front();
             queue.pop_front();
-            if (processed.count(path)) continue;
+            if (processed.contains(path)) continue;
             processed.insert(path);
 
             auto it = modules_.find(path);
@@ -1151,7 +1150,7 @@ std::vector<std::vector<ModuleInfo*>> ModuleManager::topologicalLayers() {
             auto dit = dependents.find(path);
             if (dit != dependents.end()) {
                 for (auto& dependent : dit->second) {
-                    if (processed.count(dependent)) continue;
+                    if (processed.contains(dependent)) continue;
                     if (--inDegree[dependent] == 0) {
                         queue.push_back(dependent);
                     }

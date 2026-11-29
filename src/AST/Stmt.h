@@ -99,7 +99,7 @@ struct BlockStmt : Stmt {
     [[nodiscard]] std::unique_ptr<ASTNode> clone() const override {
         auto n = std::make_unique<BlockStmt>();
         for (auto& s : stmts) {
-            if (s) n->stmts.emplace_back(static_cast<Stmt*>(s->clone().release()));
+            if (s) n->stmts.emplace_back(dynamic_cast<Stmt*>(s->clone().release()));
             else n->stmts.push_back(nullptr);
         }
         n->line = line; n->col = col;
@@ -362,6 +362,7 @@ struct Bound {
     Kind kind = Kind::Impl;
     std::string name;            // Impl: 接口名；By: #fun 名
     std::vector<Bound> pack;     // Pack（不嵌套）
+    bool selfTarget = false;     // Phase 5：`Self impl I`（Kind::Impl 时有效；Self 不是关键字）
 };
 
 struct WhereItem {

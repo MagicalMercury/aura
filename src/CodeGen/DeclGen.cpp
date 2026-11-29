@@ -28,9 +28,9 @@ void CodeGenerator::genTypeDecl(std::ostream& h, std::ostream& cpp,
         // 优先使用 TypeDecl 显式声明的泛型参数，否则从字段中扫描 GenericTypeRef
         std::vector<std::string> tparams = decl.typeParams;
         if (tparams.empty()) {
-            for (auto& f : rec->fields) {
-                if (f.type && dynamic_cast<const GenericTypeRef*>(f.type.get())) {
-                    tparams.push_back(dynamic_cast<const GenericTypeRef*>(f.type.get())->name);
+            for (const auto& [name, type] : rec->fields) {
+                if (type && dynamic_cast<const GenericTypeRef*>(type.get())) {
+                    tparams.push_back(dynamic_cast<const GenericTypeRef*>(type.get())->name);
                 }
             }
         }
@@ -42,7 +42,7 @@ void CodeGenerator::genTypeDecl(std::ostream& h, std::ostream& cpp,
     }
 
     // 其他类型（函数类型、联合类型、命名类型）→ 生成 C++ using 别名
-    std::string mappedType = mapType(*decl.type);
+    const std::string mappedType = mapType(*decl.type);
 
     // 注册类型名（使后续代码生成知晓该类型的存在）
     registerTypeName(decl.name, false); // 函数/联合/命名类型默认非堆对象
@@ -106,7 +106,7 @@ void CodeGenerator::genRecordStruct(std::ostream& h, std::ostream& cpp,
             // 格式 "field+ViewType"，genTypeDescriptor 展开为
             // offsetof(Self, field) + offsetof(ViewType, self)
             ptrFields.push_back(safeName(f.name) + "+" + cppType);
-        } else if (std::find(tparams.begin(), tparams.end(), cppType) != tparams.end()) {
+        } else if (std::ranges::find(tparams, cppType) != tparams.end()) {
             // #54：未绑定泛型字段（val: T / val: <T>）→ mapType 产物为裸名（genRecordStruct
             // 上下文 ifaceTypeMap_/defaultArgMaterializedTypes_ 为空，mapType 对泛型字段
             // 无论 NamedType 裸 T 还是 GenericTypeRef <T> 均返回裸名 T）。判定用
@@ -143,12 +143,12 @@ void CodeGenerator::genRecordStruct(std::ostream& h, std::ostream& cpp,
 // ============================================================
 void CodeGenerator::emitPendingMethodDecls(std::ostream& h, const std::string& recvName,
                                            const std::set<std::string>& fieldNames) {
-    const bool isEnumRecv = enumTypes_.count(recvName) != 0;
+    const bool isEnumRecv = enumTypes_.contains(recvName);
     for (auto& md : pendingMethods_) {
         if (md.receiverType != recvName) continue;
         // 检测方法名与字段名冲突（C++ 不允许同名成员函数与成员变量）
         std::string cppMethodName = safeName(md.methodName);
-        if (fieldNames.count(cppMethodName))
+        if (fieldNames.contains(cppMethodName))
             cppMethodName += "_fun";
         // bug-07：方法自身裸泛型（非 receiver 泛型，如 apply(f: fun(U)->U) 的 U）
         // → 类内函数模板声明 template<...> 前缀（与定义侧 genMethodDecl 对齐）；
@@ -180,15 +180,9 @@ bool CodeGenerator::ifaceMethodHasFreeGeneric(const InterfaceDecl& iface,
     for (auto& p : m.params)
         if (p.type) collectTParams(*p.type, sigGen);
     if (m.returnType) collectTParams(*m.returnType, sigGen);
-    for (auto& g : sigGen) {
-        // 接口泛型形参（如 Comparable<T> 的 T）在模板视图/适配器 tmap 中可表达
-        if (std::find(iface.typeParams.begin(), iface.typeParams.end(), g)
-            != iface.typeParams.end())
-            continue;
-        // 自由裸泛型（apply(f: fun(U)->U) 的 U，非接口泛型）→ 具体类中 U 未定义
-        return true;
-    }
-    return false;
+    return std::ranges::any_of(sigGen, [&](const auto& g) {
+        return std::ranges::find(iface.typeParams, g) == iface.typeParams.end();
+    });
 }
 
 void CodeGenerator::genInterfaceDecl(std::ostream& h,
@@ -216,8 +210,8 @@ void CodeGenerator::genInterfaceDecl(std::ostream& h,
             bool builtinIface = false;
             for (auto& ai : BuiltinRegistry::get().auraiInterfaces())
                 if (ai->name == nt->name) { builtinIface = true; break; }
-            if (interfaceNames_.count(nt->name) || builtinIface)
-                methodInterfaceParams_[name + "." + m.name].push_back({i, nt->name});
+            if (interfaceNames_.contains(nt->name) || builtinIface)
+                methodInterfaceParams_[name + "." + m.name].emplace_back(i, nt->name);
         }
     }
 
@@ -268,8 +262,8 @@ void CodeGenerator::genInterfaceDecl(std::ostream& h,
         std::string retType = m.returnType ? mapType(*m.returnType) : "void";
         if (retType == "aura_rt::NoneType") retType = "void";   // #33：接口方法 None→void（对齐 genMethodDecl M1）
         h << "  " << retType << " (*" << m.name << "Fn)(aura_rt::GcObject* self";
-        for (size_t i = 0; i < m.params.size(); ++i) {
-            h << ", " << (m.params[i].type ? mapType(*m.params[i].type) : "auto");
+        for (const auto & param : m.params) {
+            h << ", " << (param.type ? mapType(*param.type) : "auto");
         }
         h << ") = nullptr;\n";
     }
@@ -341,8 +335,8 @@ void CodeGenerator::genInterfaceDecl(std::ostream& h,
                   << " " << safeName(m.params[i].name);
             }
             h << ") { return " << m.name << "Fn(self";
-            for (size_t i = 0; i < m.params.size(); ++i) {
-                h << ", " << safeName(m.params[i].name);
+            for (const auto & param : m.params) {
+                h << ", " << safeName(param.name);
             }
             h << "); }\n";
         }
@@ -375,7 +369,7 @@ void CodeGenerator::genInterfaceDecl(std::ostream& h,
             fnParams += pt + " " + safeName(m.params[i].name);
             argNames += safeName(m.params[i].name);
         }
-        base += ">";
+        base += '>';
         h << "struct " << name << "Func final : " << base << " {\n";
         h << "  static " << retType << " " << m.name << "Fn(" << fnParams << ") {\n";
         h << "    auto* __c = static_cast<" << base << "*>(self);\n";
@@ -408,7 +402,7 @@ void CodeGenerator::emitIfaceRecordForwardDecls(std::ostream& h,
             // 非 record 别名（isHeap false）跳过；跨模块（命名空间限定）暂不处理
             auto rt = registeredTypes_.find(n->name);
             if (n->namespacePrefix.empty() && rt != registeredTypes_.end() && rt->second
-                && !interfaceNames_.count(n->name) && emitted.insert(n->name).second) {
+                && !interfaceNames_.contains(n->name) && emitted.insert(n->name).second) {
                 auto tp = typeAliasTemplateParams_.find(n->name);
                 if (tp != typeAliasTemplateParams_.end() && !tp->second.empty()) {
                     h << "template<";
@@ -480,18 +474,16 @@ void CodeGenerator::genIfaceAdapter(std::ostream& h,
         (iface.name == "Iterator" || iface.name == "Stringer" || iface.name == "Comparable")
             ? ("aura_rt::" + iface.name) : iface.name;
     if (!iface.typeParams.empty()) {
-        auto recIt = interfaceImplementations_.find(recordName);
-        if (recIt != interfaceImplementations_.end()) {
-            auto ifIt = recIt->second.find(iface.name);
-            if (ifIt != recIt->second.end() && !ifIt->second.empty()) {
-                baseType += "<";
+        if (const auto recIt = interfaceImplementations_.find(recordName); recIt != interfaceImplementations_.end()) {
+            if (const auto ifIt = recIt->second.find(iface.name); ifIt != recIt->second.end() && !ifIt->second.empty()) {
+                baseType += '<';
                 for (size_t i = 0; i < ifIt->second.size(); ++i) {
                     if (i > 0) baseType += ", ";
                     baseType += ifIt->second[i];
                     if (i < iface.typeParams.size())
                         tmap[iface.typeParams[i]] = ifIt->second[i];
                 }
-                baseType += ">";
+                baseType += '>';
             }
         }
     }
@@ -559,9 +551,9 @@ void CodeGenerator::genIfaceAdapter(std::ostream& h,
             || ifaceMethodHasFreeGeneric(iface, m)) continue;
         std::string retType = m.returnType ? mapIfaceType(m.returnType.get()) : "void";
         h << "  static " << retType << " " << m.name << "Fn(aura_rt::GcObject* self";
-        for (size_t i = 0; i < m.params.size(); ++i) {
-            h << ", " << mapIfaceType(m.params[i].type.get())
-              << " " << safeName(m.params[i].name);
+        for (const auto & param : m.params) {
+            h << ", " << mapIfaceType(param.type.get())
+              << " " << safeName(param.name);
         }
         h << ") {\n";
         h << "    return static_cast<" << adapterName << "*>(self)->owner->"

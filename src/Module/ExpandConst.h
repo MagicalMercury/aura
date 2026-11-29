@@ -61,6 +61,14 @@ struct ConstTable {
 using WorkingMap = std::unordered_map<std::string, std::unique_ptr<Program>>;
 
 // ============================================================
+// P5-5r（主人 2026-11-24 裁定 C）：`#reflect.type(#T)` 的类型实参**一律豁免**。
+// ExpandConst 只做「语法位识别」（实参是不是 `#reflect.type(...)` 的实参），
+// **不判可见性**：类型是否存在 / 是否跨模块 pub / 是否歧义，全部交给 Eval 的
+// TypeIndex（plan/feature-21-phase5.md:162：同模块优先 / 跨模块仅 pub / 多 pub ambiguous）。
+// ⇒ 本层不再需要按模块收集类型名，也没有 TypeNamesByFile 之类的注入表。
+// ============================================================
+
+// ============================================================
 // §3.3 建表 / 解析
 // ============================================================
 
@@ -102,7 +110,7 @@ void rewriteTypeSlot(std::unique_ptr<TypeExpr>& slot, RewriteCtx& ctx);
 // 每个 entry × 每个文件跑一遍 rewrite（替换源 = c.decl->value->clone()）。
 // reportedRecursive 由**驱动器**持有并跨条目共享（N-25）；本函数只往里写。
 bool runConstPasses(WorkingMap& working, const std::vector<std::string>& order,
-                    ConstTable& table, ModuleManager& mgr, DiagnosticEngine& diag,
+                    const ConstTable& table, ModuleManager& mgr, DiagnosticEngine& diag,
                     std::unordered_set<const ASTNode*>& reportedRecursive);
 
 // ============================================================
@@ -111,6 +119,7 @@ bool runConstPasses(WorkingMap& working, const std::vector<std::string>& order,
 // 在删除声明**之前**遍历所有表达式位的 MetaValueRefExpr：
 //   可解析 ⇒ 已报过 recursive 的跳过（N-9），否则 `was not expanded`；不可解析 ⇒ `is not defined`；
 //   歧义 ⇒ `ambiguous '#const' reference`。返回 false ⇒ 有残留（已报错）。
+// `#reflect.type(#T)` 的实参位属于语法位豁免（P5-5r 裁定 C）：ExpandConst 不判可见性。
 bool checkResiduals(WorkingMap& working, const ConstTable& table,
                     const std::unordered_set<const ASTNode*>& reportedRecursive,
                     DiagnosticEngine& diag);
@@ -119,7 +128,7 @@ bool checkResiduals(WorkingMap& working, const ConstTable& table,
 void refreshEntryValues(ConstTable& table);
 
 // §3.4.4 从 Program::decls 与所有 BlockStmt::stmts（含 spawn 体）移除 HashConstDecl。
-void removeConstDecls(WorkingMap& working);
+void removeConstDecls(const WorkingMap& working);
 
 // §3.4.4 统计所有模块 AST 节点总数，> maxNodes ⇒ `AST node count exceeds limit (<maxNodes>)`。
 bool checkNodeBudget(const WorkingMap& working, std::size_t maxNodes, DiagnosticEngine& diag);

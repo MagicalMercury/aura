@@ -73,8 +73,7 @@ std::unique_ptr<BlockStmt> Parser::parseBlock() {
     }
 
     while (!check(TokType::RBrace) && !atEnd()) {
-        auto stmt = parseStmt();
-        if (stmt) {
+        if (auto stmt = parseStmt()) {
             block->stmts.push_back(std::move(stmt));
         } else {
             // 错误恢复：同步到下一个安全恢复点
@@ -271,7 +270,7 @@ std::unique_ptr<Stmt> Parser::parseSyncForStmt() {
 // 共享：sync for / sync thread for 公共解析
 // isThread=false 入口：parseSyncForStmt()（消费 sync+for 后调用）
 // isThread=true  入口：parseSyncStmt()（消费 sync+thread+for 后调用）
-std::unique_ptr<Stmt> Parser::parseSyncForRest(Token& syncTok, bool isThread) {
+std::unique_ptr<Stmt> Parser::parseSyncForRest(const Token& syncTok, const bool isThread) {
     auto stmt = std::make_unique<SyncForStmt>();
     setNodePos(stmt.get(), syncTok);
     stmt->isThread = isThread;
@@ -334,8 +333,7 @@ std::unique_ptr<Stmt> Parser::parseSpawnStmt() {
         consume(TokType::LBrace, "expected '{' after spawn parameters");
 
         while (!check(TokType::RBrace) && !atEnd()) {
-            auto s = parseStmt();
-            if (s) {
+            if (auto s = parseStmt()) {
                 stmt->body.push_back(std::move(s));
             } else {
                 // 错误恢复：同步到下一个安全恢复点，避免死循环
@@ -348,8 +346,7 @@ std::unique_ptr<Stmt> Parser::parseSpawnStmt() {
         if (check(TokType::LParen)) {
             advance(); // (
             while (!check(TokType::RParen) && !atEnd()) {
-                auto arg = parseExpr();
-                if (arg) stmt->args.push_back(std::move(arg));
+                if (auto arg = parseExpr()) stmt->args.push_back(std::move(arg));
                 if (!check(TokType::RParen))
                     consume(TokType::Comma, "expected ',' between spawn arguments");
             }

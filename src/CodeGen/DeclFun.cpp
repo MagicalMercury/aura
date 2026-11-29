@@ -28,11 +28,11 @@ void CodeGenerator::registerParamTracking(const Param& p) {
         stringVarNames_.insert(p.name);
     // 接口参数 → valueTypeVarNames_（引用用 . 不是 ->）
     if (auto* nt = dynamic_cast<const NamedType*>(p.type.get()))
-        if (interfaceNames_.count(nt->name))
+        if (interfaceNames_.contains(nt->name))
             valueTypeVarNames_.insert(p.name);
     // 值类型 NamedType → valueTypeVarNames_（registeredTypes_ 非堆 / BuiltinRegistry 非堆）
     if (auto* nt = dynamic_cast<const NamedType*>(p.type.get()))
-        if ((registeredTypes_.count(nt->name) && !registeredTypes_[nt->name])
+        if ((registeredTypes_.contains(nt->name) && !registeredTypes_[nt->name])
             || (BuiltinRegistry::get().findType(nt->name) != nullptr
                 && !BuiltinRegistry::get().isHeapType(nt->name)))
             valueTypeVarNames_.insert(p.name);
@@ -40,25 +40,25 @@ void CodeGenerator::registerParamTracking(const Param& p) {
 
 void CodeGenerator::registerRawParamTracking(const Param& p) {
     if (!p.type) return;
-    std::string ptype = mapParamType(*p.type);
+    const std::string ptype = mapParamType(*p.type);
     if (isIfaceViewTypeName(ptype)) {
         valueTypeVarNames_.insert(p.name);
         viewRootVarNames_.insert(p.name);
         viewRootTypes_[p.name] = "decltype(" + safeName(p.name) + "_raw)";
     } else if (auto* nt = dynamic_cast<const NamedType*>(p.type.get())) {
-        if (interfaceNames_.count(nt->name))
+        if (interfaceNames_.contains(nt->name))
             valueTypeVarNames_.insert(p.name);
     }
     if (isGcPointerType(ptype)) {
-        std::string varName = safeName(p.name);
+        const std::string varName = safeName(p.name);
         gcRootVarNames_.insert(varName);
         gcRootTypes_[varName] = "decltype(" + varName + "_raw)";
     }
 }
 
 void CodeGenerator::genFunDecl(std::ostream& h, std::ostream& cpp,
-                                const FunDecl& decl, bool declarationsOnly) {
-    bool isCoro = coroutineFunctions_.count(decl.name);
+                                const FunDecl& decl, const bool declarationsOnly) {
+    const bool isCoro = coroutineFunctions_.contains(decl.name);
     currentFunctionIsCoroutine_ = isCoro;
     // Bug 2-B: 函数入口重置闭包协程标记——genFunExpr 在 return 语句中不会被
     // genLetStmt 消费 lastClosureIsCoro_，残留会污染下一个函数的 let 绑定
@@ -85,7 +85,7 @@ void CodeGenerator::genFunDecl(std::ostream& h, std::ostream& cpp,
         tprefix += ">\n";
     }
 
-    std::string sig = funSignature(decl, tparams);
+    const std::string sig = funSignature(decl, tparams);
 
     // 注册回调类型参数（必须在 declarationsOnly return 之前，确保其他函数闭包体可见）
     fnInterfaceParams_.erase(decl.name);
@@ -123,14 +123,14 @@ void CodeGenerator::genFunDecl(std::ostream& h, std::ostream& cpp,
             bool builtinIface = false;
             for (auto& ai : BuiltinRegistry::get().auraiInterfaces())
                 if (ai->name == nt->name) { builtinIface = true; break; }
-            if (interfaceNames_.count(nt->name) || builtinIface) {
-                fnInterfaceParams_[decl.name].push_back({i, nt->name});
+            if (interfaceNames_.contains(nt->name) || builtinIface) {
+                fnInterfaceParams_[decl.name].emplace_back(i, nt->name);
             }
         }
         // 仅当函数本身是模板时，才注册回调包装（需要模板参数 T, U 在作用域内）
         if (!tparams.empty() && decl.params[i].type) {
             if (auto* ft = dynamic_cast<const FunctionType*>(decl.params[i].type.get())) {
-                fnCallbackParams_[decl.name].push_back({i, mapType(*ft)});
+                fnCallbackParams_[decl.name].emplace_back(i, mapType(*ft));
             } else if (auto* nt = dynamic_cast<const NamedType*>(decl.params[i].type.get())) {
                 // 根因 B：NamedType 类型别名形参（Transform<int>/Transform<T>）同样注册
                 // 回调——此前仅认内联 FunctionType，NamedType 不注册 → genCallExpr 查表
@@ -139,11 +139,9 @@ void CodeGenerator::genFunDecl(std::ostream& h, std::ostream& cpp,
                 // 函数/联合类型别名；record 恒堆非回调）才注册：mapType 产出
                 // "Transform<int>"/"Transform<T>"，genCallExpr 用其构造 std::function
                 // （using 别名直接构造，等价 std::function<T(T)>），T 从实参 lambda 推导。
-                if (typeAliasTemplateParams_.count(nt->name)) {
-                    auto rt = registeredTypes_.find(nt->name);
-                    if (rt != registeredTypes_.end() && !rt->second)
-                        fnCallbackParams_[decl.name].push_back(
-                            {i, mapType(*decl.params[i].type)});
+                if (typeAliasTemplateParams_.contains(nt->name)) {
+                    if (auto rt = registeredTypes_.find(nt->name); rt != registeredTypes_.end() && !rt->second)
+                        fnCallbackParams_[decl.name].emplace_back(i, mapType(*decl.params[i].type));
                 }
             }
         }
@@ -171,7 +169,7 @@ void CodeGenerator::genFunDecl(std::ostream& h, std::ostream& cpp,
     gcRootTypes_.clear();
     viewRootVarNames_.clear();
     viewRootTypes_.clear();
-    auto savedCallableObjVars = callableObjVars_;   // feature-06：函数级快照（尾部恢复）
+    const auto savedCallableObjVars = callableObjVars_;   // feature-06：函数级快照（尾部恢复）
     ioInScope_ = false;
     for (auto& p : decl.params) {
         if (p.name == "io") ioInScope_ = true;   // #46：形参名即生成的 C++ 变量名
@@ -190,12 +188,12 @@ void CodeGenerator::genFunDecl(std::ostream& h, std::ostream& cpp,
     bool needsHeader = !tparams.empty();
     if (!needsHeader && decl.returnType) {
         // plan12: 泛型闭包返回 → auto → 需要 .h
-        std::set<std::string> retGen;
         if (auto* ft = dynamic_cast<const FunctionType*>(decl.returnType.get())) {
+            std::set<std::string> retGen;
             collectTParams(*ft, retGen);
             needsHeader = !retGen.empty();
         } else if (auto* nt = dynamic_cast<const NamedType*>(decl.returnType.get())) {
-            needsHeader = typeAliasTemplateParams_.count(nt->name) > 0;
+            needsHeader = typeAliasTemplateParams_.contains(nt->name);
         }
     }
     std::ostream& out = needsHeader
@@ -232,13 +230,13 @@ void CodeGenerator::genFunDecl(std::ostream& h, std::ostream& cpp,
     if (decl.body)
         emitEntryFrame(out, decl.name, static_cast<uint32_t>(decl.line), decl);
     if (decl.body) genBlock(out, *decl.body, isCoro);
-    bool lastIsReturn = decl.body && !decl.body->stmts.empty()
+    const bool lastIsReturn = decl.body && !decl.body->stmts.empty()
         && dynamic_cast<const ReturnStmt*>(decl.body->stmts.back().get());
     // bug-88：[FIX-B88] 末语句为 `throw`（必然抛出体）时控制流到不了函数末尾，
     // 不得补 co_return —— `task<T>` 的 promise 只有 return_value，而 `co_return;`
     // 要求 return_void ⇒ 会生成坏 C++（no member named 'return_void'）。
     // 这依赖「被判为协程 ⇒ 体内必有挂起点（spawn/sync/io 等 ⇒ 生成 co_await）」这一判据。
-    bool lastIsThrow = decl.body && !decl.body->stmts.empty()
+    const bool lastIsThrow = decl.body && !decl.body->stmts.empty()
         && dynamic_cast<const ThrowStmt*>(decl.body->stmts.back().get());
     // 协程函数末尾无 return 时补 co_return，确保 C++20 将其识别为协程
     if (isCoro) {
@@ -277,16 +275,16 @@ void CodeGenerator::genFunDecl(std::ostream& h, std::ostream& cpp,
 bool CodeGenerator::bodyReturnsFunExpr(const Stmt* s) {
     if (!s) return false;
     if (auto* b = dynamic_cast<const BlockStmt*>(s)) {
-        for (auto& st : b->stmts)
-            if (bodyReturnsFunExpr(st.get())) return true;
-        return false;
+        return std::ranges::any_of(b->stmts, [](const auto& st) {
+            return bodyReturnsFunExpr(st.get());
+        });
     }
     if (auto* r = dynamic_cast<const ReturnStmt*>(s))
         return r->expr && dynamic_cast<const FunExpr*>(r->expr.get()) != nullptr;
     if (auto* i = dynamic_cast<const IfStmt*>(s)) {
         if (bodyReturnsFunExpr(i->thenBranch.get())) return true;
-        for (auto& ei : i->elseIfs)
-            if (bodyReturnsFunExpr(ei.body.get())) return true;
+        for (const auto& [condition, body] : i->elseIfs)
+            if (bodyReturnsFunExpr(body.get())) return true;
         return bodyReturnsFunExpr(i->elseBranch.get());
     }
     if (auto* t = dynamic_cast<const TryCatchStmt*>(s))
@@ -305,17 +303,16 @@ bool CodeGenerator::bodyReturnsFunExpr(const Stmt* s) {
     if (auto* sf = dynamic_cast<const SyncForStmt*>(s))
         return bodyReturnsFunExpr(sf->body.get());
     if (auto* m = dynamic_cast<const MatchStmt*>(s)) {
-        for (auto& c : m->cases)
-            if (bodyReturnsFunExpr(dynamic_cast<const Stmt*>(c.body.get())))
-                return true;
-        return false;
+        return std::ranges::any_of(m->cases, [](const MatchCase& mc) {
+            return bodyReturnsFunExpr(dynamic_cast<const Stmt*>(mc.body.get()));
+        });
     }
     return false;
 }
 
 std::string CodeGenerator::funSignature(const FunDecl& decl,
                                          const std::vector<std::string>& tparams) {
-    bool isCoro = coroutineFunctions_.count(decl.name);
+    bool isCoro = coroutineFunctions_.contains(decl.name);
     std::ostringstream sig;
 
     std::string retType = decl.returnType ? mapType(*decl.returnType) : "void";
@@ -328,7 +325,7 @@ std::string CodeGenerator::funSignature(const FunDecl& decl,
         bool isGenericFT = (dynamic_cast<const FunctionType*>(decl.returnType.get()) && !check.empty());
         bool isAlias = false;
         if (auto* nt = dynamic_cast<const NamedType*>(decl.returnType.get()))
-            isAlias = typeAliasTemplateParams_.count(nt->name) > 0;
+            isAlias = typeAliasTemplateParams_.contains(nt->name);
         isGenClosureRet = isGenericFT || isAlias;
     }
 
@@ -459,8 +456,8 @@ void CodeGenerator::genMethodDecl(std::ostream& h, std::ostream& cpp,
                 bool builtinIface = false;
                 for (auto& ai : BuiltinRegistry::get().auraiInterfaces())
                     if (ai->name == nt->name) { builtinIface = true; break; }
-                if (interfaceNames_.count(nt->name) || builtinIface)
-                    tbl[key].push_back({i, nt->name});
+                if (interfaceNames_.contains(nt->name) || builtinIface)
+                    tbl[key].emplace_back(i, nt->name);
             }
         };
         if (decl.isConstructor)
@@ -488,10 +485,10 @@ void CodeGenerator::genMethodDecl(std::ostream& h, std::ostream& cpp,
                     collectTParams(*decl.params[i].type, pGen);
                     bool hasNonRecv = false;
                     for (auto& g : pGen)
-                        if (!recvGen.count(g)) { hasNonRecv = true; break; }
+                        if (!recvGen.contains(g)) { hasNonRecv = true; break; }
                     if (hasNonRecv)
                         methodCallbackParams_[decl.receiverType + "." + decl.name]
-                            .push_back({i, mapType(*decl.params[i].type)});
+                            .emplace_back(i, mapType(*decl.params[i].type));
                 }
             }
         }
@@ -515,16 +512,14 @@ void CodeGenerator::genMethodDecl(std::ostream& h, std::ostream& cpp,
                     // FunctionType 同样注册回调（仿函数侧 genFunDecl L123-125）；仅模板
                     // 构造（collectMethodTParams 非空，U ∈ 方法模板参数）才注册。
                     if (auto* ft = dynamic_cast<const FunctionType*>(decl.params[i].type.get())) {
-                        fnCallbackParams_[decl.receiverType].push_back(
-                            {i, mapType(*ft)});
+                        fnCallbackParams_[decl.receiverType].emplace_back(i, mapType(*ft));
                         continue;
                     }
                     if (auto* nt = dynamic_cast<const NamedType*>(decl.params[i].type.get())) {
-                        if (!typeAliasTemplateParams_.count(nt->name)) continue;
+                        if (!typeAliasTemplateParams_.contains(nt->name)) continue;
                         auto rt = registeredTypes_.find(nt->name);
                         if (rt != registeredTypes_.end() && !rt->second)
-                            fnCallbackParams_[decl.receiverType].push_back(
-                                {i, mapType(*decl.params[i].type)});
+                            fnCallbackParams_[decl.receiverType].emplace_back(i, mapType(*decl.params[i].type));
                     }
                 }
             }
@@ -551,7 +546,7 @@ void CodeGenerator::genMethodDecl(std::ostream& h, std::ostream& cpp,
     }
     if (declarationsOnly) return;  // 方法声明已在 struct 内部，无需重复
 
-    bool isCoro = coroutineFunctions_.count(decl.receiverType + "." + decl.name);
+    bool isCoro = coroutineFunctions_.contains(decl.receiverType + "." + decl.name);
     currentFunctionIsCoroutine_ = isCoro;
     // Bug 2-B: 方法入口同样重置闭包协程标记（防跨函数泄漏，见 genFunDecl）
     lastClosureIsCoro_ = false;
@@ -580,7 +575,7 @@ void CodeGenerator::genMethodDecl(std::ostream& h, std::ostream& cpp,
                                   decl.receiverTypeArgs.end());
     std::vector<std::string> methodTParams;
     for (auto& g : tparams)
-        if (!recvGen.count(g)) methodTParams.push_back(g);
+        if (!recvGen.contains(g)) methodTParams.push_back(g);
     if (!methodTParams.empty()) {
         tprefix += "template<";
         for (size_t i = 0; i < methodTParams.size(); ++i) {
@@ -595,12 +590,12 @@ void CodeGenerator::genMethodDecl(std::ostream& h, std::ostream& cpp,
     // 多拼（M1：Box<A,T,U>），故不复用全部 tparams）
     std::string recvFullType = decl.receiverType;
     if (!decl.receiverTypeArgs.empty()) {
-        recvFullType += "<";
+        recvFullType += '<';
         for (size_t i = 0; i < decl.receiverTypeArgs.size(); ++i) {
             if (i > 0) recvFullType += ", ";
             recvFullType += decl.receiverTypeArgs[i];
         }
-        recvFullType += ">";
+        recvFullType += '>';
     }
 
     clearVarTrackingState();
@@ -620,7 +615,7 @@ void CodeGenerator::genMethodDecl(std::ostream& h, std::ostream& cpp,
     //   删掉的 `enumTypeNames_`（表达式级变体访问判定 ⇒ 影子变量误判面）用途正交；
     //   它不参与任何生成决策，唯一产出是硬报错。
     // 落笔后**立即 return**：错误已报，本方法不该再产任何 C++。
-    if (declaredEnumNames_.count(decl.receiverType) && enumTypes_.count(decl.receiverType) == 0) {
+    if (declaredEnumNames_.contains(decl.receiverType) && !enumTypes_.contains(decl.receiverType)) {
         error(decl, "enum receiver '" + decl.receiverType + "' is declared but missing from the enum "
               "SemType table (enumTypes_); internal ordering bug - the enum SemType map must be "
               "filled before generating any declaration (see change.md §4.8 Step 0)");
@@ -632,7 +627,7 @@ void CodeGenerator::genMethodDecl(std::ostream& h, std::ostream& cpp,
     //   那个 API 对「接口默认方法 receiver（值视图，靠 `_self_root` 句柄）」等也返回 true
     //   ⇒ 会连带改掉既有语义。
     //   用途（本批收敛为两处）：①跳过 `_this` GC 句柄；②类外定义追加 ` const`。
-    const bool valueReceiver = enumTypes_.count(decl.receiverType) != 0;
+    const bool valueReceiver = enumTypes_.contains(decl.receiverType);
 
     // 🔴 feature-20 批 3（报红 B3-4）：enum 接收者的 C++ 壳名必须过 `safeName`——壳头由
     //   `genEnumDecl` 用 `safeName(decl.name)` 生成（`enum type class` ⇒ `struct class_`），
@@ -642,7 +637,7 @@ void CodeGenerator::genMethodDecl(std::ostream& h, std::ostream& cpp,
     if (valueReceiver) recvFullType = safeName(recvFullType);
 
     // 跟踪方法接收者 self 的类型
-    if (!decl.receiverTypeArgs.empty() || !registeredTypes_.count(decl.receiverType) || registeredTypes_[decl.receiverType])
+    if (!decl.receiverTypeArgs.empty() || !registeredTypes_.contains(decl.receiverType) || registeredTypes_[decl.receiverType])
         ; // self 通常为指针类型
     else
         valueTypeVarNames_.insert(decl.receiverName);
@@ -673,7 +668,7 @@ void CodeGenerator::genMethodDecl(std::ostream& h, std::ostream& cpp,
         std::set<std::string> retGen;
         collectTParams(*decl.returnType, retGen);
         for (auto& g : retGen)
-            if (std::find(tparams.begin(), tparams.end(), g) == tparams.end()) {
+            if (std::ranges::find(tparams, g) == tparams.end()) {
                 retType = "auto";
                 break;
             }
@@ -705,7 +700,7 @@ void CodeGenerator::genMethodDecl(std::ostream& h, std::ostream& cpp,
     // 检测方法名与 receiver 的字段名是否冲突，冲突时加 _fun 后缀
     std::string methodCppName = safeName(decl.name);
     auto fnIt = structFieldNames_.find(decl.receiverType);
-    if (fnIt != structFieldNames_.end() && fnIt->second.count(methodCppName))
+    if (fnIt != structFieldNames_.end() && fnIt->second.contains(methodCppName))
         methodCppName += "_fun";
 
     // 协程方法：签名包 aura_rt::task<ret>（对照函数侧 funSignature L739）。
@@ -727,8 +722,7 @@ void CodeGenerator::genMethodDecl(std::ostream& h, std::ostream& cpp,
         // Bug B 同步修复：堆类型参数加 _raw 后缀，方法体入口用 GcRootHandle 包装
         // P1：接口视图参数同样加 _raw，方法体入口用 ViewRoot 包裹（self 跨 GC 保护）
         if (decl.params[i].type) {
-            std::string ptype = mapParamType(*decl.params[i].type);
-            if (isGcPointerType(ptype) || isIfaceViewTypeName(ptype)) {
+            if (std::string ptype = mapParamType(*decl.params[i].type); isGcPointerType(ptype) || isIfaceViewTypeName(ptype)) {
                 sig += "_raw";
             }
         }
@@ -853,15 +847,15 @@ void CodeGenerator::genConstructor(std::ostream& cpp, const MethodDecl& decl) {
     // recvFullType（L432-440）同样只用 receiverTypeArgs（M1 防多拼）。
     std::string fullType = decl.receiverType;
     if (!decl.receiverTypeArgs.empty()) {
-        fullType += "<";
+        fullType += '<';
         for (size_t i = 0; i < decl.receiverTypeArgs.size(); ++i) {
             if (i > 0) fullType += ", ";
             fullType += decl.receiverTypeArgs[i];
         }
-        fullType += ">";
+        fullType += '>';
     }
 
-    std::string sig = constructorSignature(decl, tparams);
+    const std::string sig = constructorSignature(decl, tparams);
 
     // 模板构造函数：体放入头文件（跨模块可见）
     std::ostream& out = tparams.empty()
@@ -886,7 +880,7 @@ void CodeGenerator::genConstructor(std::ostream& cpp, const MethodDecl& decl) {
     gcRootTypes_[recvName] = fullType + "*";
     // #46：ctor 形参含 io（record 构造带 Io 形参）→ 体生成期间 ioInScope_ = true
     ioInScope_ = false;
-    auto savedCtorCallableObjVars = callableObjVars_;   // feature-06：ctor 级快照（尾部恢复）
+    const auto savedCtorCallableObjVars = callableObjVars_;   // feature-06：ctor 级快照（尾部恢复）
     // bug-69：ctor body 入口为堆类型/接口视图形参生成 GcRootHandle/ViewRoot 包装
     // （对照 genFunDecl / genMethodDecl 的形参包装循环）。ctor 形参未持根时，
     // ctor 体内 major GC（compact）移动对象 → 形参旧地址悬垂 → 写字段/解引用 UAF。
@@ -932,12 +926,12 @@ std::string CodeGenerator::constructorSignature(const MethodDecl& decl,
     // 方法/构造自身裸泛型 U 拼入造成 `Box<U>*` 非模板 record 错误）
     std::string fullType = decl.receiverType;
     if (!decl.receiverTypeArgs.empty()) {
-        fullType += "<";
+        fullType += '<';
         for (size_t i = 0; i < decl.receiverTypeArgs.size(); ++i) {
             if (i > 0) fullType += ", ";
             fullType += decl.receiverTypeArgs[i];
         }
-        fullType += ">";
+        fullType += '>';
     }
     sig << fullType << "* " << decl.receiverType << "_ctor(";
     for (size_t i = 0; i < decl.params.size(); ++i) {
@@ -949,8 +943,7 @@ std::string CodeGenerator::constructorSignature(const MethodDecl& decl,
         // 形参为 GC 指针时体入口须持静态根，否则 ctor 体内 major GC（compact）
         // 移动对象后形参旧地址悬垂（bug-69 根因）。
         if (decl.params[i].type) {
-            std::string ptype = mapParamType(*decl.params[i].type);
-            if (isGcPointerType(ptype) || isIfaceViewTypeName(ptype)) {
+            if (std::string ptype = mapParamType(*decl.params[i].type); isGcPointerType(ptype) || isIfaceViewTypeName(ptype)) {
                 sig << "_raw";
             }
         }
@@ -981,7 +974,7 @@ void CodeGenerator::genMainEntry(std::ostream& cpp, const FunDecl& mainDecl,
     // task<void>，ioSync_ 分支直接调用会丢弃 task（懒启动协程体静默不执行）。
     // 该形态为现存独立隐患（bug-36-iosync-coro-main-task-dropped），本分支保持现状
     // 行为（无回归），仅在此注明假设差异。
-    bool mainIsCoro = coroutineFunctions_.count(mainDecl.name);
+    const bool mainIsCoro = coroutineFunctions_.contains(mainDecl.name);
     if (ioSync_ || !mainIsCoro) {
         // 同步模式 或 main 非协程：aura_main 返回 void，直接调用
         cpp << "  " << callPrefix << "(io);\n";

@@ -11,14 +11,21 @@ namespace Aura::MetaEmit {
 // (A) 单文件模式：内嵌进生成的 .cpp（返回「表定义段」文本，由 CodeGen 拼到 unit.metaImpl）
 //     ⚠️ O13 修订：表定义须在 **`namespace aura_rt::meta` 内、模块命名空间之外** ——
 //        meta.h 的 extern 声明在 `aura_rt::meta` 里（不是「全局的」）；定义与声明**必须同命名空间**，否则 undefined reference。
-std::string emitTablesInline(const MetaMerger& merger);
+// 🔵 feature-21 P5-6（change.md §8.4 / M13）：新增 `reflectUsed`（运行期注解表 gate）。
+//     ⚠️ 带**默认值 false**：既有单参调用点（`test/codegen/test_codegen_meta.cpp:387`、
+//        `test/codegen/test_codegen_frames_p4a.cpp:409` 直调 `emitMetaImpl(merger)`）**不改测试**
+//        ⇒ 缺省 = 不发射 `kAnnotTable`（产物与 P5-6 之前逐字节一致）。
+std::string emitTablesInline(const MetaMerger& merger, bool reflectUsed = false);
 
 // (B) 多文件模式：aura.meta.h（extern 声明，**不含定义** —— 红线①）
 //     🔴 O1：入参为 MetaMerger（主线程合并后的产物；MetaCollector 是线程私有的）
+//     🔴 feature-21 P5-6（M13）：**本函数不改签名** —— 它只发射既有表的 extern 声明，
+//        `kAnnotTable` / `kAnnotCount` 的声明随 `runtime/meta.h` 走（§8.1）。
 std::string emitMetaHeader(const MetaMerger& merger);
 
 // (C) 多文件模式：aura.meta.cpp（**唯一定义** + thunk 的前置声明段 —— 见 §3.3 M2-(c)）
-std::string emitMetaImpl(const MetaMerger& merger);
+// 🔵 feature-21 P5-6（M13）：新增 `reflectUsed`（同 (A)，默认 false 兼容既有调用点）。
+std::string emitMetaImpl(const MetaMerger& merger, bool reflectUsed = false);
 
 // (D) thunk 签名文本（**必须由 CodeGenerator 在 generate() 内生成** —— 见 §3.5-(d)；
 //     本函数只提供「thunk 的 C++ 签名文本」供 CodeGen 拼体内）

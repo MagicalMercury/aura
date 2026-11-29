@@ -1,3 +1,5 @@
+#include <algorithm>
+
 #include "CodeGen.h"
 #include "../Sema/BuiltinRegistry.h"
 #include "../Sema/SemType.h"
@@ -63,9 +65,9 @@ bool CodeGenerator::isHeapSemType(const SemType* type) const {
     //   编译失败），且与 CodeGen 第一遍的 `isHeap=false` 口径分叉。
     if (dynamic_cast<const EnumSemType*>(type)) return false;
     if (auto* u = dynamic_cast<const UnionSemType*>(type)) {
-        for (auto& v : u->variants)
-            if (isHeapSemType(v.get())) return true;
-        return false;
+        return std::ranges::any_of(u->variants, [this](const auto& v) {
+            return isHeapSemType(v.get());
+        });
     }
     return true;
 }
@@ -129,7 +131,7 @@ bool CodeGenerator::funcTypeHasOwnUnboundGeneric(const FuncSemType* f) const {
                 // ——调用点补默认闭包实参时 T 已按实参推导为具体类型（mapType 直出
                 // int32_t），闭包按具体签名走 CallableObj 新路径（IIFE），不算"自有未
                 // 绑定泛型"（否则走旧路径裸 lambda → 无法向 CallableObj 形参推导，坏 C++）
-                if (defaultArgMaterializedTypes_.count(g->name)) return false;
+                if (defaultArgMaterializedTypes_.contains(g->name)) return false;
                 return true;
             }
             return false;   // 已物化（resolvedName 非空）——内部泛型词属 C++ 文本
@@ -140,16 +142,16 @@ bool CodeGenerator::funcTypeHasOwnUnboundGeneric(const FuncSemType* f) const {
             return scan(o->elementType.get());
         if (auto* f2 = dynamic_cast<const FuncSemType*>(t)) {
             if (scan(f2->returnType.get())) return true;
-            for (auto& p : f2->paramTypes)
-                if (scan(p.get())) return true;
-            return false;
+            return std::ranges::any_of(f2->paramTypes, [&](const auto& p) {
+                return scan(p.get());
+            });
         }
         return false;
     };
     if (scan(f->returnType.get())) return true;
-    for (auto& p : f->paramTypes)
-        if (scan(p.get())) return true;
-    return false;
+    return std::ranges::any_of(f->paramTypes, [&](const auto& p) {
+        return scan(p.get());
+    });
 }
 
 bool CodeGenerator::listContainsUnboundGeneric(const ListSemType* ls) {
@@ -166,7 +168,7 @@ bool CodeGenerator::listContainsUnboundGeneric(const ListSemType* ls) {
 //   - 接口视图（InterfaceSemType：Stringer/Comparable/用户接口）
 // 视图不能被 GcRootHandle<View> 包裹（视图非指针，模板参数不成立），
 // 传参/包装时按非堆值处理，self 由保守栈扫描 / 视图字段 desc 子偏移保护。
-bool CodeGenerator::isIfaceView(const SemType* t) const {
+bool CodeGenerator::isIfaceView(const SemType* t) {
     if (!t) return false;
     if (auto* g = dynamic_cast<const GenericSemType*>(t))
         return g->name == "Iterator";
@@ -347,13 +349,13 @@ std::string CodeGenerator::genIdentifier(const Identifier& e) {
     }
 
     // 已注册为 GcRootHandle 的变量 → 生成 .get() 解引用
-    if (gcRootVarNames_.count(name)) {
+    if (gcRootVarNames_.contains(name)) {
         return name + ".get()";
     }
 
     // ViewRoot 包裹的视图变量（接口视图/迭代器视图）→ .get() 重建视图
     // （GC compact 后 self 由 ViewRoot 内 GcRootHandle 更新为新地址）
-    if (viewRootVarNames_.count(name)) {
+    if (viewRootVarNames_.contains(name)) {
         return name + ".get()";
     }
 
@@ -390,7 +392,7 @@ std::string CodeGenerator::genListExpr(const ListExpr& e, bool isCoroutine) {
                 const SemType* et = lt->elementType.get();
                 bool isOpt = dynamic_cast<const OptionalSemType*>(et)
                     || (dynamic_cast<const GenericSemType*>(et)
-                        && static_cast<const GenericSemType*>(et)->name == "Optional");
+                        && dynamic_cast<const GenericSemType*>(et)->name == "Optional");
                 if (isOpt) listElemCpp = optionalElemCppName(et);
             }
         }
@@ -406,8 +408,7 @@ std::string CodeGenerator::genListExpr(const ListExpr& e, bool isCoroutine) {
     if (listElemCpp.empty() && e.inferredType) {
         if (auto* lt = dynamic_cast<const ListSemType*>(e.inferredType)) {
             if (lt->elementType) {
-                std::string etCpp = mapSemType(*lt->elementType);
-                if (isIfaceViewTypeName(etCpp)) {
+                if (std::string etCpp = mapSemType(*lt->elementType); isIfaceViewTypeName(etCpp)) {
                     elemIsIfaceView = true;
                     elemViewCpp = etCpp;
                 }
@@ -418,8 +419,7 @@ std::string CodeGenerator::genListExpr(const ListExpr& e, bool isCoroutine) {
     if (e.elements.empty()) {
         // 优先用 inferredType 推断空列表元素类型
         if (e.inferredType) {
-            auto* listTy = dynamic_cast<const ListSemType*>(e.inferredType);
-            if (listTy && listTy->elementType) {
+            if (auto* listTy = dynamic_cast<const ListSemType*>(e.inferredType); listTy && listTy->elementType) {
                 // #13：Optional 元素列表 → aura_rt::Optional<elemCpp>*（optionalElemCppName
                 // 已补 record 元素 *，顺带修 B/L 显式 Optional 元素缺 *）
                 std::string semElem = !listElemCpp.empty()
@@ -442,10 +442,8 @@ std::string CodeGenerator::genListExpr(const ListExpr& e, bool isCoroutine) {
         // 提取 = 首 '<' 后 / 末 '>' 前（仿 StmtLet.cpp 空列表修复，任意嵌套深度成立）。
         if (inReturnValueCtx_ && currentReturnCppType_.find("aura_rt::Array<") == 0) {
             size_t rs = currentReturnCppType_.find('<');
-            size_t re = currentReturnCppType_.rfind('>');
-            if (rs != std::string::npos && re != std::string::npos && re > rs) {
-                std::string retElem = currentReturnCppType_.substr(rs + 1, re - rs - 1);
-                if (!retElem.empty()
+            if (size_t re = currentReturnCppType_.rfind('>'); rs != std::string::npos && re != std::string::npos && re > rs) {
+                if (std::string retElem = currentReturnCppType_.substr(rs + 1, re - rs - 1); !retElem.empty()
                     && retElem != "auto"
                     && retElem.find("auto") == std::string::npos)
                     return "aura_rt::Array<" + retElem + ">::make(0)";
@@ -482,15 +480,15 @@ std::string CodeGenerator::genListExpr(const ListExpr& e, bool isCoroutine) {
                 elemExprs.push_back(genOptionalTargetInit(*elem, listElemCpp, isCoroutine));
             } else if (elemIsIfaceView
                        && dynamic_cast<const RecordSemType*>(elem->inferredType)
-                       && !static_cast<const RecordSemType*>(elem->inferredType)->canonicalName.empty()) {
-                auto* rt = static_cast<const RecordSemType*>(elem->inferredType);
+                       && !dynamic_cast<const RecordSemType*>(elem->inferredType)->canonicalName.empty()) {
+                auto* rt = dynamic_cast<const RecordSemType*>(elem->inferredType);
                 elemExprs.push_back(genRecordToViewIIFE(genExpr(*elem, isCoroutine),
                                                         rt->canonicalName, elemViewCpp));
             } else {
                 elemExprs.push_back(genExpr(*elem, isCoroutine));
             }
         } else {
-            elemExprs.push_back("???");
+            elemExprs.emplace_back("???");
         }
     }
 
@@ -510,8 +508,7 @@ std::string CodeGenerator::genListExpr(const ListExpr& e, bool isCoroutine) {
 
     // 优先用 SemAnalyzer 推断的类型
     if (e.inferredType) {
-        auto* listTy = dynamic_cast<const ListSemType*>(e.inferredType);
-        if (listTy && listTy->elementType) {
+        if (auto* listTy = dynamic_cast<const ListSemType*>(e.inferredType); listTy && listTy->elementType) {
             // #13：Optional 元素列表 → aura_rt::Optional<elemCpp>*（optionalElemCppName
             // 已补 record 元素 *，顺带修 B/L 显式 Optional 元素缺 *）；非 Optional 走 mapSemType
             std::string semElemType = !listElemCpp.empty()
@@ -535,7 +532,7 @@ std::string CodeGenerator::genListExpr(const ListExpr& e, bool isCoroutine) {
                 }
             }
             // 无效时回退到第一个元素的 inferredType（现状保留）
-            if (semElemType == "auto" && e.elements.size() > 0 && e.elements[0]) {
+            if (semElemType == "auto" && !e.elements.empty() && e.elements[0]) {
                 if (auto* rs = dynamic_cast<const RecordSemType*>(e.elements[0]->inferredType)) {
                     if (!rs->canonicalName.empty())
                         semElemType = rs->canonicalName + "*";
@@ -546,7 +543,7 @@ std::string CodeGenerator::genListExpr(const ListExpr& e, bool isCoroutine) {
                 && semElemType != "auto"
                 && semElemType.find("auto") == std::string::npos) {   // G4：拦截 std::function<auto(...)>
                 elemType = semElemType;
-            } else if (e.elements.size() > 0 && e.elements[0]
+            } else if (!e.elements.empty() && e.elements[0]
                        && dynamic_cast<const RecordExpr*>(e.elements[0].get())) {
                 // A3：record 元素类型不可知（Sema 未解析出 record 类型名，即列表元素
                 // 是匿名 record 且无匹配声明）→ 报干净错误而非静默退化为 int32_t/GcObject
@@ -563,7 +560,7 @@ std::string CodeGenerator::genListExpr(const ListExpr& e, bool isCoroutine) {
         // 检测 FunExpr（闭包）→ 转为 CallableObj 元素类型（feature-06：闭包值 =
         // GC 堆 CallableObj 指针）
         if (e.elements[0] && dynamic_cast<const FunExpr*>(e.elements[0].get())) {
-            auto* fe = static_cast<const FunExpr*>(e.elements[0].get());
+            auto* fe = dynamic_cast<const FunExpr*>(e.elements[0].get());
             std::string retType = fe->returnType ? mapType(*fe->returnType) : "void";
             std::string params;
             for (size_t j = 0; j < fe->params.size(); ++j) {
@@ -656,9 +653,8 @@ std::string CodeGenerator::genRecordExpr(const RecordExpr& e, bool isCoroutine) 
                 // inferredType 物化为 Optional 包裹，需从 resolvedName 提取元素
                 // C++ 名作为记录类型（如 "aura_rt::Optional<Point>" → "Point"）
                 if (gs->name == "Optional") {
-                    size_t lt = gs->resolvedName.find('<');
-                    size_t rt = gs->resolvedName.rfind('>');
-                    if (lt != std::string::npos && rt != std::string::npos && rt > lt) {
+                    const size_t lt = gs->resolvedName.find('<');
+                    if (const size_t rt = gs->resolvedName.rfind('>'); lt != std::string::npos && rt != std::string::npos && rt > lt) {
                         std::string elem = gs->resolvedName.substr(lt + 1, rt - lt - 1);
                         if (elem.size() > 1 && elem.back() == '*') elem.pop_back();
                         return elem;
@@ -669,8 +665,7 @@ std::string CodeGenerator::genRecordExpr(const RecordExpr& e, bool isCoroutine) 
         }
         return "";
     };
-    std::string recType = getCanonical();
-    if (!recType.empty()) {
+    if (std::string recType = getCanonical(); !recType.empty()) {
         int idx = recordAllocCounter_++;
         std::string var = "_rec_" + std::to_string(idx);
         std::ostringstream oss;

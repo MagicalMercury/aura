@@ -1,0 +1,135 @@
+// ============================================================
+// test/rt/test_reflect.cpp — feature-21 Phase 5（P5-7）：reflect 运行期单测
+//
+// 覆盖（简报 §3.8）：B4' / B5' / B5b / B8'
+//   B4'：invoke(Entry{0,0}) ⇒ 成功、asInt==7、type_ != nullptr
+//   B5'：materialize==nullptr ⇒ TypeError
+//   B5b：Method 条目 ⇒ TypeError（M6）
+//   B8'：Any{nullptr,...} 进 invoke ⇒ TypeError（K6②）；Any{&kFakeInt,...} 正常
+//
+// ⚠️ 本 TU 提供元数据表的**强定义**（覆盖 P5-6 `runtime/builtin/reflect_tables.cpp`
+//    的 weak 默认表；生成程序里由 CodeGen 发射强定义）。
+// ============================================================
+#include "builtin/reflect.h"
+#include "builtin/error.h"
+#include "gc/gc.h"
+#include "framework/test_framework.h"
+
+#include <cstdint>
+#include <string>
+
+// ── 元数据表强定义（模拟生成码；覆盖 reflect_tables.cpp 的 weak 默认）────────────
+namespace aura_rt::meta {
+
+namespace {
+// 可物化符号的 fake 物化器：恒返回 int 7（Y8 允许的唯一结果 kind）
+CallableErased g_ok;
+CallableErased* matOk(const CallArg*) {
+    g_ok.invokeErased = [](CallableErased*, const CallArg*, size_t) {
+        CallArg r;
+        r.kind = CallArg::Kind::I64;
+        r.v.i = 7;
+        return r;
+    };
+    return &g_ok;
+}
+} // namespace
+
+const SymbolInfo kSymbolTable[] = {
+    // name    file       line kind                 owner params pCount ret    flags mat
+    { "okFn",  "t.aura", 1u, SymbolKind::Fn,     nullptr, nullptr, 0u, nullptr, 0u, &matOk },   // [0]
+    { "noMat", "t.aura", 2u, SymbolKind::Fn,     nullptr, nullptr, 0u, nullptr, 0u, nullptr },  // [1]
+    { "T.m",   "t.aura", 3u, SymbolKind::Method, nullptr, nullptr, 0u, nullptr, 0u, &matOk },   // [2]
+};
+const uint32_t kSymbolCount = 3;
+
+const AnnotEntry kAnnotTable[] = { { 0u, 0u, "Anno", nullptr, nullptr, 0u } };
+const uint32_t kAnnotCount = 1;
+
+} // namespace aura_rt::meta
+
+using namespace aura_rt;
+using namespace aura_rt::reflect;
+
+namespace {
+
+// 5b 的 Any 只承载 int；这里给 invoke 结果一个可比较的静态类型身份
+const meta::TypeInfo kFakeInt = {
+    "int", static_cast<uint32_t>(meta::TypeKindBits::Prim),
+    nullptr, nullptr, 0u, nullptr, 0u, nullptr, 0u
+};
+
+// 捕获 TypeError 文案；非 TypeError（或其他异常）⇒ 返回 false
+template <typename F>
+bool catchTypeError(F&& f, std::string& out) {
+    try {
+        f();
+    } catch (const Error& e) {
+        out = e.message ? std::string(e.message->view()) : std::string();
+        return e.kind && e.kind->view() == "TypeError";
+    } catch (...) {
+        return false;
+    }
+    return false;
+}
+
+} // namespace
+
+// ── B4'：invoke 成功路径 ────────────────────────────────────────────────
+TEST(ReflectRuntime, InvokeSuccessfulIntReturn) {
+    Array<Any>* args = Array<Any>::make(0);
+    ASSERT_TRUE(args != nullptr);
+    GcRootHandle<Array<Any>*> h(args);
+    args->append(Any{&kFakeInt, 7});
+    ASSERT_EQ(args->length, 1);
+
+    const Any r = invoke(Entry{0u, 0u}, args);
+    EXPECT_EQ(r.asInt, static_cast<int64_t>(7));
+    EXPECT_TRUE(r.type_ != nullptr);
+    EXPECT_TRUE(r.type_ == &kFakeInt || r.type_->name != nullptr);   // K6③：可推断具体类型
+}
+
+// ── B5'：materialize == nullptr ⇒ TypeError ─────────────────────────────
+TEST(ReflectRuntime, InvokeNonMaterializableThrows) {
+    Array<Any>* args = Array<Any>::make(0);
+    ASSERT_TRUE(args != nullptr);
+    GcRootHandle<Array<Any>*> h(args);
+    args->append(Any{&kFakeInt, 7});
+
+    std::string msg;
+    EXPECT_TRUE(catchTypeError([&] { invoke(Entry{0u, 1u}, args); }, msg));
+    EXPECT_CONTAINS(msg, "reflect.invoke: symbol is not materializable");
+}
+
+// ── B5b：Method 条目 ⇒ M6 显式拒绝 ─────────────────────────────────────
+TEST(ReflectRuntime, InvokeMethodEntryNeedsReceiver) {
+    Array<Any>* args = Array<Any>::make(0);
+    ASSERT_TRUE(args != nullptr);
+    GcRootHandle<Array<Any>*> h(args);
+    args->append(Any{&kFakeInt, 7});
+
+    std::string msg;
+    EXPECT_TRUE(catchTypeError([&] { invoke(Entry{0u, 2u}, args); }, msg));
+    EXPECT_CONTAINS(msg, "reflect.invoke: method entries need a receiver (not supported in 5b)");
+}
+
+// ── B8'：Any 未知类型（K6②）拒绝；合法 Any 正常 ────────────────────────
+TEST(ReflectRuntime, InvokeRejectsAnyWithoutKnownType) {
+    Array<Any>* bad = Array<Any>::make(0);
+    ASSERT_TRUE(bad != nullptr);
+    GcRootHandle<Array<Any>*> hbad(bad);
+    bad->append(Any{nullptr, 7});
+
+    std::string msg;
+    EXPECT_TRUE(catchTypeError([&] { invoke(Entry{0u, 0u}, bad); }, msg));
+    EXPECT_CONTAINS(msg, "reflect.invoke: Any without a known type is forbidden");
+
+    // 同一入口，换成合法 type_ ⇒ 正常返回（证明拒绝来自 K6② 而非 entry 判定）
+    Array<Any>* good = Array<Any>::make(0);
+    ASSERT_TRUE(good != nullptr);
+    GcRootHandle<Array<Any>*> hgood(good);
+    good->append(Any{&kFakeInt, 7});
+    const Any r = invoke(Entry{0u, 0u}, good);
+    EXPECT_EQ(r.asInt, static_cast<int64_t>(7));
+    EXPECT_TRUE(r.type_ != nullptr);
+}

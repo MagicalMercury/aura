@@ -2,6 +2,7 @@
 #include "../Sema/BuiltinRegistry.h"
 #include "../Sema/SemType.h"
 #include <cctype>
+#include <ranges>
 #include <sstream>
 
 namespace Aura {
@@ -12,7 +13,7 @@ namespace Aura {
 // Optional<T>*" 的 T）。
 static bool containsBareToken(const std::string& s, const std::string& token) {
     if (token.empty() || s.size() < token.size()) return false;
-    auto isIdChar = [](char c) {
+    auto isIdChar = [](const char c) {
         return (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z')
             || (c >= '0' && c <= '9') || c == '_';
     };
@@ -29,7 +30,7 @@ static bool containsBareToken(const std::string& s, const std::string& token) {
 static std::string replaceBareToken(std::string s, const std::string& token,
                                     const std::string& repl) {
     if (token.empty()) return s;
-    auto isIdChar = [](char c) {
+    auto isIdChar = [](const char c) {
         return (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z')
             || (c >= '0' && c <= '9') || c == '_';
     };
@@ -167,9 +168,9 @@ std::string CodeGenerator::genMethodCall(const MethodCallExpr& e, bool isCorouti
         // 实参（闭包）表达式
         std::vector<std::string> iArgs;
         std::vector<const SemType*> iArgTypes;   // 包装后的实参类型标记（nullptr = 非堆）
-        for (size_t i = 0; i < e.args.size(); ++i) {
-            std::string arg = genExpr(*e.args[i], isCoroutine);
-            const SemType* argTy = e.args[i]->inferredType;
+        for (const auto & i : e.args) {
+            std::string arg = genExpr(*i, isCoroutine);
+            const SemType* argTy = i->inferredType;
             // feature-06（D1）：runtime Iterator 新路径形态（MapFnIter/FilterFnIter/
             // FuncFnIter，iterator.h）直接以 CallableObj<...>* 指针槽装载（GC 堆回调，
             // desc 追踪）——新路径闭包实参（CallableObj 派生指针 IIFE / 根化 CallableObj
@@ -236,7 +237,7 @@ std::string CodeGenerator::genMethodCall(const MethodCallExpr& e, bool isCorouti
                 auto* rt = ft->returnType.get();
                 retIsOptional = dynamic_cast<const OptionalSemType*>(rt)
                     || (dynamic_cast<const GenericSemType*>(rt)
-                        && static_cast<const GenericSemType*>(rt)->name == "Optional");
+                        && dynamic_cast<const GenericSemType*>(rt)->name == "Optional");
                 if (retIsOptional) elem = optionalElemCppName(rt);
             }
             if (retIsOptional && elem.empty()) {
@@ -297,14 +298,12 @@ std::string CodeGenerator::genMethodCall(const MethodCallExpr& e, bool isCorouti
     if (!isIoCall && e.object && e.object->inferredType) {
         if (auto* rs = dynamic_cast<const RecordSemType*>(e.object->inferredType)) {
             std::string recKey = rs->canonicalName;
-            size_t lt = recKey.find('<');
-            if (lt != std::string::npos) recKey = recKey.substr(0, lt);
+            if (size_t lt = recKey.find('<'); lt != std::string::npos) recKey = recKey.substr(0, lt);
             auto mIt = recordMethods_.find(recKey);
-            bool isRealMethod = mIt != recordMethods_.end() && mIt->second.count(e.method);
-            if (!isRealMethod) {
-                for (auto& f : rs->fields) {
-                    if (f.name == e.method && f.type
-                        && dynamic_cast<const FuncSemType*>(f.type.get())) {
+            if (bool isRealMethod = mIt != recordMethods_.end() && mIt->second.contains(e.method); !isRealMethod) {
+                for (const auto& [name, type] : rs->fields) {
+                    if (name == e.method && type
+                        && dynamic_cast<const FuncSemType*>(type.get())) {
                         closureFieldCall = true;
                         break;
                     }
@@ -320,8 +319,8 @@ std::string CodeGenerator::genMethodCall(const MethodCallExpr& e, bool isCorouti
     auto ioPathWrap = [&](size_t i, const std::string& expr, const SemType* argTy)
         -> std::pair<std::string, const SemType*> {
         if (isIoCall) {
-            auto* entry = BuiltinRegistry::get().findMethod("Io", e.method, (int)e.args.size());
-            if (entry && i < entry->params.size() && entry->params[i].typeName == "Path") {
+            if (auto* entry = BuiltinRegistry::get().findMethod("Io", e.method,
+                    static_cast<int>(e.args.size())); entry && i < entry->params.size() && entry->params[i].typeName == "Path") {
                 if (auto* p = dynamic_cast<const PrimSemType*>(argTy))
                     if (p->kind == PrimSemType::String)
                         return {"aura_rt::path::new_(" + expr + ")", nullptr};
@@ -342,7 +341,7 @@ std::string CodeGenerator::genMethodCall(const MethodCallExpr& e, bool isCorouti
             auto [wexpr, wtype] =
                 ioPathWrap(i, genExpr(*e.args[i], false), e.args[i]->inferredType);
             syncArgExprs.push_back(wexpr);
-            syncArgs.push_back({wexpr, wtype});
+            syncArgs.emplace_back(wexpr, wtype);
         }
         std::ostringstream rawOss;
         rawOss << obj << "." << e.method << "_sync(";
@@ -366,7 +365,7 @@ std::string CodeGenerator::genMethodCall(const MethodCallExpr& e, bool isCorouti
         // channel）。sync.Channel 的 inferredType 是 "sync.Channel"，不匹配，不受影响。
         bool isCoroChannel = false;
         if (auto* id = dynamic_cast<const Identifier*>(e.object.get()))
-            if (channelVarNames_.count(id->name)) isCoroChannel = true;
+            if (channelVarNames_.contains(id->name)) isCoroChannel = true;
         if (!isCoroChannel && e.object->inferredType) {
             if (auto* g = dynamic_cast<const GenericSemType*>(e.object->inferredType))
                 if (g->name == "channel") isCoroChannel = true;
@@ -416,7 +415,7 @@ std::string CodeGenerator::genMethodCall(const MethodCallExpr& e, bool isCorouti
                 recvKey = en->name;
             }
         }
-        if (!recvKey.empty() && coroutineFunctions_.count(recvKey + "." + e.method))
+        if (!recvKey.empty() && coroutineFunctions_.contains(recvKey + "." + e.method))
             needAwait = true;
     }
 
@@ -435,7 +434,7 @@ std::string CodeGenerator::genMethodCall(const MethodCallExpr& e, bool isCorouti
         bool isCoroChannel = false;
         if (e.method == "send" || e.method == "receive") {
             if (auto* cid = dynamic_cast<const Identifier*>(e.object.get()))
-                if (channelVarNames_.count(cid->name)) isCoroChannel = true;
+                if (channelVarNames_.contains(cid->name)) isCoroChannel = true;
             if (!isCoroChannel && e.object->inferredType) {
                 if (auto* g = dynamic_cast<const GenericSemType*>(e.object->inferredType))
                     if (g->name == "channel") isCoroChannel = true;
@@ -451,9 +450,9 @@ std::string CodeGenerator::genMethodCall(const MethodCallExpr& e, bool isCorouti
     // isNs：receiver 是导入的命名空间别名（如 path、io），不应作为表达式参与 GcRootedArgs 包装
     bool isNs = false;
     if (auto* id = dynamic_cast<const Identifier*>(e.object.get())) {
-        if (importNsNames_.count(id->name)) {
+        if (importNsNames_.contains(id->name)) {
             isNs = true;
-            if (registeredTypes_.count(e.method) && registeredTypes_[e.method]) {
+            if (registeredTypes_.contains(e.method) && registeredTypes_[e.method]) {
                 isNsCtor = true;
             } else if (!e.method.empty() && std::isupper(static_cast<unsigned char>(e.method[0]))) {
                 // 跨模块类型：导入命名空间下的 PascalCase 调用视为构造函数
@@ -485,9 +484,9 @@ std::string CodeGenerator::genMethodCall(const MethodCallExpr& e, bool isCorouti
         if (enumValueReceiver) {
             access = ".";
         } else if (auto* id = dynamic_cast<const Identifier*>(e.object.get())) {
-            if (importNsNames_.count(id->name)) {
+            if (importNsNames_.contains(id->name)) {
                 access = "::";
-            } else if (valueTypeVarNames_.count(id->name)) {
+            } else if (valueTypeVarNames_.contains(id->name)) {
                 access = ".";
             } else if (id->name == currentReceiverName_ && receiverMapsToViewValue()) {
                 // feature-12 批次 3（5.1）：接口默认方法 receiver —— genIdentifier
@@ -660,7 +659,7 @@ std::string CodeGenerator::genMethodCall(const MethodCallExpr& e, bool isCorouti
                                         paramCpp = replaceBareToken(std::move(paramCpp), g, cpp);
                                 // 防御：替换后仍含 cmMat 键裸词（物化不全）→ 不装箱
                                 // （该路径 Sema 已报 cannot infer，driver 不调 g++）
-                                for (auto& [g, cpp] : cmMat)
+                                for (const auto& g : cmMat | std::views::keys)
                                     if (containsBareToken(paramCpp, g)) { boxable = false; break; }
                             }
                             if (boxable) {
@@ -699,10 +698,8 @@ std::string CodeGenerator::genMethodCall(const MethodCallExpr& e, bool isCorouti
                     //   以 "aura_rt::CallableObj<" 开头。二者同时满足才包。
                     // U/T 从该形参类型串剥出（"CallableObj<U, T>*" → "U"/"T"）。
                     std::string de = genExpr(*mmIt->second[k], isCoroutine);
-                    bool isFProd = de.find("__GcUClosure_") != std::string::npos;
-                    if (isFProd) {
+                    if (bool isFProd = de.find("__GcUClosure_") != std::string::npos) {
                         // 形参 C++ 类型（键与装箱同源：原键优先，fallback 声明件）
-                        std::string pCpp;
                         auto kIt = methodParamCppTypes_.find(recvTypeKey + "." + e.method);
                         bool kFb = false;
                         if (kIt == methodParamCppTypes_.end()) {
@@ -710,6 +707,7 @@ std::string CodeGenerator::genMethodCall(const MethodCallExpr& e, bool isCorouti
                             if (kIt != methodParamCppTypes_.end()) kFb = true;
                         }
                         if (kIt != methodParamCppTypes_.end() && k < kIt->second.size()) {
+                            std::string pCpp;
                             pCpp = kFb ? instantiateMethodParamCpp(methodDefKey, kIt->second[k], recvTypeKey)
                                        : kIt->second[k];
                             static const std::string kCb = "aura_rt::CallableObj<";
@@ -796,19 +794,17 @@ std::string CodeGenerator::genMethodCall(const MethodCallExpr& e, bool isCorouti
     }
     // 第 i 个参数的 inferredType（实参 → 方法默认 → 跨模块默认），供 GC 保护判断
     // G3：record→view 转换后的实参返回视图类型标记（isIfaceView 判定用）
-    auto mArgType = [&](size_t i) -> const SemType* {
-        auto vit = viewArgTypes.find(i);
-        if (vit != viewArgTypes.end()) return vit->second.get();
+    auto mArgType = [&](const size_t i) -> const SemType* {
+        if (const auto vit = viewArgTypes.find(i); vit != viewArgTypes.end()) return vit->second.get();
         if (i < e.args.size()) return e.args[i]->inferredType;
-        if (auto mmIt = methodDefaultArgs_.find(methodDefKey + "." + e.method);
+        if (const auto mmIt = methodDefaultArgs_.find(methodDefKey + "." + e.method);
             mmIt != methodDefaultArgs_.end() && i < mmIt->second.size() && mmIt->second[i])
             return mmIt->second[i]->inferredType;
         if (isNs) {
             if (auto* id = dynamic_cast<const Identifier*>(e.object.get())) {
-                auto cmIt = crossDefaults_.find(id->name);
-                if (cmIt != crossDefaults_.end()) {
-                    auto fnIt = cmIt->second.find(e.method);
-                    if (fnIt != cmIt->second.end() && i < fnIt->second.size() && fnIt->second[i])
+                if (const auto cmIt = crossDefaults_.find(id->name); cmIt != crossDefaults_.end()) {
+                    if (const auto fnIt = cmIt->second.find(e.method); fnIt != cmIt->second.end() &&
+                        i < fnIt->second.size() && fnIt->second[i])
                         return fnIt->second[i]->inferredType;
                 }
             }
@@ -827,7 +823,7 @@ std::string CodeGenerator::genMethodCall(const MethodCallExpr& e, bool isCorouti
     auto buildRawCall = [&]() {
         std::ostringstream raw;
         if (closureFieldCall) {
-            std::string m = obj + access + safeName(e.method);
+            const std::string m = obj + access + safeName(e.method);
             raw << prefix << m << "->invoke(" << m;
             for (size_t i = 0; i < mArgExprs.size(); ++i)
                 raw << ", {" << i << "}";
@@ -849,7 +845,7 @@ std::string CodeGenerator::genMethodCall(const MethodCallExpr& e, bool isCorouti
         std::vector<std::pair<std::string, const SemType*>> ioArgs;
         for (size_t i = 0; i < mArgExprs.size(); ++i) {
             auto [wexpr, wtype] = ioPathWrap(i, mArgExprs[i], mArgType(i));
-            ioArgs.push_back({wexpr, wtype});
+            ioArgs.emplace_back(wexpr, wtype);
         }
         return genGcRootedArgs(ioArgs, buildRawCall(), isCoroutine);
     }
@@ -857,7 +853,7 @@ std::string CodeGenerator::genMethodCall(const MethodCallExpr& e, bool isCorouti
         && !isHeapSemType(e.object->inferredType)) {
         std::vector<std::pair<std::string, const SemType*>> valArgs;
         for (size_t i = 0; i < mArgExprs.size(); ++i)
-            valArgs.push_back({mArgExprs[i], mArgType(i)});
+            valArgs.emplace_back(mArgExprs[i], mArgType(i));
         return genGcRootedArgs(valArgs, buildRawCall(), isCoroutine);
     }
 

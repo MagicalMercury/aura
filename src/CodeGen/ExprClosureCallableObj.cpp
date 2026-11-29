@@ -38,7 +38,7 @@ std::string erasedSlotToParam(const std::string& cppTy, const std::string& slot,
     if (isEnum) return cppTy + "{static_cast<" + cppTy + "::_Tag>(" + slot + ".v.i)}";
     if (!erasedIsPtrCpp(cppTy)) {
         if (cppTy == "double") return "(" + slot + ".v.f)";
-        std::string castTy = cppTy == "bool" ? "bool" : "int32_t";
+        const std::string castTy = cppTy == "bool" ? "bool" : "int32_t";
         return "(" + castTy + ")(" + slot + ".v.i)";
     }
     return "static_cast<" + cppTy + ">(" + slot + ".v.p)";
@@ -48,7 +48,7 @@ std::string erasedRetToCallArg(const std::string& retCpp, const std::string& cal
     if (retCpp == "void" || retCpp == "aura_rt::NoneType")
         return call + ";\n" + std::string(10, ' ') + "return aura_rt::CallArg::none();";
     if (isEnum) return "return aura_rt::CallArg::of((int64_t)((" + call + ")._tag));";
-    std::string cast = !erasedIsPtrCpp(retCpp)
+    const std::string cast = !erasedIsPtrCpp(retCpp)
         ? (retCpp == "double" ? "(double)(" + call + ")"
                               : "(int64_t)(" + call + ")")
         : "static_cast<aura_rt::GcObject*>(" + call + ")";
@@ -130,7 +130,7 @@ std::string CodeGenerator::genFunExprCallableObj(const ClosureGenSpec& spec)
     for (size_t i = 0; i < e.params.size(); ++i) paramCpp.push_back(paramCppType(i));
     std::string base = "aura_rt::CallableObj<" + retCpp;
     for (auto& pc : paramCpp) base += ", " + pc;
-    base += ">";
+    base += '>';
 
     // ---- 捕获槽三源（B1：this/receiver、GC 根变量 .get()、普通变量 decltype）----
     struct CapSlot { std::string auraKey; std::string slotName; std::string cppType; std::string initExpr; };
@@ -154,8 +154,8 @@ std::string CodeGenerator::genFunExprCallableObj(const ClosureGenSpec& spec)
     // captured）。此处返回该名在当前作用域的表达式串；空串 = 非嵌套情形（原生成
     // 路径逐字不变，最小改动面）。键为 safeName(名)，与 addSlot 的 auraKey 同源。
     auto nestedSlotExpr = [&](const std::string& sn) -> std::string {
-        if (currentClosureCaptures_.empty()) return std::string();
-        auto it = currentClosureCaptures_.find(sn);
+        if (currentClosureCaptures_.empty()) return {};
+        const auto it = currentClosureCaptures_.find(sn);
         return it == currentClosureCaptures_.end() ? std::string() : it->second;
     };
     if (needsThisCapture) {
@@ -196,7 +196,7 @@ std::string CodeGenerator::genFunExprCallableObj(const ClosureGenSpec& spec)
         // （捕获时点求值——句柄保护窗口在闭包构造前；与栈上源解耦）。机制性消灭
         // 旧路径 ViewRoot Global init-capture「句柄值随 lambda 拷贝进 GC 堆对象 →
         // 依赖 relocateGlobalRootPtrs 手术」缺陷面。
-        if (spec.viewSlots.count(cn)) {
+        if (spec.viewSlots.contains(cn)) {
             // bug-71：init 走作用域映射（嵌套捕获外层视图槽 → __c->cap_x）；类型优先
             // 沿用 viewRootTypes_（纯类型串，与新作用域无关）——仅当其为 decltype(<裸名>)
             // 形态（形参捕获，DeclFun.cpp:47）且确实发生嵌套捕获时才在内层断链，
@@ -208,7 +208,7 @@ std::string CodeGenerator::genFunExprCallableObj(const ClosureGenSpec& spec)
                     nestedSrc.empty() ? sn + ".get()" : nestedSrc);
             continue;
         }
-        if (gcRootVarNames_.count(cn)) {
+        if (gcRootVarNames_.contains(cn)) {
             // GC 根变量：槽位直接存指针（.get() 取值——槽即 GC 追踪对象，
             // 机制性消灭 GcRootHandle init-capture 缺陷族 #14/#32/#52）
             // bug-71 同款：嵌套捕获时 init 取外层槽值（槽即指针，无需再 .get()）；
@@ -272,8 +272,7 @@ std::string CodeGenerator::genFunExprCallableObj(const ClosureGenSpec& spec)
     oss << indentStr() << "aura_rt::GcRootHandle<" << cls << "*> __c_h(__c, aura_rt::GcRootScope::ThreadLocal);\n";
     // GC 指针参数 → 入口 GcRootHandle 包裹（先于体内任何 GC 触发点）
     for (size_t i = 0; i < e.params.size(); ++i) {
-        std::string ptype = paramCpp[i];
-        if (!isGcPointerType(ptype)) continue;
+        if (const std::string& ptype = paramCpp[i]; !isGcPointerType(ptype)) continue;
         std::string vn = safeName(e.params[i].name);
         oss << indentStr() << "aura_rt::GcRootHandle<decltype(" << vn
             << "_raw)> " << vn << "(" << vn << "_raw, aura_rt::GcRootScope::ThreadLocal);\n";
@@ -319,7 +318,7 @@ std::string CodeGenerator::genFunExprCallableObj(const ClosureGenSpec& spec)
     // 参数跟踪注册（stringVarNames_/valueTypeVarNames_ + GC 参数根集合）
     for (size_t pi = 0; pi < e.params.size(); ++pi) {
         registerParamTracking(e.params[pi]);
-        std::string ptype = paramCpp[pi];
+        const std::string& ptype = paramCpp[pi];
         if (isGcPointerType(ptype)) {
             std::string vn = safeName(e.params[pi].name);
             gcRootVarNames_.insert(vn);
@@ -377,7 +376,7 @@ std::string CodeGenerator::genFunExprCallableObj(const ClosureGenSpec& spec)
     // 产物），字符串白名单无法匹配，交由 traits 在实例化期给出正确判定（否则 used/6.aura
     // 该形态回归红线被误伤）。
     for (auto& s : slots) {
-        if (!viewSlotNames.count(s.slotName)) continue;
+        if (!viewSlotNames.contains(s.slotName)) continue;
         if (s.cppType.rfind("decltype(", 0) == 0) continue;
         if (!isIfaceViewTypeName(s.cppType))
             error(e, "closure view capture '" + s.auraKey + "' slot type '" + s.cppType

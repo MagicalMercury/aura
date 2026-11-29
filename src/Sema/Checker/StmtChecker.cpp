@@ -2,6 +2,18 @@
 
 namespace Aura {
 
+
+// bug-123：元素类型不可知的提交点提示。最外层是 Optional（`none()` 无上下文 /
+// `some(none())`）时给 Optional 专用文案；其余（空列表 []、嵌套列表等）保持列表文案。
+static std::string elementTypeHint(const SemType* t) {
+    if (auto* o = dynamic_cast<const OptionalSemType*>(t)) {
+        if (o->elementType && dynamic_cast<const ErrorSemType*>(o->elementType.get()))
+            return "cannot infer element type of 'Optional'; add explicit type annotation "
+                   "(e.g. let a: Optional<int> = none())";
+    }
+    return "cannot infer element type from initializer; add explicit type annotation "
+           "(e.g. let x: [int] = [])";
+}
 // 递归检测类型中是否含"不可解析"的 error 元素（空列表 [] / none() 无上下文 → 元素类型不可知）
 // 覆盖 List / Optional / Union / Record 的任意嵌套组合（[]、[[]]、[none()]、{ x = [] } 等）。
 // 仅在无期望类型上下文（未标注声明 / 无法从赋值目标反推）时这些 error 元素才会残留，
@@ -152,7 +164,7 @@ void SemAnalyzer::checkLetDecl(const LetDecl& decl) {
             // none() 无上下文、标注无法反推其元素）→ 干净报错，避免 error_type 泄漏。
             // 仅拦截 CallExpr：record 字面量（RecordExpr）字段内空列表元素由字段类型
             // 决定，语义合法，不能误报（used/1.aura Tree<int> 用例）
-            error(decl, "cannot infer element type from initializer; add explicit type annotation (e.g. let x: [int] = [])");
+            error(decl, elementTypeHint(inferredType.get()));
         }
         // feature-06（阶段 C）传播点 1：标注 Callable → 符号携带溯源签名集。
         // init 为函数签名/函数值/方法值/ctor 引用 → origins={该签名}；Callable 值
@@ -170,7 +182,7 @@ void SemAnalyzer::checkLetDecl(const LetDecl& decl) {
         // 避免 error_type 泄漏到 CodeGen 变成 C++ 模板错误
         // （!diag_.hasErrors() 守卫：初始值自身已报错（如 s.length 报无成员）时
         //   不再叠加本错误，compile 已被主流程 hasErrors 阻断，不会泄漏）
-        error(decl, "cannot infer element type from initializer; add explicit type annotation (e.g. let x: [int] = [])");
+        error(decl, elementTypeHint(inferredType.get()));
     } else if (!diag_.hasErrors()) {
         // A4：无标注 channel 构造（channel(10) / sync.Channel(10)）→ 元素类型不可知，
         // 与 receive/send/for-in 对齐报干净错误引导显式类型标注（避免裸 Channel* → C++ 模板错误）
@@ -269,7 +281,7 @@ void SemAnalyzer::checkConstDecl(const ConstDecl& decl) {
                    && dynamic_cast<const CallExpr*>(decl.initializer.get())
                    && containsErrorElement(inferredType.get())) {
             // 与 checkLetDecl 同：仅拦截 CallExpr 初始值（record 字面量字段空列表不误报）
-            error(decl, "cannot infer element type from initializer; add explicit type annotation (e.g. let x: [int] = [])");
+            error(decl, elementTypeHint(inferredType.get()));
         }
         // feature-06（阶段 C）传播点 1（const）：同 checkLetDecl——标注 Callable →
         // 符号携带溯源签名集（调用点静态检查与 CodeGen erased 包装依赖）
@@ -282,7 +294,7 @@ void SemAnalyzer::checkConstDecl(const ConstDecl& decl) {
         inferredType = std::move(declaredType);
     } else if (!diag_.hasErrors() && containsErrorElement(inferredType.get())) {
         // 与 checkLetDecl 同：已有诊断时不再叠加（如 initializer 报无成员错误）
-        error(decl, "cannot infer element type from initializer; add explicit type annotation (e.g. let x: [int] = [])");
+        error(decl, elementTypeHint(inferredType.get()));
     } else if (!diag_.hasErrors()) {
         // A4：与 checkLetDecl 同——无标注 channel 构造（channel(10) / sync.Channel(10)）
         // 元素类型不可知 → 报干净错误引导显式类型标注

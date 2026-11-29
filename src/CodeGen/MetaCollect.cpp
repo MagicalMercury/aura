@@ -6,10 +6,21 @@
 //   ② MetaMerger   = **主线程单线程**合并器 —— 汇总段统一分配全局索引（红线②）。
 #include "MetaCollect.h"
 
+#include "../AST/Stmt.h"                  // feature-21 P5-6：serializeMounts 的 dynamic_cast 目标（Fun/Method/Type/Interface/MetaType）
+#include "../CompileTime/MountTable.h"    // feature-21 P5-6：MountRecord / MountField
+#include "../CompileTime/Sentinel.h"      // feature-21 P5c（N5）：ct::stripMeta / ct::literalText
+#include "../CompileTime/Value.h"         // feature-21 P5-6：ct::Value（literalText）
+
 #include <string>
 #include <utility>
+#include <vector>
 
 namespace Aura {
+
+// feature-21 Phase 5c（N5）：删本地 `stripMeta`/`literalText`（原匿名 namespace 副本），
+// 统一用 `CompileTime/Sentinel.h`（与 Evaluator 同一来源，禁止分叉）。
+using ct::stripMeta;
+using ct::literalText;
 
 // ============================================================
 // MetaCollector —— 本模块收集（调用线程 = 本模块的 CodeGen 线程）
@@ -37,6 +48,31 @@ void MetaCollector::collectType(MetaTypeRec rec) {
     //    的追加次序隐含（与 `MetaMerger` 的 allTypes 次序 = addModule 序一致）。
     ++seqType_;
     types_.push_back(std::move(rec));
+}
+
+// ============================================================
+// feature-21 Phase 5（P5-6，change.md §8.3 / M8 / M14）：注解配对
+//
+// 配对键 = **本模块已入表的 name**（`a.declName`）。为什么不带 (moduleKey,kind,owner,name)：
+//   `MetaTypeRec` **没有** moduleKey 字段；且 `serializeMounts` 已按 `modulePath` 裁剪 ⇒
+//   到达本实例的 `anns` 只可能是本模块的挂载（M2 连带），故 `moduleKey` 形参不参与配对。
+// `a.declKind == "type"` ⇒ 在 `types_` 里找（含 `#type` 合成记录与普通 `type` 记录，K2）；
+//   其余（"fun"/"method"/"interface"）⇒ 在 `symbols_` 里找（interface 正常到不了运行期，D18）。
+// ⚠️ M14：本函数**必须**在 `finalize()` 之前调用 —— 此刻 `index` 未分配，只追加 `annotations`；
+//   放错顺序不崩，但 `kAnnotTable` 的 index 会与 `kSymbolTable` 错位。
+// ============================================================
+void MetaCollector::collectAnnotations(const std::string& moduleKey,
+                                      const std::vector<AnnotSerialized>& anns) {
+    (void)moduleKey;   // 5b：配对键见上（按本模块已入表的 name 匹配，不按 moduleKey）
+    for (const auto& a : anns) {
+        if (a.declKind == "type") {
+            for (auto& t : types_)
+                if (t.name == a.declName) { t.annotations.push_back(MountedAnnot{a.annotator, a.fields}); break; }
+        } else {
+            for (auto& s : symbols_)
+                if (s.name == a.declName) { s.annotations.push_back(MountedAnnot{a.annotator, a.fields}); break; }
+        }
+    }
 }
 
 // ============================================================
@@ -91,7 +127,7 @@ void MetaCollector::pruneUnmaterialized(const std::set<std::string>& emittedThun
     std::vector<MetaSymbolRec> kept;
     kept.reserve(symbols_.size());
     for (MetaSymbolRec& rec : symbols_) {
-        if (emittedThunkNames.count(rec.thunkName)) {
+        if (emittedThunkNames.contains(rec.thunkName)) {
             kept.push_back(std::move(rec));
         } else if (rec.isFrame) {
             // A1：**降级不删** —— 保留 name/file/defLine/kind/flags/`seqInModule`，只清 `thunkName`
@@ -120,6 +156,9 @@ void MetaMerger::addModule(const MetaCollector& mc) {
     //   `symbols_.size()` 就是「已合并的符号数」= 本模块首个符号的全局 index（因为 addModule 的
     //   调用序**就是** `finalize()` 的 index 分配序 ⇒ 前缀和恒等式）。
     moduleBase_.push_back(static_cast<uint32_t>(symbols_.size()));
+    // 🔵 feature-21 P5-6（change.md §8.3）：下面的 `push_back(rec)` 按**值拷贝**整条记录，
+    //   `MetaSymbolRec::annotations` / `MetaTypeRec::annotations` 随之复制 ⇒ 注解按
+    //   `addModule` 调用序（= 模块序 × 表内序）**追加**，**不二次排序**（审查 🟡-8）。
     for (const MetaSymbolRec& rec : mc.symbols()) symbols_.push_back(rec);
     for (const MetaTypeRec&   rec : mc.types())   types_.push_back(rec);
     // 🔵 feature-18 P4b-1 B5（裁定⑧）：匿名帧区 —— 与上方 `moduleBase_` **同款铁律**：
@@ -142,6 +181,55 @@ void MetaMerger::finalize() {
     for (MetaTypeRec& rec : types_) {
         rec.index = nextTypeIndex_++;
     }
+}
+
+// ============================================================
+// feature-21 Phase 5（P5-6，change.md §7.4 / §8.3 / §10 / M8）：MountTable → AnnotSerialized
+// ============================================================
+
+// feature-21 Phase 5c（N5）：`literalText` / `stripMeta` 的本地副本已删除，
+// 改由 `CompileTime/Sentinel.h` 提供（本文件在 `namespace Aura` 内，故上面的
+// `using ct::stripMeta; using ct::literalText;` 生效）。
+
+std::vector<AnnotSerialized> serializeMounts(const ct::MountTable& mounts,
+                                             const std::string& modulePath) {
+    std::vector<AnnotSerialized> out;
+    for (const ct::MountRecord& rec : mounts.records()) {          // records() 已存在（MountTable.h:46）
+        if (rec.modulePath != modulePath) continue;                // 按模块裁剪（第 16 条）
+        if (!rec.meta) continue;
+        AnnotSerialized a;
+        a.modulePath = modulePath;
+        a.annotator  = stripMeta(rec.meta->name);                  // "\x1fmeta.<T>" → "<T>"
+        if (auto* m = dynamic_cast<const MethodDecl*>(rec.decl)) {
+            a.declKind  = "method";
+            a.ownerName = m->receiverType;
+            a.declName  = m->receiverType + "." + m->name;         // 与 MetaSymbolRec.name 同源（Player.heal）
+        } else if (auto* f = dynamic_cast<const FunDecl*>(rec.decl)) {
+            a.declKind = "fun";
+            a.declName = f->name;
+        } else if (auto* t = dynamic_cast<const MetaTypeDecl*>(rec.decl)) {
+            a.declKind = "type";                                    // `#type` 声明
+            a.declName = t->name;
+        } else if (auto* i = dynamic_cast<const InterfaceDecl*>(rec.decl)) {
+            a.declKind = "interface";                              // 防御：Sema 已拒（M2），正常到不了
+            a.declName = i->name;
+        } else if (auto* td = dynamic_cast<const TypeDecl*>(rec.decl)) {
+            // 🔵 P5-6 补（§7.4 **未列**此分支）：`#where { type }` 匹配的是**普通 `TypeDecl`**
+            //   （`Sema/Checker/MetaMountChecker.cpp:63`：`t == "type"` ⇒ `dynamic_cast<TypeDecl>`），
+            //   而 `MetaTypeDecl` 是 `#type` 声明、不是其子类。缺此分支 ⇒ `#Anno{}` 挂到
+            //   `type E` 的注解会被 `continue` **静默丢弃**、永远进不了 `kAnnotTable`
+            //   （与 §8.3「declKind == "type" ⇒ 在 types_ 里配 name」的意图矛盾，也让 §5 探针 1 失义）。
+            //   declKind 与 `#type` 同名 "type"：两者在 `types_` 里同表配对（K2：不去重）。
+            a.declKind = "type";
+            a.declName = td->name;
+        } else {
+            continue;
+        }
+        for (const auto& f : rec.fields)
+            a.fields.emplace_back(f.name, literalText(f.value));   // literalText：Sentinel.h（§8.3）
+        out.push_back(std::move(a));
+    }
+    return out;
 }
 
 } // namespace Aura

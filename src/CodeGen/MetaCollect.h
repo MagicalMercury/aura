@@ -3,6 +3,7 @@
 #include <cstdint>
 #include <set>
 #include <string>
+#include <utility>   // feature-21 P5-6：MountedAnnot / AnnotSerialized 的 std::pair
 #include <vector>
 #include <unordered_map>
 
@@ -10,6 +11,21 @@ namespace Aura {
 
 struct Decl;            // 前向（AST/Stmt.h）
 class  SemType;         // 前向
+namespace ct { class MountTable; }   // feature-21 P5-6：serializeMounts 入参（完整定义在 MountTable.h）
+
+// ============================================================
+// feature-21 Phase 5（P5-6，change.md §8.2）：**一条已挂载的注解**
+//
+// 来源：`#Anno{ field = value }` 前缀（`EvalPass` B 阶段 → `MountRecord`）经
+//   `serializeMounts` 序列化、再由 `MetaCollector::collectAnnotations` 配对到本模块的
+//   符号/类型记录上。
+// 形态：`annotator` = `#type` 名（已去掉 `\x1fmeta.` 前缀）；`fields` = 键 → **原值文本**
+//   （字符串不在收集期转义，由 `MetaEmit` 的 `lit()` 统一转义一次，见 §8.3 的 `literalText`）。
+// ============================================================
+struct MountedAnnot {
+    std::string annotator;
+    std::vector<std::pair<std::string, std::string>> fields;   // 键 → 原值文本
+};
 
 // 一条「收集记录」：编译期中间形态（**不含 C++ 语法，纯数据**）
 struct MetaSymbolRec {
@@ -29,6 +45,9 @@ struct MetaSymbolRec {
     uint32_t    index = 0xFFFFFFFFu;   // **全局索引** —— 仅由 `MetaMerger::finalize()`（主线程汇总段）写；⚠️ **仅用于表序**，
                                        // **不参与 thunk 命名**（记录未分配时 = kUnassigned）
     bool        isFrame = false;   // 是否进帧表（P4 用：函数/方法 = true）
+    // ---- feature-21 Phase 5（P5-6，change.md §8.2）：本符号已挂载的注解（追加序）----
+    //   仅在 `MetaCollector::collectAnnotations`（A 遍收集之后、`finalize()` 之前）追加。
+    std::vector<MountedAnnot> annotations;
 };
 
 // ============================================================
@@ -63,7 +82,27 @@ struct MetaTypeRec {
                              //   🔴 O38 修订（终审）：原只引 `types.h:268`（那是 Error 的）⇒ 证据行须补生成侧两处
                              //    裸 `"Player_desc"` **不是**合法 C++ 符号名（须 `User::_desc`，且定义在别处）
                              //    ⇒ 原示例失实。本阶段（基础投影）**不解析**该列，预留字段、写空串。
-    uint32_t    index = 0;
+    uint32_t    index = 0;   // 全局索引（`MetaMerger::finalize()` 分配）
+    // ---- feature-21 Phase 5（P5-6，change.md §8.2）：本类型已挂载的注解（追加序）----
+    //   `#type` 合成记录（kind 带 bit10）与普通 `type` 记录**都**可能带注解（K2：不去重）。
+    std::vector<MountedAnnot> annotations;
+};
+
+// ============================================================
+// feature-21 Phase 5（P5-6，change.md §8.3）：**挂载的序列化形态**
+//
+// 定死落点：**本头**（与 `MountedAnnot` 同头；`CompileTime/MountTable.h` 不放 —— 它只持 `ct::Value`）。
+// 生产：`serializeMounts(mounts, modulePath)`（`main` 调用，按模块路径裁剪）；
+// 消费：`MetaCollector::collectAnnotations`（配对到本模块记录）。
+// ⚠️ `fields` 存**原值文本**（`literalText` 的结果）—— 不在收集期转义，emit 时由 `lit()` 转义一次。
+// ============================================================
+struct AnnotSerialized {
+    std::string modulePath;
+    std::string declKind;      // "fun"/"method"/"type"/"interface"
+    std::string ownerName;     // method 的所属类型名；其它空
+    std::string declName;      // 限定名（MetaSymbolRec.name 的格式）
+    std::string annotator;
+    std::vector<std::pair<std::string, std::string>> fields;   // 原值文本
 };
 
 // ============================================================
@@ -104,6 +143,17 @@ public:
     // 返回值 = 分配前的计数器值（与写入 rec.seqInModule 的值恒等）。
     uint32_t collectSymbol(MetaSymbolRec rec);   // ⚠️ **按值收**（内部补 moduleKey/seqInModule/thunkName）
     void collectType  (MetaTypeRec   rec);   // 🔴 O8：类型也走本模块计数（seqType_）
+
+    // ---- feature-21 Phase 5（P5-6，change.md §8.3 / M8 / M14）：注解配对 ----
+    // M8：**完整实现**（v4 只有声明）。配对键 = **本模块已入表的 name** —— `MetaTypeRec` 没有
+    //     moduleKey 字段 ⇒ 不是 (moduleKey,kind,owner,name)；`serializeMounts` 已按 modulePath
+    //     过滤 ⇒ 语义一致（M2 连带）。`moduleKey` 形参当前**不参与配对**（`(void)moduleKey`）。
+    // M14：调用时机写死 —— 由 `CodeGenerator` 在 **A 遍符号/类型收集之后、`finalize()` 之前**调用
+    //     （`CodeGen.cpp` 的 `generate()` 末尾；多文件同样在各模块 `generate()` 内、主线程
+    //     `finalize()` 之前）。此刻 `index` 仍未分配（本函数**只追加 `annotations`**）。
+    // 线程安全：只动本实例（per-module 线程私有）⇒ 仍无锁。
+    void collectAnnotations(const std::string& moduleKey,
+                            const std::vector<AnnotSerialized>& anns);
 
     // ---- 🔵 feature-18 P4b-1 B5：匿名帧收集（**本模块内串行**，线程私有 ⇒ 无锁）----
     //   返回值 = 本次分配的**本模块匿名帧序号**（`seqAnon_` 自增前的值），供注入侧生成
@@ -204,5 +254,18 @@ private:
     uint32_t nextSymbolIndex_ = 0;
     uint32_t nextTypeIndex_   = 0;
 };
+
+// ============================================================
+// feature-21 Phase 5（P5-6，change.md §7.4 / §10 / M8）：`MountTable` → `AnnotSerialized`
+//
+// **唯一签名**（§10 的调用点同步；不得出现 `serializeMounts(mounts, *program)`）：
+//   单文件传 `opts.inputPath`；多文件按模块循环、各传该模块的 `sourcePath`。
+// 过滤：先按 `modulePath` 裁剪（第 16 条裁定）⇒ 下游 `collectAnnotations` 才能只按
+//   「本模块已入表的 name」配对（`MetaTypeRec` 没有 moduleKey 字段，§8.3）。
+// ⚠️ 实现落在 `MetaCollect.cpp`（本批按简报 #4；辅助函数 `literalText` / `stripMeta` 就近定义）
+//    —— §7.4 原注释建议「与 `literalText` 同 TU（main.cpp）」，本批以简报为准，签名与 §10 逐字一致。
+// ============================================================
+std::vector<AnnotSerialized> serializeMounts(const ct::MountTable& mounts,
+                                             const std::string& modulePath);
 
 } // namespace Aura

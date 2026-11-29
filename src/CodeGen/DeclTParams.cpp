@@ -16,7 +16,7 @@ void CodeGenerator::collectTParams(const TypeExpr& type, std::set<std::string>& 
     }
     if (auto* n = dynamic_cast<const NamedType*>(&type)) {
         // 🔴 批 6（B2）：该标注已被 Sema 回填 `EnumSemType` ⇒ **已知 enum 值类型**，与
-        //   本地 enum 同路径（本地 enum 由下方 L57 的 `registeredTypes_.count(n->name)`
+        //   本地 enum 同路径（本地 enum 由下方 L57 的 `registeredTypes_.contains(n->name)`
         //   排除；导入 enum 不在 `registeredTypes_` 里，故必须在此显式排除）。
         //   漏掉 ⇒ 标注被当**泛型形参**，产出虚假模板头
         //   （实测 `template<typename Color> … use(a::Color* c_raw);`）。
@@ -39,11 +39,9 @@ void CodeGenerator::collectTParams(const TypeExpr& type, std::set<std::string>& 
         //   需收集（根因 A 修复后 t3/t4 由根因 B 的 std::function 包装推导）；
         // - Pair<T,int>（已实例化 record）→ 其声明形参 A/B 不直接出现在 C++ 形参
         //   （Pair<T,int>*），收集 A/B 造成方法模板参数冗余 Runner<A,B,T>（t13）。
-        auto aliasIt = typeAliasTemplateParams_.find(n->name);
-        if (aliasIt != typeAliasTemplateParams_.end()) {
-            auto rit = registeredTypes_.find(n->name);
-            bool isRecord = rit != registeredTypes_.end() && rit->second;
-            if (!isRecord && !argGen.empty()) {
+        if (const auto aliasIt = typeAliasTemplateParams_.find(n->name); aliasIt != typeAliasTemplateParams_.end()) {
+            const auto rit = registeredTypes_.find(n->name);
+            if (const bool isRecord = rit != registeredTypes_.end() && rit->second; !isRecord && !argGen.empty()) {
                 for (auto& tp : aliasIt->second) out.insert(tp);
             }
             return;
@@ -61,8 +59,8 @@ void CodeGenerator::collectTParams(const TypeExpr& type, std::set<std::string>& 
         bool isBuiltinIface = false;
         for (auto& ai : BuiltinRegistry::get().auraiInterfaces())
             if (ai->name == n->name) { isBuiltinIface = true; break; }
-        if (n->typeArgs.empty() && !registeredTypes_.count(n->name)
-            && !interfaceNames_.count(n->name)
+        if (n->typeArgs.empty() && !registeredTypes_.contains(n->name)
+            && !interfaceNames_.contains(n->name)
             && !isBuiltinIface
             && !BuiltinRegistry::get().findType(n->name))
             out.insert(n->name);
@@ -73,8 +71,8 @@ void CodeGenerator::collectTParams(const TypeExpr& type, std::set<std::string>& 
         return;
     }
     if (auto* r = dynamic_cast<const RecordType*>(&type)) {
-        for (auto& f : r->fields)
-            if (f.type) collectTParams(*f.type, out);
+        for (const auto& [name, t] : r->fields)
+            if (t) collectTParams(*t, out);
         return;
     }
     if (auto* u = dynamic_cast<const UnionType*>(&type)) {
@@ -120,8 +118,8 @@ std::vector<std::string> CodeGenerator::collectFunTParams(const FunDecl& decl) c
         } else if (auto* nt = dynamic_cast<const NamedType*>(decl.returnType.get())) {
             // 仅函数式类型别名（如 Pipeline<T> = fun(T)->T，非堆类型）跳过模板化
             // 堆类型（如 Tree<T>）保持模板参数
-            auto it = registeredTypes_.find(nt->name);
-            if (typeAliasTemplateParams_.count(nt->name)
+            const auto it = registeredTypes_.find(nt->name);
+            if (typeAliasTemplateParams_.contains(nt->name)
                 && it != registeredTypes_.end() && !it->second)  // registered as non-heap
                 return {};
         }
@@ -134,7 +132,7 @@ std::vector<std::string> CodeGenerator::collectFunTParams(const FunDecl& decl) c
                 if (p.type) collectFnTypeNestedGenerics(*p.type, fnNestedGen);
             bool needTemplatize = false;
             for (auto& g : retGen)
-                if (fnNestedGen.count(g)) { needTemplatize = true; break; }
+                if (fnNestedGen.contains(g)) { needTemplatize = true; break; }
             if (!needTemplatize) return {};   // 闭包自身泛型 -> 原行为
         }
     }
@@ -149,8 +147,8 @@ bool CodeGenerator::isFuncAliasRet(const TypeExpr* retType) const {
     if (!retType) return false;
     auto* nt = dynamic_cast<const NamedType*>(retType);
     if (!nt) return false;
-    auto it = registeredTypes_.find(nt->name);
-    return typeAliasTemplateParams_.count(nt->name) > 0
+    const auto it = registeredTypes_.find(nt->name);
+    return typeAliasTemplateParams_.contains(nt->name) > 0
         && it != registeredTypes_.end() && !it->second; // 函数式别名 registered non-heap
 }
 
@@ -167,7 +165,7 @@ bool CodeGenerator::isFunctionTypedParam(const Param& p) const {
     // 形参不会作为 callee 直呼（Sema 拦截），注册无副作用（对照 fnCallbackParams_
     // 的 NamedType 注册先例放开 typeAliasTemplateParams_ 限定，覆盖非模板别名）
     if (auto* nt = dynamic_cast<const NamedType*>(pty)) {
-        auto rit = registeredTypes_.find(nt->name);
+        const auto rit = registeredTypes_.find(nt->name);
         if (rit != registeredTypes_.end() && !rit->second) return true;
     }
     return false;
@@ -193,7 +191,7 @@ std::vector<std::string> CodeGenerator::collectMethodTParams(const MethodDecl& d
             std::set<std::string> retGen;
             collectTParams(*ft, retGen);
             for (auto& g : retGen)
-                if (!names.count(g)) { skipRetGen = true; break; }
+                if (!names.contains(g)) { skipRetGen = true; break; }
         }
         if (!skipRetGen)
             collectTParams(*decl.returnType, names);

@@ -113,7 +113,7 @@ void CodeGenerator::genMatchStmt(std::ostream& cpp, const MatchStmt& stmt,
             return "true";  // 非联合 None：值恒为 None，直接命中
         }
 
-        std::string litExpr = genExpr(*lit, isCoroutine);
+        const std::string litExpr = genExpr(*lit, isCoroutine);
         // 定位字面量对应的变体 C++ 类型（联合 / Variant 路径）
         auto findVariantIdx = [&]() -> int {
             std::string want;
@@ -128,10 +128,10 @@ void CodeGenerator::genMatchStmt(std::ostream& cpp, const MatchStmt& stmt,
         };
 
         if (isVariantPtr) {
-            int idx = findVariantIdx();
+            const int idx = findVariantIdx();
             if (idx < 0) return "false";
-            std::string prefix = "_match_val->is<" + std::to_string(idx) + ">() && ";
-            std::string cmp = "_match_val->get<" + std::to_string(idx) + ">()";
+            const std::string prefix = "_match_val->is<" + std::to_string(idx) + ">() && ";
+            const std::string cmp = "_match_val->get<" + std::to_string(idx) + ">()";
             if (dynamic_cast<const StringLiteral*>(lit))
                 return prefix + "aura_rt::string_eq(" + cmp + ", " + litExpr + ")";
             return prefix + cmp + " == " + litExpr;
@@ -144,10 +144,10 @@ void CodeGenerator::genMatchStmt(std::ostream& cpp, const MatchStmt& stmt,
         if (mt && dynamic_cast<const UnionSemType*>(mt)) {
             // 全值联合（ValueVariant，feature-05）：is<idx>() / get<idx>()，
             // 与上方 isVariantPtr 分支同款形态（双路径统一）
-            int idx = findVariantIdx();
+            const int idx = findVariantIdx();
             if (idx < 0) return "false";
-            std::string prefix = "_match_val.is<" + std::to_string(idx) + ">() && ";
-            std::string cmp = "_match_val.get<" + std::to_string(idx) + ">()";
+            const std::string prefix = "_match_val.is<" + std::to_string(idx) + ">() && ";
+            const std::string cmp = "_match_val.get<" + std::to_string(idx) + ">()";
             if (dynamic_cast<const StringLiteral*>(lit))
                 return prefix + "aura_rt::string_eq(" + cmp + ", " + litExpr + ")";
             return prefix + cmp + " == " + litExpr;
@@ -176,13 +176,13 @@ void CodeGenerator::genMatchStmt(std::ostream& cpp, const MatchStmt& stmt,
     };
 
     for (size_t i = 0; i < stmt.cases.size(); ++i) {
-        auto& c = stmt.cases[i];
+        const auto& [pattern, body] = stmt.cases[i];
         std::string branchIntro = (i > 0) ? "} else " : "";
         // P2b：本 case 临时注册的视图分支变量名（接口视图分支 ViewRoot 绑定，
         // 分支体生成完毕后 viewRootVarNames_.erase 移除，见循环末尾）
         std::string viewTmpVar;
 
-        if (auto* tp = dynamic_cast<const TypePattern*>(c.pattern.get())) {
+        if (auto* tp = dynamic_cast<const TypePattern*>(pattern.get())) {
             std::string cppType = mapNamedType(tp->typeName);
             std::string cond;
             std::string binding;
@@ -319,13 +319,13 @@ void CodeGenerator::genMatchStmt(std::ostream& cpp, const MatchStmt& stmt,
             cpp << indentStr() << branchIntro << "if (" << cond << ") {\n";
             indentLevel_++;
             if (!binding.empty()) writeLine(cpp, binding);
-        } else if (dynamic_cast<const ConstantPattern*>(c.pattern.get())
-                   || dynamic_cast<const GroupPattern*>(c.pattern.get())) {
+        } else if (dynamic_cast<const ConstantPattern*>(pattern.get())
+                   || dynamic_cast<const GroupPattern*>(pattern.get())) {
             // P5：常量 / `|` 分组匹配（if/else if 链，语义等价 C++ switch 多 case 合并）
             std::vector<const ASTNode*> lits;
-            if (auto* cp = dynamic_cast<const ConstantPattern*>(c.pattern.get())) {
+            if (auto* cp = dynamic_cast<const ConstantPattern*>(pattern.get())) {
                 if (cp->value) lits.push_back(cp->value.get());
-            } else if (auto* gp = dynamic_cast<const GroupPattern*>(c.pattern.get())) {
+            } else if (auto* gp = dynamic_cast<const GroupPattern*>(pattern.get())) {
                 for (auto& a : gp->alts)
                     if (auto* ap = dynamic_cast<const ConstantPattern*>(a.get()))
                         if (ap->value) lits.push_back(ap->value.get());
@@ -344,13 +344,13 @@ void CodeGenerator::genMatchStmt(std::ostream& cpp, const MatchStmt& stmt,
             indentLevel_++;
         }
 
-        if (c.body) {
-            if (auto* b = dynamic_cast<const BlockStmt*>(c.body.get())) {
+        if (body) {
+            if (auto* b = dynamic_cast<const BlockStmt*>(body.get())) {
                 // feature-14 U5：match 分支体生成了自己的 `{}`（上方 branchIntro `{`）
                 // → opensScope=true，块内声明的 future 在该分支块尾驱动。
                 genBlock(cpp, *b, isCoroutine, /*opensScope=*/true);
             } else {
-                std::string bodyExpr = genExpr(*c.body, isCoroutine);
+                std::string bodyExpr = genExpr(*body, isCoroutine);
                 writeLine(cpp, bodyExpr + ";");
             }
         }
@@ -382,7 +382,7 @@ void CodeGenerator::genMatchStmt(std::ostream& cpp, const MatchStmt& stmt,
 // ============================================================
 
 void CodeGenerator::genExprStmt(std::ostream& cpp, const ExprStmt& stmt,
-                                 bool isCoroutine) {
+                                 const bool isCoroutine) {
     if (stmt.expr)
         writeLine(cpp, genExpr(*stmt.expr, isCoroutine) + ";");
 }

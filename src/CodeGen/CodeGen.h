@@ -6,6 +6,9 @@
 #include "../AST/Type.h"
 #include "../AST/AstWalk.h"
 #include "../Diag/DiagnosticEngine.h"
+// 🔵 feature-21 P5-6（change.md §10）：`CodeGenConfig::annotations` 持 `std::vector<AnnotSerialized>`
+//   ⇒ 需完整类型（vector 的析构/拷贝要求元素完整）⇒ 直接包含本头（它只前向声明 AST 类型，无循环）。
+#include "MetaCollect.h"
 #include <cstdint>   // feature-18 P3：throwSiteLocalSeq_ / kSlotsPerModule / throwSiteModuleIdx_
 #include <map>
 #include <memory>
@@ -81,6 +84,15 @@ struct CodeGenConfig {
     // feature-18 P3：元数据表落地形态
     enum class MetaMode { Inline, External };
     MetaMode metaMode = MetaMode::Inline;   // 单文件 = Inline（内嵌 metaImpl）；多文件 = External（aura.meta.h/.cpp）
+
+    // ---- 🔵 feature-21 Phase 5（P5-6，change.md §8.3 / §8.4 / §10）：注解通道 + 运行期表 gate ----
+    // `annotations`：由 `main` 用 `serializeMounts(mounts, modulePath)` 产出的**本模块**挂载，
+    //   经 `CodeGenerator` 在 A 遍收集之后、`finalize()` 之前交给 `MetaCollector::collectAnnotations`
+    //   （M14）。多文件按模块路径裁剪（`serializeMounts` 内过滤），故这里只持本模块的条目。
+    // `reflectUsed`：**零成本 gate** —— 无 `import reflect` 时为 false ⇒ 不发射任何注解数组/表，
+    //   产物逐字节不变（B6'）。多文件 = 任一模块 import reflect（§10）。
+    std::vector<AnnotSerialized> annotations;
+    bool reflectUsed = false;
 
     // 从 SemAnalyzer 中提取所有 #config 配置项（对外唯一入口）
     void setConfig(const SemAnalyzer& sema);
@@ -221,10 +233,10 @@ public:
                                         MetadataSink metaCollector = NullMetadata);  // ← feature-18 P3 新增（末位，§3.4(d)）
 
     // -- 协程判定入口 --
-    [[nodiscard]] CoroDecision decideCoro(const FunDecl& decl);
-    [[nodiscard]] CoroDecision decideCoro(const MethodDecl& decl);
+    [[nodiscard]] CoroDecision decideCoro(const FunDecl& decl) const;
+    [[nodiscard]] CoroDecision decideCoro(const MethodDecl& decl) const;
     // feature-12 批次 3 · 5.1b：接口默认方法体协程判定（体内含 sync/spawn → 须协程化）
-    [[nodiscard]] bool decideCoro(const BlockStmt& body);
+    [[nodiscard]] bool decideCoro(const BlockStmt& body) const;
     // feature-12 批次 3 · 5.1b：按方法名反查接口名（纯虚/默认方法）。
     // 用于调用点判定「接口视图接收者的方法是否为协程」（inferredType 缺失时的
     // 同源兜底；键格式 = "接口名.方法名"，与 coroutineFunctions_ 登记键一致）。
@@ -232,7 +244,7 @@ public:
     // bug-78：闭包体挂起点扫描入口——复用 CoroScanner（io.async / channel send|receive /
     // 协程函数与协程闭包调用 / 嵌套闭包穿透），替代原 IoDetector 的「仅 io.xxx 语句」
     // 启发式，消除「调用其它协程闭包」「纯挂起表达式（无 io.xxx）」两类漏判。
-    [[nodiscard]] bool closureBodyIsCoro(const BlockStmt& body);
+    [[nodiscard]] bool closureBodyIsCoro(const BlockStmt& body) const;
 
     // -- 错误 --
     const std::vector<std::string>& errors() const { return diag_.errorMessages(); }
@@ -267,43 +279,43 @@ public:
         bool collectStmt(const Stmt& stmt)  { return StmtWalker<IdRefCollector>::walk(stmt, *this); }
         bool collectExpr(const ASTNode& e)  { return ExprWalker<IdRefCollector>::walk(e, *this); }
         // --- Stmt visit ---
-        bool visit(const BlockStmt& n, IdRefCollector& self) { for (auto& s : n.stmts) if (s) self.collectStmt(*s); return false; }
-        bool visit(const ReturnStmt& n, IdRefCollector& self) { if (n.expr) self.collectExpr(*n.expr); return false; }
-        bool visit(const ThrowStmt& n, IdRefCollector& self)  { if (n.expr) self.collectExpr(*n.expr); return false; }
-        bool visit(const IfStmt& n, IdRefCollector& self) { if (n.condition) self.collectExpr(*n.condition); if (n.thenBranch) self.collectStmt(*n.thenBranch); for (auto& ei : n.elseIfs) { if (ei.condition) self.collectExpr(*ei.condition); if (ei.body) self.collectStmt(*ei.body); } if (n.elseBranch) self.collectStmt(*n.elseBranch); return false; }
-        bool visit(const WhileStmt& n, IdRefCollector& self) { if (n.condition) self.collectExpr(*n.condition); if (n.body) self.collectStmt(*n.body); return false; }
-        bool visit(const ForStmt& n, IdRefCollector& self)   { if (n.iterable) self.collectExpr(*n.iterable); if (n.body) self.collectStmt(*n.body); return false; }
-        bool visit(const LoopStmt& n, IdRefCollector& self)   { if (n.body) self.collectStmt(*n.body); return false; }
-        bool visit(const TryCatchStmt& n, IdRefCollector& self) { if (n.tryBody) self.collectStmt(*n.tryBody); if (n.catchBody) self.collectStmt(*n.catchBody); return false; }
-        bool visit(const SyncStmt& n, IdRefCollector& self)   { if (n.body) self.collectStmt(*n.body); return false; }
-        bool visit(const SyncForStmt& n, IdRefCollector& self) { if (n.iterable) self.collectExpr(*n.iterable); if (n.body) self.collectStmt(*n.body); return false; }
-        bool visit(const SpawnStmt& n, IdRefCollector& self)  { if (n.callExpr) return self.collectExpr(*n.callExpr); for (auto& sb : n.body) if (sb) self.collectStmt(*sb); return false; }
-        bool visit(const MatchStmt& n, IdRefCollector& self) { if (n.expr) self.collectExpr(*n.expr); for (auto& c : n.cases) { if (c.body) { if (auto* cb = dynamic_cast<const BlockStmt*>(c.body.get())) self.collectStmt(*cb); else self.collectExpr(*c.body); } } return false; }
-        bool visit(const ExprStmt& n, IdRefCollector& self)   { if (n.expr) self.collectExpr(*n.expr); return false; }
-        bool visit(const LetDecl& n, IdRefCollector& self)    { if (n.initializer) self.collectExpr(*n.initializer); return false; }
-        bool visit(const ConstDecl& n, IdRefCollector& self)  { if (n.initializer) self.collectExpr(*n.initializer); return false; }
-        bool visit(const BreakStmt&, IdRefCollector&)    { return false; }
-        bool visit(const ContinueStmt&, IdRefCollector&) { return false; }
+        static bool visit(const BlockStmt& n, IdRefCollector& self) { for (auto& s : n.stmts) if (s) self.collectStmt(*s); return false; }
+        static bool visit(const ReturnStmt& n, IdRefCollector& self) { if (n.expr) self.collectExpr(*n.expr); return false; }
+        static bool visit(const ThrowStmt& n, IdRefCollector& self)  { if (n.expr) self.collectExpr(*n.expr); return false; }
+        static bool visit(const IfStmt& n, IdRefCollector& self) { if (n.condition) self.collectExpr(*n.condition); if (n.thenBranch) self.collectStmt(*n.thenBranch); for (auto& ei : n.elseIfs) { if (ei.condition) self.collectExpr(*ei.condition); if (ei.body) self.collectStmt(*ei.body); } if (n.elseBranch) self.collectStmt(*n.elseBranch); return false; }
+        static bool visit(const WhileStmt& n, IdRefCollector& self) { if (n.condition) self.collectExpr(*n.condition); if (n.body) self.collectStmt(*n.body); return false; }
+        static bool visit(const ForStmt& n, IdRefCollector& self)   { if (n.iterable) self.collectExpr(*n.iterable); if (n.body) self.collectStmt(*n.body); return false; }
+        static bool visit(const LoopStmt& n, IdRefCollector& self)   { if (n.body) self.collectStmt(*n.body); return false; }
+        static bool visit(const TryCatchStmt& n, IdRefCollector& self) { if (n.tryBody) self.collectStmt(*n.tryBody); if (n.catchBody) self.collectStmt(*n.catchBody); return false; }
+        static bool visit(const SyncStmt& n, IdRefCollector& self)   { if (n.body) self.collectStmt(*n.body); return false; }
+        static bool visit(const SyncForStmt& n, IdRefCollector& self) { if (n.iterable) self.collectExpr(*n.iterable); if (n.body) self.collectStmt(*n.body); return false; }
+        static bool visit(const SpawnStmt& n, IdRefCollector& self)  { if (n.callExpr) return self.collectExpr(*n.callExpr); for (auto& sb : n.body) if (sb) self.collectStmt(*sb); return false; }
+        static bool visit(const MatchStmt& n, IdRefCollector& self) { if (n.expr) self.collectExpr(*n.expr); for (auto& c : n.cases) { if (c.body) { if (auto* cb = dynamic_cast<const BlockStmt*>(c.body.get())) self.collectStmt(*cb); else self.collectExpr(*c.body); } } return false; }
+        static bool visit(const ExprStmt& n, IdRefCollector& self)   { if (n.expr) self.collectExpr(*n.expr); return false; }
+        static bool visit(const LetDecl& n, IdRefCollector& self)    { if (n.initializer) self.collectExpr(*n.initializer); return false; }
+        static bool visit(const ConstDecl& n, IdRefCollector& self)  { if (n.initializer) self.collectExpr(*n.initializer); return false; }
+        static bool visit(const BreakStmt&, IdRefCollector&)    { return false; }
+        static bool visit(const ContinueStmt&, IdRefCollector&) { return false; }
         // --- Expr visit ---
-        bool visit(const Identifier& n, IdRefCollector&) { out_.insert(n.name); return false; }
-        bool visit(const BinaryExpr& n, IdRefCollector& self) { self.collectExpr(*n.left); self.collectExpr(*n.right); return false; }
-        bool visit(const UnaryExpr& n, IdRefCollector& self) { self.collectExpr(*n.operand); return false; }
-        bool visit(const CallExpr& n, IdRefCollector& self) { self.collectExpr(*n.callee); for (auto& a : n.args) self.collectExpr(*a); return false; }
-        bool visit(const MethodCallExpr& n, IdRefCollector& self) { self.collectExpr(*n.object); for (auto& a : n.args) self.collectExpr(*a); return false; }
-        bool visit(const MemberAccessExpr& n, IdRefCollector& self) { self.collectExpr(*n.object); return false; }
-        bool visit(const IndexExpr& n, IdRefCollector& self) { self.collectExpr(*n.object); self.collectExpr(*n.index); return false; }
-        bool visit(const AssignExpr& n, IdRefCollector& self) { self.collectExpr(*n.target); self.collectExpr(*n.value); return false; }
-        bool visit(const ErrorPropagationExpr& n, IdRefCollector& self) { self.collectExpr(*n.expr); return false; }
-        bool visit(const PipeExpr& n, IdRefCollector& self) { self.collectExpr(*n.left); self.collectExpr(*n.right); return false; }
-        bool visit(const ConditionalExpr& n, IdRefCollector& self) { if (n.cond) self.collectExpr(*n.cond); if (n.thenBranch) self.collectExpr(*n.thenBranch); if (n.elseBranch) self.collectExpr(*n.elseBranch); return false; }
-        bool visit(const RecordExpr& n, IdRefCollector& self) { for (auto& f : n.fields) if (f.value) self.collectExpr(*f.value); return false; }
-        bool visit(const ListExpr& n, IdRefCollector& self) { for (auto& e : n.elements) if (e) self.collectExpr(*e); return false; }
-        bool visit(const IntLiteral&, IdRefCollector&)    { return false; }
-        bool visit(const FloatLiteral&, IdRefCollector&)   { return false; }
-        bool visit(const StringLiteral&, IdRefCollector&)  { return false; }
-        bool visit(const BoolLiteral&, IdRefCollector&)    { return false; }
-        bool visit(const NoneLiteral&, IdRefCollector&)    { return false; }
-        bool visit(const FunExpr& n, IdRefCollector& self) { if (n.body) for (auto& s : n.body->stmts) if (s) self.collectStmt(*s); return false; }
+        bool visit(const Identifier& n, IdRefCollector&) const { out_.insert(n.name); return false; }
+        static bool visit(const BinaryExpr& n, IdRefCollector& self) { self.collectExpr(*n.left); self.collectExpr(*n.right); return false; }
+        static bool visit(const UnaryExpr& n, IdRefCollector& self) { self.collectExpr(*n.operand); return false; }
+        static bool visit(const CallExpr& n, IdRefCollector& self) { self.collectExpr(*n.callee); for (auto& a : n.args) self.collectExpr(*a); return false; }
+        static bool visit(const MethodCallExpr& n, IdRefCollector& self) { self.collectExpr(*n.object); for (auto& a : n.args) self.collectExpr(*a); return false; }
+        static bool visit(const MemberAccessExpr& n, IdRefCollector& self) { self.collectExpr(*n.object); return false; }
+        static bool visit(const IndexExpr& n, IdRefCollector& self) { self.collectExpr(*n.object); self.collectExpr(*n.index); return false; }
+        static bool visit(const AssignExpr& n, IdRefCollector& self) { self.collectExpr(*n.target); self.collectExpr(*n.value); return false; }
+        static bool visit(const ErrorPropagationExpr& n, IdRefCollector& self) { self.collectExpr(*n.expr); return false; }
+        static bool visit(const PipeExpr& n, IdRefCollector& self) { self.collectExpr(*n.left); self.collectExpr(*n.right); return false; }
+        static bool visit(const ConditionalExpr& n, IdRefCollector& self) { if (n.cond) self.collectExpr(*n.cond); if (n.thenBranch) self.collectExpr(*n.thenBranch); if (n.elseBranch) self.collectExpr(*n.elseBranch); return false; }
+        static bool visit(const RecordExpr& n, IdRefCollector& self) { for (auto& f : n.fields) if (f.value) self.collectExpr(*f.value); return false; }
+        static bool visit(const ListExpr& n, IdRefCollector& self) { for (auto& e : n.elements) if (e) self.collectExpr(*e); return false; }
+        static bool visit(const IntLiteral&, IdRefCollector&)    { return false; }
+        static bool visit(const FloatLiteral&, IdRefCollector&)   { return false; }
+        static bool visit(const StringLiteral&, IdRefCollector&)  { return false; }
+        static bool visit(const BoolLiteral&, IdRefCollector&)    { return false; }
+        static bool visit(const NoneLiteral&, IdRefCollector&)    { return false; }
+        static bool visit(const FunExpr& n, IdRefCollector& self) { if (n.body) for (auto& s : n.body->stmts) if (s) self.collectStmt(*s); return false; }
     private:
         std::set<std::string>& out_;
     };
@@ -320,53 +332,53 @@ public:
         bool collectStmt(const Stmt& stmt) { return StmtWalker<DeclaredCollector>::walk(stmt, *this); }
         bool collectExpr(const ASTNode& expr) { return ExprWalker<DeclaredCollector>::walk(expr, *this); }
         // --- Stmt visit ---
-        bool visit(const LetDecl& n, DeclaredCollector& self)     { out_.insert(n.name); if (n.initializer) self.collectExpr(*n.initializer); return false; }
-        bool visit(const ConstDecl& n, DeclaredCollector& self)   { out_.insert(n.name); if (n.initializer) self.collectExpr(*n.initializer); return false; }
-        bool visit(const ForStmt& n, DeclaredCollector& self)     { out_.insert(n.itemName); if (n.iterable) self.collectExpr(*n.iterable); if (n.body) for (auto& s : n.body->stmts) if (s) self.collectStmt(*s); return false; }
-        bool visit(const SyncForStmt& n, DeclaredCollector& self) { out_.insert(n.itemName); if (n.iterable) self.collectExpr(*n.iterable); if (n.body) for (auto& sb : n.body->stmts) if (sb) self.collectStmt(*sb); return false; }
-        bool visit(const TryCatchStmt& n, DeclaredCollector& self){ out_.insert(n.catchVar); if (n.tryBody) for (auto& s : n.tryBody->stmts) if (s) self.collectStmt(*s); if (n.catchBody) for (auto& s : n.catchBody->stmts) if (s) self.collectStmt(*s); return false; }
-        bool visit(const MatchStmt& n, DeclaredCollector& self)   { for (auto& c : n.cases) if (auto* tp = dynamic_cast<const TypePattern*>(c.pattern.get())) if (!tp->varName.empty()) out_.insert(tp->varName); if (n.expr) self.collectExpr(*n.expr); for (auto& c : n.cases) { if (c.body) { if (auto* cb = dynamic_cast<const BlockStmt*>(c.body.get())) self.collectStmt(*cb); else self.collectExpr(*c.body); } } return false; }
-        bool visit(const BlockStmt& n, DeclaredCollector& self)   { for (auto& s : n.stmts) if (s) self.collectStmt(*s); return false; }
-        bool visit(const SyncStmt& n, DeclaredCollector& self)    { if (n.body) for (auto& sb : n.body->stmts) if (sb) self.collectStmt(*sb); return false; }
-        bool visit(const SpawnStmt& n, DeclaredCollector& self)   { if (n.callExpr) return self.collectExpr(*n.callExpr); for (auto& sb : n.body) if (sb) self.collectStmt(*sb); return false; }
-        bool visit(const ReturnStmt& n, DeclaredCollector& self)  { if (n.expr) self.collectExpr(*n.expr); return false; }
-        bool visit(const ThrowStmt& n, DeclaredCollector& self)   { if (n.expr) self.collectExpr(*n.expr); return false; }
-        bool visit(const ExprStmt& n, DeclaredCollector& self)    { if (n.expr) self.collectExpr(*n.expr); return false; }
-        bool visit(const IfStmt& n, DeclaredCollector& self) {
+        bool visit(const LetDecl& n, DeclaredCollector& self) const { out_.insert(n.name); if (n.initializer) self.collectExpr(*n.initializer); return false; }
+        bool visit(const ConstDecl& n, DeclaredCollector& self) const { out_.insert(n.name); if (n.initializer) self.collectExpr(*n.initializer); return false; }
+        bool visit(const ForStmt& n, DeclaredCollector& self) const { out_.insert(n.itemName); if (n.iterable) self.collectExpr(*n.iterable); if (n.body) for (auto& s : n.body->stmts) if (s) self.collectStmt(*s); return false; }
+        bool visit(const SyncForStmt& n, DeclaredCollector& self) const { out_.insert(n.itemName); if (n.iterable) self.collectExpr(*n.iterable); if (n.body) for (auto& sb : n.body->stmts) if (sb) self.collectStmt(*sb); return false; }
+        bool visit(const TryCatchStmt& n, DeclaredCollector& self) const { out_.insert(n.catchVar); if (n.tryBody) for (auto& s : n.tryBody->stmts) if (s) self.collectStmt(*s); if (n.catchBody) for (auto& s : n.catchBody->stmts) if (s) self.collectStmt(*s); return false; }
+        bool visit(const MatchStmt& n, DeclaredCollector& self) const { for (auto& c : n.cases) if (auto* tp = dynamic_cast<const TypePattern*>(c.pattern.get())) if (!tp->varName.empty()) out_.insert(tp->varName); if (n.expr) self.collectExpr(*n.expr); for (auto& c : n.cases) { if (c.body) { if (auto* cb = dynamic_cast<const BlockStmt*>(c.body.get())) self.collectStmt(*cb); else self.collectExpr(*c.body); } } return false; }
+        static bool visit(const BlockStmt& n, DeclaredCollector& self)   { for (auto& s : n.stmts) if (s) self.collectStmt(*s); return false; }
+        static bool visit(const SyncStmt& n, DeclaredCollector& self)    { if (n.body) for (auto& sb : n.body->stmts) if (sb) self.collectStmt(*sb); return false; }
+        static bool visit(const SpawnStmt& n, DeclaredCollector& self)   { if (n.callExpr) return self.collectExpr(*n.callExpr); for (auto& sb : n.body) if (sb) self.collectStmt(*sb); return false; }
+        static bool visit(const ReturnStmt& n, DeclaredCollector& self)  { if (n.expr) self.collectExpr(*n.expr); return false; }
+        static bool visit(const ThrowStmt& n, DeclaredCollector& self)   { if (n.expr) self.collectExpr(*n.expr); return false; }
+        static bool visit(const ExprStmt& n, DeclaredCollector& self)    { if (n.expr) self.collectExpr(*n.expr); return false; }
+        static bool visit(const IfStmt& n, DeclaredCollector& self) {
             if (n.condition) self.collectExpr(*n.condition);
             if (n.thenBranch) self.collectStmt(*n.thenBranch);
-            for (auto& ei : n.elseIfs) { if (ei.condition) self.collectExpr(*ei.condition); if (ei.body) self.collectStmt(*ei.body); }
+            for (const auto& [condition, body] : n.elseIfs) { if (condition) self.collectExpr(*condition); if (body) self.collectStmt(*body); }
             if (n.elseBranch) self.collectStmt(*n.elseBranch);
             return false;
         }
-        bool visit(const WhileStmt& n, DeclaredCollector& self) { if (n.condition) self.collectExpr(*n.condition); if (n.body) self.collectStmt(*n.body); return false; }
-        bool visit(const LoopStmt& n, DeclaredCollector& self)   { if (n.body) self.collectStmt(*n.body); return false; }
-        bool visit(const BreakStmt&,    DeclaredCollector&) { return false; }
-        bool visit(const ContinueStmt&, DeclaredCollector&) { return false; }
+        static bool visit(const WhileStmt& n, DeclaredCollector& self) { if (n.condition) self.collectExpr(*n.condition); if (n.body) self.collectStmt(*n.body); return false; }
+        static bool visit(const LoopStmt& n, DeclaredCollector& self)   { if (n.body) self.collectStmt(*n.body); return false; }
+        static bool visit(const BreakStmt&,    DeclaredCollector&) { return false; }
+        static bool visit(const ContinueStmt&, DeclaredCollector&) { return false; }
         // --- Expr visit ---
-        bool visit(const FunExpr& n, DeclaredCollector& self) {
+        bool visit(const FunExpr& n, DeclaredCollector& self) const {
             for (auto& p : n.params) out_.insert(p.name);          // 内层闭包参数名
             if (n.body) for (auto& s : n.body->stmts) if (s) self.collectStmt(*s);  // 体内声明
             return false;
         }
-        bool visit(const BinaryExpr& n, DeclaredCollector& self) { if (n.left) self.collectExpr(*n.left); if (n.right) self.collectExpr(*n.right); return false; }
-        bool visit(const UnaryExpr& n, DeclaredCollector& self) { if (n.operand) self.collectExpr(*n.operand); return false; }
-        bool visit(const CallExpr& n, DeclaredCollector& self) { if (n.callee) self.collectExpr(*n.callee); for (auto& a : n.args) if (a) self.collectExpr(*a); return false; }
-        bool visit(const MethodCallExpr& n, DeclaredCollector& self) { if (n.object) self.collectExpr(*n.object); for (auto& a : n.args) if (a) self.collectExpr(*a); return false; }
-        bool visit(const MemberAccessExpr& n, DeclaredCollector& self) { if (n.object) self.collectExpr(*n.object); return false; }
-        bool visit(const IndexExpr& n, DeclaredCollector& self) { if (n.object) self.collectExpr(*n.object); if (n.index) self.collectExpr(*n.index); return false; }
-        bool visit(const AssignExpr& n, DeclaredCollector& self) { if (n.target) self.collectExpr(*n.target); if (n.value) self.collectExpr(*n.value); return false; }
-        bool visit(const ErrorPropagationExpr& n, DeclaredCollector& self) { if (n.expr) self.collectExpr(*n.expr); return false; }
-        bool visit(const PipeExpr& n, DeclaredCollector& self) { if (n.left) self.collectExpr(*n.left); if (n.right) self.collectExpr(*n.right); return false; }
-        bool visit(const ConditionalExpr& n, DeclaredCollector& self) { if (n.cond) self.collectExpr(*n.cond); if (n.thenBranch) self.collectExpr(*n.thenBranch); if (n.elseBranch) self.collectExpr(*n.elseBranch); return false; }
-        bool visit(const ListExpr& n, DeclaredCollector& self) { for (auto& e : n.elements) if (e) self.collectExpr(*e); return false; }
-        bool visit(const RecordExpr& n, DeclaredCollector& self) { for (auto& f : n.fields) if (f.value) self.collectExpr(*f.value); return false; }
-        bool visit(const Identifier&,     DeclaredCollector&) { return false; }
-        bool visit(const IntLiteral&,     DeclaredCollector&) { return false; }
-        bool visit(const FloatLiteral&,   DeclaredCollector&) { return false; }
-        bool visit(const StringLiteral&,  DeclaredCollector&) { return false; }
-        bool visit(const BoolLiteral&,    DeclaredCollector&) { return false; }
-        bool visit(const NoneLiteral&,    DeclaredCollector&) { return false; }
+        static bool visit(const BinaryExpr& n, DeclaredCollector& self) { if (n.left) self.collectExpr(*n.left); if (n.right) self.collectExpr(*n.right); return false; }
+        static bool visit(const UnaryExpr& n, DeclaredCollector& self) { if (n.operand) self.collectExpr(*n.operand); return false; }
+        static bool visit(const CallExpr& n, DeclaredCollector& self) { if (n.callee) self.collectExpr(*n.callee); for (auto& a : n.args) if (a) self.collectExpr(*a); return false; }
+        static bool visit(const MethodCallExpr& n, DeclaredCollector& self) { if (n.object) self.collectExpr(*n.object); for (auto& a : n.args) if (a) self.collectExpr(*a); return false; }
+        static bool visit(const MemberAccessExpr& n, DeclaredCollector& self) { if (n.object) self.collectExpr(*n.object); return false; }
+        static bool visit(const IndexExpr& n, DeclaredCollector& self) { if (n.object) self.collectExpr(*n.object); if (n.index) self.collectExpr(*n.index); return false; }
+        static bool visit(const AssignExpr& n, DeclaredCollector& self) { if (n.target) self.collectExpr(*n.target); if (n.value) self.collectExpr(*n.value); return false; }
+        static bool visit(const ErrorPropagationExpr& n, DeclaredCollector& self) { if (n.expr) self.collectExpr(*n.expr); return false; }
+        static bool visit(const PipeExpr& n, DeclaredCollector& self) { if (n.left) self.collectExpr(*n.left); if (n.right) self.collectExpr(*n.right); return false; }
+        static bool visit(const ConditionalExpr& n, DeclaredCollector& self) { if (n.cond) self.collectExpr(*n.cond); if (n.thenBranch) self.collectExpr(*n.thenBranch); if (n.elseBranch) self.collectExpr(*n.elseBranch); return false; }
+        static bool visit(const ListExpr& n, DeclaredCollector& self) { for (auto& e : n.elements) if (e) self.collectExpr(*e); return false; }
+        static bool visit(const RecordExpr& n, DeclaredCollector& self) { for (auto& f : n.fields) if (f.value) self.collectExpr(*f.value); return false; }
+        static bool visit(const Identifier&,     DeclaredCollector&) { return false; }
+        static bool visit(const IntLiteral&,     DeclaredCollector&) { return false; }
+        static bool visit(const FloatLiteral&,   DeclaredCollector&) { return false; }
+        static bool visit(const StringLiteral&,  DeclaredCollector&) { return false; }
+        static bool visit(const BoolLiteral&,    DeclaredCollector&) { return false; }
+        static bool visit(const NoneLiteral&,    DeclaredCollector&) { return false; }
     private:
         std::set<std::string>& out_;
     };
@@ -502,7 +514,7 @@ private:
     //   - 内置 Iterator<T>（GenericSemType "Iterator"）
     //   - 接口视图（InterfaceSemType：Stringer/Comparable/用户接口）
     // 视图不能被 GcRootHandle<View> 包裹（视图非指针，模板参数不成立）
-    [[nodiscard]] bool isIfaceView(const SemType* t) const;
+    [[nodiscard]] static bool isIfaceView(const SemType* t) ;
 
     // feature-12 批次 3（5.1）：当前 receiver 映射是否产出【视图值】（接口默认方法
     // 的栈上视图副本，成员访问用 `.`）而非 GC 指针（record 方法，用 `->`）。
@@ -535,7 +547,7 @@ private:
     static std::unique_ptr<InterfaceSemType> makeIfaceViewMarker(const std::string& ifaceName);
 
     // 判断 C++ 类型字符串是否为 GC 指针类型（如 GcString*, User*, Array<T>*）
-    [[nodiscard]] bool isGcPointerType(const std::string& cppType) const;
+    [[nodiscard]] static bool isGcPointerType(const std::string& cppType);
 
     // 判定 C++ 类型名是否为接口视图类型（aura_rt::Iterator<T> / 用户接口名[<...>] / 内置接口名[<...>]）
     [[nodiscard]] bool isIfaceViewTypeName(const std::string& cppType) const;
@@ -573,20 +585,20 @@ private:
     //               [形态 2：static const <T> _val_<Variant>();] bool operator==/!=; … };
     void genEnumDecl(std::ostream& h, std::ostream& cpp,
                      const TypeDecl& decl, const EnumTypeExpr& body);
-    [[nodiscard]] std::string enumUnderlyingType(const EnumSemType& en) const;   // uint8_t/…/uint64_t
+    [[nodiscard]] static std::string enumUnderlyingType(const EnumSemType& en) ;   // uint8_t/…/uint64_t
     // 批 5（T1）：变体单例的 **C++ 成员名** —— Aura 侧 `enum type Foo = { Foo }` 合法
     //（§4.6.1 裁定 A），但 C++ 禁止静态数据成员与所在类同名（成员名与注入类名冲突）
     //   ⇒ 撞名时固定追加后缀 `_v`。**唯一改名真源**：三处（壳内声明 / 类外定义 /
     //   变体访问产点）必须同源调用本函数，漏一处 = 坏 C++。Aura 侧写法 `Foo.Foo` 不变。
     //   先例：DeclFun.cpp:669–673（方法名撞字段名追加 `_fun`）。
-    [[nodiscard]] std::string enumVariantCppName(const std::string& enumRawName,
-                                                 const std::string& variantName) const;
+    [[nodiscard]] static std::string enumVariantCppName(const std::string& enumRawName,
+                                                 const std::string& variantName) ;
     // 形态 2 批 A（§4.4-⑩）：标量/字符串关联值访问器 —— 形式 A = **每次直调 intern_string**，
     //   不留静态裸缓存（B-1/C-1/G-1：compact 后裸副本悬垂 + magic-static guard 阻塞分配）。
     void emitBoundValueAccessors(std::ostream& h, std::ostream& cpp,
                                  const TypeDecl& decl, const EnumSemType& en);
     // 壳保留成员名冲突检查（改动 5-④；R-2 的 6 类清单）⇒ 生成期 error（不产坏 C++）
-    void checkShellMemberNameConflicts(const TypeDecl& decl, const EnumSemType& en);
+    void checkShellMemberNameConflicts(const TypeDecl& decl, const EnumSemType& en) const;
     // 壳内 / record 内的方法声明内嵌（从 DeclGen.cpp 原样抽出，两处共用 ⇒ 不分叉）
     //  🔴 唯一新增 = enum 壳接收者（`enumTypes_` 命中）类内声明末尾追加 ` const`（硬约束 (d)）。
     void emitPendingMethodDecls(std::ostream& h, const std::string& recvName,
@@ -595,7 +607,7 @@ private:
     //  真源 = Sema 推断的 `e.object->inferredType`（EnumSemType），**不是名字集合**（E-1）。
     [[nodiscard]] const EnumSemType* enumReceiverOf(const MethodCallExpr& e) const;
     // TypeDecl 的 enum SemType 真源（§4.4-⑨「SemType 获取约定」）——非 enum 声明返回 nullptr
-    [[nodiscard]] const EnumSemType* enumTypeOf(const TypeDecl& decl) const;
+    [[nodiscard]] static const EnumSemType* enumTypeOf(const TypeDecl& decl) ;
 
     // ------------------------------------------------------------
     // 🔴 批 6（B2）：跨模块（导入）enum 的装填（change.md §4.9.4-L18）
@@ -617,11 +629,11 @@ private:
     [[nodiscard]] bool isImportedEnumTypeName(const NamedType& n) const;
 
     // --- TypeDescriptor 生成 (§4.2, §4.10) ---
-    void genTypeDescriptor(std::ostream& cpp,
-                           const std::string& structName,
-                           const std::vector<std::string>& templateParams,
-                           const std::vector<std::string>& ptrFieldNames,
-                           const std::vector<std::string>& deferredPtrFieldNames = {});
+    static void genTypeDescriptor(std::ostream& cpp,
+                                  const std::string& structName,
+                                  const std::vector<std::string>& templateParams,
+                                  const std::vector<std::string>& ptrFieldNames,
+                                  const std::vector<std::string>& deferredPtrFieldNames = {});
     // #54（审查后修正，问题 C）：递归生成「第 k 个有效延迟字段偏移」的嵌套条件
     // 表达式（k 1-based；有效 = is_convertible_v<裸名, GcObject*>）。用于延迟候选
     // 数组项：使有效字段稳定排前（消费协议「前 cnt 项」恰好是有效偏移），
@@ -630,18 +642,18 @@ private:
     // feature-07 Step 2：第 4 参数 viewSlots = 视图槽名集合（字符串层面登记，供诊断/
     // 契约用；偏移分支判据恒由类型层面 traits 驱动——须与 _cnt 逐字同源，G1 崩溃级
     // 风险，不引入第二判据）。默认空集 → 既有 record 模板 desc 调用点零改动。
-    [[nodiscard]] std::string genDeferredSelectExpr(
+    [[nodiscard]] static std::string genDeferredSelectExpr(
         const std::string& fullName,
         const std::vector<std::string>& deferredPtrFieldNames,
         size_t idx, size_t k,
-        const std::set<std::string>& viewSlots = {}) const;
+        const std::set<std::string>& viewSlots = {});
 
     // feature-07 Step 2（G1）：延迟槽「有效」判据串的**唯一生成点**——_ptrs（偏移序列）
     // 与 _cnt（有效槽计数）两处消费必须逐字同源（任一错位 = GC 三处消费端读越界偏移
     // 或漏标视图 self，崩溃/内存错误级）。形态（P1 traits + G2 类型可转换性双判据）：
     //   std::is_convertible_v<T, aura_rt::GcObject*>
     //     || (!std::is_convertible_v<T, aura_rt::GcObject*> && aura_rt::GcViewSlot<T>::value)
-    [[nodiscard]] std::string viewSlotCoreCond(const std::string& cppType) const;
+    [[nodiscard]] static std::string viewSlotCoreCond(const std::string& cppType);
 
     // --- 接口声明 (§4.5) ---
     void genInterfaceDecl(std::ostream& h, const InterfaceDecl& decl);
@@ -732,11 +744,11 @@ private:
     // ============================================================
 
     [[nodiscard]] std::string genExpr(const ASTNode& expr, bool isCoroutine);
-    [[nodiscard]] std::string genIntLiteral(const IntLiteral& e);
-    [[nodiscard]] std::string genFloatLiteral(const FloatLiteral& e);
-    [[nodiscard]] std::string genStringLiteral(const StringLiteral& e);
-    [[nodiscard]] std::string genBoolLiteral(const BoolLiteral& e);
-    [[nodiscard]] std::string genNoneLiteral();
+    [[nodiscard]] static std::string genIntLiteral(const IntLiteral& e);
+    [[nodiscard]] static std::string genFloatLiteral(const FloatLiteral& e);
+    [[nodiscard]] static std::string genStringLiteral(const StringLiteral& e);
+    [[nodiscard]] static std::string genBoolLiteral(const BoolLiteral& e);
+    [[nodiscard]] static std::string genNoneLiteral();
     [[nodiscard]] std::string genIdentifier(const Identifier& e);
     // #56 缺口 3：spawn/sync 手拼 lambda 与语言闭包的 receiver init-capture 源表达式。
     // 上下文分支（按 receiver 句柄可见性）：
@@ -773,9 +785,9 @@ private:
                                                  bool isCoroutine);
     // record → 接口视图适配器 view() 预转换 IIFE（提取自 genLetStmt §3.10，供其与 genUnionBoxingImpl 共用）
     // expr: 已生成的 record 指针表达式字符串；recName: record canonicalName；viewCppType: 视图 C++ 类型
-    [[nodiscard]] std::string genRecordToViewIIFE(const std::string& expr,
-                                                  const std::string& recName,
-                                                  const std::string& viewCppType);
+    [[nodiscard]] static std::string genRecordToViewIIFE(const std::string& expr,
+                                                         const std::string& recName,
+                                                         const std::string& viewCppType);
 
     // G1：Optional/Union 形参实参装箱（genCallExpr / genMethodCall 共用）。paramCpp 为
     // 形参 C++ 类型名（mapType 产物）：aura_rt::Optional<X>* → genOptionalTargetInit；
@@ -919,7 +931,7 @@ private:
     //      任一形参自身含未绑定泛型 → 该签名无法由 CallableObj 静态承载，须走 F
     //      （F 用成员函数模板表达，配合「借用参数」处理外层模板参数，见 genGcUClosure）。
     [[nodiscard]] bool isFClosureDomain(const ClosureGenericInfo& gen,
-                                        const FuncSemType* inferFst);
+                                        const FuncSemType* inferFst) const;
 
     // 「=== 4. 生成 C++ 宿主对象」段——feature-12 批次 1：模板 lambda → 具名旧模板 struct。
     // 语义不变（多态值保留）：类模板参数 = 捕获槽类型（恒具体），闭包自身泛型由
@@ -964,15 +976,15 @@ private:
     // 输出辅助
     // ============================================================
 
-    void newline(std::ostream& os);
-    void indent(std::ostream& os);
-    void dedent(std::ostream& os);
+    static void newline(std::ostream& os);
+    void indent(std::ostream& os) const;
+    static void dedent(std::ostream& os);
     void writeLine(std::ostream& os, const std::string& line);
 
     [[nodiscard]] std::string indentStr() const;
 
     // 将 C++ 关键字/保留字做转义（如变量名和关键字冲突时加后缀）
-    [[nodiscard]] std::string safeName(const std::string& name) const;
+    static std::string safeName(const std::string& name) ;
 
     // bug-72：跨线程（spawn / sync thread / sync for）捕获发射处的 GC 根捕获形态。
     // ThreadLocal 句柄副本「提交线程注册、worker 线程析构」→ 摘错 thread-local 根链表 →
@@ -985,7 +997,7 @@ private:
     [[nodiscard]] std::string crossThreadGlobalArg(const std::string& rawName) const;
 
     // 错误记录
-    void error(const ASTNode& node, const std::string& msg);
+    void error(const ASTNode& node, const std::string& msg) const;
 
     // ---- 🔴 feature-18 P4a 批 2（A7，change.md §3.2 / §3.1.3）：函数/方法体入口帧注入 ----
     // 生成（逐字形态，见 change.md §3.1.4 的 N12 改正 + 命名空间订正）：
@@ -1398,6 +1410,14 @@ private:
     //   CodeGenerator **不保存** CodeGenConfig 整体 ⇒ `config_.metaMode` 这样的写法**编不过**。
     //   必须像 ioSync_ 一样落成单值成员：
     CodeGenConfig::MetaMode metaMode_ = CodeGenConfig::MetaMode::Inline;
+
+    // 🔵 feature-21 Phase 5（P5-6，change.md §10 / M13）：**运行期注解表 gate**（显式成员）
+    //   —— 传递链 = `main` → `CodeGenConfig::reflectUsed` → 本成员（`generate()` 入口逐字段拷贝，
+    //   与 `ioSync_`/`metaMode_` 同款；CodeGenerator **不保存 Config 整体**，`CodeGen.h:1398`）→
+    //   `MetaEmit::renderTables(merger, reflectUsed_)`。
+    //   用途：① 门控 `#type` 合成记录（§8.5，仅 reflectUsed 时收集）；
+    //        ② 门控注解表发射（§8.4，零成本：false ⇒ 产物无 `kAnnotTable`）。
+    bool reflectUsed_ = false;
     // 🔴 O5 顺带：`nsName_`（B12/V2：nsName 只是 generate() 的入参、不进生成器体内 ⇒ 需缓存一份）
     std::string nsName_;      // generate() 入口赋值，与 sourceFile_ 同处
 

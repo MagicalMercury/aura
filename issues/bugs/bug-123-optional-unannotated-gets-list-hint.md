@@ -3,7 +3,7 @@ type: bug_report
 module: sema
 sub_module: type-inference
 status:
-  - pending_fix
+  - fixed
 severity: low
 discover_date: 2026-11-14
 related_issues:
@@ -15,7 +15,7 @@ tags:
 ---
 
 # 【标题】Optional 初值无法推断时报 list 专用文案，误导用户
-[ ] **`let a = #(none())` ⇒ `cannot infer element type from initializer; add explicit type annotation (e.g. let x: [int] = [])`**
+[x] **`let a = #(none())` ⇒ `cannot infer element type from initializer; add explicit type annotation (e.g. let x: [int] = [])`**
 
 > **一句话摘要**：`#(none())` / `#(some(3))` 等 Optional 值作 `let` 初值时若无法推断元素类型，Sema 给出的提示是 **list 专属**示例（`let x: [int] = []`），与 Optional 毫无关系；修复方向明确（可选值）但文案误导。
 
@@ -57,4 +57,12 @@ tags:
 - V 批报告 F4；复现 `_v_batch\N42_*.aura`（以目录内实际文件为准）
 
 ---
-**当前状态**：`2026-11-14` 调研完成（待修复）
+## 8. 修复记录（2026-11-14）
+
+- **实现**：`src/Sema/Checker/StmtChecker.cpp` 新增 `elementTypeHint(const SemType*)`（文件顶部）：最外层是 `OptionalSemType` 且元素为 `ErrorSemType` 时返回 Optional 专用文案，否则保持 list 文案；**4 处**「元素类型不可知」的报错点（let / const 各自的「有标注 + CallExpr」与「无标注」分支）统一改用它。
+- **行为**：`let a = none()`（或 `#(none())` 回写后）⇒ `cannot infer element type of 'Optional'; add explicit type annotation (e.g. let a: Optional<int> = none())`；空 list `let xs = []` 仍报原 list 文案；带标注 `let a: Optional<int> = none()` 正常通过。
+- **测试**：`test/sema/test_sema_optional.cpp` 的 `NoneAloneNoError` 期望更新为新文案（旧测试锁定的正是 bug-123 的旧行为）；`test/compile_time/test_eval.cpp` 新增 `OptionalUnannotatedHint` / `EmptyListKeepsListHint`（防误伤对照）。
+- **回归**：全量 **1743/1743/0 failed**；`example/compile.cmd` exit 0；`example/test.aura` md5 未变。
+
+---
+**当前状态**：`2026-11-14` **已修复（fixed）**

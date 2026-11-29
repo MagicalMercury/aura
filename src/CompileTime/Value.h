@@ -52,13 +52,13 @@ struct Value {
     static Value makeBool(bool v);
     static Value makeString(std::string v);
     static Value makeNone();
-    bool equals(const Value& other) const;
-    std::string toString() const;
+    [[nodiscard]] bool equals(const Value& other) const;
+    [[nodiscard]] std::string toString() const;
 };
 
-inline Value Value::makeInt(int64_t v)       { Value x; x.kind = Kind::Int;    x.i = v; return x; }
-inline Value Value::makeFloat(double v)      { Value x; x.kind = Kind::Float;  x.f = v; return x; }
-inline Value Value::makeBool(bool v)         { Value x; x.kind = Kind::Bool;   x.b = v; return x; }
+inline Value Value::makeInt(const int64_t v)       { Value x; x.kind = Kind::Int;    x.i = v; return x; }
+inline Value Value::makeFloat(const double v)      { Value x; x.kind = Kind::Float;  x.f = v; return x; }
+inline Value Value::makeBool(const bool v)         { Value x; x.kind = Kind::Bool;   x.b = v; return x; }
 inline Value Value::makeString(std::string v){ Value x; x.kind = Kind::String; x.s = std::move(v); return x; }
 inline Value Value::makeNone()               { Value x; x.kind = Kind::None;   return x; }
 

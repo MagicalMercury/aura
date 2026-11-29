@@ -25,6 +25,7 @@
 #include <functional>
 #include <map>
 #include <memory>
+#include <ranges>
 #include <set>
 #include <string>
 #include <unordered_set>
@@ -40,10 +41,10 @@ namespace fs = std::filesystem;
 //（R-10：seenEdges 的键必须是规范化**边集**，不能依赖 unordered_map 的迭代序）。
 using EdgeSet = std::map<std::string, std::set<std::string>>;
 
-constexpr const char* kBuiltinPrefix = "builtin:";
+constexpr auto kBuiltinPrefix = "builtin:";
 
 std::string dirOfPath(const std::string& file) {
-    if (file.empty()) return std::string(".");
+    if (file.empty()) return {"."};
     const fs::path parent = fsPath(file).parent_path();
     return parent.empty() ? std::string(".") : pathString(parent);
 }
@@ -61,20 +62,20 @@ bool isBuiltinNode(const std::string& node) {
 std::vector<std::string> sortedKeys(const WorkingMap& working) {
     std::vector<std::string> keys;
     keys.reserve(working.size());
-    for (const auto& kv : working) keys.push_back(kv.first);
-    std::sort(keys.begin(), keys.end());
+    for (const auto& key : working | std::views::keys) keys.push_back(key);
+    std::ranges::sort(keys);
     return keys;
 }
 
 // 顶层 import → 边。目标一律写绝对路径（N-7 同一契约）；内置模块写成 `builtin:<name>`
 // 伪节点（只参与边收集，不进 files/pristine，见 §3.5 N-6）。
-void collectEdgesFromProgram(const std::string& file, Program& prog,
-                             ModuleManager& mgr, EdgeSet& out) {
+void collectEdgesFromProgram(const std::string& file, const Program& prog,
+                             const ModuleManager& mgr, EdgeSet& out) {
     auto& tos = out[file];                        // 无 import 的文件也要有节点（根可为叶）
     for (auto& d : prog.decls) {
         if (!d) continue;
         if (isComptimeDecl(*d)) continue;
-        auto* imp = dynamic_cast<ImportDecl*>(d.get());
+        const auto* imp = dynamic_cast<ImportDecl*>(d.get());
         if (!imp) continue;                       // 引述体内的 import 是惰性 AST（§3.2.4）
         if (imp->isBuiltin) { tos.insert(std::string(kBuiltinPrefix) + imp->path); continue; }
         std::string target = imp->path;
@@ -89,8 +90,8 @@ void collectEdgesFromProgram(const std::string& file, Program& prog,
 EdgeSet collectEdgesFromModules(ModuleManager& mgr) {
     EdgeSet e;
     std::vector<std::string> keys;
-    for (const auto& kv : mgr.modulesInternal()) keys.push_back(kv.first);
-    std::sort(keys.begin(), keys.end());          // 确定性
+    for (const auto& key : mgr.modulesInternal() | std::views::keys) keys.push_back(key);
+    std::ranges::sort(keys);          // 确定性
     for (const auto& k : keys) {
         auto& mod = mgr.modulesInternal().at(k);
         if (!mod.ast) continue;
@@ -99,7 +100,7 @@ EdgeSet collectEdgesFromModules(ModuleManager& mgr) {
     return e;
 }
 
-EdgeSet collectEdgesFromWorking(const WorkingMap& working, ModuleManager& mgr) {
+EdgeSet collectEdgesFromWorking(const WorkingMap& working, const ModuleManager& mgr) {
     EdgeSet e;
     for (const auto& k : sortedKeys(working)) {
         auto it = working.find(k);
@@ -114,14 +115,14 @@ EdgeSet collectEdgesFromWorking(const WorkingMap& working, ModuleManager& mgr) {
 std::vector<std::string> rootsOf(ModuleManager& mgr, const EdgeSet& e,
                                  const WorkingMap& pristine) {
     std::set<std::string> roots;
-    for (const auto& kv : mgr.modulesInternal())
-        if (kv.second.hasMain) roots.insert(kv.first);
-    for (const auto& kv : e)
-        for (const auto& t : kv.second)
+    for (const auto& [fst, snd] : mgr.modulesInternal())
+        if (snd.hasMain) roots.insert(fst);
+    for (const auto& val : e | std::views::values)
+        for (const auto& t : val)
             if (isBuiltinNode(t)) roots.insert(t);
     if (roots.empty())
-        for (const auto& kv : pristine) roots.insert(kv.first);
-    return std::vector<std::string>(roots.begin(), roots.end());
+        for (const auto& key : pristine | std::views::keys) roots.insert(key);
+    return {roots.begin(), roots.end()};
 }
 
 // closure(roots, E)：在 E 上从根可达、且**已加载的 .aura 源文件**集合（R-5：可减）。
@@ -133,13 +134,13 @@ std::vector<std::string> closure(const std::vector<std::string>& roots, const Ed
     while (!stack.empty()) {
         const std::string node = stack.back();
         stack.pop_back();
-        if (!isBuiltinNode(node) && pristine.count(node)) files.insert(node);   // N-6
+        if (!isBuiltinNode(node) && pristine.contains(node)) files.insert(node);   // N-6
         auto it = e.find(node);
         if (it == e.end()) continue;
-        for (auto rit = it->second.rbegin(); rit != it->second.rend(); ++rit)
-            if (seen.insert(*rit).second) stack.push_back(*rit);
+        for (const auto & rit : std::views::reverse(it->second))
+            if (seen.insert(rit).second) stack.push_back(rit);
     }
-    return std::vector<std::string>(files.begin(), files.end());
+    return {files.begin(), files.end()};
 }
 
 // 环检测（DFS 三色，仅在 files 子图上）：报环时带 provenance（a -> b -> a）。
@@ -152,14 +153,13 @@ bool hasCycle(const EdgeSet& e, const std::vector<std::string>& files, Diagnosti
     std::function<bool(const std::string&)> dfs = [&](const std::string& node) -> bool {
         color[node] = 1;
         stack.push_back(node);
-        auto it = e.find(node);
-        if (it != e.end()) {
+        if (const auto it = e.find(node); it != e.end()) {
             for (const auto& t : it->second) {
-                if (!fileSet.count(t)) continue;  // 内置 / 未加载：不参与
+                if (!fileSet.contains(t)) continue;  // 内置 / 未加载：不参与
                 const int c = color[t];
                 if (c == 1) {                     // 回边 ⇒ 环
                     std::string path;
-                    auto from = std::find(stack.begin(), stack.end(), t);
+                    const auto from = std::ranges::find(stack, t);
                     for (auto i = from; i != stack.end(); ++i) path += *i + " -> ";
                     path += t;
                     diag.error(0, 0, "circular import detected in macro-expanded import graph: " + path);
@@ -186,7 +186,7 @@ std::vector<std::string> topoOrder(const EdgeSet& e, const std::vector<std::stri
         auto it = e.find(f);
         if (it == e.end()) continue;
         for (const auto& t : it->second)
-            if (fileSet.count(t)) deps[f].insert(t);
+            if (fileSet.contains(t)) deps[f].insert(t);
     }
 
     std::vector<std::string> order;
@@ -195,10 +195,10 @@ std::vector<std::string> topoOrder(const EdgeSet& e, const std::vector<std::stri
     while (order.size() < files.size()) {
         bool progressed = false;
         for (const auto& f : files) {
-            if (emitted.count(f)) continue;
+            if (emitted.contains(f)) continue;
             bool ready = true;
             for (const auto& d : deps[f])
-                if (!emitted.count(d)) { ready = false; break; }
+                if (!emitted.contains(d)) { ready = false; break; }
             if (!ready) continue;
             emitted.insert(f);
             order.push_back(f);
@@ -207,7 +207,7 @@ std::vector<std::string> topoOrder(const EdgeSet& e, const std::vector<std::stri
         if (progressed) continue;
         // 理论不可达（环已在 hasCycle 拦下）：剩余按字典序补齐，保证不挂死
         for (const auto& f : files)
-            if (!emitted.count(f)) { emitted.insert(f); order.push_back(f); }
+            if (!emitted.contains(f)) { emitted.insert(f); order.push_back(f); }
     }
     return order;
 }
@@ -215,10 +215,10 @@ std::vector<std::string> topoOrder(const EdgeSet& e, const std::vector<std::stri
 // R-10：seenEdges 的键 = 规范化边集
 std::string canonicalEdges(const EdgeSet& e) {
     std::string s;
-    for (const auto& kv : e) {
-        s += kv.first;
+    for (const auto& [fst, snd] : e) {
+        s += fst;
         s += " ->";
-        for (const auto& t : kv.second) { s += ' '; s += t; }
+        for (const auto& t : snd) { s += ' '; s += t; }
         s += '\n';
     }
     return s;
@@ -227,29 +227,29 @@ std::string canonicalEdges(const EdgeSet& e) {
 // E2 中「新出现的边目标」且尚未加载者（不含内置伪节点）。
 std::vector<std::string> newTargets(const EdgeSet& e2, const EdgeSet& e1, ModuleManager& mgr) {
     std::set<std::string> before;
-    for (const auto& kv : e1)
-        for (const auto& t : kv.second) before.insert(t);
+    for (const auto& val : e1 | std::views::values)
+        for (const auto& t : val) before.insert(t);
 
     std::set<std::string> fresh;
-    for (const auto& kv : e2) {
-        for (const auto& t : kv.second) {
+    for (const auto& val : e2 | std::views::values) {
+        for (const auto& t : val) {
             if (isBuiltinNode(t)) continue;
             if (!isAuraSource(t)) continue;
-            if (before.count(t)) continue;
-            if (mgr.modulesInternal().count(t)) continue;   // 已加载（去重）
+            if (before.contains(t)) continue;
+            if (mgr.modulesInternal().contains(t)) continue;   // 已加载（去重）
             fresh.insert(t);
         }
     }
-    return std::vector<std::string>(fresh.begin(), fresh.end());
+    return {fresh.begin(), fresh.end()};
 }
 
 // 回写：working（展开后的 AST）→ modules_（§3.5 commit）
 void commit(WorkingMap& working, ModuleManager& mgr) {
     auto& mods = mgr.modulesInternal();
-    for (auto& kv : working) {
-        auto it = mods.find(kv.first);
-        if (it == mods.end() || !kv.second) continue;
-        it->second.ast = std::move(kv.second);
+    for (auto& [fst, snd] : working) {
+        auto it = mods.find(fst);
+        if (it == mods.end() || !snd) continue;
+        it->second.ast = std::move(snd);
     }
 }
 
@@ -260,7 +260,7 @@ void cloneWorking(WorkingMap& dst, const WorkingMap& pristine,
     for (const auto& f : order) {
         auto it = pristine.find(f);
         if (it == pristine.end() || !it->second) continue;   // builtin / 未加载：不进 working
-        dst[f].reset(static_cast<Program*>(it->second->clone().release()));
+        dst[f].reset(dynamic_cast<Program*>(it->second->clone().release()));
     }
 }
 
@@ -284,7 +284,7 @@ void publishWorkingImports(const WorkingMap& working, ModuleManager& mgr) {
         std::vector<std::string> deps;
         for (auto& d : it->second->decls) {
             if (!d || isComptimeDecl(*d)) continue;
-            auto* imp = dynamic_cast<ImportDecl*>(d.get());
+            const auto* imp = dynamic_cast<ImportDecl*>(d.get());
             if (!imp) continue;
             ImportInfo ii;
             ii.path      = imp->path;
@@ -307,23 +307,23 @@ void publishWorkingImports(const WorkingMap& working, ModuleManager& mgr) {
 
 } // namespace
 
-CompilationDriver::CompilationDriver(DiagnosticEngine& diag, DriverConfig cfg)
+CompilationDriver::CompilationDriver(DiagnosticEngine& diag, const DriverConfig& cfg)
     : diag_(diag), cfg_(cfg) {}
 
 // ============================================================
 // 多文件：§3.5 epoch 不动点
 // ============================================================
-bool CompilationDriver::run(ModuleManager& mgr) {
+bool CompilationDriver::run(ModuleManager& mgr) const {
     // pristine：本轮「原始 AST」快照（modules_ 的克隆）。每轮从它重新克隆 working（R-1）。
     WorkingMap pristine;
     {
         std::vector<std::string> keys;
-        for (const auto& kv : mgr.modulesInternal())
-            if (kv.second.ast) keys.push_back(kv.first);
-        std::sort(keys.begin(), keys.end());
+        for (const auto& [fst, snd] : mgr.modulesInternal())
+            if (snd.ast) keys.push_back(fst);
+        std::ranges::sort(keys);
         for (const auto& k : keys) {
             auto& mod = mgr.modulesInternal().at(k);
-            pristine[k].reset(static_cast<Program*>(mod.ast->clone().release()));
+            pristine[k].reset(dynamic_cast<Program*>(mod.ast->clone().release()));
         }
     }
     if (pristine.empty()) return !diag_.hasErrors();   // 空工程：无事可做
@@ -353,10 +353,9 @@ bool CompilationDriver::run(ModuleManager& mgr) {
         cloneWorking(probe, pristine, order);
         EdgeSet E2;
         {
-            DiagnosticEngine probeDiag;                    // 全部丢弃（含语法级错误，收敛轮会再报）
             ConstTable probeTable;
-            std::unordered_set<const ASTNode*> probeReported;
-            if (buildConstTable(probe, order, mgr, probeTable, probeDiag)) {
+            if (DiagnosticEngine probeDiag; buildConstTable(probe, order, mgr, probeTable, probeDiag)) {
+                std::unordered_set<const ASTNode*> probeReported;
                 (void)runConstPasses(probe, order, probeTable, mgr, probeDiag, probeReported);
                 (void)checkResiduals(probe, probeTable, probeReported, probeDiag);
                 refreshEntryValues(probeTable);            // D6'
@@ -388,7 +387,7 @@ bool CompilationDriver::run(ModuleManager& mgr) {
                     diag_.error(0, 0, "cannot load module '" + target + "' generated by macro import");
                     return false;
                 }
-                pristine[target].reset(static_cast<Program*>(it->second.ast->clone().release()));
+                pristine[target].reset(dynamic_cast<Program*>(it->second.ast->clone().release()));
             }
             continue;
         }
@@ -427,15 +426,15 @@ bool CompilationDriver::run(ModuleManager& mgr) {
 // 单文件：R-4 / R-8（复用同一套 pass，files/roots 都只有自己）
 // ============================================================
 bool CompilationDriver::expandSingleFile(Program& program, const std::string& path,
-                                        ModuleManager& mgr) {
-    const std::string abs = pathString(fs::absolute(fsPath(path)));
+                                        ModuleManager& mgr) const {
+    const std::string abs = pathString(absolute(fsPath(path)));
 
     // ① N-8：单文件不走 parseModule ⇒ 入口第一步必须 stamp（否则 dirOf("") 让宏 import 误报）
     ModuleManager::stampOriginFile(program, abs);
 
     // ② files = {该文件}，roots = {该文件}；单文件不允许宏生成新文件
     WorkingMap working;
-    working[abs].reset(static_cast<Program*>(program.clone().release()));
+    working[abs].reset(dynamic_cast<Program*>(program.clone().release()));
     const std::vector<std::string> order{abs};
 
     ConstTable table;
@@ -452,14 +451,14 @@ bool CompilationDriver::expandSingleFile(Program& program, const std::string& pa
     //       applyUnquotes 的 resolve **之前**判定 —— 由 singleFile=true 分支承担。
     if (!applyUnquotes(working, table, mgr, diag_, /*singleFile=*/true)) return false;
 
-    auto it = working.find(abs);
+    const auto it = working.find(abs);
     if (it == working.end() || !it->second) {
         diag_.error(0, 0, "internal: single-file working AST is missing");
         return false;
     }
     // 兜底（§3.5 末条）：展开后仍残留用户 import ⇒ 单文件无法满足
     for (auto& d : it->second->decls) {
-        auto* imp = dynamic_cast<ImportDecl*>(d.get());
+        const auto* imp = dynamic_cast<ImportDecl*>(d.get());
         if (!imp || imp->isBuiltin) continue;
         diag_.error(imp->line, imp->col, "macro-generated import requires multi-file compilation");
         return false;

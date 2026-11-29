@@ -61,10 +61,10 @@ namespace {
 // ⚠️ 这就是层 2 的挂载点：`io.*`（I/O 族）、`o.unwrap()`（Optional 解包）、`ch.send`
 //   （线程版 channel）、`m.lock()` 等**都不会命中 record/interface 方法表** ⇒ 自然注入。
 std::string recvTypeNameOf(const SemType* t) {
-    if (!t) return std::string();
+    if (!t) return {};
     if (auto* r = dynamic_cast<const RecordSemType*>(t))     return r->canonicalName;
     if (auto* i = dynamic_cast<const InterfaceSemType*>(t))  return i->name;
-    return std::string();
+    return {};
 }
 
 // 找 Expr 子树中首个**可抛**调用点（先序）的源码行。
@@ -123,9 +123,9 @@ private:
     const std::map<std::string, bool>& fns_;
 
     // ---- 层 1：被调者是否可抛（查 A1 索引；查不到 ⇒ 可抛）----
-    bool callThrows(const CallExpr& n) const {
+    [[nodiscard]] bool callThrows(const CallExpr& n) const {
         if (!n.callee) return true;                                  // 无 callee ⇒ 未知 ⇒ 注入
-        const Identifier* id = dynamic_cast<const Identifier*>(n.callee.get());
+        const auto* id = dynamic_cast<const Identifier*>(n.callee.get());
         if (!id) return true;                                        // 非标识符 callee（`all[0](1)` 等）⇒ 未知 ⇒ 注入
         // 函数值调用（Callable 变量/参数 ⇒ Sema 挂 CallableSemType，见 CallInfer.cpp:294）：
         //   被调目标**运行时才定**（层 2「函数值调用」）⇒ 静态不可判 ⇒ 注入。
@@ -139,10 +139,10 @@ private:
     }
 
     // ---- 层 1（方法形态）+ 层 2 兜底 ----
-    bool methodCallThrows(const MethodCallExpr& n) const {
+    [[nodiscard]] bool methodCallThrows(const MethodCallExpr& n) const {
         const std::string recv = recvTypeNameOf(n.object ? n.object->inferredType : nullptr);
         if (recv.empty()) return true;       // 接收者类型不可得 ⇒ 未知 ⇒ 注入（层 2 全靠这条兜）
-        auto it = fns_.find(recv + "." + n.method);
+        const auto it = fns_.find(recv + "." + n.method);
         if (it == fns_.end()) return true;   // 该类型无此方法条目（内建类型/接口/跨模块）⇒ 注入
         return it->second;
     }
@@ -197,7 +197,7 @@ void CodeGenerator::genBlock(std::ostream& cpp, const BlockStmt& block,
             if (futureBlockStack_.empty()) return;   // 防御：宁可不驱动也不生成非法 co_await
             auto& outer = futureBlockStack_.back().names;
             for (auto& n : frame.names) {
-                if (std::find(outer.begin(), outer.end(), n) == outer.end())
+                if (std::ranges::find(outer, n) == outer.end())
                     outer.push_back(n);
             }
         }

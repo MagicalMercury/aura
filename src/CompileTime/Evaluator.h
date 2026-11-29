@@ -32,6 +32,15 @@
 
 namespace Aura::ct {
 
+class MetaRegistry;
+class MountTable;
+// feature-21 Phase 5 §7：类型索引（定义见 `CompileTime/TypeIndex.h`，此处仅前置声明）。
+class TypeIndex;
+// feature-21 Phase 5c（§3.1/F3）：`#reflect.Target` 视图的数据来源（定义见
+// `CompileTime/MountTable.h`）。F3：前向声明必须写在本命名空间内，
+// **不能**写 `struct ct::MountRecord;`（那样会声明出 `Aura::ct::ct::MountRecord`）。
+struct MountRecord;
+
 struct EvalFailure {
     const ASTNode* node = nullptr;
     std::string message;
@@ -75,7 +84,54 @@ public:
     Task<Value> evalMetaCall(const MetaCallExpr& call, Env& env);
     void setRuntimeNames(std::set<std::string> names);
 
+    // feature-21 Phase 4a §4.1：元数据注入与阶段（A = Meta，C = Expr）。
+    enum class EvalPhase { Meta, Expr };
+    void setMetaRegistry(const MetaRegistry* r) { metaRegistry_ = r; }
+    void setMountTable(const MountTable* m) { mountTable_ = m; }
+    void setEvalPhase(EvalPhase p) { phase_ = p; }
+    // feature-21 Phase 5 §7（R8）：类型索引注入（条目 id 来源）。
+    void setTypeIndex(const TypeIndex* t) { typeIndex_ = t; }
+    // feature-21 Phase 5c（§3.2/N7）：`#reflect.Target` 视图构造器——`EvalPass` 的
+    // 谓词求值阶段要调它，故必须 public（N7）。
+    Value makeTargetView(const ct::MountRecord& rec);
+    // feature-21 Phase 5c（§3.1/N1）：bool 返回的挂载谓词调用包装——`EvalPass::evalOneBy`
+    // 直接调用，故必须 public。唯一的 bool 返回值校验点（M2/F5）。
+    bool callMountPredicate(const FunDecl& f, const std::vector<std::string>& typeParams,
+                            const Value& target, const ASTNode& at);
+
+    // feature-21 Phase 5c（§3.2/F9）：仅挂载谓词求值期间非空的「当前挂载记录」，
+    // 是 `#reflect.target()` / `#reflect.metadata()` 的数据来源。
 private:
+    const ct::MountRecord* currentMount_ = nullptr;        // 仅挂载谓词求值期间非空
+
+public:
+    void setCurrentMount(const ct::MountRecord* r) { currentMount_ = r; }
+
+    // F9：嵌套类（可访问外围 private）；RAII 保证异常路径复位（B7）
+    struct CurrentMountGuard {
+        Evaluator& ev;
+        const ct::MountRecord* saved;
+        CurrentMountGuard(Evaluator& e, const ct::MountRecord* r)
+            : ev(e), saved(e.currentMount_) { ev.currentMount_ = r; }
+        ~CurrentMountGuard() { ev.currentMount_ = saved; }
+        CurrentMountGuard(const CurrentMountGuard&) = delete;
+        CurrentMountGuard& operator=(const CurrentMountGuard&) = delete;
+    };
+
+private:
+    // feature-21 Phase 5c（§3.3）：`#reflect.metadata()` 的视图构造（Config 摊平）。
+    Value makeMetadata(const ct::MountRecord& rec);           // Metadata{annotator,config}
+    Value makeConfig(const ct::MountRecord& rec);             // 摊平 Config（names/elems）
+
+    // feature-21 Phase 4a §4.3：编译期构造（`#X{...}`）
+    Task<Value> evalMetaConstruct(const MetaConstructExpr& e, Env& env);
+    // 值层粗匹配（TypeExpr → 名字；复杂类型放行，交给 Sema 精确校验）
+    bool valueMatchesTypeExpr(const Value& v, const TypeExpr& t) const;
+    // feature-21 Phase 4b §4.5：`#reflect.type_of` / `#reflect.type_equal` 最小实现。
+    // `type_of` 产 `\x1freflect.Type` 记录；`type_equal` 4b 按 name 字段近似比较。
+    Task<Value> evalReflectTypeOf(const Value& v, const ASTNode& at);
+    bool evalReflectTypeEqual(const Value& a, const Value& b, const ASTNode& at);
+
     Task<Value> evalCall(const CallExpr& call, Env& env, bool comptime);
     Task<Value> evalMethod(const MethodCallExpr& call, Env& env);
     Task<Value> evalBinary(const BinaryExpr& e, Env& env);
@@ -109,11 +165,20 @@ private:
                const ASTNode& at);
     std::shared_ptr<TypeInfo> typeOf(const Value& v);
     std::shared_ptr<TypeInfo> parseTypeInfo(const std::string& name);
-    std::string typeNameOf(const TypeExpr& t);
+    std::string typeNameOf(const TypeExpr& t) const;
     std::string typeNameOfInfo(const TypeInfo& t);
+    // feature-21 Phase 5c（§3.1）：`#reflect.Target` / `#reflect.ParamSpec` 视图的组成部分。
+    // 三者只服务 `makeTargetView`，保持在 private。
+    std::string targetNameOf(const Decl& d);                  // B5/N11
+    std::string kindNameOfInfo(const TypeInfo& t);            // Y4/N14
+    Value makeParamSpec(const Param& p);                      // 每参数视图
+    // feature-21 Phase 5 §7.4（R8/R7）：必须成员化——前者读私有 `typeIndex_`，
+    // 后者调成员 `typeNameOfInfo`（`ct::TypeInfo` 没有 toString）。
+    uint32_t typeIndexIdOf(const std::string& name, const std::string& modulePath) const;
+    std::string elemTypeName(const Value& v);
     bool sameType(const std::shared_ptr<TypeInfo>& a,
                   const std::shared_ptr<TypeInfo>& b);
-    bool isForbiddenRoot(const std::string& name) const;
+    [[nodiscard]] bool isForbiddenRoot(const std::string& name) const;
 
     void step(const ASTNode& node);
     [[noreturn]] void fail(const ASTNode& node, const std::string& msg) {
@@ -143,9 +208,9 @@ private:
     // 计费口径：每次**新建** list/record/string 按其 payload 递归计一次；
     // `memory_` 单调递增、不回收，作为「累计分配量」上界的近似。
     void chargeMemory(std::size_t bytes, const ASTNode& node);
-    std::size_t valueBytes(const Value& v) const;
-    bool isBuiltinMethod(const std::string& name) const;
-    bool isUnresolvedType(const std::shared_ptr<TypeInfo>& t) const;
+    static std::size_t valueBytes(const Value& v);
+    [[nodiscard]] bool isBuiltinMethod(const std::string& name) const;
+    [[nodiscard]] bool isUnresolvedType(const std::shared_ptr<TypeInfo>& t) const;
 
     // ==== bug-121：编译期容器身份 ====
     // 每次**新建** list / Optional 值分配一个单调递增的非 0 身份；`==` / `!=` 对
@@ -163,6 +228,18 @@ private:
     int depth_ = 0;
     std::set<std::string> runtimeNames_;
     std::vector<std::string> stack_;
+
+    // feature-21 Phase 5 §5.1（建模甲）：预定义绑定表——`#reflect` 等内建名字
+    // 由构造时注入，`evalExpr` 的 `MetaValueRefExpr` 分支查表取代 4b 的名字特判。
+    // 值为 `Kind::Record` + `s == "\x1freflect"` 标记（`callMethodOn` 仍按标记分派）。
+    std::unordered_map<std::string, Value> builtinBindings_;
+
+    // feature-21 Phase 4a §4.1：元数据依赖与当前求值阶段。
+    const MetaRegistry* metaRegistry_ = nullptr;
+    const MountTable* mountTable_ = nullptr;
+    EvalPhase phase_ = EvalPhase::Expr;
+    // feature-21 Phase 5 §7（审查 🔴-4）：类型索引（`EvalPass` 注入；空 ⇒ id 取 0）。
+    const TypeIndex* typeIndex_ = nullptr;
 };
 
 } // namespace Aura::ct

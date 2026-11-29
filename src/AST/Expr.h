@@ -110,7 +110,7 @@ struct RecordExpr : ASTNode {
             n->fields.push_back(std::move(rf));
         }
         for (auto& t : typeArgs)
-            n->typeArgs.emplace_back(t ? std::unique_ptr<TypeExpr>(static_cast<TypeExpr*>(t->clone().release())) : nullptr);
+            n->typeArgs.emplace_back(t ? std::unique_ptr<TypeExpr>(dynamic_cast<TypeExpr*>(t->clone().release())) : nullptr);
         n->line = line; n->col = col;
         return n;
     }
@@ -170,7 +170,7 @@ struct MetaCallExpr : ASTNode {             // #f(...) / #X{...}.m(...)
         auto n = std::make_unique<MetaCallExpr>();
         if (callee) n->callee = callee->clone();
         for (auto& t : typeArgs)
-            n->typeArgs.emplace_back(t ? std::unique_ptr<TypeExpr>(static_cast<TypeExpr*>(t->clone().release())) : nullptr);
+            n->typeArgs.emplace_back(t ? std::unique_ptr<TypeExpr>(dynamic_cast<TypeExpr*>(t->clone().release())) : nullptr);
         for (auto& a : args) n->args.push_back(a ? a->clone() : nullptr);
         n->line = line; n->col = col;
         return n;
@@ -244,7 +244,7 @@ struct CallExpr : ASTNode {
         n->callee = callee ? callee->clone() : nullptr;
         for (auto& a : args) n->args.push_back(a ? a->clone() : nullptr);
         for (auto& t : typeArgs)
-            n->typeArgs.emplace_back(t ? std::unique_ptr<TypeExpr>(static_cast<TypeExpr*>(t->clone().release())) : nullptr);
+            n->typeArgs.emplace_back(t ? std::unique_ptr<TypeExpr>(dynamic_cast<TypeExpr*>(t->clone().release())) : nullptr);
         n->line = line; n->col = col;
         return n;
     }

@@ -160,7 +160,7 @@ public:
     //   - 不把 AST 常驻（本方法只产出骨架；A2 决策：扫描只出符号，AST 丢弃）
     //   - 不触发 loadAuraiFile（内置 .aurai 的按需加载是 parseModule 的职责）
     // 不接入主流程（接入是 C4）；不修改 parseModule 行为（C2 零回归前提）。
-    DeclUnit scanDeclarations(const std::string& sourcePath);
+    DeclUnit scanDeclarations(const std::string& sourcePath) const;
 
     // feature-13 C3（2026-09-17）：声明级【递归发现】全部依赖 -> 汇总表 scanUnits_。
     // 与 loadAll 的关系：loadAll = 完整解析 + 依赖发现（现状主流程）；
@@ -232,13 +232,13 @@ public:
 
     // §3.6.1：Parser 不知道文件路径 ⇒ 解析成功后由本函数递归写入 HashConstDecl::originFile
     // （含块内 / 函数体 / 引述体）。必须在建表与展开**之前**调用。
-    static void stampOriginFile(Program& program, const std::string& filePath);
+    static void stampOriginFile(const Program& program, const std::string& filePath);
 
     // 加载 builtins/ 下的 .aurai 文件（始终加载：io.aurai）
-    void loadBuiltinAurai();
+    static void loadBuiltinAurai();
 
     // 按需加载单个 .aurai 文件（如 import path → loadAuraiFile("path.aurai")）
-    void loadAuraiFile(const std::string& baseName);
+    static void loadAuraiFile(const std::string& baseName);
 
     // 循环依赖检测（Tarjan 算法）
     bool hasCycle();
@@ -259,7 +259,7 @@ public:
 private:
     // 解析单个 .aura 文件，返回 ModuleInfo（AST 常驻）
     // sourcePath 是文件路径，relativeTo 是导入者的目录（用于相对路径解析）
-    ModuleInfo parseModule(const std::string& sourcePath);
+    ModuleInfo parseModule(const std::string& sourcePath) const;
 
     // 将模块路径转为 C++ 命名空间
     static std::string pathToNs(const std::string& path);
@@ -267,15 +267,15 @@ private:
     // （feature-18 P3：`sanitizeId` 声明已移入 public 段 —— 见彼处注释）
 
     // 解析 import 语句的路径为绝对路径
-    std::string resolveImportPath(const std::string& importPath,
-                                   const std::string& importerDir) const;
+    static std::string resolveImportPath(const std::string& importPath,
+                                         const std::string& importerDir);
 
     // feature-21 Phase 2 §3.6：用 AST 顶层重建单个 DeclUnit（ensureModuleLoaded /
     // refreshDeclUnitsFromAst 共用）。只改 imports / deps / hasMain（骨架字段不动）。
-    void rebuildDeclUnit(const std::string& absPath, Program& ast, DeclUnit& u);
+    static void rebuildDeclUnit(const std::string& absPath, const Program& ast, DeclUnit& u);
 
     // 内置模块白名单
-    bool isKnownBuiltin(const std::string& name) const;
+    static bool isKnownBuiltin(const std::string& name);
 
     std::unordered_map<std::string, ModuleInfo> modules_;
     // feature-13 C3：声明级扫描的汇总表（scanAll 填充；种族检测/拓扑/入口/冲突读它）

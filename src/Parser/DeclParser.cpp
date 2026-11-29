@@ -1,13 +1,14 @@
 #include "../Parser.h"
 #include <algorithm>
+#include <set>
 
 namespace Aura {
 
 namespace {
 // feature-21 Phase 2（§3.2.3 白名单）：`#X{...}` / `#X(...)` 前缀的挂载目标。
 // 裸名（MetaValueRefExpr）不在此判定——它的挂载/拼接/织入分类延后到展开期（D3）。
-static bool isMountableDecl(const Decl& d) {
-    if (dynamic_cast<const FunDecl*>(&d)) return !static_cast<const FunDecl&>(d).isComptime;
+bool isMountableDecl(const Decl& d) {
+    if (dynamic_cast<const FunDecl*>(&d)) return !dynamic_cast<const FunDecl&>(d).isComptime;
     return dynamic_cast<const MethodDecl*>(&d) != nullptr
         || dynamic_cast<const TypeDecl*>(&d) != nullptr
         || dynamic_cast<const InterfaceDecl*>(&d) != nullptr;
@@ -67,14 +68,14 @@ std::unique_ptr<Decl> Parser::parseDecl() {
         // feature-21 Phase 2（D2/D3）：裸名前缀 + 后面没有任何声明 ⇒ 独立 unquote 组。
         // 判定延后：裸名绑定的值可能是 QuoteExpr（拼接）或 MetaConstruct（挂载），
         // 解析期不知道 ⇒ 只有「全部是裸名」才降级为 UnquoteGroup，混合形态仍报错。
-        bool allBare = !prefixes.empty()
-            && std::all_of(prefixes.begin(), prefixes.end(),
-                 [](auto& p){ return dynamic_cast<MetaValueRefExpr*>(p.get()) != nullptr; });
+        const bool allBare = !prefixes.empty()
+            && std::ranges::all_of(prefixes,
+                                   [](auto& p){ return dynamic_cast<MetaValueRefExpr*>(p.get()) != nullptr; });
         if (allBare) {
             auto g = std::make_unique<UnquoteGroup>();
             setNodePos(g.get(), declStart);
             for (auto& p : prefixes) {
-                auto* r = static_cast<MetaValueRefExpr*>(p.get());
+                const auto* r = dynamic_cast<MetaValueRefExpr*>(p.get());
                 auto u = std::make_unique<UnquoteItem>();
                 // 注意：change.md §3.2.3 写作 setNodePos(u.get(), r)，第二个形参是
                 // const Token& ⇒ 与 ASTNode* 类型不符（不可编译）；此处显式拷 line/col。
@@ -343,7 +344,7 @@ std::unique_ptr<FunDecl> Parser::parseMetaFunDecl() {
     decl->name = consume(TokType::Identifier, "expected '#fun' name").lexeme;
     // feature-21 Phase 3（L1）：`#fun g<T>(...)` —— 与普通 fun 同款可选泛型表
     parseOptionalTypeParams(decl->typeParams);
-    TypeParamScope typeScope(*this, decl->typeParams);
+    [[maybe_unused]] TypeParamScope typeScope(*this, decl->typeParams);
     consume(TokType::LParen, "expected '(' after '#fun' name");
     if (!check(TokType::RParen)) decl->params = parseParams();
     consume(TokType::RParen, "expected ')' after '#fun' parameters");
@@ -387,6 +388,14 @@ std::unique_ptr<HashConstDecl> Parser::parseHashConstDecl() {
 
     decl->name = consume(TokType::Identifier, "expected '#const' name").lexeme;
 
+    // feature-21 P5-D21（审查 🟡-6 修正时机）：`reflect` 是内建名字（`Evaluator` 的
+    // `builtinBindings_` 预置绑定）⇒ `#const reflect` 不允许重声明。检测点必须放在
+    // Parser：`#const` 在 ExpandConst 的 `removeConstDecls` 阶段已被删除，main 阶段
+    // 扫不到。报错后照常解析该声明（与上方 `':'` 检测同款错误恢复，不额外消费 token）。
+    // 注意：`let reflect` 属不同名字空间，**不**在此列（不在 parseLetDecl 检测）。
+    if (decl->name == "reflect")
+        error("'reflect' is a builtin name and cannot be redeclared");
+
     if (check(TokType::Colon)) {
         error("'#' const cannot have a type annotation");
         advance(); // ':'
@@ -407,7 +416,7 @@ std::unique_ptr<HashConstDecl> Parser::parseHashConstDecl() {
 //   当成引述结束，导致外层 token 错位（花括号失配）。
 // N-31：入口用 QuoteDepthGuard 维护 quoteDepth_，使嵌套 `#const`（函数体内）也被拒。
 std::unique_ptr<BlockStmt> Parser::parseQuoteBody() {
-    QuoteDepthGuard guard(quoteDepth_);
+    [[maybe_unused]] QuoteDepthGuard guard(quoteDepth_);
     auto tok = consume(TokType::LBrace, "expected '{' after 'Aura'");
     auto blk = std::make_unique<BlockStmt>();
     setNodePos(blk.get(), tok);
@@ -468,8 +477,7 @@ std::unique_ptr<BlockStmt> Parser::parseQuoteBody() {
             else if (d) blk->stmts.push_back(std::move(d));
             continue;
         }
-        auto s = parseStmt();
-        if (s) blk->stmts.push_back(std::move(s));
+        if (auto s = parseStmt()) blk->stmts.push_back(std::move(s));
         else synchronize();   // §0.3 兜底：nullptr ⇒ 同步一次（与 parseBlock 同款），防原地死循环
     }
     consume(TokType::RBrace, "expected '}' after 'Aura' quote");
@@ -479,8 +487,23 @@ std::unique_ptr<BlockStmt> Parser::parseQuoteBody() {
 // feature-21 Phase 1（S4）：单个约束（`impl I` / `throws` / `by #f` / `{ ... }` 集合）。
 // §5.3：`where` 只允许 impl / by / 集合三种界；`throws` 仅属 §6.3 的 `#where`。
 // §0.4：每个 match 分支都已消费；末路径（error）不消费 ⇒ 由调用方 continue 推进。
-Bound Parser::parseBound(bool allowThrows) {
+Bound Parser::parseBound(bool allowMount) {
     Bound b;
+    // Phase 5：`Self impl I`（仅 #where；Self 是 reflect 内置变量，非关键字）
+    if (allowMount && check(TokType::Identifier) && peek().lexeme == "Self" &&
+        peekAt(1).type == TokType::Impl) {
+        advance();                                   // Self
+        advance();                                   // impl
+        b.kind = Bound::Kind::Impl;
+        b.selfTarget = true;
+        b.name = consume(TokType::Identifier, "expected interface name after 'Self impl'").lexeme;
+        if (match(TokType::Less)) {                  // Self impl Iterator<int>
+            parseType();
+            while (match(TokType::Comma)) parseType();
+            consume(TokType::Greater, "expected '>' after interface type arguments");
+        }
+        return b;
+    }
     if (match(TokType::Impl)) {
         b.kind = Bound::Kind::Impl;
         b.name = consume(TokType::Identifier, "expected interface name after 'impl'").lexeme;
@@ -492,7 +515,7 @@ Bound Parser::parseBound(bool allowThrows) {
         return b;
     }
     if (match(TokType::Throws)) {
-        if (!allowThrows)
+        if (!allowMount)
             error("'throws' is only allowed in '#where' bounds");
         b.kind = Bound::Kind::Throws;
         return b;
@@ -506,7 +529,11 @@ Bound Parser::parseBound(bool allowThrows) {
     }
     if (match(TokType::LBrace)) {
         b.kind = Bound::Kind::Pack;
-        do { b.pack.push_back(parseBound(allowThrows)); } while (match(TokType::Comma));
+        do {
+            if (check(TokType::LBrace))
+                error("'{...}' cannot nest");        // Phase 5：禁嵌套（W15）
+            b.pack.push_back(parseBound(allowMount));
+        } while (match(TokType::Comma));
         consume(TokType::RBrace, "expected '}' after bound set");
         return b;
     }
@@ -520,6 +547,7 @@ std::unique_ptr<WhereClause> Parser::parseWhereClause(bool isMount) {
     auto wc = std::make_unique<WhereClause>();
     consume(TokType::LBrace, isMount ? "expected '{' in '#where' clause"
                                      : "expected '{' in 'where' clause");
+    std::set<std::string> seenTargets;   // Phase 5：重复目标检测（W11）
     if (!check(TokType::RBrace)) {
         do {
             WhereItem it;
@@ -528,10 +556,14 @@ std::unique_ptr<WhereClause> Parser::parseWhereClause(bool isMount) {
                 break;
             }
             it.target = advance().lexeme;
+            if (!seenTargets.insert(it.target).second)
+                error(isMount ? "duplicate target '" + it.target + "' in '#where' clause"
+                              : "duplicate target '" + it.target + "' in 'where' clause");
             if (match(TokType::Colon)) {
                 it.bound = parseBound(isMount);
                 it.hasBound = true;
-            } else if (check(TokType::Impl) || check(TokType::Throws) || (check(TokType::Identifier) && peek().lexeme == "by")
+            } else if (check(TokType::Impl) || check(TokType::Throws) ||
+                (check(TokType::Identifier) && peek().lexeme == "by")
                        || check(TokType::LBrace)) {
                 it.bound = parseBound(isMount);
                 it.hasBound = true;
@@ -600,15 +632,17 @@ std::unique_ptr<FunDecl> Parser::parseFunDecl() {
     decl->name = nameTok.lexeme;
 
     // .aurai 语法：fun path.new(...) / fun json.parse(...)
+    // feature-21 Phase 5（R1，change.md §2.2）：`fun reflect.type` 的 `.type` 是 TokType::Type
+    // ⇒ 成员名位置改用 consumeMemberName()（放行硬关键字 `type`）。
     if (match(TokType::Dot)) {
-        auto& subName = consume(TokType::Identifier, "expected function name after '.'");
+        auto& subName = consumeMemberName();
         decl->name = decl->name + "." + subName.lexeme;
     }
 
     // feature-21 Phase 3（L1）：可选显式泛型表 `fun id<T, U>(...)`。
     // 作用域覆盖参数/返回类型与函数体的解析（体内标注 T 同样解析为 GenericTypeRef）。
     parseOptionalTypeParams(decl->typeParams);
-    TypeParamScope typeScope(*this, decl->typeParams);
+    [[maybe_unused]] TypeParamScope typeScope(*this, decl->typeParams);
 
     consume(TokType::LParen, "expected '(' after function name");
     if (!check(TokType::RParen)) {
@@ -833,7 +867,9 @@ std::unique_ptr<MethodDecl> Parser::parseMethodDecl() {
 
     consume(TokType::RParen, "expected ')' after receiver");
 
-    auto& nameTok = consume(TokType::Identifier, "expected method name");
+    // feature-21 Phase 5（R1，change.md §2.2）：方法名位置改用 consumeMemberName()
+    // ⇒ `fun (self Field) type()` / `fun (self Any) type()` 的 `type` 可解析。
+    auto& nameTok = consumeMemberName();
     decl->name = nameTok.lexeme;
 
     // 构造函数：方法名与接收者类型名相同

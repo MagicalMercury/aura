@@ -18,6 +18,14 @@
 
 namespace Aura {
 
+// feature-21 Phase 4a §5.1：元数据登记表 / 挂载表（定义在 Aura::ct）。
+namespace ct {
+class MetaRegistry;
+class MountTable;
+struct MountRecord;   // feature-21 Phase 5c（5c-4）：`#where` 消费（定义在 CompileTime/MountTable.h）
+struct ByResult;      // 同上：`by #f` 谓词求值结果（findByResult 返回值）
+} // namespace ct
+
 // ============================================================
 // SemAnalyzer — 语义分析器（类型检查 + 符号解析）
 //
@@ -37,6 +45,11 @@ public:
     // 该开关当前恒为 false，待 `#io{ sync = true }` 元数据（Phase 5+）重新接线。
     // #io.sync 配置
     [[nodiscard]] bool getIoSync() const { return ioSync_; }
+
+    // feature-21 Phase 4a §5.1：元数据上下文注入（main / 测试 driver 在 EvalPass 之后调用）。
+    // `checkMetaMounts` 只消费本模块的挂载记录（多文件下每模块一个 SemAnalyzer）。
+    void setMetaContext(const ct::MetaRegistry* reg, const ct::MountTable* mounts,
+                        std::string modulePath);
 
     // ============ 跨模块导入/导出（Phase A）============
     void importExports(const std::string& alias, const ModuleExports& exports);
@@ -550,6 +563,14 @@ private:
     SymbolTable symtab_;
     DiagnosticEngine& diag_;
 
+    // ============ feature-21 Phase 4a：元数据挂载校验 ============
+    // 只读消费 EvalPass B 阶段产出的全局挂载表；`modulePath_` 用于过滤本模块记录
+    // （多文件：每个模块的 SemAnalyzer 拿到同一张表，不过滤会重复报错）。
+    void checkMetaMounts();
+    const ct::MetaRegistry* metaRegistry_ = nullptr;
+    const ct::MountTable* metaMounts_ = nullptr;
+    std::string modulePath_;
+
     // ============ 接口显式 impl（Interface 改造）============
     // receiverType 规范名 → 该 record 类型拥有的方法签名（buildTypeMethods 构建）
     std::map<std::string, std::vector<InterfaceSemType::MethodSig>> typeMethods_;
@@ -573,6 +594,24 @@ private:
     // 显式 impl 完整性验证：record 声明 impl 接口 → 接口所有非默认方法必须已实现
     // （第 1 遍末尾调用；报错定位用带 impl 的方法声明节点）
     void verifyImplCompleteness(const Program& program);
+
+    // ============ feature-21 Phase 5：`#where` 五界校验 ============
+    // 定义在 Checker/MetaMountChecker.cpp（change.md §4.2）。
+    // checkWhere：`#where` 顶层 OR；checkBound：单个界；implHas：查 recordImplIfaces_
+    // （键统一经 recordTypeKey 规范化，禁止在别处复制一份规则）
+    // feature-21 P5c（5c-4）：`#where` 校验需要挂载记录（消费 EvalPass 写回的 `byResults`），
+    // 故 checkBound/checkWhere 显式接收 `rec`/`itemIndex`/`packPath`；失败原因写入
+    // `lastMountFail_`（F7：各失败分支**覆盖写**，保留最后一个失败项），由
+    // `checkMetaMounts` 拼进**唯一**一条诊断（B2）。
+    bool checkBound(const ct::MountRecord& rec, const Decl& decl, const Bound& b,
+                    const std::string& target, std::size_t itemIndex,
+                    std::vector<std::size_t>& packPath);
+    bool checkWhere(const ct::MountRecord& rec, const Decl& decl, const WhereClause& where);
+    const ct::ByResult* findByResult(const ct::MountRecord& rec, std::size_t itemIndex,
+                                     const std::vector<std::size_t>& packPath,
+                                     const std::string& funName) const;
+    std::string lastMountFail_;          // F7：最后一个失败项的原因
+    bool implHas(const std::string& typeName, const std::string& iface) const;
 };
 
 } // namespace Aura

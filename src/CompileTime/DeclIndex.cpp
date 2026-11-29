@@ -23,14 +23,14 @@ namespace Aura::ct {
 namespace {
 
 std::string baseTypeName(const std::string& t) {
-    auto lt = t.find('<');
+    const auto lt = t.find('<');
     return lt == std::string::npos ? t : t.substr(0, lt);
 }
 
 void collectTypeParamsFromType(const TypeExpr* t, std::vector<std::string>& out) {
     if (!t) return;
     if (auto* g = dynamic_cast<const GenericTypeRef*>(t)) {
-        if (std::find(out.begin(), out.end(), g->name) == out.end())
+        if (std::ranges::find(out, g->name) == out.end())
             out.push_back(g->name);
         return;
     }
@@ -53,7 +53,7 @@ void collectTypeParamsFromType(const TypeExpr* t, std::vector<std::string>& out)
         return;
     }
     if (auto* rt = dynamic_cast<const RecordType*>(t)) {
-        for (const auto& f : rt->fields) collectTypeParamsFromType(f.type.get(), out);
+        for (const auto& [name, type] : rt->fields) collectTypeParamsFromType(type.get(), out);
         return;
     }
     if (auto* tt = dynamic_cast<const TupleTypeExpr*>(t)) {
@@ -87,14 +87,14 @@ void DeclIndex::addModule(const std::string& modulePath, const Program& program)
     for (const auto& d : program.decls) {
         if (!d) continue;
         if (auto* f = dynamic_cast<const FunDecl*>(d.get())) {
-            funs_.push_back(FunInfo{f, typeParamsOf(*f), f->isComptime,
-                                    modulePath, f->isPublic});
+            funs_.push_back(FunInfo{.decl = f, .typeParams = typeParamsOf(*f), .isComptime = f->isComptime,
+                                    .modulePath = modulePath, .isPublic = f->isPublic});
             continue;
         }
         if (auto* m = dynamic_cast<const MethodDecl*>(d.get())) {
             if (m->isConstructor || isComptimeMethod(*m)) continue;
-            methods_.push_back(MethodInfo{m, typeParamsOf(*m),
-                                          modulePath, m->isPublic});
+            methods_.push_back(MethodInfo{.decl = m, .typeParams = typeParamsOf(*m),
+                                          .modulePath = modulePath, .isPublic = m->isPublic});
             continue;
         }
     }

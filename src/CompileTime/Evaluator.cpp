@@ -10,8 +10,65 @@
 // ============================================================
 
 #include "Evaluator.h"
+#include "MetaRegistry.h"
+#include "MountTable.h"
+// feature-21 Phase 5c（§2.1/N5/F6）：哨兵前缀的统一处理（stripMeta / reflectViewTypeName）。
+#include "CompileTime/Sentinel.h"
+#include "TypeIndex.h"
+
+// feature-21 Phase 4b §4.4：`declKindName`/`declQualifiedName` 要读四类声明
+// 的完整定义（`MountTable.h` 只有 `Decl` 前置声明）⇒ 显式补 include。
+#include "AST/Stmt.h"
+
+#include <algorithm>
+#include <filesystem>
 
 namespace Aura::ct {
+
+// feature-21 Phase 5c（N5）：删本地 `stripMeta`，统一用 `CompileTime/Sentinel.h` 的版本。
+using ct::stripMeta;
+
+// ============================================================
+// feature-21 Phase 4b §4.4：`#reflect.collect` 的 Entry 名字辅助
+// （匿名 namespace，定义在 `callMethodOn` 之前；审查 🟡-7/11）
+// ============================================================
+
+namespace {
+
+const char* declKindName(const Decl& d) {
+    if (dynamic_cast<const FunDecl*>(&d))       return "fun";
+    if (dynamic_cast<const MethodDecl*>(&d))    return "method";
+    if (dynamic_cast<const TypeDecl*>(&d))      return "record";
+    if (dynamic_cast<const InterfaceDecl*>(&d)) return "interface";
+    return "decl";
+}
+
+std::string declQualifiedName(const Decl& d, const std::string& modulePath) {
+    std::string base;
+    if (auto* f = dynamic_cast<const FunDecl*>(&d))            base = f->name;
+    else if (auto* m = dynamic_cast<const MethodDecl*>(&d))    base = m->name;
+    else if (auto* t = dynamic_cast<const TypeDecl*>(&d))      base = t->name;
+    else if (auto* i = dynamic_cast<const InterfaceDecl*>(&d)) base = i->name;
+    if (base.empty()) return "";
+    if (modulePath.empty()) return base;
+    // 模块名用 stem（去扩展名），避免把绝对路径写进 Entry.name（审查 🟡-2 终审）
+    std::filesystem::path p(modulePath);
+    return p.stem().string() + "." + base;
+}
+
+// feature-21 Phase 5 §7.4（审查 🟡-4）：`reflect.Type` 视图与 `\x1fmeta.` 前缀剥除。
+// 两者保持**自由函数**（只用 Value / std::string，不碰 Evaluator 成员——R8）。
+// feature-21 Phase 5c（N5）：`stripMeta` 已上移到 `CompileTime/Sentinel.h`，此处只留 `makeTypeView`。
+Value makeTypeView(const std::string& name, const std::string& kind, uint32_t id) {
+    Value t;
+    t.kind = Value::Kind::Record;
+    t.s = "\x1freflect.Type";
+    t.names = {"name", "kind", "id"};
+    t.elems = {Value::makeString(name), Value::makeString(kind), Value::makeInt(id)};
+    return t;
+}
+
+} // namespace
 
 // ============================================================
 // 生命周期与基础成员（§4.6 P3C-15）
@@ -19,7 +76,15 @@ namespace Aura::ct {
 
 Evaluator::Evaluator(DiagnosticEngine& diag, const DeclIndex& index,
                      std::string modulePath, EvalLimits limits)
-    : diag_(diag), index_(index), modulePath_(std::move(modulePath)), limits_(limits) {}
+    : diag_(diag), index_(index), modulePath_(std::move(modulePath)), limits_(limits) {
+    // feature-21 Phase 5 §5.2（建模甲）：内置绑定初始化——`#reflect` 单例。
+    // 标记值必须与 4b 完全一致（`Kind::Record` + `"\x1freflect"`），
+    // `callMethodOn` 的 `\x1freflect` 方法分派据此识别。
+    Value reflect;
+    reflect.kind = Value::Kind::Record;
+    reflect.s = "\x1freflect";
+    builtinBindings_.emplace("reflect", std::move(reflect));
+}
 
 void Evaluator::setRuntimeNames(std::set<std::string> names) {
     runtimeNames_ = std::move(names);
@@ -40,7 +105,7 @@ void Evaluator::popFrame() {
 
 // ---- S4：内存上限计费（change.md :721/:796/:798 只留字段，无计费点） ----
 
-std::size_t Evaluator::valueBytes(const Value& v) const {
+std::size_t Evaluator::valueBytes(const Value& v) {
     switch (v.kind) {
         case Value::Kind::String:
             return v.s.size();
@@ -159,6 +224,19 @@ Task<Value> Evaluator::evalExpr(const ASTNode& node, Env& env) {
     if (auto* e = dynamic_cast<const MethodCallExpr*>(&node))   co_return co_await evalMethod(*e, env);
     if (auto* e = dynamic_cast<const MetaCallExpr*>(&node))     co_return co_await evalMetaCall(*e, env);
 
+    // feature-21 Phase 4a §4.2：编译期构造（`#X{...}`）——必须插在下面的「不支持」
+    // 失败清单之前（清单里也含 MetaConstructExpr）。
+    if (auto* mc = dynamic_cast<const MetaConstructExpr*>(&node))
+        co_return co_await evalMetaConstruct(*mc, env);
+
+    // feature-21 Phase 4b §4.2 / Phase 5 §5.2：预定义单例 `#reflect` ——查内置绑定表
+    // （构造时注入）。同样必须在「不支持」失败清单（含 MetaValueRefExpr）之前；
+    // 非内建裸名落到下方清单照旧报错。
+    if (auto* r = dynamic_cast<const MetaValueRefExpr*>(&node)) {
+        auto it = builtinBindings_.find(r->name);
+        if (it != builtinBindings_.end()) co_return it->second;
+    }
+
     if (auto* e = dynamic_cast<const EvalExpr*>(&node))         co_return co_await evalExpr(*e->expr, env);
     if (auto* e = dynamic_cast<const EvalBlockExpr*>(&node)) {
         EvalResult r = co_await evalBlock(*e->block, env);
@@ -174,6 +252,232 @@ Task<Value> Evaluator::evalExpr(const ASTNode& node, Env& env) {
         dynamic_cast<const FunExpr*>(&node))
         fail(node, "expression is not supported in Phase 3 compile-time evaluation");
     fail(node, "unsupported compile-time expression");
+}
+
+// ============================================================
+// feature-21 Phase 4a §4.3：编译期构造 `#X{ field = value, ... }`
+// ============================================================
+
+Task<Value> Evaluator::evalMetaConstruct(const MetaConstructExpr& e, Env& env) {
+    if (!metaRegistry_)
+        fail(e, "compile-time type '" + e.typeName + "' requires metadata registration");
+    bool amb = false;
+    const MetaTypeInfo* info = metaRegistry_->find(e.typeName, modulePath_, &amb);
+    if (amb) fail(e, "ambiguous compile-time type '" + e.typeName + "'");
+    if (!info) fail(e, "undefined compile-time type '" + e.typeName + "'");
+
+    Value v;
+    v.kind = Value::Kind::Record;
+    v.s = "\x1fmeta." + info->decl->name;          // 标记（回写守卫识别）
+    std::set<std::string> seen;
+    for (const auto& f : e.fields) {
+        if (!f.value) continue;
+        if (!seen.insert(f.name).second)
+            fail(e, "duplicate field '" + f.name + "'");   // 审查 🟡-7 v3
+        v.names.push_back(f.name);
+        v.elems.push_back(co_await evalExpr(*f.value, env));
+    }
+    for (const auto& fld : info->decl->fields) {
+        if (std::find(v.names.begin(), v.names.end(), fld.name) != v.names.end()) continue;
+        if (!fld.defaultExpr) fail(e, "missing field '" + fld.name + "'");
+        v.names.push_back(fld.name);
+        v.elems.push_back(co_await evalExpr(*fld.defaultExpr, env));
+    }
+    for (const auto& f : e.fields) {
+        bool known = false;
+        for (const auto& fld : info->decl->fields)
+            if (fld.name == f.name) { known = true; break; }
+        if (!known) fail(e, "unknown field '" + f.name + "'");
+    }
+    // 值层类型粗校验（精确校验在 Sema；独立值也覆盖——审查 🟡-4）
+    for (size_t i = 0; i < v.names.size() && i < v.elems.size(); ++i) {
+        const Param* decl = nullptr;
+        for (const auto& fld : info->decl->fields)
+            if (fld.name == v.names[i]) { decl = &fld; break; }
+        if (decl && decl->type && !valueMatchesTypeExpr(v.elems[i], *decl->type))
+            fail(e, "field '" + v.names[i] + "' type mismatch");
+    }
+    co_return v;
+}
+
+// 值层粗匹配（TypeExpr → 名字；复杂类型放行，交给 Sema）
+bool Evaluator::valueMatchesTypeExpr(const Value& v, const TypeExpr& t) const {
+    std::string name = typeNameOf(t);
+    auto is = [&](const char* n) { return name == n; };
+    if (is("int"))    return v.kind == Value::Kind::Int;                       // 严格（审查 🟡-1 v2）
+    if (is("float"))  return v.kind == Value::Kind::Float || v.kind == Value::Kind::Int;  // R-14 提升
+    if (is("bool"))   return v.kind == Value::Kind::Bool;
+    if (is("string")) return v.kind == Value::Kind::String;
+    if (is("None"))   return v.kind == Value::Kind::None;   // 审查 🟡-3 v3
+    if (!name.empty() && name[0] == '#') return true;   // 编译期类型值：放行（A-11 延后）
+    if (v.kind == Value::Kind::Record) return true;     // record：Sema 精确校验
+    return true;                                        // 其它（list/Optional/泛型）：Sema
+}
+
+// ============================================================
+// feature-21 Phase 5c §3.2：`#reflect.Target` / `#reflect.ParamSpec` 视图
+// （5c-1 落地视图构造器本身；谓词的 `currentMount_` 接线在 5c-2）
+// ============================================================
+
+// B5/N11：`Target.name` 的**专用** helper（不复用 `declQualifiedName`：它带模块前缀且 method 丢 receiver）。
+std::string Evaluator::targetNameOf(const Decl& d) {
+    if (auto* f = dynamic_cast<const FunDecl*>(&d))            return f->name;
+    if (auto* m = dynamic_cast<const MethodDecl*>(&d))         return m->receiverType + "." + m->name;
+    if (auto* t = dynamic_cast<const TypeDecl*>(&d))           return t->name;
+    if (auto* i = dynamic_cast<const InterfaceDecl*>(&d))      return i->name;
+    return "";                                                 // 不可挂载声明（N11）
+}
+
+// Y4/N14：TypeInfo → kind 串（**新建**；4b 的 switch 是 Value::Kind，不可复用）。
+// 枚举以 `Value.h` 实际的 `TypeInfo::Kind`
+// {Unknown, Int, Float, Bool, String, None, List, Record, Enum, Optional, Union} 为准，
+// 各值映射与 `evalReflectTypeOf` 的 kind 串同口径（同一值不该有两种 kind 名）。
+std::string Evaluator::kindNameOfInfo(const TypeInfo& t) {
+    using K = TypeInfo::Kind;
+    switch (t.kind) {
+        case K::Int:
+        case K::Float:
+        case K::Bool:
+        case K::None:     return "prim";
+        case K::String:   return "string";
+        case K::List:     return "array";
+        case K::Optional: return "optional";
+        case K::Union:    return "union";
+        case K::Enum:     return "record";                     // evalReflectTypeOf 亦为 record
+        case K::Record: {
+            // N14：parseTypeInfo("Optional<int>") 会落成 Record "Optional" ⇒ 仅此误判做 fallback
+            if (t.name == "Optional" && !t.typeArgs.empty()) return "optional";
+            if (t.name == "Array"    && !t.typeArgs.empty()) return "array";
+            return "record";
+        }
+        case K::Unknown:  return "unknown";                    // B6 的 "?" 直接走 makeTypeView
+    }
+    return "prim";                                             // 兜底（枚举未来扩展）
+}
+
+// 每参数视图（B6：Param::type 可空）
+Value Evaluator::makeParamSpec(const Param& p) {
+    Value ty;
+    if (!p.type) {
+        ty = makeTypeView("?", "unknown", 0);                  // B6
+    } else {
+        const std::string tn = typeNameOf(*p.type);            // 已知限制：丢 namespacePrefix（Y2）
+        auto info = parseTypeInfo(tn);
+        ty = makeTypeView(tn, kindNameOfInfo(*info), typeIndexIdOf(tn, modulePath_));
+    }
+    Value spec;
+    spec.kind = Value::Kind::Record;
+    spec.s = "\x1freflect.ParamSpec";
+    spec.names = {"name", "type", "has_default"};
+    spec.elems.push_back(Value::makeString(p.name));
+    spec.elems.push_back(std::move(ty));
+    spec.elems.push_back(Value::makeBool(p.defaultExpr != nullptr));
+    return spec;
+}
+
+// Target（public，N7）
+Value Evaluator::makeTargetView(const ct::MountRecord& rec) {
+    Value params;
+    params.kind = Value::Kind::List;
+    if (auto* f = dynamic_cast<const FunDecl*>(rec.decl)) {
+        for (const auto& p : f->params) params.elems.push_back(makeParamSpec(p));
+    } else if (auto* m = dynamic_cast<const MethodDecl*>(rec.decl)) {
+        for (const auto& p : m->params) params.elems.push_back(makeParamSpec(p));
+    }
+    // type/interface：params 为**空列表**（M11）
+    params.type = typeOf(params);                              // F12：避免 type_of(List) 得 unknown
+
+    Value t;
+    t.kind = Value::Kind::Record;
+    t.s = "\x1freflect.Target";
+    t.names = {"name", "kind", "params"};
+    t.elems.push_back(Value::makeString(targetNameOf(*rec.decl)));   // N11 兜底 ""
+    t.elems.push_back(Value::makeString(declKindName(*rec.decl)));   // M3：复用 declKindName
+    t.elems.push_back(std::move(params));
+    return t;
+}
+
+// feature-21 Phase 5c（§3.3/N1/M2/F5）：`by #f` 谓词的调用包装。
+// 谓词无自由变量（Y8）⇒ 每次一个全新的空 Env；`callFun` 返回协程，
+// 由 `task.h::wait()` 同步驱动（GCC 对称转移不 tail-call，故不能用 co_await 递归驱动）。
+// 唯一 bool 校验点：返回值非 bool ⇒ fail；`false` 本身不是错误（F5）。
+bool Evaluator::callMountPredicate(const FunDecl& f,
+                                   const std::vector<std::string>& typeParams,
+                                   const Value& target,
+                                   const ASTNode& at) {
+    Env env;                                                    // 谓词无自由变量（Y8）
+    Value r = callFun(f, typeParams, {target}, {}, env).wait(); // task.h:76 同步驱动
+    if (r.kind != Value::Kind::Bool)
+        fail(at, "'by #" + f.name + "' predicate must return bool");   // 唯一 bool 校验
+    return r.b;
+}
+
+// Metadata / Config（§3.3；数据源：MountRecord.fields；Config 摊平）
+Value Evaluator::makeConfig(const ct::MountRecord& rec) {
+    Value cfg;
+    cfg.kind = Value::Kind::Record;
+    cfg.s = "\x1freflect.Config";
+    for (const auto& f : rec.fields) {
+        cfg.names.push_back(f.name);                           // 字段名
+        cfg.elems.push_back(Value::makeString(ct::literalText(f.value)));   // 原值文本
+    }
+    cfg.type = typeOf(cfg);                                    // F12
+    return cfg;
+}
+
+Value Evaluator::makeMetadata(const ct::MountRecord& rec) {
+    Value md;
+    md.kind = Value::Kind::Record;
+    md.s = "\x1freflect.Metadata";
+    md.names = {"annotator", "config"};
+    md.elems.push_back(Value::makeString(stripMeta(rec.meta->name)));   // N16：本身已是 "T"
+    md.elems.push_back(makeConfig(rec));
+    return md;
+}
+
+// ============================================================
+// feature-21 Phase 4b §4.5：`#reflect.type_of` / `#reflect.type_equal`
+// ============================================================
+
+// 推导表（change.md §7.2）：int/float/bool/None → prim；string → string；
+// record（含 `\x1fmeta.` 前缀剥除）/ enum → record；List/Optional/Union 按 params 推。
+Task<Value> Evaluator::evalReflectTypeOf(const Value& v, const ASTNode& at) {
+    (void)at;   // §7.2 的 10 个 Kind 已全覆盖，不再需要 fail（保留形参以免改调用点）
+    std::string name = "unknown", kind = "prim";
+    switch (v.kind) {
+        case Value::Kind::Int:    name = "int";    kind = "prim";   break;
+        case Value::Kind::Float:  name = "float";  kind = "prim";   break;
+        case Value::Kind::Bool:   name = "bool";   kind = "prim";   break;
+        case Value::Kind::String: name = "string"; kind = "string"; break;
+        case Value::Kind::None:   name = "None";   kind = "prim";   break;   // 保持 4b
+        case Value::Kind::List:   name = "Array<" + elemTypeName(v) + ">"; kind = "array"; break;
+        case Value::Kind::Optional: name = "Optional<" + elemTypeName(v) + ">"; kind = "optional"; break;
+        case Value::Kind::Union:  name = v.s; kind = "union"; break;   // 联合名取 v.s（审查 🟡-9）
+        // feature-21 Phase 5c（B1/F6/Y11）：Record 名统一走哨兵映射——
+        //   `\x1freflect.Target` → "reflect.Target"（F4 的 name 映射），`\x1fmeta.<T>` → "<T>"。
+        case Value::Kind::Record: name = reflectViewTypeName(v.s); kind = "record"; break;
+        case Value::Kind::Enum:   name = v.s; kind = "record"; break;
+    }
+    co_return makeTypeView(name, kind, typeIndexIdOf(name, modulePath_));
+}
+
+// type_equal（§7.3）：同表条目 ⇒ 按条目 id；未知 id（0）退回 name 比较（审查 🟡-2 兜底）。
+bool Evaluator::evalReflectTypeEqual(const Value& a, const Value& b, const ASTNode& at) {
+    auto isView = [](const Value& v) { return v.kind == Value::Kind::Record && v.s == "\x1freflect.Type"; };
+    if (!isView(a) || !isView(b)) fail(at, "'#reflect.type_equal' expects reflect.Type arguments");
+    auto idOf = [](const Value& v) -> int64_t {
+        for (size_t i = 0; i < v.names.size(); ++i)
+            if (v.names[i] == "id" && i < v.elems.size()) return v.elems[i].i;
+        return 0;
+    };
+    const int64_t ia = idOf(a), ib = idOf(b);
+    if (ia > 0 && ib > 0) return ia == ib;          // 条目 id（第 13 条 B）
+    auto nameOf = [](const Value& v) -> std::string {
+        for (size_t i = 0; i < v.names.size() && i < v.elems.size(); ++i)
+            if (v.names[i] == "name") return v.elems[i].s;
+        return "";
+    };
+    return nameOf(a) == nameOf(b);   // 未知 id 兜底（审查 🟡-2）
 }
 
 // ============================================================
@@ -655,6 +959,105 @@ Task<Value> Evaluator::evalMethod(const MethodCallExpr& call, Env& env) {
 Task<Value> Evaluator::callMethodOn(Value obj, const std::string& name,
                                     const std::vector<std::unique_ptr<ASTNode>>& args,
                                     Env& env, const ASTNode& at) {
+    // feature-21 Phase 4b §4.4：编译期专属值（`\x1f` 标记）的方法分派。
+    // 必须放在既有内建白名单 / record 用户方法分派之前，否则 `#reflect.*`
+    // 会落到「undefined method ... on \x1freflect」。
+    if (obj.kind == Value::Kind::Record && !obj.s.empty() && obj.s[0] == '\x1f') {
+        if (obj.s == "\x1freflect") {
+            if (name == "collect") {
+                if (phase_ == EvalPhase::Meta)
+                    fail(at, "'#reflect.collect' is not available while evaluating metadata");
+                if (args.size() != 1) fail(at, "'#reflect.collect' expects 1 argument");
+                Value nm = co_await evalExpr(*args[0], env);
+                if (nm.kind != Value::Kind::String) fail(at, "'#reflect.collect' expects a string");
+                Value list;
+                list.kind = Value::Kind::List;
+                list.ident = newIdentity();
+                if (mountTable_) {
+                    for (const MountRecord* r : mountTable_->byAnnotator(nm.s)) {
+                        Value e;
+                        e.kind = Value::Kind::Record;
+                        e.s = "\x1freflect.Entry";
+                        e.names = {"kind", "name"};
+                        e.elems = {Value::makeString(declKindName(*r->decl)),
+                                   Value::makeString(declQualifiedName(*r->decl, r->modulePath))};
+                        list.elems.push_back(std::move(e));
+                    }
+                }
+                co_return list;
+            }
+            if (name == "type") {
+                // feature-21 Phase 5 §7.1：仅类型实参。按 AST 名字查，**不** evalExpr
+                // 实参（审查 🟡-1）；`#type` 优先，其次运行期类型表；kind 统一 "type"/"record"。
+                if (args.size() != 1) fail(at, "'#reflect.type' expects 1 argument");
+                auto* ref = dynamic_cast<const MetaValueRefExpr*>(args[0].get());
+                if (!ref) fail(at, "'#reflect.type' expects a type name");
+                bool amb = false;
+                const ct::MetaTypeInfo* mt = metaRegistry_ ? metaRegistry_->find(ref->name, modulePath_, &amb) : nullptr;
+                if (amb) fail(at, "ambiguous type '#" + ref->name + "'");          // Y2：ambiguous 必须接住（不能忽略）
+                if (mt) co_return makeTypeView(mt->decl->name, "type", typeIndexIdOf(ref->name, modulePath_));   // Y3/M3：kind 统一 "type"
+                const ct::TypeEntry* te = typeIndex_ ? typeIndex_->find(ref->name, modulePath_, &amb) : nullptr;
+                if (amb) fail(at, "ambiguous type '#" + ref->name + "'");          // Y2：`TypeIndex::find` 的 ambiguous 同接
+                if (te) co_return makeTypeView(te->name, "record", te->id);
+                fail(at, "unknown type '#" + ref->name + "'");                     // 跨模块情形更早由 ExpandConst 报（M9③，§6.2）
+            }
+            if (name == "type_of") {
+                if (args.size() != 1) fail(at, "'#reflect.type_of' expects 1 argument");
+                Value v = co_await evalExpr(*args[0], env);
+                co_return co_await evalReflectTypeOf(v, at);
+            }
+            if (name == "type_equal") {
+                if (args.size() != 2) fail(at, "'#reflect.type_equal' expects 2 arguments");
+                Value a = co_await evalExpr(*args[0], env);
+                Value b = co_await evalExpr(*args[1], env);
+                co_return Value::makeBool(evalReflectTypeEqual(a, b, at));
+            }
+            // feature-21 Phase 5c（§3.2）：仅挂载谓词求值期间可用（currentMount_ 非空）。
+            if (name == "target") {
+                if (!currentMount_)
+                    fail(at, "'#reflect.target' is only available during mount evaluation");
+                co_return makeTargetView(*currentMount_);
+            }
+            if (name == "metadata") {
+                if (!currentMount_)
+                    fail(at, "'#reflect.metadata' is only available during mount evaluation");
+                Value list;
+                list.kind = Value::Kind::List;
+                if (mountTable_) {
+                    for (const auto& r : mountTable_->records())          // 含当前注解自身；表序（N12）
+                        if (r.decl == currentMount_->decl)
+                            list.elems.push_back(makeMetadata(r));
+                }
+                list.type = typeOf(list);                              // F12
+                co_return list;
+            }
+            fail(at, "'#reflect." + name + "' is not implemented yet (Phase 5)");
+        }
+        if (obj.s == "\x1freflect.Type") {
+            auto field = [&](const char* n) -> Value {
+                for (size_t i = 0; i < obj.names.size() && i < obj.elems.size(); ++i)
+                    if (obj.names[i] == n) return obj.elems[i];
+                return Value::makeString("");
+            };
+            if (name == "name") co_return field("name");
+            if (name == "kind") co_return field("kind");
+            fail(at, "'reflect.Type." + name + "' is not implemented yet (Phase 5)");
+        }
+        // feature-21 Phase 5c（§3.3/Y6）：`\x1freflect.Config` 分派必须在 `isBuiltinMethod`
+        // 之前，否则 `config.get(...)` 会落到「undefined method ... on \x1freflect.Config」。
+        if (obj.s == "\x1freflect.Config") {
+            if (name == "get") {
+                if (args.size() != 1) fail(at, "'Config.get' expects 1 argument");
+                Value key = co_await evalExpr(*args[0], env);
+                if (key.kind != Value::Kind::String) fail(at, "'Config.get' expects a string");
+                for (size_t i = 0; i < obj.names.size() && i < obj.elems.size(); ++i)
+                    if (obj.names[i] == key.s) co_return obj.elems[i];
+                co_return Value::makeString("");
+            }
+            fail(at, "'reflect.Config' has no method '" + name + "'");
+        }
+    }
+
     // S4（S3 四-2-3）：内建白名单先判名字；只有命中才会进 `callBuiltinMethod`，
     // 实参因此只求值一次（用户方法的实参留给下面的循环）。
     if (isBuiltinMethod(name))
@@ -768,7 +1171,7 @@ Value* Env::lookupMutable(const std::string& name) {
     return nullptr;
 }
 
-std::string Evaluator::typeNameOf(const TypeExpr& t) {
+std::string Evaluator::typeNameOf(const TypeExpr& t) const {
     // S5（S1 二-2）：`NamedType` 递归拼出 `Foo<A, B>`，不再丢弃 typeArgs，
     // 否则 `Box<Box<int>>` 经 `evalRecord` 会被压平成裸 `Box`。
     if (auto* n = dynamic_cast<const NamedType*>(&t)) {
@@ -807,6 +1210,21 @@ std::string Evaluator::typeNameOfInfo(const TypeInfo& t) {
             return "?";
     }
     return "?";
+}
+
+// feature-21 Phase 5 §7.4（R8）：`typeIndex_` 为空 ⇒ 0；否则按 (name, modulePath) 取条目 id。
+uint32_t Evaluator::typeIndexIdOf(const std::string& name, const std::string& modulePath) const {
+    if (!typeIndex_) return 0;
+    bool amb = false;
+    const ct::TypeEntry* e = typeIndex_->find(name, modulePath, &amb);   // 带 modulePath（审查 🟡-4）
+    return e ? e->id : 0;
+}
+
+// feature-21 Phase 5 §7.4（R7）：List/Optional/Union 的元素名取 `type->params.front()`；
+// 空 ⇒ "unknown"（审查 🟡-9）。必须调成员 `typeNameOfInfo`（`ct::TypeInfo` 没有 toString）。
+std::string Evaluator::elemTypeName(const Value& v) {
+    if (!v.type || v.type->params.empty()) return "unknown";       // 判空（审查 🟡-9）
+    return typeNameOfInfo(*v.type->params.front());
 }
 
 std::shared_ptr<TypeInfo> Evaluator::parseTypeInfo(const std::string& name) {

@@ -49,7 +49,8 @@ struct Task {
             }
             void await_resume() noexcept {}
         };
-        FinalAwaiter final_suspend() noexcept { return {}; }
+
+        static FinalAwaiter final_suspend() noexcept { return {}; }
         void return_value(T v) { value = std::move(v); }
         void unhandled_exception() { err = std::current_exception(); }
     };

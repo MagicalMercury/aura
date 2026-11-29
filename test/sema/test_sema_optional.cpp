@@ -33,10 +33,11 @@ TEST(SemaOptional, SomeIteratorView) {
 
 TEST(SemaOptional, NoneAloneNoError) {
     // 已决策（2026-08-24）：none() 无上下文必须报错（元素类型不可推断，避免 error_type 泄漏到 CodeGen）
+    // bug-123（2026-11-14）：文案由 list 专用提示改为 Optional 专用提示（不再误导用户去写 let x: [int] = []）
     Aura::DiagnosticEngine diag;
     analyzeSource("fun main(io: Io) { let d = none() }", diag);
     EXPECT_TRUE(diag.hasErrors());
-    EXPECT_TRUE(hasErrorContaining(diag, "cannot infer element type from initializer"));
+    EXPECT_TRUE(hasErrorContaining(diag, "cannot infer element type of 'Optional'"));
 }
 
 TEST(SemaOptional, NoneThenUnwrapErrors) {

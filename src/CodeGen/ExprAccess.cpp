@@ -31,12 +31,9 @@ std::string CodeGenerator::genMemberAccess(const MemberAccessExpr& e) {
         && dynamic_cast<const FuncSemType*>(e.inferredType)) {
         if (auto* ro = dynamic_cast<const RecordSemType*>(e.object->inferredType)) {
             std::string recKey = ro->canonicalName;
-            size_t lt = recKey.find('<');
-            if (lt != std::string::npos) recKey = recKey.substr(0, lt);
-            auto mIt = recordMethods_.find(recKey);
-            if (mIt != recordMethods_.end() && mIt->second.count(e.member)) {
-                std::string w = genFnRefCallableObjValue(e);
-                if (!w.empty()) return w;
+            if (size_t lt = recKey.find('<'); lt != std::string::npos) recKey = recKey.substr(0, lt);
+            if (auto mIt = recordMethods_.find(recKey); mIt != recordMethods_.end() && mIt->second.contains(e.member)) {
+                if (std::string w = genFnRefCallableObjValue(e); !w.empty()) return w;
             }
         }
     }
@@ -58,10 +55,10 @@ std::string CodeGenerator::genMemberAccess(const MemberAccessExpr& e) {
                 if (v && isUnionHeapVariant(v.get())) hasHeap = true;
                 auto* rec = v ? dynamic_cast<const RecordSemType*>(v.get()) : nullptr;
                 if (!rec) continue;
-                for (auto& f : rec->fields) {
-                    if (f.name == e.member) {
+                for (const auto& [name, st] : rec->fields) {
+                    if (name == e.member) {
                         hit.push_back(k);
-                        if (!fieldType) fieldType = f.type.get();
+                        if (!fieldType) fieldType = st.get();
                         break;
                     }
                 }
@@ -86,7 +83,7 @@ std::string CodeGenerator::genMemberAccess(const MemberAccessExpr& e) {
                      << ") throw aura_rt::make_type_error(\"TypeError: union ("
                      << u->toString() << ") active variant has no field '" << e.member << "'\");\n";
                 uout << indentStr() << "return _fa_v" << acc << "get<" << I << ">()"
-                     << (varCpp[I].size() && varCpp[I][varCpp[I].size()-1] == '*' ? "->" : ".")
+                     << (!varCpp[I].empty() && varCpp[I][varCpp[I].size()-1] == '*' ? "->" : ".")
                      << safeName(e.member) << ";\n";
             } else {
                 uout << indentStr() << "switch (_fa_v" << acc << "index()) {\n";
@@ -94,7 +91,7 @@ std::string CodeGenerator::genMemberAccess(const MemberAccessExpr& e) {
                 for (size_t I : hit) {
                     uout << indentStr() << "case " << I << ": return _fa_v" << acc
                          << "get<" << I << ">()"
-                         << (varCpp[I].size() && varCpp[I][varCpp[I].size()-1] == '*' ? "->" : ".")
+                         << (!varCpp[I].empty() && varCpp[I][varCpp[I].size()-1] == '*' ? "->" : ".")
                          << safeName(e.member) << ";\n";
                 }
                 uout << indentStr() << "default: throw aura_rt::make_type_error(\"TypeError: union ("
@@ -110,7 +107,7 @@ std::string CodeGenerator::genMemberAccess(const MemberAccessExpr& e) {
     std::string obj = genExpr(*e.object, false);
     bool isPointer = true;
     if (auto* id = dynamic_cast<const Identifier*>(e.object.get())) {
-        if (valueTypeVarNames_.count(id->name)) {
+        if (valueTypeVarNames_.contains(id->name)) {
             isPointer = false;
         }
     }
@@ -148,7 +145,7 @@ std::string CodeGenerator::genUnionDispatch(const MethodCallExpr& e,
         if (auto* g = dynamic_cast<const GenericSemType*>(v.get()))
             if (BuiltinRegistry::get().findType(g->name)) typeKey = g->name;
         if (typeKey.empty()) continue;
-        if (BuiltinRegistry::get().findMethod(typeKey, e.method, (int)e.args.size()))
+        if (BuiltinRegistry::get().findMethod(typeKey, e.method, static_cast<int>(e.args.size())))
             sups.push_back(k);
     }
     if (sups.empty()) {
@@ -157,17 +154,17 @@ std::string CodeGenerator::genUnionDispatch(const MethodCallExpr& e,
                + e.method + "'\"); })()";
     }
 
-    std::string obj = genExpr(*e.object, isCoroutine);
+    const std::string obj = genExpr(*e.object, isCoroutine);
     std::vector<std::string> argExprs;
-    for (size_t i = 0; i < e.args.size(); ++i)
-        argExprs.push_back(e.args[i] ? genExpr(*e.args[i], isCoroutine) : "???");
+    for (const auto & arg : e.args)
+        argExprs.push_back(arg ? genExpr(*arg, isCoroutine) : "???");
 
     // 返回类型：Sema 合并结果（合并为联合时 v1 用 auto 推导，用户需保证各变体返回一致）
     std::string retType = "auto";
     if (e.inferredType && !dynamic_cast<const UnionSemType*>(e.inferredType))
         retType = mapSemType(*e.inferredType);
     // NoneType 返回（如 append）→ IIFE 返回 void，调用点不 return 值
-    bool retIsVoid = retType == "aura_rt::NoneType";
+    const bool retIsVoid = retType == "aura_rt::NoneType";
     if (retIsVoid) retType = "void";
 
     std::ostringstream out;
@@ -367,8 +364,7 @@ std::string CodeGenerator::genAssignExpr(const AssignExpr& e, bool isCoroutine) 
             if (binExpr->op == "+") {
                 if (auto* leftId = dynamic_cast<const Identifier*>(binExpr->left.get())) {
                     std::string targetBase = stripGet(targetId->name);
-                    std::string leftBase   = stripGet(leftId->name);
-                    if (targetBase == leftBase && stringVarNames_.count(targetBase)) {
+                    if (std::string leftBase   = stripGet(leftId->name); targetBase == leftBase && stringVarNames_.contains(targetBase)) {
                         std::string rightExpr = genExpr(*binExpr->right, isCoroutine);
                         // 用 GcRootHandle 保护 rightExpr 求值期间 targetBase.get() 的裸指针
                         std::vector<std::pair<std::string, const SemType*>> gcArgs;
@@ -388,7 +384,7 @@ std::string CodeGenerator::genAssignExpr(const AssignExpr& e, bool isCoroutine) 
     // 如果目标变量是字符串类型且值使用了 concat，更新追踪
     // Bug 修复：stripGet 后再查/插，保持 stringVarNames_ 的 key 一致（裸变量名）
     std::string targetBase = stripGet(target);
-    if (stringVarNames_.count(targetBase)) {
+    if (stringVarNames_.contains(targetBase)) {
         if (value.find("aura_rt::concat") == std::string::npos &&
             value.find("aura_rt::make_string") == std::string::npos &&
             value.find("aura_rt::intern_string") == std::string::npos) {

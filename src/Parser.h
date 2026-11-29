@@ -76,8 +76,8 @@ private:
     void error(const std::string& msg);
     // feature-21 Phase 1（S4）：把诊断定位到指定 token（挂载错误必须报在 `declStart`
     // 而不是当前 `peek()`，否则 `#A{...}\nlet y = 1` 会被报到下一行声明上）。
-    void errorAt(const Token& tok, const std::string& msg);
-    void setNodePos(ASTNode* node, const Token& tok);
+    void errorAt(const Token& tok, const std::string& msg) const;
+    static void setNodePos(ASTNode* node, const Token& tok);
     static bool isKeywordIdent(TokType t) { return t >= TokType::Fun && t <= TokType::None; }
     // 软关键字判定：当前 token 是 Identifier 且文本等于 kw
     bool peekSoftKeyword(const char* kw);
@@ -120,7 +120,7 @@ private:
     std::unique_ptr<FunDecl> parseMetaFunDecl();
     std::unique_ptr<HashConstDecl> parseHashConstDecl();
     std::unique_ptr<WhereClause> parseWhereClause(bool isMount);
-    Bound parseBound(bool allowThrows = false);
+    Bound parseBound(bool allowMount = false);
     std::unique_ptr<TypeExpr> parseMetaTypeName();
 
     // feature-21 Phase 1（S6）：表达式/语句侧的 `#` 语法
@@ -172,7 +172,7 @@ private:
     std::unique_ptr<Stmt> parseTryCatchStmt();
     std::unique_ptr<Stmt> parseSyncStmt();
     std::unique_ptr<Stmt> parseSyncForStmt();
-    std::unique_ptr<Stmt> parseSyncForRest(Token& syncTok, bool isThread);  // sync for / sync thread for 共享解析
+    std::unique_ptr<Stmt> parseSyncForRest(const Token& syncTok, bool isThread);  // sync for / sync thread for 共享解析
     std::unique_ptr<Stmt> parseSpawnStmt();
     std::unique_ptr<Stmt> parseLockStmt();   // lock (m) { } 块语句
     std::unique_ptr<Stmt> parseMatchStmt();
@@ -225,13 +225,13 @@ private:
     // '(' 时才视为显式类型实参（只读不消费 token）；skipTypeTokens：从 tokens_[i] 跳过
     // 一个类型（Identifier / ns.Ident / Ident<T1,T2>，含内置类型名 int/string 等），
     // 成功推进 i 返回 true。参照 C++17 模板实参优先规则。
-    bool lookaheadTypeArgsBeforeCall();
+    bool lookaheadTypeArgsBeforeCall() const;
     bool skipTypeTokens(size_t& i) const;
     // bug-51：record 字面量显式类型实参 `Box<int> { value = 7 }` 的前瞻判型——
     // 与 N2 的 lookaheadTypeArgsBeforeCall（只认 `>` 后 `(`）分工：本函数认 `>` 后
     // `{ Ident =` / `{}`（record 字面量体）。语句头抑制（suppressNamedRecordLiteral_）
     // 下恒 false（`{` 属语句体，与既有具名 record 分支判据一致）。只读不消费 token。
-    bool lookaheadTypeArgsBeforeRecord();
+    bool lookaheadTypeArgsBeforeRecord() const;
 
     // --- 解析闭包 ---
     std::unique_ptr<ASTNode> parseFunExpr();

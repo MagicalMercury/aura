@@ -396,7 +396,7 @@ void SemAnalyzer::buildCallGraph(const Program& program) {
             std::string canon = m->receiverType + "." + m->name;
             knownMethods.insert(canon);
             std::string bare = m->receiverType;
-            size_t lt = bare.find('<');
+            const size_t lt = bare.find('<');
             if (lt != std::string::npos) bare = bare.substr(0, lt);
             if (!bare.empty() && bare != m->receiverType)
                 knownMethods.insert(bare + "." + m->name);   // 别名键同样登记（同上限）

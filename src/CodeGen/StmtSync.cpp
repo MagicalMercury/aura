@@ -84,9 +84,9 @@ void CodeGenerator::genSyncStmt(std::ostream& cpp, const SyncStmt& stmt,
 
     // feature-14 P2：块体生成前置 insideSyncBlock_（隐式 future 的块内判据），
     // 两个分支都要覆盖，故在分支外统一 save/restore。
-    bool savedInsideSyncBlock = insideSyncBlock_;
+    const bool savedInsideSyncBlock = insideSyncBlock_;
     insideSyncBlock_ = true;
-    std::string savedU5 = u5ErrSuffix_;   // 嵌套 sync 的外层后缀
+    const std::string savedU5 = u5ErrSuffix_;   // 嵌套 sync 的外层后缀
 
     cpp << indentStr() << "{\n";
     indentLevel_++;
@@ -146,7 +146,7 @@ void CodeGenerator::genSyncStmt(std::ostream& cpp, const SyncStmt& stmt,
 std::string CodeGenerator::genSyncBodyBuffered(const BlockStmt& body,
                                                bool isCoroutine, bool& hasDrive) {
     std::ostringstream buf;
-    std::string outerSuffix = u5ErrSuffix_;
+    const std::string outerSuffix = u5ErrSuffix_;
     genBlock(buf, body, isCoroutine, /*opensScope=*/true);
     // genBlock 内若遇到嵌套 sync，会改动 u5ErrSuffix_（那是内层块的上下文）；
     // 本层块尾重抛需要本层的后缀 → 恢复。
@@ -176,7 +176,7 @@ void CodeGenerator::genSyncThreadStmt(std::ostream& cpp, const SyncStmt& stmt) {
     indentLevel_++;
 
     // 无界保护：maxExpr=0 表示无界（默认上限 = hardware_concurrency）
-    std::string maxArg = stmt.maxExpr ? genExpr(*stmt.maxExpr, false) : "0";
+    const std::string maxArg = stmt.maxExpr ? genExpr(*stmt.maxExpr, false) : "0";
     writeLine(cpp, "aura_rt::sync_thread_context _stx(" + maxArg + ");");
     // 懒启动线程池（首次调用时初始化）
     writeLine(cpp, "aura_rt::ThreadPool::instance().ensureStarted();");
@@ -184,7 +184,7 @@ void CodeGenerator::genSyncThreadStmt(std::ostream& cpp, const SyncStmt& stmt) {
     // 生成块体：spawn 会被分派到 genSpawnAsThread
     // 注意：sync thread 块体以非协程模式生成（isCoroutine=false），
     // 因为内部不能有 co_await，且 spawn body 是普通 lambda
-    bool oldInSyncThread = inSyncThreadBlock_;
+    const bool oldInSyncThread = inSyncThreadBlock_;
     inSyncThreadBlock_ = true;
     if (stmt.body) genBlock(cpp, *stmt.body, false);
     inSyncThreadBlock_ = oldInSyncThread;
@@ -214,8 +214,7 @@ void CodeGenerator::genSyncForStmt(std::ostream& cpp, const SyncForStmt& stmt, b
         // for 循环头（复用协程版的 range/数组遍历生成逻辑）
         bool isRangeCall = false;
         if (auto* call = dynamic_cast<const CallExpr*>(stmt.iterable.get())) {
-            auto* id = dynamic_cast<const Identifier*>(call->callee.get());
-            if (id && id->name == "range") {
+            if (auto* id = dynamic_cast<const Identifier*>(call->callee.get()); id && id->name == "range") {
                 isRangeCall = true;
                 if (call->args.size() == 1) {
                     std::string end = genExpr(*call->args[0], false);
@@ -254,10 +253,10 @@ void CodeGenerator::genSyncForStmt(std::ostream& cpp, const SyncForStmt& stmt, b
                 needsThisCapture = true;
                 continue;
             }
-            if (declared.count(name)) continue;      // body 内局部声明
+            if (declared.contains(name)) continue;      // body 内局部声明
             if (name == "io") { ioUsed = true; continue; }
-            if (builtins.count(name)) continue;
-            if (registeredTypes_.count(name)) continue;  // 函数名/类型名
+            if (builtins.contains(name)) continue;
+            if (registeredTypes_.contains(name)) continue;  // 函数名/类型名
             // 内置函数名（gc_force/str/range/Iterator 等）不捕获——调用点直转 runtime
             //（关联调研发现 (a)：此前仅排除类型名，gc_force 被当自由变量 → [.., gc_force]
             //  值捕获 → g++ 未声明）
@@ -370,8 +369,7 @@ void CodeGenerator::genSyncForStmt(std::ostream& cpp, const SyncForStmt& stmt, b
     std::ostringstream forBuf;
     bool isRangeCall = false;
     if (auto* call = dynamic_cast<const CallExpr*>(stmt.iterable.get())) {
-        auto* id = dynamic_cast<const Identifier*>(call->callee.get());
-        if (id && id->name == "range") {
+        if (auto* id = dynamic_cast<const Identifier*>(call->callee.get()); id && id->name == "range") {
             isRangeCall = true;
             if (call->args.size() == 1) {
                 std::string end = genExpr(*call->args[0], true);
@@ -401,7 +399,7 @@ void CodeGenerator::genSyncForStmt(std::ostream& cpp, const SyncForStmt& stmt, b
     if (stmt.body) declCol.collectStmt(*stmt.body);
     // #46：body 是否实际引用 io（穿透嵌套 spawn/语言闭包；builtins 排除前记录——
     // io 不进 freeVars）
-    bool refsIo = allRefs.count("io") > 0;
+    bool refsIo = allRefs.contains("io");
     std::set<std::string> builtins = {"io"};   // feature-14 P2: _tasks 退役
     std::vector<std::string> freeVars;
     // bug-24：body 引用 receiver（self/p）→ 不进 freeVars（this 别名），lambda 改 [this] 捕获
@@ -412,9 +410,9 @@ void CodeGenerator::genSyncForStmt(std::ostream& cpp, const SyncForStmt& stmt, b
             needsThisCapture = true;
             continue;
         }
-        if (declared.count(name)) continue;     // body 内局部声明
-        if (builtins.count(name)) continue;
-        if (registeredTypes_.count(name)) continue;  // 函数名/类型名
+        if (declared.contains(name)) continue;     // body 内局部声明
+        if (builtins.contains(name)) continue;
+        if (registeredTypes_.contains(name)) continue;  // 函数名/类型名
         // 内置函数名不捕获（同线程版——关联调研发现 (a)）
         if (BuiltinRegistry::get().hasFunctionName(name)) continue;
         freeVars.push_back(name);

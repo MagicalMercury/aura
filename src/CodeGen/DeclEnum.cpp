@@ -42,7 +42,7 @@ namespace Aura {
 //   形态 2 的 `_Tag` 取值 = 变体下标 i ⇒ 与形态 1 同一规则（maxVal = n-1）。
 //   显式值 > 2^64-1 由 Lexer/strtoll 层面即失败（Sema 报错），此处不再判。
 // ============================================================
-std::string CodeGenerator::enumUnderlyingType(const EnumSemType& en) const {
+std::string CodeGenerator::enumUnderlyingType(const EnumSemType& en) {
     uint64_t maxVal = 0;
     for (size_t i = 0; i < en.variants.size(); ++i) {
         // 形态 1 = 显式/自增 intValue（非负，Sema 已校验）；形态 2 = 变体下标
@@ -64,7 +64,7 @@ std::string CodeGenerator::enumUnderlyingType(const EnumSemType& en) const {
 //      private 成员）⇒ 「从 `Symbol::type` 装填」落地为「Sema 把同一个 `EnumSemType`
 //      回填到 `TypeDecl::inferredType`，CodeGen 第一遍据此装填 `enumTypes_`」——
 //      即 §4.4-⑨「SemType 获取约定」(a) 的主路径，对象身份与 `Symbol::type` 逐字相同。
-const EnumSemType* CodeGenerator::enumTypeOf(const TypeDecl& decl) const {
+const EnumSemType* CodeGenerator::enumTypeOf(const TypeDecl& decl) {
     if (!decl.inferredType) return nullptr;
     return dynamic_cast<const EnumSemType*>(decl.inferredType);
 }
@@ -86,7 +86,7 @@ const EnumSemType* CodeGenerator::enumTypeOf(const TypeDecl& decl) const {
 // ⚠️ 只装填**带命名空间前缀**的标注（= 跨模块形态）；本地 enum 由第一遍的 `TypeDecl`
 //   扫描装填（同名裸名不得被本函数二次登记，否则会污染 `kTypeTable` 的「只含用户声明类型」不变量）。
 // ============================================================
-std::string codegenQualifiedAuraTypeName(const NamedType& n) {
+static std::string codegenQualifiedAuraTypeName(const NamedType& n) {
     std::string q;
     for (auto& p : n.namespacePrefix) q += p + ".";
     q += n.name;
@@ -105,7 +105,7 @@ void CodeGenerator::registerImportedEnumAnnotation(const NamedType& n, const Enu
 
 bool CodeGenerator::isImportedEnumTypeName(const NamedType& n) const {
     if (n.namespacePrefix.empty()) return false;
-    return importedEnumNames_.count(codegenQualifiedAuraTypeName(n)) != 0;
+    return importedEnumNames_.contains(codegenQualifiedAuraTypeName(n));
 }
 
 void CodeGenerator::registerImportedEnumAnnotations(const TypeExpr* t) {
@@ -123,7 +123,7 @@ void CodeGenerator::registerImportedEnumAnnotations(const TypeExpr* t) {
         return;
     }
     if (auto* r = dynamic_cast<const RecordType*>(t)) {
-        for (auto& f : r->fields) registerImportedEnumAnnotations(f.type.get());
+        for (const auto& [name, type] : r->fields) registerImportedEnumAnnotations(type.get());
         return;
     }
     if (auto* tp = dynamic_cast<const TupleTypeExpr*>(t)) {
@@ -166,7 +166,7 @@ void CodeGenerator::registerImportedEnumAnnotations(const TypeExpr* t) {
 //    第二套真源。`operator==`/`!=` 比的是 `_tag` 字段，不含单例名 ⇒ 无需改。
 // ============================================================
 std::string CodeGenerator::enumVariantCppName(const std::string& enumRawName,
-                                              const std::string& variantName) const {
+                                              const std::string& variantName) {
     const std::string shell = safeName(enumRawName);
     std::string n = safeName(variantName);
     if (n == shell) n += "_v";        // 撞壳名 ⇒ 固定后缀 `_v`（批 5 报告已登记）
@@ -323,7 +323,7 @@ void CodeGenerator::emitBoundValueAccessors(std::ostream& h, std::ostream& cpp,
 //   ⚠️ 不能用 `_fun` 改名规避：调用点（ExprMethodCall）不参与改名 ⇒ 声明侧改名、调用侧不改
 //      ⇒ 编译/链接错。⇒ **直接生成期 error**（对齐仓内既有做法：ExprClosureOldPath.cpp:78–81）。
 // ============================================================
-void CodeGenerator::checkShellMemberNameConflicts(const TypeDecl& decl, const EnumSemType& en) {
+void CodeGenerator::checkShellMemberNameConflicts(const TypeDecl& decl, const EnumSemType& en) const {
     std::set<std::string> reserved = {
         "_tag",          // ①
         "_Tag",          // ②
@@ -352,8 +352,7 @@ void CodeGenerator::checkShellMemberNameConflicts(const TypeDecl& decl, const En
     }                                                                   //     emitBoundValueAccessors 同源）
     for (auto& md : pendingMethods_) {
         if (md.receiverType != decl.name) continue;
-        std::string cn = safeName(md.methodName);
-        if (reserved.count(cn)) {
+        if (std::string cn = safeName(md.methodName); reserved.contains(cn)) {
             // 批 5（T3）：诊断位置 —— 此前恒为 `0:0`（无行列）。位置真源优先级：
             //   ① 方法声明自身（`fun` 关键字处，PendingMethod::declLine/declCol，Parser
             //      setNodePos 给出）；② 缺失（0）时回退到宿主 enum 的 TypeDecl 行列。

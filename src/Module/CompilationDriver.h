@@ -37,15 +37,19 @@ struct DriverConfig {
 
 class CompilationDriver {
 public:
-    explicit CompilationDriver(DiagnosticEngine& diag, DriverConfig cfg = DriverConfig());
+    explicit CompilationDriver(DiagnosticEngine& diag, const DriverConfig& cfg = DriverConfig());
 
     // 多文件：在 `loadAllScanned()` 之后、`topologicalLayersOn()` 之前调用（§3.7.2）。
     // 成功 ⇒ modules_ 里的 AST 已展开、scanUnits_ 已按展开后的 AST 刷新。
-    bool run(ModuleManager& mgr);
+    bool run(ModuleManager& mgr) const;
 
     // 单文件（R-4）：在 Parser 解析成功之后、内置 .aurai 扫描 / Sema 之前调用（§3.7.1）。
     // 成功 ⇒ `program.decls` 已就地替换为展开后的声明。
-    bool expandSingleFile(Program& program, const std::string& path, ModuleManager& mgr);
+    //
+    // P5-5r（主人 2026-11-24 裁定 C）：ExpandConst 只把 `#reflect.type(#T)` 的实参位
+    // **一律豁免**，不参与类型可见性判定（无 typeNames 注入；可见性由 Eval 的 TypeIndex
+    // 判：同模块优先 / 跨模块仅 pub / 多 pub ambiguous）。
+    bool expandSingleFile(Program& program, const std::string& path, ModuleManager& mgr) const;
 
 private:
     DiagnosticEngine& diag_;

@@ -1,7 +1,7 @@
 # 17. 编译期与元数据（`#` 语法）
 
 > **状态（2026-11-14）**：`#const` 宏展开、`#(表达式)` / `#{...}` 编译期求值、`#fun` 已可用；
-> `#type`、`where`、`#where` 与元数据挂载**目前只有语法**（能解析、能编译），语义在后续阶段落地。
+> `#type` 登记、`#where` 五界校验（含 5c 的 `by #f` 谓词）与元数据挂载已在 **Phase 4 / 5a / 5c** 落地（编译期校验），运行期 `reflect` 库在 **5b** 部分可用；`where`（泛型约束）与注解器（`#fun` 生成 `Code`）仍待后续阶段。
 > 本章所有 `aura` 代码块均由 `aurac` 实测编译（验证方法见 [§17.9](#179-本章示例的验证方法)）。
 
 ## 17.1 `#` 的三种用法
@@ -10,7 +10,7 @@
 | :--- | :--- | :--- |
 | `#const 名字 = 表达式` | 定义一个**编译期常量**，引用处直接替换 | ✅ 可用 |
 | `#(表达式)` / `#{ 语句... }` | 在编译期**算出一个值**，用它替换代码 | ✅ 可用 |
-| `#fun` / `#type` / `#名字{...}` | 编译期函数、编译期类型、给声明**挂元数据** | 🟡 `#fun` 可调用；`#type` 与挂载仅语法 |
+| `#fun` / `#type` / `#名字{...}` | 编译期函数、编译期类型、给声明**挂元数据** | 🟢 `#fun` 可调用；`#type` 登记 + 字段校验、挂载与 `#where` 五界校验（Phase 4/5a）；运行期 `reflect`（5b） |
 
 一句话：`#` 让「编译时就确定的东西」写起来像普通代码，而不是靠字符串拼接或外部生成器。
 
@@ -418,10 +418,10 @@ fun main(io: Io) throws {
 }
 ```
 
-## 17.6 `#type` 与元数据挂载（语法就绪）
+## 17.6 `#type` 与元数据挂载（Phase 4 已实现）
 
-> ⚠️ **本节只描述语法**。`#type` 的登记、`#where` 的匹配、挂载的实际效果都属于后续阶段；
-> 目前写出来能**编译通过**，但**不产生任何程序行为**。别用它做实际功能。
+> ✅ **Phase 4/5a 已落地**：`#type` 会登记（含 `pub` 可见性）、`#where` 做**五界校验**（`throws` / `impl I` / `Self impl I` / `{...}` 集合）、挂载的字段值按声明类型校验；
+> Phase 5b 起，`import reflect` + `reflect.collect("注解名")` 可在**运行期**读出挂载表。挂载本身**不改变**被挂载声明的行为（元数据只被 `reflect` 消费）。
 
 ### 17.6.1 声明一个元数据类型
 
@@ -450,7 +450,7 @@ fun main(io: Io) throws {
 type P = { x: int }
 
 fun main(io: Io) throws {
-    io.println("ok")             // 编译通过（挂载暂不生效）
+    io.println("ok")             // 挂载已登记（Phase 4；字段值按声明类型校验）
 }
 ```
 
@@ -490,11 +490,57 @@ fun main(io: Io) throws {
 | `#(expr)` / `#{...}` | ✅ | ✅ 求值可用 |
 | `#fun` / `#f(...)` | ✅ | ✅ 调用可用 |
 | `Aura{...}` + `#Q` 拼接 | ✅ | ✅ 语句位 / 声明位可展开 |
-| `#type` | ✅ | ⬜ 登记与校验待后续阶段 |
-| `#where` | ✅ | ⬜ 匹配待后续阶段 |
-| 挂载 `#Name{...}` | ✅ | ⬜ 效果待后续阶段 |
-| `where`（泛型约束） | ✅ | ⬜ 实例化检查待后续阶段 |
-| `#reflect` / 注解器 | ⬜ | ⬜ 待后续阶段 |
+| `#type` | ✅ | ✅ 登记（Phase 4）+ 只发射 `pub` 的 `#type`（P5-D22） |
+| `#where` | ✅ | ✅ 五界校验（Phase 5a）；泛型目标 `T/U` 暂报诊断 |
+| 挂载 `#Name{...}` | ✅ | ✅ 挂载表 + 字段类型校验（Phase 4）；运行期 `collect` 可读（5b） |
+| `where`（泛型约束） | ✅ | ⬜ 实例化检查待 Phase 7 |
+| `#reflect`（编译期 `type`/`type_of`/`type_equal`/`collect`） | ✅ | ✅ Phase 4b + 5a |
+| 运行期 `reflect` 库（`collect`/`type`/`type_equal`/`invoke`/`call`） | ✅ | 🟡 5b：`Any` 仅 C++ 侧构造；`invoke`/`call` 实参形态留 5c |
+| `#where` 的 `by #f`（挂载侧谓词） | ✅ | ✅ Phase 5c：挂载时调用 `#fun`（收 `#reflect.Target`）；失败给一条带原因诊断 |
+| 注解器（`#fun` 返回 `Code`） | ✅ | ⬜ Phase 6 |
+
+### 17.6.5 运行期读取挂载：`reflect` 库（Phase 5b）
+
+```aura
+import reflect
+
+#type Event = { name: string = "none" }
+
+#Event{ name = "start" }
+fun on_start() { }
+
+fun main(io: Io) {
+    for e in reflect.collect("Event") {
+        io.println(e.name())        // on_start
+    }
+}
+```
+
+- 类型名**非限定**（`Type` / `Field` / `Method` / `Entry` / `Any` / `Config`），与 `Io` / `Path` 同风格；
+- 类型可见性：**同模块优先 → 跨模块 `pub` → 多 `pub` 报歧义**；
+- `Any` 是运行期值（不是视图），5b 仅承载 int；`invoke`/`call` 的 Aura 侧实参形态随 Q12 留 5c；
+- **零成本**：不 `import reflect` 时不发射任何注解表（`kAnnotTable`）。
+
+### 17.6.6 `#where` 的 `by #f` 谓词（Phase 5c）
+
+```aura
+#fun small_params(t: #reflect.Target) -> bool { return t.params.len() <= 3 }
+
+#type API #where { method : by #small_params } = { }
+
+#API{}
+fun (self P) two(a: int, b: int) { }                     // 2 个参数 ⇒ 允许挂载
+
+#API{}
+fun (self P) four(a: int, b: int, c: int, d: int) { }    // 4 个参数 ⇒ 编译错误
+```
+
+- 谓词在**挂载时**调用，收 `#reflect.Target`、必须返回 `bool`；
+- `Target`：`name`（fun=`f`；method=`P.m`）、`kind`（`fun`/`method`/`record`/`interface`）、`params: [ParamSpec]`（`name`/`type`/`has_default`）；
+- 谓词里可用 `#reflect.target()`（当前挂载点）与 `#reflect.metadata()`（当前声明已挂的 `Metadata{annotator, config}`，`config.get("字段")` 取原值文本）；
+- 失败给**一条**带原因诊断：`metadata 'API' cannot be mounted here: 'by #small_params' predicate returned false`；
+- `#reflect.target()`/`#reflect.metadata()` 只在谓词求值期间可用，其它位置报 `'#reflect.target' is only available during mount evaluation`；
+- 泛型侧的 `by #f`（收 `#reflect.Type`）属 Phase 7，本阶段不做。
 
 ## 17.7 诊断速查
 
@@ -517,6 +563,9 @@ fun main(io: Io) throws {
 | `quote cannot be used in expression position` | 引述绑定被当表达式值用了 |
 | `'#const' is not allowed inside 'Aura{...}'` | 引述体内出现 `#const` |
 | `'#type'/'#fun'/'#const' can only be used as declarations` | `#fun` / `#type` 写在了函数体内 |
+| `'by #f' predicate returned false` | `#where` 的 `by #f` 谓词返回 false（检查 `Target` 的 `name`/`params` 等） |
+| `'by #f' predicate must return bool` | 谓词返回值不是 `bool` |
+| `'#reflect.target' is only available during mount evaluation` | 在挂载谓词之外用了 `#reflect.target()`（`#reflect.metadata()` 同理） |
 
 ## 17.8 什么时候值得用编译期
 

@@ -66,7 +66,7 @@ void Parser::error(const std::string& msg) {
     diag_.error(tok.line, tok.col, oss.str());
 }
 
-void Parser::errorAt(const Token& tok, const std::string& msg) {
+void Parser::errorAt(const Token& tok, const std::string& msg) const {
     std::ostringstream oss;
     oss << msg;
     if (!tok.lexeme.empty()) oss << " (got \"" << tok.lexeme << "\")";
@@ -94,8 +94,7 @@ void Parser::synchronize() {
             TokType::Match, TokType::Try, TokType::Sync, TokType::Spawn,
             TokType::Break, TokType::Continue, TokType::LBrace, TokType::RBrace
         };
-        TokType cur = peek().type;
-        if (std::find(recoveryTokens.begin(), recoveryTokens.end(), cur) != recoveryTokens.end())
+        if (TokType cur = peek().type; std::ranges::find(recoveryTokens, cur) != recoveryTokens.end())
             return;
 
         // 如果在分号处，跳过并停止
@@ -108,7 +107,7 @@ void Parser::synchronize() {
     }
 }
 
-void Parser::synchronizeTo(TokType type) {
+void Parser::synchronizeTo(const TokType type) {
     while (!atEnd() && !check(type)) {
         advance();
     }
@@ -121,8 +120,7 @@ void Parser::synchronizeTo(TokType type) {
 std::unique_ptr<Program> Parser::parse() {
     auto prog = std::make_unique<Program>();
     while (!atEnd()) {
-        auto decl = parseDecl();
-        if (decl) {
+        if (auto decl = parseDecl()) {
             prog->decls.push_back(std::move(decl));
         } else {
             // 错误恢复：跳到下一个声明
@@ -144,8 +142,7 @@ std::unique_ptr<Program> Parser::parseAurai() {
     noBody_ = true;
     auto prog = std::make_unique<Program>();
     while (!atEnd()) {
-        auto decl = parseDecl();
-        if (decl) {
+        if (auto decl = parseDecl()) {
             prog->decls.push_back(std::move(decl));
         }
     }
@@ -181,8 +178,7 @@ std::unique_ptr<Program> Parser::parseDeclarationsOnly() {
     scanOnly_ = true;
     auto prog = std::make_unique<Program>();
     while (!atEnd()) {
-        auto decl = parseDecl();
-        if (decl) {
+        if (auto decl = parseDecl()) {
             prog->decls.push_back(std::move(decl));
         } else {
             // 错误恢复：跳到下一个声明（与 parse() 同款）

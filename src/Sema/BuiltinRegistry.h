@@ -293,6 +293,14 @@ private:
             // CallableSemType（非 GenericSemType）；CodeGen mapNamedType 经 findType
             // 命中本条目输出 CallableErased*。
             {"Callable", {"Callable", true, true, BuiltinPrim::Other, "aura_rt::CallableErased*"}},
+            // feature-21 Phase 5（P5-7，change.md §2.3a）：reflect 模块值类型。
+            // isHeap=false（与 "Path" 同款）；cppType 精确指向 C++ 值类型（mapNamedType 直接输出）。
+            {"Type",   {"Type",   false, true, BuiltinPrim::Other, "aura_rt::reflect::Type"}},
+            {"Field",  {"Field",  false, true, BuiltinPrim::Other, "aura_rt::reflect::Field"}},
+            {"Method", {"Method", false, true, BuiltinPrim::Other, "aura_rt::reflect::Method"}},
+            {"Entry",  {"Entry",  false, true, BuiltinPrim::Other, "aura_rt::reflect::Entry"}},
+            {"Any",    {"Any",    false, true, BuiltinPrim::Other, "aura_rt::reflect::Any"}},
+            {"Config", {"Config", false, true, BuiltinPrim::Other, "aura_rt::reflect::Config"}},
         };
 
         // ============================================================
@@ -397,8 +405,15 @@ private:
 
     static ReturnTypeInfo extractReturnType(const TypeExpr* t) {
         if (!t) return ReturnTypeInfo::None();
-        if (auto* nt = dynamic_cast<const NamedType*>(t))
+        if (auto* nt = dynamic_cast<const NamedType*>(t)) {
+            // feature-21 Phase 5（P5-7）：aurai 的 `Optional<X>` 返回类型必须保留元素实参
+            // （`reflect.type -> Optional<Type>`）。旧实现只取基名 "Optional" ⇒
+            // semTypeFromBuiltinReturn 拿不到元素、CodeGen 退化成 BuiltinRegistry 的
+            // `aura_rt::Optional*`（缺模板实参，坏 C++）。typeName 复用 Optional 元素槽。
+            if (nt->name == "Optional" && nt->typeArgs.size() == 1)
+                return ReturnTypeInfo::Optional(typeExprToName(nt->typeArgs[0].get()));
             return ReturnTypeInfo::Named(nt->name);
+        }
         if (auto* lt = dynamic_cast<const ListType*>(t)) {
             std::string inner = typeExprToName(lt->elementType.get());
             return ReturnTypeInfo::Named("[" + inner + "]");

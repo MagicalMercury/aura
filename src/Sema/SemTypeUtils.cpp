@@ -515,6 +515,14 @@ std::unique_ptr<SemType> SemAnalyzer::semTypeFromBuiltinReturn(
         case ReturnTypeInfo::Kind::Optional: {
             // Optional<T>: 从 objType 提取元素类型构造 OptionalSemType
             // sync.Channel<T>.receive() 时 objType 应携带元素类型信息（resolvedName）
+            // feature-21 Phase 5（P5-7）：aurai 的 `Optional<X>`（X 为具体类型名，如
+            //   `reflect.type -> Optional<Type>`）在 extractReturnType 里已把元素名放进
+            //   ret.typeName ⇒ 直接按名解析；"T"（泛型占位）仍走 objType 提取。
+            if (!ret.typeName.empty() && ret.typeName != "T") {
+                auto named = semTypeFromAuraName(ret.typeName);
+                if (!dynamic_cast<const ErrorSemType*>(named.get()))
+                    return OptionalSemType::make(std::move(named));
+            }
             if (!objType) return ErrorSemType::make();
             auto elem = elemTypeOf(objType);
             if (dynamic_cast<const ErrorSemType*>(elem.get()))

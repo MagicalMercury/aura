@@ -48,7 +48,7 @@ std::string thunkRef(const std::string& nsName, const std::string& thunkName) {
 }
 
 // MetaSymbolRec::kind（0..3 编码，对齐 meta::SymbolKind）→ 枚举常量名。
-const char* symbolKindName(uint8_t k) {
+const char* symbolKindName(const uint8_t k) {
     switch (k) {
         case 0:  return "SymbolKind::Fn";
         case 1:  return "SymbolKind::Method";
@@ -59,7 +59,7 @@ const char* symbolKindName(uint8_t k) {
 }
 
 // MetaTypeRec::kind（TypeKindBits 位组合）→ 常量表达式。
-std::string typeKindExpr(uint32_t bits) {
+std::string typeKindExpr(const uint32_t bits) {
     struct Bit { uint32_t mask; const char* name; };
     static const Bit kB[] = {
         { 1u << 0, "TypeKindBits::Record" },
@@ -72,19 +72,22 @@ std::string typeKindExpr(uint32_t bits) {
         { 1u << 7, "TypeKindBits::GenericInst" },
         { 1u << 8, "TypeKindBits::Interface" },
         { 1u << 9, "TypeKindBits::Enum" },   // 与 runtime/meta.h:33 同位（漏改 ⇒ fallback "0"）
+        // 🔵 feature-21 P5-6（change.md §8.1 Y4）：新增两位 —— `#type` 合成记录 / 可调用值。
+        { 1u << 10, "TypeKindBits::CompileTime" },   // 与 runtime/meta.h 的 CompileTime 同位
+        { 1u << 11, "TypeKindBits::Fun" },           // 与 runtime/meta.h 的 Fun 同位
     };
     std::string out;
-    for (const Bit& b : kB) {
-        if (bits & b.mask) {
+    for (const auto& [mask, name] : kB) {
+        if (bits & mask) {
             if (!out.empty()) out += " | ";
-            out += b.name;
+            out += name;
         }
     }
     return out.empty() ? std::string("0") : out;
 }
 
 // MetaSymbolRec::flags（meta::SymbolFlags 位组合）→ 常量表达式。
-std::string symbolFlagsExpr(uint32_t bits) {
+std::string symbolFlagsExpr(const uint32_t bits) {
     struct Bit { uint32_t mask; const char* name; };
     static const Bit kB[] = {
         { 1u << 0, "kSymThrows" },
@@ -94,10 +97,10 @@ std::string symbolFlagsExpr(uint32_t bits) {
         { 1u << 4, "kSymVariadic" },
     };
     std::string out;
-    for (const Bit& b : kB) {
-        if (bits & b.mask) {
+    for (const auto& [mask, name] : kB) {
+        if (bits & mask) {
             if (!out.empty()) out += " | ";
-            out += b.name;
+            out += name;
         }
     }
     return out.empty() ? std::string("0") : out;
@@ -124,8 +127,32 @@ std::string renderThunkDecls(const MetaMerger& merger) {
     return o.str();
 }
 
+// ============================================================
+// 🔵 feature-21 Phase 5（P5-6，change.md §8.4 / R10）：**每条注解的字段静态数组**
+//
+// 为什么先发数组（审查 🔴-3）：`AnnotEntry::fieldNames/fieldValues` 的类型是
+//   `const char* const*` ⇒ 聚合初始化里**不能**直接写花括号字面量（数组不能作初值），
+//   必须先落两个具名静态数组，再把数组名交给 `kAnnotTable` 行。
+// R10（**两种空表都要写进代码**，v4 只在注里说、代码没实现）：
+//   · 本条注解 **0 字段** ⇒ `= { }` 无法推导长度（且空初始化列表非法）⇒ 发 `{ nullptr }` 占位，
+//     同时 `fieldCount = 0`（消费侧只看计数，不读指针）。
+// ============================================================
+void emitAnnotArrays(std::ostringstream& out, uint32_t i, const MountedAnnot& an) {
+    const bool empty = an.fields.empty();
+    out << "static const char* const kAnnotNames_" << i << "[] = {";
+    if (empty) out << " nullptr ";                          // 空初始化列表非法 ⇒ 占位（R10）
+    for (size_t j = 0; j < an.fields.size(); ++j) out << (j ? "," : "") << " " << lit(an.fields[j].first);
+    out << " };\n";
+    out << "static const char* const kAnnotValues_" << i << "[] = {";
+    if (empty) out << " nullptr ";
+    for (size_t j = 0; j < an.fields.size(); ++j) out << (j ? "," : "") << " " << lit(an.fields[j].second);
+    out << " };\n";
+}
+
 // 表数据 + 索引函数的**定义段**（须落在 `namespace aura_rt::meta` 内，O13）。
-std::string renderTables(const MetaMerger& merger) {
+// 🔵 feature-21 P5-6（§8.4 / M12 / M13）：新增 `reflectUsed` —— **零成本 gate**：
+//   为 false 时**整段不发射**（无 `kAnnotTable` / 无注解数组，产物与 P5-6 之前逐字节相同）。
+std::string renderTables(const MetaMerger& merger, bool reflectUsed) {
     const std::vector<MetaSymbolRec>& syms = merger.allSymbols();
     const std::vector<MetaTypeRec>&   tys  = merger.allTypes();
 
@@ -145,8 +172,8 @@ std::string renderTables(const MetaMerger& merger) {
     //   这些 lambda **不在符号收集面**（无 seqInModule，§3.1.2 缺口 C）⇒ 编号走
     //   `kSymbolCount + kAnonFrameBase[m] + seqInAnon`（`meta.h` 的 `anonFrameIndexAt`）。
     //   行形态与符号帧**逐字同源**（`{ name, file, defLine }`）⇒ 渲染/消费侧零分支。
-    for (const MetaAnonFrameRec& a : merger.allAnonFrames()) {
-        o << "    { " << lit(a.name) << ", " << lit(a.file) << ", " << a.defLine << " },\n";
+    for (const auto& [name, file, defLine] : merger.allAnonFrames()) {
+        o << "    { " << lit(name) << ", " << lit(file) << ", " << defLine << " },\n";
     }
     o << "};\n";
     // ⚠️ 🔵 B5 订正（裁定⑧ 与 meta.h:80 / 本行的旧形态**矛盾**，change.md 🟢-1 要求同步）：
@@ -161,7 +188,7 @@ std::string renderTables(const MetaMerger& merger) {
     //   ⚠️ 值 = `MetaMerger::addModule` 在**追加该模块匿名帧之前**取的 `anonFrames_.size()`。
     //   ⚠️ 落点同样**只在 renderTables 这一处** ⇒ Inline / External 两模式自动覆盖。
     o << "const uint32_t    kAnonFrameBase[] = {\n";
-    for (uint32_t b : merger.anonBase())
+    for (const uint32_t b : merger.anonBase())
         o << "    " << b << ",\n";
     o << "};\n";
     // ⚠️ **语义钉死**（防与 `kModuleCount` 混淆 —— 后者是「模块数」）：本常量是
@@ -200,7 +227,7 @@ std::string renderTables(const MetaMerger& merger) {
     //    External 模式落在 `aura.meta.cpp` —— **不得**写成 `meta.h` 的 inline 变量（:5-6 红线，bug-86）。
     // ⚠️ 另出 `kModuleCount`（T9 要读 `kModuleBase[1]` ⇒ 须能判断条数 ≥ 2）。
     o << "const uint32_t    kModuleBase[]  = {\n";
-    for (uint32_t b : merger.moduleBase())
+    for (const uint32_t b : merger.moduleBase())
         o << "    " << b << ",\n";
     o << "};\n";
     o << "const uint32_t    kModuleCount   = " << merger.moduleBase().size() << ";\n";
@@ -221,6 +248,48 @@ std::string renderTables(const MetaMerger& merger) {
     o << "};\n";
     o << "const uint32_t    kTypeCount     = " << tys.size() << ";\n";
 
+    // ============================================================
+    // 🔵 feature-21 Phase 5（P5-6，change.md §8.4 / R10 / M12）：注解表
+    //
+    // 🔴 M12（发射点写死）：本段**必须**在本函数内、尤其 `"} // namespace aura_rt::meta"`
+    //    （本函数末尾）**之前** —— `meta.h:89-90` 的 `extern` 声明在 `aura_rt::meta` 里，
+    //    定义落在别的命名空间 ⇒ 链接期 **undefined reference**。
+    // 🔴 顺序（审查 🔴-3）：**先**逐条发射字段静态数组（`emitAnnotArrays`），**再**发射表行
+    //    （表行只引用数组名）—— 反过来在聚合初始化里写字段值会产不出合法 C++。
+    // 🔴 R10 第一处（表级）：`reflectUsed && n == 0` ⇒ 零长度数组 `= { };` **非法**（C++ 标准
+    //    禁止零长度数组）⇒ 发**占位单条** `{ 0u, 0u, nullptr, nullptr, nullptr, 0u }` +
+    //    `kAnnotCount = 0`（`AnnotEntry` 6 字段，`{ {} }` 也不可行）。
+    // ============================================================
+    if (reflectUsed) {
+        std::ostringstream a;
+        // ① 先发射字段数组：`static const char* const kAnnotNames_i[] = {...};`
+        //    （`AnnotEntry::fieldNames/fieldValues` 是 `const char* const*`，不能花括号直接初始化）
+        uint32_t n = 0;
+        for (const auto& s : syms)
+            for (const auto& an : s.annotations) { emitAnnotArrays(a, n, an); ++n; }
+        for (const auto& t : tys)
+            for (const auto& an : t.annotations) { emitAnnotArrays(a, n, an); ++n; }
+        // ② 再发射表（引用数组名）。R10：**零长度数组非法** ⇒ n==0 时发射「占位单条 + 计数 0」
+        if (n == 0) {
+            a << "const AnnotEntry kAnnotTable[] = { { 0u, 0u, nullptr, nullptr, nullptr, 0u } };\n";
+            a << "const uint32_t   kAnnotCount   = 0;\n";
+        } else {
+            a << "const AnnotEntry kAnnotTable[] = {\n";
+            uint32_t k = 0;
+            for (const auto& s : syms)
+                for (const auto& an : s.annotations)
+                    a << "    { 0u, " << s.index << ", " << lit(an.annotator) << ", kAnnotNames_" << k
+                      << ", kAnnotValues_" << k << ", " << an.fields.size() << "u },\n", ++k;
+            for (const auto& t : tys)
+                for (const auto& an : t.annotations)
+                    a << "    { 1u, " << t.index << ", " << lit(an.annotator) << ", kAnnotNames_" << k
+                      << ", kAnnotValues_" << k << ", " << an.fields.size() << "u },\n", ++k;
+            a << "};\n";
+            a << "const uint32_t   kAnnotCount   = " << n << "u;\n";
+        }
+        o << a.str();
+    }
+
     // ---- 便利查询 ----
     o << "const FrameDesc*  frameByIndex(uint32_t i)  { return i < kFrameCount  ? &kFrameTable[i]  : nullptr; }\n";
     o << "const SymbolInfo* symbolByIndex(uint32_t i) { return i < kSymbolCount ? &kSymbolTable[i] : nullptr; }\n";
@@ -231,7 +300,7 @@ std::string renderTables(const MetaMerger& merger) {
 } // namespace
 
 // (A) 单文件 Inline：内嵌进生成的 .cpp（拼到 unit.metaImpl）
-std::string emitTablesInline(const MetaMerger& merger) {
+std::string emitTablesInline(const MetaMerger& merger, bool reflectUsed) {
     std::ostringstream o;
     o << "// ---- feature-18 P3：符号元数据表（单文件模式内嵌；本产物仅一个 TU）----\n";
     o << "// ⚠️ 若本 .cpp 将来被多个 TU 引用 ⇒ 必须切多文件 External 形态（aura.meta.h/.cpp）。\n";
@@ -239,7 +308,7 @@ std::string emitTablesInline(const MetaMerger& merger) {
     o << "\n";
     o << renderThunkDecls(merger);
     o << "\n";
-    o << renderTables(merger);
+    o << renderTables(merger, reflectUsed);   // 🔵 P5-6：注解表 gate 由此下传（唯一表渲染入口）
     return o.str();
 }
 
@@ -263,13 +332,13 @@ std::string emitMetaHeader(const MetaMerger& /*merger*/) {
 }
 
 // (C) 多文件：aura.meta.cpp（**唯一定义** + thunk 前置声明段）
-std::string emitMetaImpl(const MetaMerger& merger) {
+std::string emitMetaImpl(const MetaMerger& merger, bool reflectUsed) {
     std::ostringstream o;
     o << "#include \"aura.meta.h\"\n";
     o << "\n";
     o << renderThunkDecls(merger);
     o << "\n";
-    o << renderTables(merger);
+    o << renderTables(merger, reflectUsed);   // 🔵 P5-6：注解表 gate（M13 级联：仅本函数 + emitTablesInline）
     return o.str();
 }
 

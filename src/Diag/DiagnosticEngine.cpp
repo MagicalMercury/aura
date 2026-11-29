@@ -29,8 +29,9 @@ void DiagnosticEngine::report(const Diagnostic& diag) {
 // ============================================================
 // 便捷方法（带错误码）
 // ============================================================
-void DiagnosticEngine::error(int line, int col, DiagCode code, const std::string& msg, const std::string& hint) {
-    report(Diagnostic{DiagSeverity::Error, code, SourceRange{line, col, col}, msg, hint, {}});
+void DiagnosticEngine::error(const int line, const int col, const DiagCode code, const std::string& msg, const std::string& hint) {
+    report(Diagnostic{.severity = DiagSeverity::Error, .code = code,
+        .range = SourceRange{.line = line, .colStart = col, .colEnd = col}, .message = msg, .fixHint = hint, .notes = {}});
 }
 
 void DiagnosticEngine::error(const ASTNode& node, DiagCode code, const std::string& msg, const std::string& hint) {
@@ -40,20 +41,23 @@ void DiagnosticEngine::error(const ASTNode& node, DiagCode code, const std::stri
 // ============================================================
 // 兼容旧 API（无错误码，默认 None）
 // ============================================================
-void DiagnosticEngine::error(int line, int col, const std::string& msg, const std::string& hint) {
-    report(Diagnostic{DiagSeverity::Error, DiagCode::None, SourceRange{line, col, col}, msg, hint, {}});
+void DiagnosticEngine::error(const int line, const int col, const std::string& msg, const std::string& hint) {
+    report(Diagnostic{.severity = DiagSeverity::Error, .code = DiagCode::None,
+        .range = SourceRange{.line = line, .colStart = col, .colEnd = col}, .message = msg, .fixHint = hint, .notes = {}});
 }
 
 void DiagnosticEngine::error(const ASTNode& node, const std::string& msg, const std::string& hint) {
     error(node.line, node.col, msg, hint);
 }
 
-void DiagnosticEngine::warn(int line, int col, const std::string& msg) {
-    report(Diagnostic{DiagSeverity::Warning, DiagCode::None, SourceRange{line, col, col}, msg, {}, {}});
+void DiagnosticEngine::warn(const int line, const int col, const std::string& msg) {
+    report(Diagnostic{.severity = DiagSeverity::Warning, .code = DiagCode::None,
+        .range = SourceRange{.line = line, .colStart = col, .colEnd = col}, .message = msg, .fixHint = {}, .notes = {}});
 }
 
-void DiagnosticEngine::note(int line, int col, const std::string& msg) {
-    report(Diagnostic{DiagSeverity::Note, DiagCode::None, SourceRange{line, col, col}, msg, {}, {}});
+void DiagnosticEngine::note(const int line, const int col, const std::string& msg) {
+    report(Diagnostic{.severity = DiagSeverity::Note, .code = DiagCode::None,
+        .range = SourceRange{.line = line, .colStart = col, .colEnd = col}, .message = msg, .fixHint = {}, .notes = {}});
 }
 
 // ============================================================
@@ -79,9 +83,9 @@ void DiagnosticEngine::buildLineOffsets() const {
 std::string DiagnosticEngine::getSourceLine(int line) const {
     if (source_.empty() || line < 1) return {};
     buildLineOffsets();
-    if (line >= 1 && line <= (int)lineOffsets_.size()) {
-        size_t start = lineOffsets_[line - 1];
-        size_t end = (line < (int)lineOffsets_.size()) ? lineOffsets_[line] - 1
+    if (line >= 1 && line <= static_cast<int>(lineOffsets_.size())) {
+        const size_t start = lineOffsets_[line - 1];
+        const size_t end = (line < static_cast<int>(lineOffsets_.size())) ? lineOffsets_[line] - 1
                                                         : source_.size();
         auto sv = std::string_view(source_).substr(start, end - start);
         // 去尾 \r
@@ -103,21 +107,19 @@ void DiagnosticEngine::print(std::ostream& os) const {
         os << ": " << diag.message << "\n";
 
         // --- 文件位置 ---
-        const std::string& f = !diag.file.empty() ? diag.file : fileName_;
-        if (!f.empty())
+        if (const std::string& f = !diag.file.empty() ? diag.file : fileName_; !f.empty())
             os << "  --> " << f << ":" << diag.range.line << ":" << diag.range.colStart << "\n";
         else
             os << "  --> line " << diag.range.line << ":" << diag.range.colStart << "\n";
 
         // --- 源码行 ---
-        auto srcLine = getSourceLine(diag.range.line);
-        if (!srcLine.empty()) {
+        if (auto srcLine = getSourceLine(diag.range.line); !srcLine.empty()) {
             os << "   |\n";
             os << diag.range.line << " | " << srcLine << "\n";
             os << "   | ";
             // caret 指向错误位置
             for (int i = 1; i < diag.range.colStart; ++i) {
-                if (i <= (int)srcLine.size() && srcLine[i - 1] == '\t')
+                if (i <= static_cast<int>(srcLine.size()) && srcLine[i - 1] == '\t')
                     os << '\t';
                 else
                     os << ' ';

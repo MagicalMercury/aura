@@ -94,7 +94,7 @@ void CodeGenerator::genFutureDrive(std::ostream& cpp,
         indentLevel_++;
         writeLine(cpp, "if (!_u5has" + sfx + ") { _u5has" + sfx + " = true; _u5err" + sfx +
                        " = _u5e" + sfx + "; }");
-        writeLine(cpp, "else { std::fprintf(stderr, \"[aura_rt] additional sync error\\n\"); aura_rt::formatErrorStack(_u5e" + sfx + "); }");
+        writeLine(cpp, R"(else { std::fprintf(stderr, "[aura_rt] additional sync error\n"); aura_rt::formatErrorStack(_u5e)" + sfx + "); }");
         indentLevel_--;
         writeLine(cpp, "}");
     } else {
@@ -107,7 +107,7 @@ void CodeGenerator::genFutureDrive(std::ostream& cpp,
             indentLevel_++;
             writeLine(cpp, "if (!_u5has" + sfx + ") { _u5has" + sfx + " = true; _u5err" + sfx +
                            " = _u5e" + sfx + "; }");
-            writeLine(cpp, "else { std::fprintf(stderr, \"[aura_rt] additional sync error\\n\"); aura_rt::formatErrorStack(_u5e" + sfx + "); }");
+            writeLine(cpp, R"(else { std::fprintf(stderr, "[aura_rt] additional sync error\n"); aura_rt::formatErrorStack(_u5e)" + sfx + "); }");
             indentLevel_--;
             writeLine(cpp, "}");
         } else {
@@ -117,13 +117,13 @@ void CodeGenerator::genFutureDrive(std::ostream& cpp,
 }
 
 std::string CodeGenerator::resolveFutureVar(const std::string& name) const {
-    if (name.empty() || !futureVars_.count(name)) return std::string();
+    if (name.empty() || !futureVars_.contains(name)) return {};
     // 沿别名链走到源头；带步数上限防环（正常登记不会成环，防御性）
     std::string cur = name;
     for (int guard = 0; guard < 64; ++guard) {
         auto it = futureAliasOf_.find(cur);
         if (it == futureAliasOf_.end()) break;
-        if (!futureVars_.count(it->second)) break;   // 链尾已被注销
+        if (!futureVars_.contains(it->second)) break;   // 链尾已被注销
         if (it->second == cur) break;
         cur = it->second;
     }
@@ -144,6 +144,7 @@ CompileUnit CodeGenerator::generate(const Program& program,
     nsName_          = nsName;    // §3.4(c)/V2：缓存的命名空间（genDecl 分派内没有 `unit`，只能用成员）
     metaCollector_   = metaCollector;  // per-module 收集目标（线程私有）；NullMetadata = 本趟不收集 ⇒ 不注入帧/行号（§11.11 门控）
     metaMode_        = config.metaMode;  // 🔴 O5：CodeGenerator 逐字段拷贝配置，**没有** config_ 成员
+    reflectUsed_     = config.reflectUsed;   // 🔵 feature-21 P5-6（§10）：运行期注解表 gate（显式成员，M13）
     ioSync_ = config.ioSync;
     crossDefaults_ = crossDefaults;   // C5.4: 跨模块函数默认参数表
     crossModuleParamSemTypes_ = crossParamSemTypes;  // bug-06: 跨模块函数形参 SemType 表
@@ -327,7 +328,7 @@ CompileUnit CodeGenerator::generate(const Program& program,
         auto* t = dynamic_cast<const TypeDecl*>(d.get());
         if (!t || !t->type) continue;
         if (!dynamic_cast<const EnumTypeExpr*>(t->type.get())) continue;
-        if (enumTypes_.count(t->name) == 0)
+        if (!enumTypes_.contains(t->name))
             error(*t, "enum '" + t->name + "' SemType is missing at the end of the first pass "
                   "(enumTypes_ not filled before generation; internal ordering bug - "
                   "see change.md §4.8 Step 0)");
@@ -357,7 +358,7 @@ CompileUnit CodeGenerator::generate(const Program& program,
             if (!d) continue;
             if (isComptimeDecl(*d)) continue;   // feature-21：`#fun` 不参与协程判定
             if (auto* f = dynamic_cast<const FunDecl*>(d.get())) {
-                if (coroutineFunctions_.count(f->name)) continue;
+                if (coroutineFunctions_.contains(f->name)) continue;
                 if (decideCoro(*f) == CoroDecision::Coroutine) {
                     coroutineFunctions_.insert(f->name);
                     changed = true;
@@ -365,7 +366,7 @@ CompileUnit CodeGenerator::generate(const Program& program,
             }
             if (auto* m = dynamic_cast<const MethodDecl*>(d.get())) {
                 std::string key = m->receiverType + "." + m->name;
-                if (coroutineFunctions_.count(key)) continue;
+                if (coroutineFunctions_.contains(key)) continue;
                 if (decideCoro(*m) == CoroDecision::Coroutine) {
                     // 方法键 = "ReceiverType.methodName"（与 methodDefaultArgs_/methodParamCppTypes_
                     // 同键格式）：避免同名方法跨不同 receiver 互相污染协程判定。
@@ -387,7 +388,7 @@ CompileUnit CodeGenerator::generate(const Program& program,
             for (auto& im : iface->methods) {
                 if (!im.defaultBody) continue;
                 std::string key = iface->name + "." + im.name;
-                if (coroutineFunctions_.count(key)) continue;
+                if (coroutineFunctions_.contains(key)) continue;
                 if (decideCoro(*im.defaultBody)) {
                     coroutineFunctions_.insert(key);
                     changed = true;
@@ -485,7 +486,7 @@ CompileUnit CodeGenerator::generate(const Program& program,
                     std::set<std::string> retGen;
                     collectTParams(*m->returnType, retGen);
                     for (auto& g : retGen)
-                        if (std::find(mtp.begin(), mtp.end(), g) == mtp.end()) {
+                        if (std::ranges::find(mtp, g) == mtp.end()) {
                             pm.returnTypeStr = "auto";
                             break;
                         }
@@ -499,7 +500,7 @@ CompileUnit CodeGenerator::generate(const Program& program,
                 // 方法协程化：体内含异步操作（sync/spawn/io/channel）的方法 → struct 内
                 // 声明包 aura_rt::task<ret>（与定义侧 genMethodDecl 对称）。auto 返回
                 // （泛型闭包）保持 auto（无法表达 task<auto>，声明/定义两侧一致）。
-                if (coroutineFunctions_.count(m->receiverType + "." + m->name)
+                if (coroutineFunctions_.contains(m->receiverType + "." + m->name)
                     && pm.returnTypeStr != "auto") {
                     pm.returnTypeStr = "aura_rt::task<" + pm.returnTypeStr + ">";
                 }
@@ -515,7 +516,7 @@ CompileUnit CodeGenerator::generate(const Program& program,
                     std::set<std::string> recvGen(m->receiverTypeArgs.begin(),
                                                   m->receiverTypeArgs.end());
                     for (auto& g : mtp)
-                        if (!recvGen.count(g)) pm.templateParams.push_back(g);
+                        if (!recvGen.contains(g)) pm.templateParams.push_back(g);
                 }
                 pendingMethods_.push_back(std::move(pm));
             }
@@ -551,9 +552,9 @@ CompileUnit CodeGenerator::generate(const Program& program,
     // 此时所有 record struct 已完整定义，适配器内联方法体可安全解引用 record 方法
     for (auto* i : allIfaces_) {
         for (auto& [rec, ifaces] : interfaceImplementations_) {
-            if (!ifaces.count(i->name)) continue;
+            if (!ifaces.contains(i->name)) continue;
             std::string key = rec + i->name;
-            if (ifaceAdapterCache_.count(key)) continue;
+            if (ifaceAdapterCache_.contains(key)) continue;
             ifaceAdapterCache_.insert(key);
             genIfaceAdapter(header, rec, *i);
         }
@@ -623,7 +624,7 @@ CompileUnit CodeGenerator::generate(const Program& program,
             //   语言侧 v1 本就不支持 enum 的方法值一等化（§4.9.4-L7）⇒ **跳过**（不发 thunk）：
             //   表项随后被 `pruneUnmaterialized` 降级（`thunkName` 清空 ⇒ 渲染 `nullptr`、
             //   且不发 thunk 前置声明），与 `main` 同款 ⇒ 无悬空、无坏 C++。
-            if (md && enumTypes_.count(md->receiverType) != 0) continue;
+            if (md && enumTypes_.contains(md->receiverType)) continue;
 
             // ---- 构造签名（两个生成器共用的 `spec.sig`）----
             auto sig = std::make_unique<FuncSemType>();
@@ -779,7 +780,7 @@ CompileUnit CodeGenerator::generate(const Program& program,
         // 🔴 O27：`registeredTypes_` 实为 `std::unordered_map<std::string,bool>`（CodeGen.h:845）⇒
         //   必须结构化绑定遍历（原写 `for (const auto* t : registeredTypes_)` **编不过**）。
         for (const auto& [name, isHeap] : registeredTypes_) {
-            if (fnNames.count(name)) continue;   // 函数名不是类型（见上方注释）
+            if (fnNames.contains(name)) continue;   // 函数名不是类型（见上方注释）
             MetaTypeRec trec;
             trec.name = name;
             // 历史说明（保留可读性）：`kTypeRecord` / `kTypeHeap` 在本仓**不存在**（§3.1 的枚举是
@@ -791,7 +792,7 @@ CompileUnit CodeGenerator::generate(const Program& program,
             // enum 身份判据容器 = enumTypes_（第一遍 :257-260 装填；缺失由 Step 0 gate
             //   :323-332 与 DeclFun::genMethodDecl 的硬失败兜底，见 v1 change.md:2311）。
             //   ⚠️ 不得用 isHeap 判：它在上一行被显式丢弃，且 enum 与 record 的 isHeap 语义不同源。
-            trec.kind = enumTypes_.count(name) ? (1u << 9)    // TypeKindBits::Enum（meta.h:33）
+            trec.kind = enumTypes_.contains(name) ? (1u << 9)    // TypeKindBits::Enum（meta.h:33）
                                               : (1u << 0);   // TypeKindBits::Record
             trec.nsName = nsName_;
             trec.descSymbol = "";      // 🔴 O11：基础投影阶段 desc 恒为空串（不解析 `_desc` 列）
@@ -801,13 +802,29 @@ CompileUnit CodeGenerator::generate(const Program& program,
         }
     }
 
+    // ============================================================
+    // 🔵 feature-21 Phase 5（P5-6，change.md §8.3 / M14）：注解配对
+    //
+    // ⚠️ **M14 时序写死**：A 遍符号收集（`:859-` 的 `collectSymbol`）+ 类型收集（上方
+    //    `registeredTypes_` 循环）**之后**、`finalize()` **之前** —— 单文件 `finalize()` 在下方
+    //    Inline 块内（`single.finalize()`），多文件在 `main.cpp` 主线程的汇总段。
+    //    此刻 `MetaSymbolRec::index` / `MetaTypeRec::index` **仍未分配**（`collectAnnotations`
+    //    只追加 `annotations`）；`renderTables` 之后才读 `index` 渲染 `kAnnotTable`。
+    // ⚠️ 顺序错（放到 `finalize()` 之后）**不会崩**，但 `kAnnotTable` 的 index 会与
+    //    `kSymbolTable` / `kTypeTable` 错位（静默错条目）。
+    // ⚠️ 线程：per-module collector 是本模块线程私有 ⇒ 仍无锁（多文件并行安全）。
+    // ============================================================
+    if (metaCollector_)
+        metaCollector_->collectAnnotations(metaCollector_->moduleKey(), config.annotations);
+
     // §3.5(e)：Inline 模式且注入了 collector ⇒ 生产 metaImpl（复用 MetaMerger 的**单模块形态**，
     //   这样 emitTablesInline 只需一套签名 —— O1 的类设计天然支持）。
     if (metaMode_ == CodeGenConfig::MetaMode::Inline && metaCollector_) {
         MetaMerger single;
         single.addModule(*metaCollector_);
         single.finalize();
-        unit.metaImpl = MetaEmit::emitTablesInline(single);   // 表定义段（自含 include + thunk 前置声明）
+        // 🔵 P5-6（M13）：`reflectUsed_` 下传（本模块的 gate；多文件走 main.cpp 的 emitMetaImpl）
+        unit.metaImpl = MetaEmit::emitTablesInline(single, reflectUsed_);   // 表定义段（自含 include + thunk 前置声明）
     }
     // External 模式：metaImpl 留空（表由 aura.meta.cpp 承载，见 §3.6b）
 
@@ -823,6 +840,33 @@ CompileUnit CodeGenerator::generate(const Program& program,
 void CodeGenerator::genDecl(std::ostream& h, std::ostream& cpp,
                              const Decl& decl, CompileUnit& /*unit*/,
                              bool declarationsOnly) {
+    // ============================================================
+    // 🔵 feature-21 Phase 5（P5-6，change.md §8.5 / M10 / K2）：`#type` 合成 `MetaTypeRec`
+    //
+    // ⚠️ **M10 插入点写死**：必须在下面 `if (isComptimeDecl(decl)) return;` **之前** ——
+    //    `isComptimeDecl` 对 `MetaTypeDecl` 直接返回 true（`AST/Stmt.h:687`），放它之后
+    //    ⇒ `#type` 永远到不了插入点（v4 的「`isComptimeDecl` 特判处」是错的）。
+    // ⚠️ 门控（审查 🔴-6）：仅 **A 遍**（`declarationsOnly`）+ 仅 **`reflectUsed_`** + 仅 **`pub`**
+    //    + `metaCollector_` 非空 —— 四项缺一不收集（零成本：无 import reflect 时产物逐字节不变）。
+    // ⚠️ **K2：与同名 `type E` 不去重**（允许两条）：
+    //    · `#type` 走本分支（`kind` 带 bit10 = CompileTime，`typeByName` 第一轮只认 bit10 ⇒ D31 优先）；
+    //    · 普通 `type E` 仍走 `generate()` 末尾按 `registeredTypes_` 的收集（kind = Record/Enum）。
+    //    多一条普通记录对 `kTypeCount` 无害（索引稳定、`#type` 在前），B7' 期望 `kind()=="type"`。
+    // ⚠️ `kind` 写**等值字面量** `(1u << 10)` 而非 `aura_rt::meta::TypeKindBits::CompileTime`：
+    //    `src/` **不 include runtime 头**（全仓零命中）⇒ 照 §8.5 的写法会「未声明」编不过；
+    //    与下方 `rec.flags` 的 `1u << 0` / `1u << 1` 同款既有惯例（Y4 的位值见 `runtime/meta.h`）。
+    // ============================================================
+    if (auto* md = dynamic_cast<const MetaTypeDecl*>(&decl)) {
+        // 仅 A 遍 + 仅 reflectUsed + 仅 pub + metaCollector_ 非空（审查 🔴-6）
+        if (declarationsOnly && reflectUsed_ && md->isPublic && metaCollector_) {
+            MetaTypeRec rec;
+            rec.name = md->name;
+            rec.kind = static_cast<uint32_t>(1u << 10);   // TypeKindBits::CompileTime（Y4：全限定枚举在 runtime/meta.h）
+            rec.nsName = "";     // Y6：`#type` 无 C++ `_desc`（纯编译期声明）⇒ nsName 空；kTypeTable 的 desc = nullptr，GC 不追踪
+            metaCollector_->collectType(std::move(rec));
+        }
+        return;                                   // 其余 #type 仍跳过
+    }
     // feature-21：编译期声明一律不生成（`#fun` / `#` 接收者方法 / `#type` / `#const`）
     if (isComptimeDecl(decl)) return;
     if (auto* t = dynamic_cast<const TypeDecl*>(&decl)) {
@@ -868,7 +912,7 @@ void CodeGenerator::genDecl(std::ostream& h, std::ostream& cpp,
             //   **从不 include runtime 头**（全仓零命中）⇒ 照抄**编不过**。故此处写等值字面量
             //   （bit0 = throws、bit1 = coroutine，与 runtime/meta.h 的 SymbolFlags 对齐）。
             rec.flags   = (f->throws ? (1u << 0) : 0u)
-                        | (coroutineFunctions_.count(f->name) ? (1u << 1) : 0u);
+                        | (coroutineFunctions_.contains(f->name) ? (1u << 1) : 0u);
             rec.ownerName = "";                                 // 函数无 owner
             rec.nsName    = nsName_;                            // 🔴 O26-①：genDecl 内 `unit` 被注释掉（B9）
             rec.isFrame   = true;                               // §3.2.2：函数/方法恒进帧表
@@ -893,7 +937,7 @@ void CodeGenerator::genDecl(std::ostream& h, std::ostream& cpp,
             rec.defLine = static_cast<uint32_t>(decl.line);
             rec.kind    = 1;                                    // SymbolKind::Method
             rec.flags   = (m->throws ? (1u << 0) : 0u)
-                        | (coroutineFunctions_.count(m->receiverType + "." + m->name)
+                        | (coroutineFunctions_.contains(m->receiverType + "." + m->name)
                                ? (1u << 1) : 0u);
             rec.ownerName = m->receiverType;
             rec.nsName    = nsName_;
@@ -914,7 +958,7 @@ void CodeGenerator::genDecl(std::ostream& h, std::ostream& cpp,
 
 void CodeGenerator::newline(std::ostream& os) { os << '\n'; }
 
-void CodeGenerator::indent(std::ostream& os) {
+void CodeGenerator::indent(std::ostream& os) const {
     for (int i = 0; i < indentLevel_; ++i) os << "    ";
 }
 
@@ -958,7 +1002,7 @@ std::string CodeGenerator::indentStr() const {
     return std::string(static_cast<size_t>(indentLevel_) * 4, ' ');
 }
 
-std::string CodeGenerator::safeName(const std::string& name) const {
+std::string CodeGenerator::safeName(const std::string& name) {
     // C++ 关键字/保留字冲突保护 — 编译器遇到冲突变量名时加后缀 _
     static const std::unordered_set<std::string> cppKeywords = {
         "class", "template", "typename", "auto", "const", "new",
@@ -975,7 +1019,7 @@ std::string CodeGenerator::safeName(const std::string& name) const {
         "alignas", "alignof", "and", "and_eq", "bitand", "bitor",
         "compl", "not", "not_eq", "or", "or_eq", "xor", "xor_eq"
     };
-    if (cppKeywords.count(name)) return name + "_";
+    if (cppKeywords.contains(name)) return name + "_";
     return name;
 }
 
@@ -983,7 +1027,7 @@ std::string CodeGenerator::safeName(const std::string& name) const {
 // 错误
 // ============================================================
 
-void CodeGenerator::error(const ASTNode& node, const std::string& msg) {
+void CodeGenerator::error(const ASTNode& node, const std::string& msg) const {
     diag_.error(node, "codegen: " + msg);
 }
 

@@ -1,135 +1,130 @@
-# 审查报告：`plan/编译期缺陷修复-bug120-124.md`
+# 最终审查报告：plan/feature-21-phase5c.md v3
 
-- **审查对象**：`plan/编译期缺陷修复-bug120-124.md`（352 行，2026-11-14 17:49 版）
-- **审查方式**：全文逐条核 + 源码直接实证（本报告引用的 `文件:行号` 均为本轮实读，不复用记忆）
-- **总裁决**：**需修改（Changes Requested）** —— 3 项 🔴 必须改完再放行（其中 1 项需主人裁定）；9 项 🟡
-
----
-
-## 一、已实证成立、可直接沿用的部分
-
-1. **A1/A2/A3 架构事实成立**：分派在 `src/CompileTime/Evaluator.cpp:128`（`evalExpr`），`:143 evalBinary / :158 evalCall / :159 evalMethod / :160 evalMetaCall`；块作用域 `Env local`（`:399`）；`CallGuard` 在 `Evaluator.h:118-130`，上限 `maxCallDepth=256`（`Evaluator.h:43`）。
-2. **bug-120 定性成立**：深度检查在调用入口，C++ 栈每层消耗多帧，深递归先 `0xC00000FD`。
-3. **bug-121 前提成立**：运行期 list/Optional 是堆指针（`src/CodeGen/TypeMap.cpp:529-535`；`runtime/builtin/optional.h:28 struct Optional : GcObject`）；Sema 对 `==/!=` 不做类型限制（`src/Sema/Checker/ExprInfer.cpp:591-602`）；编译期 `Value::equals` 纯结构递归（`src/CompileTime/Value.h:62-83`，字段 `:34-45` 无身份位）→ 漂移真实存在。
-4. **bug-122 AST 事实成立**：`src/Parser/ExprParser.cpp:500-505` + `parseMetaSuffix`（`:521-539`）产出 `MetaCallExpr(callee=MetaMemberExpr(...))`；`evalMetaCall` 在 `Evaluator.cpp:529-530` 只接受 `MetaValueRefExpr`；`callBuiltinMethod` 只消费 `call.args` 与 `fail(call,...)`，不碰 `call.object`（`Evaluator.h:93-94`）→ 抽 `callMethodOn` 的方案可行。
-5. **bug-124 前提成立**：`Kind::Union` 无构造点（`Value.h:73/111` 等引用点与 plan D1 一致），"标注 + payload 回写"（`EvalPass.cpp:535-542`）属实。
-6. **A19 运行期变量拦截真实存在**：`Evaluator.cpp:139-140`（引用）、`:283-284`（赋值）——这恰好推翻 §7.1 的部分用例构造（见 🔴-2）。
+- **审查对象**：[feature-21-phase5c.md](file:///d:/you/Aura/plan/feature-21-phase5c.md)（v3，359 行）
+- **审查方式**：复核二轮 N1–N18 的修法落点 + 对 v3 新增伪代码/接口做定向源码比对
+- **结论**：**需修改（Changes Requested）**——架构与设计已收敛，仅剩 **4 项必修**（1 处编译错、1 处结构错、1 处声明语法错、1 个不可执行测试）与 8 项建议；修完即可进入实施
 
 ---
 
-## 二、🔴 阻塞问题
+## 1. 二轮问题复核（N1–N18）
 
-### 🔴-1 `task.h` 骨架不具备「续体 + 对称转移 + 异常穿透」，核心承诺在骨架下不成立
+| # | 状态 | 证据 |
+| :-: | :---: | :--- |
+| N1 返回契约 | ✅ | §3.4.3 统一返回 `bool`；§3.4.2 直接 `bool passed = ...`（但 error 语义见 F5） |
+| N2 `*fi->typeParams` | ✅ | §3.4.2 已改 `fi->typeParams`（[DeclIndex.h:25](file:///d:/you/Aura/src/CompileTime/DeclIndex.h#L25)） |
+| N3 模块过滤 | ✅ | §3.4.1 `rec.modulePath != modulePath_ → continue` + 空 meta/mountWhere 跳过 |
+| N4 可变访问 | ✅ | §3.4.1/§4 `recordsMutable()` |
+| N5 `literalText` 定义 | ✅ | §3.7 给 inline 定义 + `<string>/<string_view>/Value.h` |
+| N6 Guard 可见性 | ✅ | §3.2 `Evaluator` public 嵌套类（声明语法见 F3） |
+| N7 `makeTargetView` 可见性 | ✅ | §3.1/§4 public |
+| N8 `lastMountFail_` 清空 | ⚠️ | 每条记录前清空已写；同记录内跨 item 残留见 F7 |
+| N9 X4 文案 | ❌ | 伪代码取 `e.msg`（字段实为 `message`，见 F1） |
+| N10 下标/Pack/findByResult | ⚠️ | 下标循环 + findByResult 已写；Pack 递归结构错（F2） |
+| N11 `targetNameOf` 兜底 | ✅ | §3.1 `""` + `declKindName` 的 `"decl"` |
+| N12 顺序语义 | ✅ | §3.3 明写「表序 = 反序收集序」 |
+| N13 `displayNameOfComptimeValue` | ⚠️ | 收敛到 `reflectViewTypeName`，裸 `\x1freflect` 有行为差异（F6） |
+| N14 Optional 优先级 | ✅ | §3.1 先 `TypeInfo::Kind`，Record 误判才 fallback |
+| N15 Pack 伪代码 | ❌ | 已补分支，但递归把 `Bound` 当 `WhereItem` 传（F2） |
+| N16 annotator 注释 | ✅ | §3.3 已改 |
+| N17 可见 ≠ 已校验 | ✅ | §3.2/§3.3 注明 |
+| N18 X5 Optional 断言 | ✅ | §6 X5 增 `p.type.kind()=="optional"` |
 
-计划 §4.3 骨架（plan:204-222）只有 `std::suspend_always final_suspend()`、占位 `struct Awaiter { ... };`，`wait()` 描述为 `while(!h.done()) h.resume()`（plan:197）。缺三件关键件：
+---
 
-1. **无续体（continuation）**：promise 里没有保存父协程句柄的字段，子协程 `final_suspend` 无法把控制权交回父协程；
-2. **无对称转移**：`Awaiter::await_suspend` 必须返回 `std::coroutine_handle<>`（子句柄），让当前 resume 帧退栈后再恢复子协程。否则两条路都是错的：
-   - 若在 `await_suspend` 里同步 `child.h.resume()` ⇒ C++ 栈仍为 O(depth)，**bug-120 原样未修**；
-   - 若"挂起父 + 无人恢复" ⇒ `while(!h.done()) h.resume()` 会对一个悬挂在 `co_await` 的协程再次 `resume`，属 UB（崩溃）。
-3. **`await_resume` 未要求重抛子协程异常**：骨架只在 `wait()` 层提重抛。父协程 `co_await` 失败子协程时，若 `await_resume` 不重抛 `err`，会拿默认构造的 `Value` 继续跑 ⇒ **错误被静默吞掉**（可能产出错误的编译结果而非诊断），比崩溃更糟；违背 A5 的传播契约。
+## 2. 必修项（F1–F4）
 
-最小补齐骨架（实施批可直接用作基线，仍应在 change.md 中定稿）：
+### F1 `e.msg` 字段不存在（编译错）🔴
 
-```cpp
-template <class T>
-struct Task {
-    struct promise_type {
-        T value{}; std::exception_ptr err;
-        std::coroutine_handle<> continuation = std::noop_coroutine(); // 父协程
-        Task get_return_object() {
-            return Task{std::coroutine_handle<promise_type>::from_promise(*this)};
-        }
-        std::suspend_never initial_suspend() noexcept { return {}; }
-        struct FinalAwaiter {
-            bool await_ready() noexcept { return false; }
-            std::coroutine_handle<> await_suspend(
-                std::coroutine_handle<promise_type> h) noexcept {
-                return h.promise().continuation;      // 对称转移回父协程
-            }
-            void await_resume() noexcept {}
-        };
-        FinalAwaiter final_suspend() noexcept { return {}; }
-        void return_value(T v) { value = std::move(v); }
-        void unhandled_exception() { err = std::current_exception(); }
-    };
-    struct Awaiter {
-        std::coroutine_handle<promise_type> h;
-        bool await_ready() const noexcept { return !h || h.done(); }
-        std::coroutine_handle<> await_suspend(std::coroutine_handle<> parent) noexcept {
-            h.promise().continuation = parent;        // 登记续体
-            return h;                                 // 对称转移到子协程
-        }
-        T await_resume() {
-            if (h.promise().err) std::rethrow_exception(h.promise().err);
-            return std::move(h.promise().value);
-        }
-    };
-    // operator co_await / move-only / 析构 destroy / wait()（root 级重抛 err）
-};
+- §3.4.2（:149）`record(itemIndex, packPath, name, false, e.msg);`
+- `EvalFailure` 只有 `node` / `message` / `stack`（[Evaluator.h:38-44](file:///d:/you/Aura/src/CompileTime/Evaluator.h#L38-L44)；现有消费点 `handleFailure` 用 `f.message`，[EvalPass.cpp:93-101](file:///d:/you/Aura/src/CompileTime/EvalPass.cpp#L93-L101)）。
+- 改为 `e.message`。这是 N9 修法的落点，改完 X4 文案即符合预期。
+
+### F2 Pack 递归把 `Bound` 当 `WhereItem` 传（结构错）🔴
+
+§3.4.2 伪代码：
+
+```
+evalByForItem(rec, itemIndex, item, packPath):
+    if (!mountTargetMatches(rec.decl, item.target)) return;
+    ...
+    } else if (item.bound.Kind == Bound::Kind::Pack) {
+        for (k, sub) in item.bound.pack.enumerate():
+            evalByForItem(rec, itemIndex, sub, packPath);   // ← sub 是 Bound，无 .target/.bound
 ```
 
-**必须补的验收用例**：异常穿透——`#{ return #boom(1) + 1 }`（`#boom` 内 `fail`）必须报原诊断，且不得以默认值继续。
+- 函数首行就访问 `item.target`，而 `sub` 是 `Bound`（[Stmt.h:360-365](file:///d:/you/Aura/src/AST/Stmt.h#L360-L365)）⇒ 实现必然编不过或需临时绕开。
+- 应拆两层：
+  - `evalByForItem(rec, itemIndex, const WhereItem& item, path)`：只做 target 匹配 + 分派；
+  - `evalByForBound(rec, itemIndex, const Bound& b, path)`：`By` ⇒ `evalOneBy`；`Pack` ⇒ 对 `b.pack[k]` 递归 `evalByForBound`（push/pop `k`）。
+- 同一缺陷在 §3.6 的 Sema 侧不存在（Pack 递归直接对 `Bound`），所以只需修 EvalPass 伪代码。
 
-### 🔴-2 §7.1 / §3.6 的 `==` 用例构造错误：会先撞 A19，期望值根本到不了
+### F3 `struct ct::MountRecord;` 前向声明语法非法 🟠
 
-- plan:289-290 `EqListIdentity`：`let a=[1,2]; let b=[1,2]; #(a==b)` → 期望 false
-- plan:290 `EqListSameBinding`：`let a=[1,2]; #(a==a)` → 期望 true
-- plan:111 §3.6：`let a = [1,2]; let b = a; a == b` → 编译期 true
+- §3.2 与 §4 文件表均写 `struct ct::MountRecord;`（Evaluator.h / SemAnalyzer.h）。
+- 带限定名的 elaborated-type-specifier **不能引入新类型**；且两个头的命名空间环境不同：
+  - [Evaluator.h:33-38](file:///d:/you/Aura/src/CompileTime/Evaluator.h#L33-L38) 已在 `namespace Aura::ct` 内 ⇒ 写 `struct MountRecord;`；
+  - [SemAnalyzer.h:19-25](file:///d:/you/Aura/src/Sema/SemAnalyzer.h#L19-L25) 在 `namespace Aura` 内，已有 `namespace ct { class MetaRegistry; class MountTable; }` ⇒ 在该块内加 `struct MountRecord;`。
 
-模块级 `let` 是**运行期声明**；EvalPass 求值顶层 `#(...)` 时 env 无 `a/b`，`runtimeNames_` 命中 ⇒ 报 `cannot access runtime variable 'a' in compile-time block`（`Evaluator.cpp:139-140`）。`EqRecordContent` 若同法引用运行期绑定同理。
+### F4 X7 第二个断言不可执行（测试无效）🟠
 
-正确写法（断言可达）：
-
-- `#{ let a = [1,2]; let b = [1,2]; return a == b }` → **false**
-- `#{ let a = [1,2]; return a == a }` → **true**
-- `#{ let a = [1,2]; let b = a; return a == b }` → **true**
-- record 同理：构造与绑定都放进 `#{}` 内返回。
-- `#(none() === none())` 这类无自由变量的用例可保留顶层 `#(...)`。
-
-### 🔴-3 `===` 是**新增语言语法**，不属缺陷修复；§10 漏了这项裁定
-
-plan:15 / plan:256（自认「⚠️ 新语法」）/ plan:171-178（语义判定表「写入规范与手册」）均表明这是语言面扩展。但 §10（plan:347-352）只问「协程是否接受 / record 分支 / 是否要 `!==`」，**没有问「是否接受引入 `===` 本身」**——这正是最该先裁定的。建议二选一：
-
-- **拆案**：bug-121 只做「编译期 `==` 向运行期对齐（list/Optional 身份）」，`===` 另立 feature issue；
-- **或**本 plan §10 增列该裁定项，获明确放行后再纳入（并同步 v0.4.1 规范、`READMEs/17-compile-time.md`）。
+- §6 X7 追加：`type_of(#reflect.type_of(#Player))`。
+- `#reflect.type_of` 会**求值实参**（[Evaluator.cpp:879-883](file:///d:/you/Aura/src/CompileTime/Evaluator.cpp#L879-L883)）；`#Player` 是 `MetaValueRefExpr`，只有 `#reflect` 有内置绑定，`#Player` 作为值会落到 "expression is not supported" 失败。
+- 正确写法：
+  - `#reflect.type_of(#reflect.type(#Player))`（`type` 按 AST 名查，不 evalExpr），或
+  - `#reflect.type_of(42)`（验证 Record→"reflect.*" 之外的 prim 路径，不覆盖 Y11 目标）。
+- 建议保留前者，并断言 `.name()=="reflect.Type"`。
 
 ---
 
-## 三、🟡 重要问题（不阻塞放行，但须改）
+## 3. 建议项（F5–F12）
 
-1. **身份赋值点两处清单不一致**：plan:49 写 `:903 slice(List)`、`:911 append(List)`；plan:164 写 `/900/911`。属计划内部矛盾（不依赖实施偏移），须统一；并明确 record（`:192`）与 Enum（`:224`）是否需要 `ident`——按 §4.2 语义表它们走内容/变体比较，`ident` 无消费者，建议不加。
-2. **Impact Analysis 漏「Evaluator 的直接使用者」**：plan:259 断言「仅被 EvalPass/main 使用」，但 `test/compile_time/test_eval.cpp`（27 TEST）是否直接构造 `ct::Evaluator` 未核实；若直接使用，`task<>` 签名变更会先红在测试 TU。实施前 `grep -rn "ct::Evaluator\|Evaluator eval" test/` 兜底。
-3. **C++20 协程前提未验证**：`task.h` 依赖 `<coroutine>`，plan 未提 `CMakeLists` 语言标准；若工程仍 C++17，S4a 直接失败。实施前确认/提升 `CMAKE_CXX_STANDARD`。
-4. **Sema 是 `===` 的唯一闸门**：CodeGen 兜底会原样输出 op（`ExprBinary.cpp:256-261`），任何绕过 `inferBinaryExpr` 的路径都会生成非法 C++ `a === b`。建议 Sema + CodeGen 双保险（CodeGen 加一行 `fail`）。
-5. **`append`/`slice` 身份语义需落文档**：运行期 `Array<T>::append(T)` 返回 `void` 且原地改（`runtime/builtin/array.tcc:230`），编译期 append 产生新 Value/新 ident；`a == a.append(x)` 运行期根本写不出来（void），编译期若写为 false——不构成漂移，但须在 §3.6/§9 写明「append 的返回值不承诺与接收者同身份」。
-6. **兼容性证据面太窄**：plan:263 只引 `test_eval.cpp`，未列 `example/used/`、`builtins/*.aurai`、其余 test 套件。建议落可复现命令：`grep -rn "#(" example/ builtins/ --include=*.aura` 逐条核 `==`。
-7. **回归基线数字冲突**：plan:308 写 1728，仓库 `AGENTS.md` 记 1383（2026-09-29）。以实施当天全量实测为准，文档不写死。
-8. **用例覆盖缺口**：无 `!=` 用例（身份语义的否定分支未钉）；`===` 跨类型/空容器只有表格行（plan:272-273）无用例名；`StrictEqRuntimeRejected` 未指明落在哪个 Sema 测试文件。
-9. **「7 个函数」与清单不符**：plan:191 说 7 个，实际列 8 个 +「全部 `eval*`」；真正必须协程化的是**所有直接/间接调用 `evalExpr` 的函数**（`evalUnary/evalConditional/evalList/evalRecord/evalMatch/...`），数量远超 8，工作量估算需按实复核。好消息：漏一处即编译不过（`co_await` 只能在协程内），不会静默错。
-
----
-
-## 四、对 §10 三问的意见
-
-1. **协程化是否接受**：方向正确（唯一能"真到 256 再报错"的方案），但必须先补 🔴-1 的续体/对称转移/异常穿透，再按 S4a→S4c 小步推进。若先止血，同意 fallback B'（显式帧 + 栈水位探测），但它只能"报错不崩"，须在 progress 如实标记未完成。
-2. **record 的 `==` 保持内容比较**：同意。运行期 record `==` 是 `Comparable.equal`（`runtime/builtin/interfaces.h:93-97`），编译期保持结构即一致；未 impl Comparable 在编译期不报错作为已知差异登记，合理。
-3. **`!==`**：同意不引入（`not (a === b)` 即可）。但请把「是否引入 `===` 本身」补进裁定清单（🔴-3）。
+| # | 位置 | 问题与建议 |
+| :-: | :--- | :--- |
+| **F5** | §3.4.2:147 / §3.5 | `ByResult.error` 契约自相矛盾：§3.5 注释「error 非空=求值/签名错；空+passed=false=返回 false」，但 :147 对 `passed=false` 也写 error（"predicate returned false"）⇒ §3.6 的 `!br->passed` 分支永远不可达，R4 的区分失效。建议：false 时写 `error=""`，由 Sema 统一生成文案 |
+| **F6** | §3.7 / N13 | 收敛 `displayNameOfComptimeValue` 时，裸 `\x1freflect`（`#reflect` 对象）在现实现经 `substr(1)` 得 `"reflect"`；`reflectViewTypeName` 不匹配 `"\x1freflect."` 前缀 ⇒ 原样返回哨兵串。建议 helper 增 `s=="\x1freflect" → "reflect"` 分支，或 EvalPass 只替换带 `.` 的情形 |
+| **F7** | §3.6:197 | `lastMountFail_` 只在记录开头清空：同一记录内 item0 `by` false 写入原因后，item1 的 `throws`/`impl` false 返回时仍会拼接 item0 的原因（误导）。建议每个 item 失败时覆盖/清空，或只保留「最后一个失败项」的原因 |
+| **F8** | §3.4.2:139 | `if (!fi || ambiguous)` 的 `ambiguous` 未声明；`DeclIndex::fun` 需要 `bool*` 出参（[DeclIndex.h:44-45](file:///d:/you/Aura/src/CompileTime/DeclIndex.h#L44-L45)）。伪代码补 `bool amb=false; fi=index_.fun(name,modulePath_,&amb);` |
+| **F9** | §3.2:68-81 | 访问段混排：注释称 `currentMount_` 为 private，但代码块无 `private:`（前文是 public 段）⇒ 照抄会变 public；且嵌套类定义在成员声明之前。建议先 `private: const ct::MountRecord* currentMount_ = nullptr;`，再 `public: struct CurrentMountGuard {...};` |
+| **F10** | §3.6:200 | Sema 仍用局部 `kMountTargets`/`declMatchesTarget`，而 §4 说四界白名单迁入 `MountTarget.h`；实现时须真正共用同一函数与常量，避免 Sema/EvalPass 再分叉（这正是 N3 的根因） |
+| **F11** | §6 X6 | 「`#Tag{name="q"}` 失败」若与 `p` 挂在**同一方法**上，会先触发 `collectMounts` 的重复注解错误（[EvalPass.cpp:208-211](file:///d:/you/Aura/src/CompileTime/EvalPass.cpp#L208-L211)），而不是谓词 false。测试需写明两个不同声明 |
+| **F12** | §3.3 | `metadata()`/`Target.params` 构造的 List 未设置 `v.type`；`type_of(metadata())` 会得到 `Array<unknown>`。当前用例不触发，建议在 helper 里顺手 `v.type = typeOf(v)`（或文档标注不支持） |
 
 ---
 
-## 五、修复顺序建议
+## 4. 全链路复核
 
-- **P0（放行前必须改）**：🔴-1 骨架补齐 + 异常穿透验收用例；🔴-2 全部 `#(...)` → `#{}` 改写；🔴-3 §10 增列 `===` 裁定（附拆案选项）。
-- **P1**：🟡-1/2/3/4（内部一致性 + 影响面 + 构建前提 + 双保险）。
-- **P2**：🟡-5/6/7/8/9（文档与用例补齐）。
+- **构建系统**：✅ 无 CMake 改动；`Sentinel.h`/`MountTarget.h` header-only；新测试由 `test/CMakeLists.txt:46-50` GLOB 自动纳入。
+- **Runtime**：✅ 纯编译期，零运行期产物变化。
+- **编译期链路**：❌ F1（字段名）、F2（结构）、F3（声明语法）必须修；其余路径与现有 5a/5b 代码兼容（`checkBound/checkWhere` 仅内部调用，`MountTable` 新增访问器不影响现有只读消费）。
+- **多文件**：✅ N3 过滤后，全局 `MountTable`（[main.cpp:400-401](file:///d:/you/Aura/src/main.cpp#L400-L401)）逐模块求值不再重复；`currentMount_` 指向表内元素，add 与求值分离，无悬垂。
+- **回归**：`type_of` 对 `\x1freflect.*` 的 name 改变不命中现有断言（`test_eval.cpp:951-971` 仅 int/type_equal；`:1058` 的诊断串来自 `displayNameOfComptimeValue` 的 `\x1freflect.Type` 分支，与 `reflectViewTypeName` 输出一致）。
+- **诊断可达性**：X2/X4 在 F1 修复后可达（EvalPass 不再 `diag_.error`，Sema 单条拼接）。
 
 ---
 
-## 六、本报告结论的可复跑验证
+## 5. 已知限制评估
 
-- `rg -n "cannot access runtime variable" src/CompileTime/Evaluator.cpp` → `:139-140` / `:220-221` / `:283-284`
-- `rg -n "suspend_always final_suspend|struct Awaiter" plan/编译期缺陷修复-bug120-124.md` → `:212` / `:218`
-- `rg -n "EqListIdentity|EqListSameBinding" plan/编译期缺陷修复-bug120-124.md` → `:289-290`
-- `rg -n "void Array<T>::append" runtime/builtin/array.tcc` → `:230`
-- `rg -n "while\(!h.done" plan/编译期缺陷修复-bug120-124.md` → `:197`（wait 描述）
+| 限制 | 结论 |
+| :--- | :--- |
+| 泛型侧 `by #f`（Phase 7） | 可接受，R3 已按现状改写 |
+| `Target.metadata` 不做（由 `metadata()` 提供） | 可接受 |
+| 运行期 `Entry.metadata` 不做 | 可接受 |
+| `typeNameOf` 丢 `namespacePrefix`（Y2） | 可接受（已声明），注意 `ParamSpec.type.name` 对 `mod.Point` 只余 `Point` |
+| `metadata()` 可见 ≠ 已校验（N17） | 可接受，需在 README 写明 |
+| `metadata()` 顺序 = 表序（N12） | 可接受，已写明 |
+
+---
+
+## 6. 最终裁决
+
+- [ ] 通过（Approve）
+- [x] **需修改（Changes Requested）**——仅 4 项，均为一两行级修正；修完即建议 **Approve**
+
+**必修（4 项）**
+
+1. **F1** §3.4.2 `e.msg` → `e.message`。
+2. **F2** §3.4.2 拆 `evalByForItem` / `evalByForBound`，Pack 递归传 `Bound` 而非 `WhereItem`。
+3. **F3** 前向声明按命名空间改写：`Evaluator.h` 用 `struct MountRecord;`；`SemAnalyzer.h` 在现有 `namespace ct { … }` 块内加 `struct MountRecord;`（删除 `struct ct::MountRecord;`）。
+4. **F4** X7 第二断言改为 `type_of(#reflect.type(#Player))`。
+
+**建议（8 项）**：F5–F12（见 §3），其中 F5（`ByResult.error` 契约）与 F10（Sema/EvalPass 共用四界判定）建议随 5c-3/5c-4 一并落地，避免诊断语义与判定分叉。
