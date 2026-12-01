@@ -717,6 +717,12 @@ void QuoteExpr::print(std::ostream& os, int indent) const {
     os << "QuoteExpr\n";
     if (block) block->print(os, indent + 1);
 }
+// feature-21 Phase 6（R4）
+void CodeSpliceStmt::print(std::ostream& os, int indent) const {
+    printIndent(os, indent);                 // §三-1：ASTPrinter 用的是 printIndent（不是 pad）
+    os << "CodeSpliceStmt\n";
+    if (value) value->print(os, indent + 1);
+}
 void MetaConstructExpr::print(std::ostream& os, int indent) const {
     printIndent(os, indent);
     os << "MetaConstructExpr: " << typeName << '\n';

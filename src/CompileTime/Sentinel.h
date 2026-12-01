@@ -11,12 +11,16 @@ namespace Aura::ct {
 inline constexpr std::string_view kMetaPrefix    = "\x1fmeta.";     // 1 + 5
 inline constexpr std::string_view kReflectPrefix = "\x1freflect.";  // 1 + 8 = 9
 
-inline std::string sentinelStrip(std::string_view s, std::string_view prefix) {
+inline std::string sentinelStrip(const std::string_view s, const std::string_view prefix) {
     return s.rfind(prefix, 0) == 0 ? std::string(s.substr(prefix.size())) : std::string(s);
 }
 
 // 元数据实例的内部名 "\x1fmeta.<T>" → "<T>"（幂等：无前缀原样返回）
-inline std::string stripMeta(const std::string& s) { return sentinelStrip(s, kMetaPrefix); }
+// feature-21 Phase 6：`\x1fcode` → "Code"（Code 值不是元数据实例，但对外名同走此路）。
+inline std::string stripMeta(const std::string& s) {
+    if (s == kCodePrefix) return "Code";
+    return sentinelStrip(s, kMetaPrefix);
+}
 
 // 编译期 reflect 视图的内部名：覆盖**所有** `\x1freflect.*`，并含裸 `\x1freflect`（F6）。
 //   "\x1freflect"       → "reflect"          （`#reflect` 对象本身）

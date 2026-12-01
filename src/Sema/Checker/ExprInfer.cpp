@@ -38,7 +38,7 @@ std::unique_ptr<SemType> SemAnalyzer::inferExpr(const ASTNode& expr,
           || dynamic_cast<const MetaCallExpr*>(&expr)
           || dynamic_cast<const MetaMemberExpr*>(&expr)
           || dynamic_cast<const QuoteExpr*>(&expr)) {
-        error(expr, "compile-time expressions are not supported yet (feature-21 Phase 3)");
+        error(expr, "compile-time expression cannot be used in runtime code");
         return ErrorSemType::make();
     }
     else {

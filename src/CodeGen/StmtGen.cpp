@@ -210,6 +210,12 @@ void CodeGenerator::genBlock(std::ostream& cpp, const BlockStmt& block,
 
 void CodeGenerator::genStmt(std::ostream& cpp, const Stmt& stmt,
                              bool isCoroutine) {
+    // feature-21 Phase 6（§2.15）：`CodeSpliceStmt` 应在 AnnotatePass 中被原地铺开；
+    // 走到代码生成即为未解析泄漏 ⇒ 兜底报内部错误且不写任何 C++ 文本。
+    if (dynamic_cast<const CodeSpliceStmt*>(&stmt)) {
+        error(stmt, "internal error: unresolved code splice");
+        return;
+    }
     // ---- 🔴 feature-18 P4a 批 3（A9-1）：语句级调用点行号注入（方案 B）----
     // 在「含调用点的值求值语句」**之前**插一条 `aura_rt::setFrameLine(<调用点行>);`，
     // 使帧行号跟随该帧内最近一次调用点（D1）。语义/合法性论证见本文件顶部注释。

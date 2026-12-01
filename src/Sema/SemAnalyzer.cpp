@@ -173,6 +173,12 @@ void SemAnalyzer::checkDecl(const Decl& decl) {
 }
 
 void SemAnalyzer::checkStmt(const Stmt& stmt) {
+    // feature-21 Phase 6（§2.15）：`CodeSpliceStmt` 由 ExpandConst 产出、AnnotatePass
+    // 求值后原地铺开；走到 Sema 说明未被解析 ⇒ 兜底报内部错误，避免静默通过。
+    if (dynamic_cast<const CodeSpliceStmt*>(&stmt)) {
+        error(stmt, "internal error: unresolved code splice");
+        return;
+    }
     if (auto* b = dynamic_cast<const BlockStmt*>(&stmt))        { checkBlock(*b);       return; }
     if (auto* l = dynamic_cast<const LetDecl*>(&stmt))          { checkLetDecl(*l);     return; }
     if (auto* c = dynamic_cast<const ConstDecl*>(&stmt))        { checkConstDecl(*c);   return; }

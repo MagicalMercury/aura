@@ -77,12 +77,6 @@ private:
     void walkExpr(std::unique_ptr<ASTNode>& slot, const std::set<std::string>& runtimeNames);
     static void collectRuntimeNames(const BlockStmt& block, std::set<std::string>& out);
 
-    // §4.8：值 → 字面量 AST。位置由调用点传入（回写点 = 原表达式的位置）。
-    static std::unique_ptr<ASTNode> valueToAst(const Value& v, int line = 0, int col = 0);
-    // 类型串 → `TypeExpr`（`[T]` ⇒ `ListType`；`Foo<...>` ⇒ 带 typeArgs 的
-    // `NamedType`）。只用于 `RecordExpr::typeArgs` 回写。
-    static std::unique_ptr<TypeExpr> typeExprFromString(const std::string& text, int line, int col);
-
     DiagnosticEngine& diag_;
     const DeclIndex& index_;
     std::string modulePath_;

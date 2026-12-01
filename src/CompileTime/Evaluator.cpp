@@ -12,6 +12,8 @@
 #include "Evaluator.h"
 #include "MetaRegistry.h"
 #include "MountTable.h"
+// feature-21 Phase 6（Part A）：`Aura{...}` 引述求值依赖的作用域感知替换器。
+#include "QuoteSubstitute.h"
 // feature-21 Phase 5c（§2.1/N5/F6）：哨兵前缀的统一处理（stripMeta / reflectViewTypeName）。
 #include "CompileTime/Sentinel.h"
 #include "TypeIndex.h"
@@ -246,8 +248,11 @@ Task<Value> Evaluator::evalExpr(const ASTNode& node, Env& env) {
             fail(node, "compile-time block must return a value");
         co_return r.value;
     }
-    if (dynamic_cast<const QuoteExpr*>(&node) ||
-        dynamic_cast<const MetaConstructExpr*>(&node) ||
+    // feature-21 Phase 6（S-A）：`Aura{...}` 引述真正求值成 Code 值。
+    // target 名取自**当前帧**（M2）：普通 #fun 为空串，注解器帧为其 target 形参名。
+    if (auto* q = dynamic_cast<const QuoteExpr*>(&node))
+        co_return co_await evalQuote(*q, env, frameTargetParam_);
+    if (dynamic_cast<const MetaConstructExpr*>(&node) ||
         dynamic_cast<const MetaValueRefExpr*>(&node) ||
         dynamic_cast<const FunExpr*>(&node))
         fail(node, "expression is not supported in Phase 3 compile-time evaluation");
@@ -412,6 +417,19 @@ bool Evaluator::callMountPredicate(const FunDecl& f,
     return r.b;
 }
 
+// feature-21 Phase 6（N2）：注解器调用 + 返回 Code 校验（D7）。
+// 与 `callMountPredicate` 同口径：注解器无自由变量 ⇒ 每次一个全新的空 Env；
+// `targetParam` 随 `callFun` 的帧守卫进栈（M2），供注解器体内的 `Aura{}` 识别 target。
+Value Evaluator::callAnnotator(const FunDecl& f, const std::vector<std::string>& typeParams,
+                               std::vector<Value> args, const std::string& targetParam,
+                               const ASTNode& at) {
+    Env env;                                              // 注解器无自由变量（与谓词同口径）
+    Value v = callFun(f, typeParams, std::move(args), {}, env, targetParam).wait();   // M2：随帧携带
+    if (!(v.kind == Value::Kind::Record && v.s == kCodePrefix))
+        fail(at, "annotator '" + f.name + "' must return 'Code'");   // D7
+    return v;
+}
+
 // Metadata / Config（§3.3；数据源：MountRecord.fields；Config 摊平）
 Value Evaluator::makeConfig(const ct::MountRecord& rec) {
     Value cfg;
@@ -455,7 +473,10 @@ Task<Value> Evaluator::evalReflectTypeOf(const Value& v, const ASTNode& at) {
         case Value::Kind::Union:  name = v.s; kind = "union"; break;   // 联合名取 v.s（审查 🟡-9）
         // feature-21 Phase 5c（B1/F6/Y11）：Record 名统一走哨兵映射——
         //   `\x1freflect.Target` → "reflect.Target"（F4 的 name 映射），`\x1fmeta.<T>` → "<T>"。
-        case Value::Kind::Record: name = reflectViewTypeName(v.s); kind = "record"; break;
+        case Value::Kind::Record:
+            // feature-21 Phase 6（M10）：Code 值对外是 name="Code" / kind="code"。
+            if (v.s == kCodePrefix) { name = "Code"; kind = "code"; break; }
+            name = reflectViewTypeName(v.s); kind = "record"; break;
         case Value::Kind::Enum:   name = v.s; kind = "record"; break;
     }
     co_return makeTypeView(name, kind, typeIndexIdOf(name, modulePath_));
@@ -864,7 +885,7 @@ Task<Value> Evaluator::evalMetaCall(const MetaCallExpr& call, Env& env) {
 Task<Value> Evaluator::callFun(const FunDecl& f, const std::vector<std::string>& typeParams,
                                std::vector<Value> args,
                                const std::vector<std::string>& explicitTypes,
-                               Env& callerEnv) {
+                               Env& callerEnv, const std::string& targetParam) {
     if (!f.body) fail(f, "compile-time function '" + f.name + "' has no body");
     if (explicitTypes.size() > typeParams.size())
         fail(f, "too many explicit type arguments for '" + f.name + "'");
@@ -895,11 +916,36 @@ Task<Value> Evaluator::callFun(const FunDecl& f, const std::vector<std::string>&
 
     CallGuard guard(*this, f.name, f.line, f.col);
     if (depth_ > limits_.maxCallDepth) fail(f, "compile-time call depth exceeded");
+    FunctionFrameGuard frameGuard(*this, &local, targetParam);   // F1 + M2：帧 + 本帧 target 名
     EvalResult r = co_await evalBlock(*f.body, local);
     if (r.flow == Flow::Return) co_return r.value;
     if (r.flow == Flow::Break || r.flow == Flow::Continue)
         fail(f, "break/continue outside loop in compile-time function");
     fail(f, "compile-time function '" + f.name + "' must return a value");
+}
+
+// ============================================================
+// feature-21 Phase 6（A 部分）：`Aura{...}` → Code 值。
+// 权威：change.md §2.9(c)。
+// ============================================================
+
+Task<Value> Evaluator::evalQuote(const QuoteExpr& q, Env& env, const std::string& targetParam) {
+    if (!q.block) fail(q, "empty quote");
+    // 1. 克隆引述体（写回/展开时还会再 clone，见 §A.1 所有权规则）
+    std::shared_ptr<BlockStmt> body(
+        static_cast<BlockStmt*>(q.block->clone().release()));
+
+    // 2. 作用域感知替换（Part A 独立文件）
+    QuoteSubstitute sub(env, functionFrame_, targetParam, diag_);
+    if (!sub.run(*body)) co_return Value::makeNone();     // 诊断已记
+
+    // 3. 包成 Code 值
+    Value v;
+    v.kind  = Value::Kind::Record;
+    v.s     = std::string(kCodePrefix);
+    v.code  = std::move(body);
+    v.ident = newIdentity();                              // bug-121 同源（Evaluator.h:219-220）
+    co_return v;
 }
 
 Task<Value> Evaluator::callMethod(const MethodDecl& m,

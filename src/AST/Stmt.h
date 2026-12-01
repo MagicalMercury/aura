@@ -131,6 +131,20 @@ struct QuoteExpr : ASTNode {
     }
 };
 
+// feature-21 Phase 6（R4/戊）：语句位 `#c`（c = #make()）的占位。
+// ExpandConst 产出、AnnotatePass 求值后原地铺开语句。
+struct CodeSpliceStmt : Stmt {
+    std::unique_ptr<ASTNode> value;   // 待求值的 `#make()` 表达式（克隆）
+
+    void print(std::ostream& os, int indent) const override;   // 实现在 ASTPrinter.cpp
+    [[nodiscard]] std::unique_ptr<ASTNode> clone() const override {
+        auto n = std::make_unique<CodeSpliceStmt>();
+        if (value) n->value = value->clone();
+        n->line = line; n->col = col;
+        return n;
+    }
+};
+
 struct ReturnStmt : Stmt {
     std::unique_ptr<ASTNode> expr;
     void print(std::ostream& os, int indent) const override;

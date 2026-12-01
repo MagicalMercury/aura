@@ -9,7 +9,8 @@
 //   walkDecls/walkDecl    —— 1A：跳过编译期声明；其余进入函数/接口/默认参
 //   walkStmt/walkBlock    —— 全语句覆盖（Block 槽走 walkBlock）
 //   walkExpr              —— 2A：4 类值节点求值回写；其余按槽递归
-//   valueToAst            —— §4.8 唯一实现（本文件；Evaluator 不定义）
+//   valueToAst            —— feature-21 Phase 6（H2）已迁出至 `ValueAst.cpp`
+//                            （本文件只调用 `ct::valueToAst`）
 // ============================================================
 
 #include "EvalPass.h"
@@ -19,52 +20,14 @@
 #include "Sentinel.h"
 // feature-21 Phase 5c（§5.2/B3/F10）：`#where` 四界目标的单一来源（与 Sema 共用）。
 #include "MountTarget.h"
+// feature-21 Phase 6（H2）：`valueToAst` / `typeExprFromString` 迁出后的公共设施。
+#include "ValueAst.h"
 
 #include <algorithm>
 #include <ranges>
 #include <vector>
 
 namespace Aura::ct {
-
-namespace {
-
-std::string trimCopy(const std::string& s) {
-    const std::size_t b = s.find_first_not_of(" \t\r\n");
-    if (b == std::string::npos) return {};
-    const std::size_t e = s.find_last_not_of(" \t\r\n");
-    return s.substr(b, e - b + 1);
-}
-
-// 在顶层分隔符处切分（忽略 <> / [] / () 内部的逗号或竖线）
-std::vector<std::string> splitTopLevel(const std::string& s, const char sep) {
-    std::vector<std::string> out;
-    int depth = 0;
-    std::string cur;
-    for (const char c : s) {
-        if (c == '<' || c == '[' || c == '(') ++depth;
-        else if (c == '>' || c == ']' || c == ')') --depth;
-        if (c == sep && depth == 0) {
-            out.push_back(trimCopy(cur));
-            cur.clear();
-            continue;
-        }
-        cur.push_back(c);
-    }
-    out.push_back(trimCopy(cur));
-    return out;
-}
-
-bool hasTopLevel(const std::string& s, const char sep) {
-    int depth = 0;
-    for (const char c : s) {
-        if (c == '<' || c == '[' || c == '(') ++depth;
-        else if (c == '>' || c == ']' || c == ')') --depth;
-        else if (c == sep && depth == 0) return true;
-    }
-    return false;
-}
-
-} // namespace
 
 // ============================================================
 // 生命周期（§4.7 P3C-15）
@@ -191,12 +154,7 @@ void EvalPass::collectMounts(Program& program) {
         // 反序：metaPrefixes 按源码序 push ⇒ 最近的在末尾
         for (auto it = d->metaPrefixes.rbegin(); it != d->metaPrefixes.rend(); ++it) {
             auto* mc = dynamic_cast<MetaConstructExpr*>(it->get());
-            if (!mc) {
-                if (dynamic_cast<MetaCallExpr*>(it->get()))
-                    diag_.error((*it)->line, (*it)->col,
-                                "annotator metadata is not implemented yet (Phase 6)");
-                continue;
-            }
+            if (!mc) continue;                        // Phase 6：注解器前缀交 AnnotatePass（S-D 已删）
             bool amb = false;
             const MetaTypeInfo* info = metaRegistry_->find(mc->typeName, modulePath_, &amb);
             if (amb) {
@@ -465,6 +423,7 @@ void EvalPass::walkDecl(Decl& d) {
 // ============================================================
 
 void EvalPass::walkStmt(Stmt& s, const std::set<std::string>& runtimeNames) {
+    if (dynamic_cast<CodeSpliceStmt*>(&s)) return;      // feature-21 Phase 6：交 AnnotatePass
     if (auto* b = dynamic_cast<BlockStmt*>(&s)) { walkBlock(*b, runtimeNames); return; }
     if (auto* e = dynamic_cast<ExprStmt*>(&s)) {
         const bool wasValue = dynamic_cast<EvalExpr*>(e->expr.get()) ||
@@ -614,7 +573,7 @@ void EvalPass::walkExpr(std::unique_ptr<ASTNode>& slot,
         evaluator_->setRuntimeNames(runtimeNames);
         Value v = evaluator_->evalExpr(*e->expr, env).wait();
         if (guarded(v)) return;                    // 不替换槽
-        slot = valueToAst(v, atLine, atCol);
+        slot = ct::valueToAst(v, atLine, atCol);
         ++replaced_;
         return;
     }
@@ -633,7 +592,7 @@ void EvalPass::walkExpr(std::unique_ptr<ASTNode>& slot,
             return;
         }
         if (guarded(value)) return;                // 不替换槽
-        slot = valueToAst(value, atLine, atCol);
+        slot = ct::valueToAst(value, atLine, atCol);
         ++replaced_;
         return;
     }
@@ -644,7 +603,7 @@ void EvalPass::walkExpr(std::unique_ptr<ASTNode>& slot,
         evaluator_->setRuntimeNames(runtimeNames);
         Value v = evaluator_->evalMetaCall(*m, env).wait();
         if (guarded(v)) return;                    // 不替换槽
-        slot = valueToAst(v, atLine, atCol);
+        slot = ct::valueToAst(v, atLine, atCol);
         ++replaced_;
         return;
     }
@@ -654,7 +613,7 @@ void EvalPass::walkExpr(std::unique_ptr<ASTNode>& slot,
         evaluator_->setRuntimeNames(runtimeNames);
         Value v = evaluator_->evalExpr(*mm, env).wait();
         if (guarded(v)) return;                    // 不替换槽
-        slot = valueToAst(v, atLine, atCol);
+        slot = ct::valueToAst(v, atLine, atCol);
         ++replaced_;
         return;
     }
@@ -698,137 +657,6 @@ void EvalPass::walkDecls(const Program& program) {
     }
     for (auto& d : program.decls)
         if (d) walkDecl(*d);
-}
-
-std::unique_ptr<TypeExpr> EvalPass::typeExprFromString(const std::string& text,
-                                                       const int line, const int col) {
-    std::string s = trimCopy(text);
-    if (s.empty()) return nullptr;
-
-    // 联合类型：`int | string`（顶层竖线）
-    if (hasTopLevel(s, '|')) {
-        auto u = std::make_unique<UnionType>();
-        for (const auto& part : splitTopLevel(s, '|')) {
-            if (auto t = typeExprFromString(part, line, col)) u->types.push_back(std::move(t));
-        }
-        u->line = line;
-        u->col = col;
-        return u;
-    }
-    // 列表类型：`[T]`
-    if (s.size() >= 2 && s.front() == '[' && s.back() == ']') {
-        auto l = std::make_unique<ListType>();
-        l->elementType = typeExprFromString(s.substr(1, s.size() - 2), line, col);
-        l->line = line;
-        l->col = col;
-        return l;
-    }
-    // 泛型实例化：`Foo<A, B>`（右尖括号收尾，内部允许嵌套）
-    if (const std::size_t lp = s.find('<'); lp != std::string::npos && s.back() == '>') {
-        auto n = std::make_unique<NamedType>();
-        n->name = trimCopy(s.substr(0, lp));
-        for (const auto& part : splitTopLevel(s.substr(lp + 1, s.size() - lp - 2), ',')) {
-            auto t = typeExprFromString(part, line, col);
-            if (t) n->typeArgs.push_back(std::move(t));
-        }
-        n->line = line;
-        n->col = col;
-        return n;
-    }
-    auto n = std::make_unique<NamedType>();
-    n->name = s;
-    n->line = line;
-    n->col = col;
-    return n;
-}
-
-std::unique_ptr<ASTNode> EvalPass::valueToAst(const Value& v, const int line, const int col) {
-    switch (v.kind) {
-        case Value::Kind::Int: {
-            auto n = std::make_unique<IntLiteral>();
-            n->value = v.i;
-            n->line = line; n->col = col;
-            return n;
-        }
-        case Value::Kind::Float: {
-            auto n = std::make_unique<FloatLiteral>();
-            n->value = v.f;
-            n->line = line; n->col = col;
-            return n;
-        }
-        case Value::Kind::Bool: {
-            auto n = std::make_unique<BoolLiteral>();
-            n->value = v.b;
-            n->line = line; n->col = col;
-            return n;
-        }
-        case Value::Kind::String: {
-            auto n = std::make_unique<StringLiteral>();
-            n->value = v.s;
-            n->line = line; n->col = col;
-            return n;
-        }
-        case Value::Kind::None: {
-            auto n = std::make_unique<NoneLiteral>();
-            n->line = line; n->col = col;
-            return n;
-        }
-        case Value::Kind::List: {
-            auto n = std::make_unique<ListExpr>();
-            for (const auto& e : v.elems) n->elements.push_back(valueToAst(e, line, col));
-            n->line = line; n->col = col;
-            return n;
-        }
-        case Value::Kind::Record: {
-            auto n = std::make_unique<RecordExpr>();
-            n->typeName = v.s;
-            for (std::size_t k = 0; k < v.elems.size(); ++k) {
-                RecordField f;
-                f.name = k < v.names.size() ? v.names[k] : std::string();
-                f.value = valueToAst(v.elems[k], line, col);
-                n->fields.push_back(std::move(f));
-            }
-            // S5（S1 二-2）：typeArgs 由类型串解析成真实 TypeExpr，
-            // `Box<Box<int>>` / `[int]` 不再被压平成裸名。
-            if (v.type) for (const auto& ta : v.type->typeArgs) {
-                if (auto t = typeExprFromString(ta, line, col)) n->typeArgs.push_back(std::move(t));
-            }
-            n->line = line; n->col = col;
-            return n;
-        }
-        case Value::Kind::Enum: {
-            auto obj = std::make_unique<Identifier>();
-            obj->name = v.s;
-            obj->line = line; obj->col = col;
-            auto n = std::make_unique<MemberAccessExpr>();
-            n->object = std::move(obj);
-            n->member = v.variant;
-            n->line = line; n->col = col;
-            return n;
-        }
-        case Value::Kind::Optional: {
-            auto callee = std::make_unique<Identifier>();
-            callee->name = v.hasValue ? "some" : "none";
-            callee->line = line; callee->col = col;
-            auto n = std::make_unique<CallExpr>();
-            n->callee = std::move(callee);
-            if (v.hasValue && !v.elems.empty())
-                n->args.push_back(valueToAst(v.elems.front(), line, col));
-            n->line = line; n->col = col;
-            return n;
-        }
-        case Value::Kind::Union: {
-            if (v.elems.empty()) {
-                auto n = std::make_unique<NoneLiteral>();
-                n->line = line; n->col = col;
-                return n;
-            }
-            return valueToAst(v.elems.front(), line, col);
-        }
-    }
-    auto n = std::make_unique<NoneLiteral>();
-    n->line = line; n->col = col;
-    return n;
 }
 
 } // namespace Aura::ct

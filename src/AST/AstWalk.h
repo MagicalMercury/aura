@@ -55,6 +55,16 @@ inline void visitBlockSlot(std::unique_ptr<BlockStmt>& slot,
     slot.reset(dynamic_cast<BlockStmt*>(proxy.release()));
 }
 
+// feature-21 Phase 6（§2.5）：`StmtWalker` 的 `CodeSpliceStmt` 分支要调
+// `v.visit(const CodeSpliceStmt&, V&)`，但现有 visitor（AssignTargetCollector /
+// CallTargetScanner / CaptureArgScanner / CoroScanner / IdRefCollector /
+// DeclaredCollector / CallGraphCollector / DeclaredNameCollector / SpawnBodyScanner）
+// 均未提供该重载——它们只关心表达式槽，而 `CodeSpliceStmt` 是语句位占位、无 Expr 子槽。
+// 用 concept 守卫：未提供时按「未列出的语句」返回 false（与本分支加入前行为一致）；
+// 将来给某个 visitor 补上重载即自动生效。
+template <typename V>
+concept VisitsCodeSplice = requires(V& v, const CodeSpliceStmt& n) { v.visit(n, v); };
+
 } // namespace astwalk_detail
 
 // 对表达式节点的每一个**直接子槽**回调一次 fn（顺序 = 源码字段顺序）。
@@ -220,6 +230,10 @@ struct StmtWalker {
             return v.visit(*n, v);
         if (auto* n = dynamic_cast<const ExprStmt*>(&stmt))
             return v.visit(*n, v);
+        if (auto* n = dynamic_cast<const CodeSpliceStmt*>(&stmt)) {
+            if constexpr (astwalk_detail::VisitsCodeSplice<V>) return v.visit(*n, v);
+            else { (void)n; return false; }
+        }
 
         // --- 声明节点 (Decl : Stmt) ---
         if (auto* n = dynamic_cast<const LetDecl*>(&stmt))

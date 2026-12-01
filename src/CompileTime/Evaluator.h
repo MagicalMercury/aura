@@ -98,6 +98,11 @@ public:
     // 直接调用，故必须 public。唯一的 bool 返回值校验点（M2/F5）。
     bool callMountPredicate(const FunDecl& f, const std::vector<std::string>& typeParams,
                             const Value& target, const ASTNode& at);
+    // feature-21 Phase 6（N2）：注解器调用 + 返回 Code 校验（D7）——`AnnotatePass` 直接调用，
+    // 故必须 public（与 `callMountPredicate` 同口径：无自由变量的全新 Env）。
+    Value callAnnotator(const FunDecl& f, const std::vector<std::string>& typeParams,
+                        std::vector<Value> args, const std::string& targetParam,
+                        const ASTNode& at);
 
     // feature-21 Phase 5c（§3.2/F9）：仅挂载谓词求值期间非空的「当前挂载记录」，
     // 是 `#reflect.target()` / `#reflect.metadata()` 的数据来源。
@@ -116,6 +121,37 @@ public:
         ~CurrentMountGuard() { ev.currentMount_ = saved; }
         CurrentMountGuard(const CurrentMountGuard&) = delete;
         CurrentMountGuard& operator=(const CurrentMountGuard&) = delete;
+    };
+
+private:
+    // ---- feature-21 Phase 6 ----
+    // F1：evalBlock 每层新建 Env（Evaluator.cpp:713-716），形参在 callFun 的 local 里。
+    //     evalQuote 沿 parent 上溯到本帧为止：可见形参/外层 let，不吃调用者局部变量。
+    const Env* functionFrame_ = nullptr;
+    std::string frameTargetParam_;            // M2：当前帧的 target 形参名（普通 #fun = 空串）
+
+    // A 部分：引述求值。`targetParam` = target 形参名（可为空）。
+    Task<Value> evalQuote(const QuoteExpr& q, Env& env, const std::string& targetParam);
+
+public:
+    // ---- feature-21 Phase 6（F1 + M2）：函数调用帧守卫 ----
+    // 同时携带本帧的 target 形参名：普通 callFun 传空串 ⇒ 内层 `Aura{}` 不会误用外层注解器的 target。
+    struct FunctionFrameGuard {
+        Evaluator& ev;
+        const Env* savedFrame;
+        std::string savedTarget;
+        FunctionFrameGuard(Evaluator& e, const Env* f, std::string targetParam)
+            : ev(e), savedFrame(e.functionFrame_),
+              savedTarget(std::move(e.frameTargetParam_)) {
+            ev.functionFrame_ = f;
+            ev.frameTargetParam_ = std::move(targetParam);
+        }
+        ~FunctionFrameGuard() {
+            ev.functionFrame_ = savedFrame;
+            ev.frameTargetParam_ = std::move(savedTarget);
+        }
+        FunctionFrameGuard(const FunctionFrameGuard&) = delete;
+        FunctionFrameGuard& operator=(const FunctionFrameGuard&) = delete;
     };
 
 private:
@@ -144,7 +180,8 @@ private:
     Task<Value> evalList(const ListExpr& e, Env& env);
     Task<Value> callFun(const FunDecl& f, const std::vector<std::string>& typeParams,
                         std::vector<Value> args,
-                        const std::vector<std::string>& explicitTypes, Env& callerEnv);
+                        const std::vector<std::string>& explicitTypes, Env& callerEnv,
+                        const std::string& targetParam = {});
     Task<Value> callMethod(const MethodDecl& m, const std::vector<std::string>& typeParams,
                            Value self, std::vector<Value> args,
                            const std::vector<std::string>& explicitTypes, Env& callerEnv);

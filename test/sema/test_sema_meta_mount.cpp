@@ -286,18 +286,19 @@ TEST(SemaMetaMount, A8bWhereMountAccepted) {
 }
 
 // ============================================================
-// A9：注解器（`#fun` 前缀调用）⇒ Phase 6 未支持
+// A9：注解器（`#fun` 前缀调用）⇒ Phase 6 起由 AnnotatePass 处理，
+//     EvalPass A/B 阶段只跳过、不再报 Phase 6 占位文案。
 // ============================================================
-TEST(SemaMetaMount, A9AnnotatorNotImplemented) {
+TEST(SemaMetaMount, A9AnnotatorPrefixSkippedInEvalPass) {
     DiagnosticEngine diag;
     const bool ok = runMetaPipeline(
         "#fun ann() -> Code { }\n"
         "#ann()\n"
         "fun f() { }\n",
         diag);
-    EXPECT_FALSE(ok);
-    EXPECT_TRUE(diag.hasErrors());
-    EXPECT_DIAG_CONTAINS(diag, "annotator metadata is not implemented yet (Phase 6)");
+    EXPECT_TRUE(ok);
+    EXPECT_FALSE(diag.hasErrors());
+    EXPECT_TRUE(allErrorsOf(diag).find("annotator metadata is not implemented yet") == std::string::npos);
 }
 
 // ============================================================

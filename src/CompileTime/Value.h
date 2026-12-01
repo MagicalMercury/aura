@@ -17,9 +17,18 @@
 #include <memory>
 #include <utility>
 #include <string>
+#include <string_view>
 #include <vector>
 
+#include "../AST/Stmt.h"      // BlockStmt / FunExpr 完整定义（shared_ptr 析构要求）
+
 namespace Aura::ct {
+
+// feature-21 Phase 6：`Aura{...}` 的类型名哨兵（1 字节 0x1f + "code"）。
+// 定义在 Value.h 而非 Sentinel.h：equals/toString 是 inline 且在本文件内。
+// ⚠️ 必须拆成 "\x1f" "code"：单个字面量里 `\x1fc` 会被当成一个十六进制转义（0x1fc 越界），
+//    GCC 报 `hex escape sequence out of range`，实际只剩 0xfc + "ode"，与设计字节布局不符。
+inline constexpr std::string_view kCodePrefix = "\x1f" "code";
 
 struct TypeInfo {
     enum class Kind { Unknown, Int, Float, Bool, String, None,
@@ -46,6 +55,10 @@ struct Value {
     // bug-121：容器身份（list / Optional）。>0 = 该容器值有独立身份；0 = 标量/无身份。
     // 只被编译期 `==` / `!=` 的身份比较消费；**不参与** `equals()`（结构比较）与 `toString()`。
     std::uint64_t ident = 0;
+
+    // ---- feature-21 Phase 6（C1/H3）----
+    std::shared_ptr<BlockStmt> code;      // 非空 = Code 值（kind=Record, s=kCodePrefix）
+    std::shared_ptr<FunExpr>   funcBody;  // 仅 Target 值：`target.func` 的闭包（§B.3）
 
     static Value makeInt(int64_t v);
     static Value makeFloat(double v);
@@ -74,6 +87,7 @@ inline bool Value::equals(const Value& o) const {
         case Kind::Record:
         case Kind::Optional:
         case Kind::Union: {
+            if (s == kCodePrefix) return ident == o.ident;      // feature-21 Phase 6：Code 按身份比较
             if (hasValue != o.hasValue || variant != o.variant || s != o.s) return false;
             if (elems.size() != o.elems.size() || names != o.names) return false;
             for (size_t k = 0; k < elems.size(); ++k)
@@ -102,6 +116,7 @@ inline std::string Value::toString() const {
             return out + "]";
         }
         case Kind::Record: {
+            if (s == kCodePrefix) return "<Code>";               // feature-21 Phase 6：哨兵含 0x1f，诊断须显示 <Code>
             std::string out = s + "{";
             for (size_t k = 0; k < elems.size(); ++k) {
                 if (k) out += ", ";

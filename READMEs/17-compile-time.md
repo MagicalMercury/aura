@@ -497,7 +497,7 @@ fun main(io: Io) throws {
 | `#reflect`（编译期 `type`/`type_of`/`type_equal`/`collect`） | ✅ | ✅ Phase 4b + 5a |
 | 运行期 `reflect` 库（`collect`/`type`/`type_equal`/`invoke`/`call`） | ✅ | 🟡 5b：`Any` 仅 C++ 侧构造；`invoke`/`call` 实参形态留 5c |
 | `#where` 的 `by #f`（挂载侧谓词） | ✅ | ✅ Phase 5c：挂载时调用 `#fun`（收 `#reflect.Target`）；失败给一条带原因诊断 |
-| 注解器（`#fun` 返回 `Code`） | ✅ | ⬜ Phase 6 |
+| 注解器（`#fun` 返回 `Code`） | ✅ | ✅ Phase 6：`#Logged(tag = "db")` + 目标声明，织入为「闭包字面量 + 立即调用」 |
 
 ### 17.6.5 运行期读取挂载：`reflect` 库（Phase 5b）
 
@@ -542,6 +542,54 @@ fun (self P) four(a: int, b: int, c: int, d: int) { }    // 4 个参数 ⇒ 编�
 - `#reflect.target()`/`#reflect.metadata()` 只在谓词求值期间可用，其它位置报 `'#reflect.target' is only available during mount evaluation`；
 - 泛型侧的 `by #f`（收 `#reflect.Type`）属 Phase 7，本阶段不做。
 
+### 17.6.7 注解器与 Code 生产者（Phase 6）
+
+> 状态：**已实现（2026-12-01）**——P6-A（`Aura{...}` 引述）／P6-B（注解器织入）／P6-C（端到端）全批落地，全量单测 **1820/1820**。
+
+`#fun ... -> Code`（返回引述产物的编译期函数）按**签名**分成两类，合法位置完全不同：
+
+| 形态 | 签名特征 | 身份 | 合法位置 |
+| :-- | :-- | :-- | :-- |
+| **注解器** | 有 `target: #reflect.Target` 形参，且必须是**最后一个** | 注解器 | 声明前缀位：`#Logged(tag = "db")` + 声明 |
+| **Code 生产者** | **没有** `target` 形参 | 普通 `Code` 值 | 语句位注入 / `#const` 绑定 / 编译期表达式位 |
+
+**规则**：把没有 `target` 形参的 `#fun -> Code` 写在声明前缀位（`#make(1)` + 声明）会报
+
+```
+'#make' is not an annotator (missing a 'target: #reflect.Target' parameter)
+```
+
+**为什么这样分**：注解器要「改写某个目标声明」，必须有目标句柄（`target`）；Code 生产者只产出代码块，供 `#const` 绑定或语句位展开，不需要目标——它**不能**当注解器用。
+
+```aura
+// 注解器：有 target
+#fun Logged(tag: string, target: #reflect.Target) -> Code {
+    return Aura { log_enter(tag); let r = target.func(); log_exit(tag); return r }
+}
+#Logged(tag = "db")
+fun query(sql: string) -> Row { return db.exec(sql) }
+
+// Code 生产者：没有 target
+#fun make_log() -> Code { return Aura { println("hello") } }
+#const hello = #make_log()
+fun greet() {
+    #hello          // 语句位注入：把 make_log 产出的 Code 展开
+}
+```
+
+> 注解器**必须**声明 `target`，且 `target` 之后的形参不允许存在（编译器在实参表末尾自动追加 Target）。
+
+#### 使用限制（Phase 6 实测）
+
+| 限制 | 说明 |
+| :-- | :-- |
+| **注解器前缀必须带括号** | 写 `#Logged(tag = "db")`，**不能**写裸 `#Logged`——裸名会被当成 `#const` 引用并报 `'#const' reference '#Logged' is not defined`。零参也要写 `#Noop()`。 |
+| **织入是替换，不是包裹** | 目标函数体被注解器返回的 `Code` **整体替换**；想保留原体就显式调用 `target.func()`。 |
+| **`target.func()` 生成闭包调用** | 产物是「闭包字面量 + 立即调用」，闭包**带原函数形参**（按形参名传实参），不靠捕获。因此 Code 里的同名局部变量会**遮蔽**实参（已知限制，P6 不做改名）。 |
+| **目标形参避免 `Io` 等具体外部类型** | 织入会生成闭包，而「闭包形参 = `Io`」目前会触发 CodeGen 内部错误（见 `issues/bugs/bug-125`）。`int` / `string` 形参正常。 |
+| **注解器不支持默认参数** | 缺任何业务形参都报 `missing annotator argument 'x'`；实参必须全部命名（`tag = value`）。 |
+| **不支持嵌套注解器** | 注解器产物里再出现注解器前缀会命中防御检查（Phase 6 不展开）。 |
+
 ## 17.7 诊断速查
 
 | 你看到的文案 | 含义 / 处理 |
@@ -566,6 +614,17 @@ fun (self P) four(a: int, b: int, c: int, d: int) { }    // 4 个参数 ⇒ 编�
 | `'by #f' predicate returned false` | `#where` 的 `by #f` 谓词返回 false（检查 `Target` 的 `name`/`params` 等） |
 | `'by #f' predicate must return bool` | 谓词返回值不是 `bool` |
 | `'#reflect.target' is only available during mount evaluation` | 在挂载谓词之外用了 `#reflect.target()`（`#reflect.metadata()` 同理） |
+| `'#make' is not an annotator (missing a 'target: #reflect.Target' parameter)` | 声明前缀位用了**无 `target` 形参**的 `#fun -> Code`（Phase 6，见 §17.6.7）——给它加 `target`，或改走 `#const` / 语句位 |
+| `annotator arguments must be named ('tag = value')` | 注解器实参用了位置形式（Phase 6） |
+| `'target' is injected by the compiler; do not pass it` | 手动传了 `target`（Phase 6） |
+| `annotator 'x' must declare 'target' as its last parameter` | `target` 不在形参表末尾（Phase 6） |
+| `annotator 'x' must return 'Code'` | 注解器返回类型不是 `Code`（Phase 6） |
+| `annotators are only supported on 'fun' in Phase 6` | 注解器贴在了 `method` / `type` / `interface` 上（Phase 6） |
+| `missing annotator argument 'x'` | 漏传业务形参（注解器不支持默认参数，Phase 6） |
+| `code injection is not allowed inside a '#fun' body` | `#c` 语句位注入写在了 `#fun` 体内（Phase 6） |
+| `code injection is not allowed inside 'Aura{...}'` | `Aura{}` 引述体内出现语句位 `#c`（Phase 6） |
+| `'target' may only be used as 'target.func()' in a quote` | 引述里把 `target` 当值用（`target.name` / `target.func(1)` / `#reflect.target()`） |
+| `value of type 'X' cannot be quoted into a Code` | 引述里引用了不可引述的值（record / list 等），只能引 `int`/`float`/`bool`/`string`/`None` |
 
 ## 17.8 什么时候值得用编译期
 

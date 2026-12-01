@@ -29,6 +29,7 @@
 #include "Module/ModuleManager.h"
 #include "Module/CompilationDriver.h"   // feature-21 Phase 2 S5：`#const` 展开驱动
 #include "CompileTime/EvalPass.h"      // feature-21 Phase 3 S5：`#(...)` / `#{...}` 求值回写
+#include "CompileTime/AnnotatePass.h"  // feature-21 Phase 6（B2）：注解器织入 + 语句位 `#c` 注入
 #include "CompileTime/MetaRegistry.h"  // feature-21 Phase 4a：`#type` 登记表
 #include "CompileTime/MountTable.h"    // feature-21 Phase 4a：元数据挂载表
 #include "CompileTime/TypeIndex.h"     // feature-21 Phase 5（P5-8a）：类型索引（`#reflect.type(#T)`）
@@ -206,19 +207,34 @@ int compileSingleFile(const CliOptions& opts, Aura::DiagnosticEngine& diag) {
     // ---- feature-21 Phase 3 §4.10：编译期求值（`#(...)` / `#{...}` / `#f(...)`）----
     // 位置语义：`#const` 展开之后、内置 `.aurai` 扫描与 Sema **之前**；
     // 只有全部表达式位求值成功才继续，否则按诊断退出。
+    // feature-21 Phase 6（B2，change.md §2.16(b)）：拆成 A+B（`runMetadata`）→
+    //   AnnotatePass（注解器织入 + 语句位 `#c` 注入）→ C（`runExpressions`）。
     {
-        Aura::ct::DeclIndex ctIndex;
-        ctIndex.addModule(opts.inputPath, *program);
-        Aura::ct::EvalPass eval(diag, ctIndex, opts.inputPath);
-        eval.setMetaDeps(&metaReg, &mounts);
-        // P5-8a：类型索引注入（`ensureEvaluator` 内 `evaluator_->setTypeIndex(typeIndex_)`，
-        //   `EvalPass.cpp:90`）—— 同一 `opts.inputPath` 键。
-        eval.setTypeIndex(&typeIndex);
-        if (!eval.run(*program).ok) {
+        auto failFast = [&]() {
             std::cerr << "Compilation failed with " << diag.errorCount() << " error(s):\n";
             diag.print(std::cerr);
             return 1;
-        }
+        };
+        Aura::ct::DeclIndex ctIndex;
+        ctIndex.addModule(opts.inputPath, *program);
+
+        // A+B：元数据求值 + 挂载表（`#X{...}` 与 `by #f` 谓词）。
+        Aura::ct::EvalPass evalA(diag, ctIndex, opts.inputPath);
+        evalA.setMetaDeps(&metaReg, &mounts);
+        // P5-8a：类型索引注入（`ensureEvaluator` 内 `evaluator_->setTypeIndex(typeIndex_)`，
+        //   `EvalPass.cpp:90`）—— 同一 `opts.inputPath` 键。
+        evalA.setTypeIndex(&typeIndex);
+        if (!evalA.runMetadata(*program)) return failFast();
+
+        // feature-21 Phase 6（B2）：注解器应用 + 织入（A+B 之后、C 之前）。
+        Aura::ct::AnnotatePass ann(diag, ctIndex, opts.inputPath, &metaReg, &mounts, &typeIndex);
+        if (!ann.run(*program)) return failFast();
+
+        // C：普通表达式 / `#reflect.collect`（此时挂载表与织入产物都已就绪）。
+        Aura::ct::EvalPass evalC(diag, ctIndex, opts.inputPath);
+        evalC.setMetaDeps(&metaReg, &mounts);
+        evalC.setTypeIndex(&typeIndex);
+        if (!evalC.runExpressions(*program)) return failFast();
     }
 
     // 按需加载 import 声明的内置模块 .aurai（如 import path → 加载 path.aurai）
@@ -431,6 +447,16 @@ int compileMultiFile(const CliOptions& opts, bool keepIntermediate, Aura::Diagno
             ev.setMetaDeps(&metaReg, &mounts);
             ev.setTypeIndex(&typeIndex);   // P5-8a：同一 `path` 键
             if (!ev.runMetadata(*mod.ast)) {
+                std::cerr << "Compilation failed with " << diag.errorCount() << " error(s):\n";
+                diag.print(std::cerr);
+                return 1;
+            }
+        }
+        // ---- feature-21 Phase 6（B2）：注解器应用 + 织入（A+B 之后、C 之前）----
+        for (auto& [path, mod] : mgr.modulesInternal()) {
+            if (mod.isBuiltin || !mod.ast) continue;
+            Aura::ct::AnnotatePass ann(diag, ctIndex, path, &metaReg, &mounts, &typeIndex);
+            if (!ann.run(*mod.ast)) {
                 std::cerr << "Compilation failed with " << diag.errorCount() << " error(s):\n";
                 diag.print(std::cerr);
                 return 1;

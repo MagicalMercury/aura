@@ -336,6 +336,8 @@ private:
             return;
         }
         if (dynamic_cast<BreakStmt*>(&s) || dynamic_cast<ContinueStmt*>(&s)) return;
+        // feature-21 Phase 6：语句位 Code 注入的占位——`value` 是表达式槽，展开 pass 要能进去。
+        if (auto* cs = dynamic_cast<CodeSpliceStmt*>(&s)) { exprSlot(cs->value); return; }
 #if defined(AURA_DEBUG)
         assert(false && "TreeWalker::stmtChildren: unhandled Stmt (append to change.md 附录 A §8.2)");
 #endif
@@ -784,6 +786,15 @@ private:
         if (ambiguous) { ambiguousAt(u, u.name); return; }
         if (!ce)       { notDefined(u, u.name); return; }
         if (!ce->value) return;
+        if (dynamic_cast<MetaCallExpr*>(ce->value.get())) {
+            // feature-21 Phase 6（R4/戊）：语句位 Code 注入——使用点克隆，不查表。
+            auto ph = std::make_unique<CodeSpliceStmt>();
+            ph->value = ce->value->clone();
+            ph->line = u.line;
+            ph->col  = u.col;
+            deliverStmt(std::move(ph), sink, depth + 1);
+            return;
+        }
         if (!dynamic_cast<QuoteExpr*>(ce->value.get())) {
             diag_.error(u.line, u.col, "'#" + u.name + "' cannot be used as a statement");
             errors_ = true;
