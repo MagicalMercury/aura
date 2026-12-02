@@ -40,6 +40,7 @@
 #include "../gc/gc.h"
 #include "callable.h"
 #include "iterator.h"     // ViewRoot / GcRootHandle 用法同源
+#include "string.h"       // GcString（view / from 重载表；feature-21 Phase 7）
 
 namespace aura_rt {
 
@@ -121,5 +122,32 @@ return !(_self_root.get().greater(other));
 return !(_self_root.get().less(other));
   }
 };
+
+// ============================================================
+// feature-21 Phase 7：泛型比较/字符串化的类型延迟分派
+// 泛型函数体是 C++ 模板，`a.cmp(b)` 会原样生成 ⇒ 实例化成 int32_t/Color 时没有 .cmp()。
+// 与 plus_generic（string.h:181-188）同款：用 if constexpr 延迟到实例化。
+// ============================================================
+template <class T>
+int32_t compare_any(const T& a, const T& b) {
+    if constexpr (std::is_convertible_v<T, GcString*>) {
+        auto va = a->view(), vb = b->view();                   // string：string_view 字典序
+        return va < vb ? -1 : (vb < va ? 1 : 0);
+    } else if constexpr (std::is_arithmetic_v<T>) {
+        return a < b ? -1 : (a > b ? 1 : 0);                   // int/float/bool（NaN 视为相等，见边界）
+    } else if constexpr (std::is_pointer_v<T>) {
+        return a->cmp(b);                                      // record：T*
+    } else {
+        return a.cmp(b);                                       // enum：值语义（`.`, 不是 `->`）
+    }
+}
+
+template <class T>
+GcString* to_string_any(const T& a) {
+    if constexpr (std::is_convertible_v<T, GcString*>) return a;               // string：自身
+    else if constexpr (std::is_arithmetic_v<T>)      return GcString::from(a); // 走既有重载表（bool→"true"）
+    else if constexpr (std::is_pointer_v<T>)         return a->to_string();    // record
+    else                                             return a.to_string();     // enum
+}
 
 }  // namespace aura_rt

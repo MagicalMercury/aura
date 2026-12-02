@@ -402,6 +402,13 @@ Value Evaluator::makeTargetView(const ct::MountRecord& rec) {
     return t;
 }
 
+// feature-21 Phase 7：Sema 侧 `by #f` 的 `#reflect.Type` 视图构造（转发匿名 namespace 的
+// `makeTypeView`，字段名/kind/id 语义与 `#reflect.type(#T)` 完全一致）。
+Value Evaluator::makeReflectTypeView(const std::string& name, const std::string& kind,
+                                     std::uint32_t id) {
+    return makeTypeView(name, kind, id);
+}
+
 // feature-21 Phase 5c（§3.3/N1/M2/F5）：`by #f` 谓词的调用包装。
 // 谓词无自由变量（Y8）⇒ 每次一个全新的空 Env；`callFun` 返回协程，
 // 由 `task.h::wait()` 同步驱动（GCC 对称转移不 tail-call，故不能用 co_await 递归驱动）。

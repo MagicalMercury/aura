@@ -33,6 +33,9 @@ struct Symbol {
     SymKind  kind;
     std::string name;
     std::unique_ptr<SemType> type; // 符号的类型
+    // feature-21 Phase 7：泛型约束（指向 Decl 持有的 WhereClause；Program 全程存活）
+    // 用 WhereClause* 而非 Decl* —— 只承载「约束」，避免跨模块携带整棵 AST 的耦合。
+    const struct WhereClause* where = nullptr;
     bool isConst = false;  // const 绑定不可重新赋值
     // enum 深只读（change.md §4.4-⑥）：绑定来源是 enum 变体值 ⇒ 其【可达对象图】不可写。
     // ⚠️ 与 isConst 是【两套规则】：本标记只拦「写进值图」，不拦重新绑定（let 语义不变）

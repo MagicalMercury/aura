@@ -52,4 +52,8 @@ tags:
 ## 6. 关联与备注
 - **与 feature-21 的关系**：无关（Phase 6 只是更容易踩到）。Phase 6 的文档需注明「注解器织入的目标函数形参避免使用 `Io` 等具体外部类型（Phase 6 限制）」。
 - **复现件**：`scripts/f21_p6_b2_probe_io_closure_baseline.aura`（git 忽略，仅本机留存）。
+- **同类补充（2026-12-01，bug-126 修复期发现）**：返回**含自由类型变量**的函数类型也会命中同一 gate ——
+  `fun r() -> fun(T) -> U where { T impl Comparable } { ... }` ⇒
+  `error: codegen: internal: ... Trigger: closure own unbound generic`。
+  对照：同形态**去掉 `where`** 也报同一错误 ⇒ **与本缺陷（bug-126）、与 `where` 无关**，是 `FuncSemType` 闭包泛型推导的共同缺口。两例应在同一修复中一并验证。
 - **登记纪律**：本笔记由 P6-B2 复核时新增；`problem.txt` 已废弃，不写此处。

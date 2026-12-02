@@ -29,6 +29,7 @@ struct FuncExport {
     std::vector<SymParam> params;
     std::unique_ptr<SemType> returnType;
     bool throws = false;
+    const struct WhereClause* where = nullptr;   // feature-21 Phase 7：跨模块函数的泛型约束
 };
 
 // ============================================================

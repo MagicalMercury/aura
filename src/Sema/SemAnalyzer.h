@@ -24,6 +24,10 @@ class MetaRegistry;
 class MountTable;
 struct MountRecord;   // feature-21 Phase 5c（5c-4）：`#where` 消费（定义在 CompileTime/MountTable.h）
 struct ByResult;      // 同上：`by #f` 谓词求值结果（findByResult 返回值）
+// feature-21 Phase 7（终审 P0-4）：`by #f`（S3）注入的编译期依赖。
+class DeclIndex;
+class TypeIndex;
+class Evaluator;
 } // namespace ct
 
 // ============================================================
@@ -37,6 +41,9 @@ struct ByResult;      // 同上：`by #f` 谓词求值结果（findByResult 返�
 class SemAnalyzer {
 public:
     SemAnalyzer(DiagnosticEngine& diag);
+    // feature-21 Phase 7（S3）：`unique_ptr<ct::Evaluator>` 是不完整类型 ⇒ 析构必须
+    // 显式声明、定义放 .cpp（那里 Evaluator.h 已可见）。
+    ~SemAnalyzer();
 
     // 主入口：分析整个程序，返回是否有错误
     [[nodiscard]] bool analyze(const Program& program);
@@ -50,6 +57,12 @@ public:
     // `checkMetaMounts` 只消费本模块的挂载记录（多文件下每模块一个 SemAnalyzer）。
     void setMetaContext(const ct::MetaRegistry* reg, const ct::MountTable* mounts,
                         std::string modulePath);
+
+    // feature-21 Phase 7（S3）：`by #f` 的编译期依赖注入（main / 测试 driver 在 EvalPass 之后调用）。
+    // 索引只读共享；`Evaluator` 每模块一个（Sema 并行安全）。`modulePath` 同时赋给
+    // `modulePath_`（`typeIndex_->find(name, modulePath_)` 与 `ctIndex_->fun` 的查询键）。
+    void setComptimeDeps(const ct::DeclIndex* idx, const ct::TypeIndex* ti,
+                         std::string modulePath);
 
     // ============ 跨模块导入/导出（Phase A）============
     void importExports(const std::string& alias, const ModuleExports& exports);
@@ -195,7 +208,26 @@ private:
         const std::vector<const SemType*>& formalTypes,  // 形参类型（nullptr = 无标注，跳过）
         const std::vector<std::unique_ptr<ASTNode>>& args,
         std::map<std::string, std::unique_ptr<SemType>>& genericMap,
-        size_t defaultCount = 0);                        // 尾部默认参数个数（C3.1 保证连续）
+        size_t defaultCount = 0,                         // 尾部默认参数个数（C3.1 保证连续）
+        const WhereClause* where = nullptr);             // feature-21 Phase 7：调用点实例化检查
+
+    // ============ feature-21 Phase 7：泛型约束的实例化检查 ============
+    // 对一个 where 子句求值（genericMap = 类型参数 → 实际 SemType）。
+    // 返回 false = 已报错。Pack 内部 AND。目标未推断出时跳过（由 cannot infer 兜底）。
+    bool evaluateWhere(const WhereClause& where,
+                       const std::map<std::string, std::unique_ptr<SemType>>& genericMap,
+                       const ASTNode& at);
+    // 单个界求值（Impl / Pack 递归；By 见 `callTypePredicate`；Throws 属其它阶段，直接放行）
+    bool evaluateBound(const Bound& b, const SemType& concrete,
+                       const std::string& target, const ASTNode& at);
+    // feature-21 Phase 7（S3）：`by #f` —— 从 DeclIndex 查 `#fun`，再以 `#reflect.Type`
+    // 视图调用谓词。返回 false = 已报错（未知谓词 / 非 bool 返回 / 谓词返回 false）。
+    [[nodiscard]] const FunDecl* lookupComptimeFun(const std::string& name) const;
+    bool callTypePredicate(const FunDecl& pred, const SemType& concrete, const ASTNode& at);
+    // 显示名（诊断文案用）：record/enum 取 canonicalName、generic 取 name、其余走 toString
+    [[nodiscard]] std::string semTypeDisplayName(const SemType& t) const;
+    // `#reflect.Type` 视图的 kind 字段：record/prim/array/optional/interface/generic
+    [[nodiscard]] std::string semTypeKind(const SemType& t) const;
 
     // 默认参数声明规则：尾部连续、类型可赋值、泛型参数拒绝（C3.1）
     void checkDefaultArgRules(const ASTNode& declNode,
@@ -567,9 +599,27 @@ private:
     // 只读消费 EvalPass B 阶段产出的全局挂载表；`modulePath_` 用于过滤本模块记录
     // （多文件：每个模块的 SemAnalyzer 拿到同一张表，不过滤会重复报错）。
     void checkMetaMounts();
+    // ============ feature-21 Phase 7：`where` 结构校验 ============
+    // feature-21 Phase 7：`where` 结构校验 + `Self` 的声明期约束检查
+    void checkGenericWhere(const Decl& decl);
+    // `#fun` / `#type` 独立遍历（不走 declareTopLevel，只做前三条校验）
+    void checkComptimeWhere(const Program& program);
+    // 前三条校验（目标存在性 / 接口名存在性 / Self 位置）
+    void checkWhereTargets(const Decl& decl, bool allowSelf);
+    // 声明的「已引入类型参数」集合（Parser 之后的最终状态）
+    void collectDeclTypeParams(const Decl& decl, std::set<std::string>& out) const;
+    // 接口名存在性（符号表查询）
+    bool isInterfaceName(const std::string& name) const;
+    // `Self` → 方法所属类型（非泛型 receiver；泛型 receiver 返回空并在调用处报错）
+    std::string resolveSelfTarget(const Decl& decl) const;
     const ct::MetaRegistry* metaRegistry_ = nullptr;
     const ct::MountTable* metaMounts_ = nullptr;
     std::string modulePath_;
+    // ============ feature-21 Phase 7（S3）：`by #f` 的编译期依赖 ============
+    // 索引只读（DeclIndex 同模块优先 / TypeIndex 按名查 id）；Evaluator 每模块一个。
+    const ct::DeclIndex* ctIndex_ = nullptr;
+    const ct::TypeIndex* typeIndex_ = nullptr;
+    std::unique_ptr<ct::Evaluator> evaluator_;
 
     // ============ 接口显式 impl（Interface 改造）============
     // receiverType 规范名 → 该 record 类型拥有的方法签名（buildTypeMethods 构建）
@@ -612,6 +662,11 @@ private:
                                      const std::string& funName) const;
     std::string lastMountFail_;          // F7：最后一个失败项的原因
     bool implHas(const std::string& typeName, const std::string& iface) const;
+    // feature-21 Phase 7：SemType 版本（evaluateBound 用）。
+    // 审查 P1-2.4：recordImplIfaces_ 只存**裸接口名** ⇒ 本阶段忽略 implArgs、按裸名匹配；
+    // 精确实参比较留 Phase 8（已知降级，见 change.md §5 边界 10 / 测试 W13b）。
+    bool implHas(const SemType& concrete, const std::string& iface,
+                 const std::vector<const SemType*>& implArgs) const;
 };
 
 } // namespace Aura

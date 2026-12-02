@@ -217,6 +217,7 @@ std::unique_ptr<SemType> SemAnalyzer::semTypeFromCppName(const std::string& cppN
                     ms.throws = m.throws;
                     ms.hasDefault = m.hasDefault;
                     ms.hasCppImpl = m.hasCppImpl;
+                    ms.where = m.where;   // feature-21 Phase 7：约束随视图克隆带走
                     t->methods.push_back(std::move(ms));
                 }
                 auto lt = bare.find('<');
@@ -443,6 +444,7 @@ std::unique_ptr<SemType> SemAnalyzer::resolveNamedType(const std::string& name) 
             ms.throws = m.throws;
             ms.hasDefault = m.hasDefault;
             ms.hasCppImpl = m.hasCppImpl;
+            ms.where = m.where;   // feature-21 Phase 7：约束随视图克隆带走
             t->methods.push_back(std::move(ms));
         }
         return t;
@@ -587,8 +589,15 @@ void SemAnalyzer::joinOrigins(
     for (auto& o : src) {
         if (!o) continue;
         bool dup = false;
-        for (auto& d : dst)
-            if (d && d->equals(*o)) { dup = true; break; }
+        for (auto it = dst.begin(); it != dst.end(); ++it) {
+            if (!*it || !(*it)->equals(*o)) continue;
+            dup = true;
+            // feature-21 Phase 7（S4）：签名相等 ⇒ 保留一份，但若现有那份没带 `where`
+            // 而新来的带 ⇒ 整体替换（元素是 shared_ptr<const FuncSemType>，不能对
+            // get() 去 const 后改字段）。否则闭包传播途中约束会丢。
+            if (!(*it)->where && o->where) *it = o;
+            break;
+        }
         if (!dup) dst.push_back(o);
     }
 }

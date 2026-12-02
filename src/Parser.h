@@ -160,6 +160,15 @@ private:
     // 且不消费任何 token（'<' 起始时按声明位语义必然消费到 '>'）。
     bool parseOptionalTypeParams(std::vector<std::string>& out);
 
+    // bug-126：返回类型里「隐式引入」的类型参数（规范 §5.6）。
+    // 扫描 returnType 中的 NamedType 名（递归类型实参），把满足 C1–C4 的名字按出现顺序
+    // 追加进 out，并把命中的裸 NamedType 改写为 GenericTypeRef（与显式 `<T>` 同一 AST
+    // 表示，Sema 的 registerTypeGenerics 才能收集）。C2：where 为空 ⇒ 不引入（避免拼错
+    // 类型名被静默放行）；C3：单大写字母 T–Z，或名字出现在 where 目标里。
+    void collectImplicitTypeParams(std::unique_ptr<TypeExpr>& returnType,
+                                   const WhereClause* where,
+                                   std::vector<std::string>& out);
+
     // --- 解析语句 ---
     std::unique_ptr<Stmt> parseStmt();
     std::unique_ptr<BlockStmt> parseBlock();

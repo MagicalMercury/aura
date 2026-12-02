@@ -11,6 +11,10 @@ namespace Aura {
 // 故此处不需要 ASTNode 的完整定义（实施批 2 最小修正，见报告 §报红 B2-1）
 struct ASTNode;
 
+// feature-21 Phase 7：`MethodSig::where` 指向 Decl 持有的约束（只读，Program 全程存活）。
+// 前置声明即可——SemType.h 不依赖 AST 的完整定义。
+struct WhereClause;
+
 // ============================================================
 // SemType ─ 语义类型（非 AST，用于类型检查）
 // 所有类型是不可变的，使用 std::unique_ptr<SemType> 传递
@@ -115,6 +119,10 @@ struct FuncSemType : SemType {
     std::vector<std::unique_ptr<SemType>> paramTypes;
     std::unique_ptr<SemType> returnType;
     bool throws = false;
+    // feature-21 Phase 7（S4）：该闭包来自的声明的 `where` 约束（返回边界挂接）。
+    // 裸指针：WhereClause 由 Decl 持有，Program 全程存活；equals/toString 忽略它
+    //（签名相同即兼容），clone **复制**（否则挂接后一 clone 就丢）。
+    const WhereClause* where = nullptr;
     [[nodiscard]] bool equals(const SemType& other) const override;
     [[nodiscard]] std::string toString() const override;
     [[nodiscard]] std::unique_ptr<SemType> clone() const override;
@@ -161,6 +169,9 @@ struct InterfaceSemType : SemType {
         bool hasDefault = false;   // 接口默认方法（结构匹配时豁免，实现者无需提供）
         bool hasCppImpl = false;   // C++ 桥接方法（CppBridge，record 无需实现，同豁免）
         size_t defaultCount = 0;   // 尾部默认参数个数（record 方法由 buildTypeMethods 填充）
+        // feature-21 Phase 7：该方法的 `where` 约束（record 方法由 buildTypeMethods 填；
+        // 跨模块随深拷贝带走；接口方法恒 nullptr——接口方法的 where 不在方法上）。
+        const WhereClause* where = nullptr;
     };
     std::vector<MethodSig> methods;
     [[nodiscard]] bool equals(const SemType& other) const override;

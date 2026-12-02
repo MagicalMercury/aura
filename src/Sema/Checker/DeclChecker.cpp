@@ -213,6 +213,7 @@ void SemAnalyzer::buildTypeMethods(const Program& program) {
             // 尾部默认参数个数（checkCallArgs 参数数量检查用，C3.1 保证连续）
             for (auto& p : m->params)
                 if (p.defaultExpr) ++sig.defaultCount;
+            sig.where = m->where.get();   // feature-21 Phase 7：方法 own 的 where 约束
             typeMethods_[key].push_back(std::move(sig));
         }
     }
@@ -353,6 +354,7 @@ void SemAnalyzer::declareDecl(const Decl& decl) {
         fwd.isPublic = t->isPublic;  // Phase B
         fwd.typeParams = t->typeParams;    // 泛型参数名列表
         fwd.type = ErrorSemType::make();  // 占位符，resolveType 完成后覆盖
+        fwd.where = t->where.get();       // feature-21 Phase 7：泛型约束载体
         symtab_.defineGlobal(std::move(fwd));
         resolvingTypes_.insert(t->name);
 
@@ -469,6 +471,7 @@ void SemAnalyzer::declareDecl(const Decl& decl) {
         }
         symtab_.exitScope();
 
+        sym.where = f->where.get();   // feature-21 Phase 7：泛型约束载体
         symtab_.defineGlobal(std::move(sym));
         return;
     }
@@ -495,6 +498,7 @@ void SemAnalyzer::declareDecl(const Decl& decl) {
         }
         sym.type = m->returnType ? resolveType(*m->returnType) : nullptr;
         symtab_.exitScope();
+        sym.where = m->where.get();   // feature-21 Phase 7：泛型约束载体
         symtab_.defineGlobal(std::move(sym));
         return;
     }

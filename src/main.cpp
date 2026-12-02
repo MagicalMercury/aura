@@ -189,6 +189,9 @@ int compileSingleFile(const CliOptions& opts, Aura::DiagnosticEngine& diag) {
     //   `MetaRegistry::addModule` / `serializeMounts` **同一个字符串** `opts.inputPath`。
     Aura::ct::TypeIndex typeIndex;
     typeIndex.addModule(opts.inputPath, *program);
+    // feature-21 Phase 7（S3）：`DeclIndex` 提到函数级（Sema 的 `by #f` 查询要用；
+    // 原先只在下面的求值块内，Sema 阶段已析构）。
+    Aura::ct::DeclIndex ctIndex;
 
     // ---- feature-21 Phase 4a §5.2：`#type` 登记 + 挂载表（单文件）----
     // 位置语义：`#const` 展开之后、EvalPass 之前（`evalMetaConstruct` 需要 registry）。
@@ -215,7 +218,6 @@ int compileSingleFile(const CliOptions& opts, Aura::DiagnosticEngine& diag) {
             diag.print(std::cerr);
             return 1;
         };
-        Aura::ct::DeclIndex ctIndex;
         ctIndex.addModule(opts.inputPath, *program);
 
         // A+B：元数据求值 + 挂载表（`#X{...}` 与 `by #f` 谓词）。
@@ -251,6 +253,8 @@ int compileSingleFile(const CliOptions& opts, Aura::DiagnosticEngine& diag) {
     // 语义分析（尽力模式：Parser 有非致命错误也继续）
     Aura::SemAnalyzer sema(diag);
     sema.setMetaContext(&metaReg, &mounts, opts.inputPath);
+    // feature-21 Phase 7（S3）：`by #f` 的编译期依赖（终审 P0-3：三参数 + 取地址）。
+    sema.setComptimeDeps(&ctIndex, &typeIndex, opts.inputPath);
     (void)sema.analyze(*program);
 
     // 收集 builtin import（如 import path），传递给 CodeGen 生成命名空间别名
@@ -421,8 +425,10 @@ int compileMultiFile(const CliOptions& opts, bool keepIntermediate, Aura::Diagno
     //   （`modules_` 的键 == `mod->sourcePath`，见 `ModuleManager::scanAll:784-798` +
     //   `parseModule:449`）。
     Aura::ct::TypeIndex typeIndex;
+    // feature-21 Phase 7（S3）：`DeclIndex` 提到函数级（Sema 的 `by #f` 查询要用；
+    // 原先只在下面的求值块内，Sema 阶段已析构）。
+    Aura::ct::DeclIndex ctIndex;
     {
-        Aura::ct::DeclIndex ctIndex;
         for (auto& [path, mod] : mgr.modulesInternal())
             if (!mod.isBuiltin && mod.ast) ctIndex.addModule(path, *mod.ast);
 
@@ -532,6 +538,8 @@ int compileMultiFile(const CliOptions& opts, bool keepIntermediate, Aura::Diagno
         auto sema = std::make_unique<Aura::SemAnalyzer>(modDiag);
         // feature-21 Phase 4a §5.2：注入元数据上下文（只读共享；按模块路径过滤记录）
         sema->setMetaContext(&metaReg, &mounts, mod->sourcePath);
+        // feature-21 Phase 7（S3）：`by #f` 的编译期依赖（索引只读共享；Evaluator 每模块一个）。
+        sema->setComptimeDeps(&ctIndex, &typeIndex, mod->sourcePath);
         // 注入依赖模块的导出表（Phase A；exports 来自前序层，层间 join 保证可见）
         for (auto& depPath : mod->deps) {
             auto depIt = mgr.modules().find(depPath);

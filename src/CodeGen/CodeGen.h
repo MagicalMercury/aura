@@ -867,6 +867,10 @@ private:
     [[nodiscard]] std::string genGcRootedArgs(
         const std::vector<std::pair<std::string, const SemType*>>& args,
         const std::string& callExpr, bool isCoroutine);
+
+    // feature-21 Phase 7（S2b）：操作数是否为「本模板内未绑定的泛型参数」。
+    // 原为 ExprBinary.cpp `+` 分支的局部 lambda（:132-139），提为成员供 genMethodCall 共用。
+    bool isUnboundGenericInScope(const SemType* type) const;
     [[nodiscard]] std::string genMemberAccess(const MemberAccessExpr& e);
     [[nodiscard]] std::string genIndexExpr(const IndexExpr& e, bool isCoroutine);
     [[nodiscard]] std::string genAssignExpr(const AssignExpr& e, bool isCoroutine);

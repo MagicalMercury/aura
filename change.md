@@ -1,1442 +1,987 @@
-# change.md — feature-21 Phase 6 实施稿：`Aura{...}` 引述 与 `#fun -> Code` 注解器
+# change.md — feature-21 Phase 7 实施稿：`where`（泛型约束）
 
-> **权威计划**：[plan/feature-21-phase6.md](plan/feature-21-phase6.md)（v1，终审 **Approve**）。
-> **状态：已实施（2026-12-01）**——P6-A1…A5 / P6-B1,B2 / P6-T（测试批）/ P6-C（端到端）全部落地；全量单测 **1780 → 1820/1820**；`example/` 回归通过、`test.aura` md5 未变。实施期偏差与遗留见 **§7 实施偏差汇总**。
-> **前置状态**：Phase 4 / 5 / 5c 已提交（`40e74a5` + `abb775a`），基线 **1780/1780**。
-> **本稿覆盖**旧 change.md（5c 实施稿）；旧版备份：`backups/change-md/change.md.20261130_210512.pre-f21-phase6.md`。
+> **权威计划**：[plan/feature-21-phase7.md](plan/feature-21-phase7.md)（**v4，终审通过**）。
+> **前置状态**：Phase 6 已提交 `268ffed`；全量单测 **1825/1825**；`bug-126`（隐式类型参数）已修复。
+> **本稿覆盖**旧 change.md（Phase 6 实施稿）；旧版备份：`backups/change-md/change.md.20261202_192029.pre-f21-phase7.md`。
 > **纪律**：实现代码精确可执行、无 placeholder；`example/`、`question.txt`、`problem.txt` 禁碰。
+> **裁定记录**：Q1 = C′（内置 impl 表 + runtime helper + CodeGen 泛型分发）；Q3 = B″（`FuncSemType::where`）；Q2/Q4–Q7 按 plan §2。
 
 ---
 
-## §0 实施顺序（一次一个阶段，每阶段编译 + 单测）
+## §0 实施顺序（一次一个阶段，每阶段编译 + 全量单测）
 
 ```
-P6-A1  Sentinel/Value/type_of        → 全量绿（无行为变化）
-P6-A2  ValueAst + QuoteSubstitute    → 编译通过
-P6-A3  evalQuote + S-A               → A1–A5、A11–A13 绿
-P6-A4  S-B / S-C                     → A6/A7 绿 + 全量回归
-P6-A5  CodeSpliceStmt + S-E          → A8/A9/A10 绿
-P6-B1  #reflect.Target 形参实证       → 最小用例通过
-P6-B2  funcBody + target.func 展开    → A2/B3 绿
-P6-B3  AnnotatePass（识别/绑定/调用）  → D1–D7、D13–D15 绿
-P6-B4  写回 + 叠加 + D9/D10           → B1–B4、B6 绿
-P6-B5  S-D + CodeSpliceStmt 注入      → A8–A10 + B 全绿
-P6-C   端到端集成                      → C1–C4 绿
+S1   结构校验 + where 载体（Symbol/FuncExport）    → W1–W10；≥1825 全绿
+S2   impl 检查 + MethodSig 载体 + checkCallArgs     → W11–W13、W17
+S2b  Q1-C′（runtime helper + CodeGen 泛型分发）     → max(int)/max(Point)
+S3   by #f（Evaluator 接入 + makeReflectTypeView）  → W14
+S4   Q3-B″（FuncSemType.where + 8 处挂接）          → W15–W16
+S5   测试收尾 + 文档                                → 全量 + example 回归
 ```
 
 ---
 
 ## §1 文件改动总表
 
-| 文件 | 动作 | 行数估计 |
-| :-- | :-- | :-- |
-| `src/CompileTime/Value.h` | 改：`kCodePrefix` + `code`/`funcBody` + `equals`/`toString` | +25 |
-| `src/CompileTime/Sentinel.h` | 改：`stripMeta` 认 `\x1fcode` | +2 |
-| `src/CompileTime/ValueAst.h` | **新增**（迁出 `valueToAst` / `typeExprFromString`） | ~25 |
-| `src/CompileTime/ValueAst.cpp` | **新增**（从 `EvalPass.cpp:40-65,703-832` 迁移） | ~160 |
-| `src/CompileTime/QuoteSubstitute.h` | **新增** | ~30 |
-| `src/CompileTime/QuoteSubstitute.cpp` | **新增** | ~230 |
-| `src/CompileTime/AnnotatePass.h` | **新增** | ~55 |
-| `src/CompileTime/AnnotatePass.cpp` | **新增** | ~260 |
-| `src/CompileTime/Evaluator.h` | 改：`FunctionFrameGuard`、`evalQuote`、`callAnnotator`、`currentFrame` | +30 |
-| `src/CompileTime/Evaluator.cpp` | 改：帧守卫、`evalQuote`、`callAnnotator`、`type_of` 特判、S-A | ~110 |
-| `src/CompileTime/EvalPass.h` | 改：删 `valueToAst`/`typeExprFromString` 声明 | −8 |
-| `src/CompileTime/EvalPass.cpp` | 改：S-D、`walkStmt` 跳过、改用 `ct::valueToAst`、删迁移实现 | −140 |
-| `src/AST/Stmt.h` | 改：`CodeSpliceStmt` | +16 |
-| `src/AST/AstWalk.h` | 改：`StmtWalker` 加分支 | +3 |
-| `src/ASTPrinter.cpp` | 改：`CodeSpliceStmt::print` | +8 |
-| `src/Module/ExpandConst.cpp` | 改：S-E 语句位分支 + `stmtChildren` | +18 |
-| `src/Sema/Checker/ExprInfer.cpp` | 改：S-B 文案 | ~3 |
-| `src/CodeGen/ExprGen.cpp` | 改：S-C 诊断 | ~4 |
-| `src/Sema/SemAnalyzer.cpp`（`checkStmt`，:175） | 改：`CodeSpliceStmt` 泄漏防御 | +3 |
-| `src/CodeGen/StmtGen.cpp` | 改：`CodeSpliceStmt` 泄漏防御 | +3 |
-| `src/main.cpp` | 改：单文件拆 `run()` + 单/多文件插 AnnotatePass | +40 |
-| `test/compile_time/test_quote.cpp` | **新增** | ~330 |
-| `test/compile_time/test_annotator.cpp` | **新增** | ~300 |
-| `test/compile_time/test_annotator_integration.cpp` | **新增** | ~120 |
+| 文件 | 动作 | 批次 |
+| :-- | :-- | :-: |
+| `src/Sema/Symbol.h` | 改：加 `const WhereClause* where` | S1 |
+| `src/Module/ModuleManager.h` | 改：`FuncExport::where`（S1）、`ModuleExports::methods` 随 `MethodSig::where`（S2） | S1/S2 |
+| `src/Sema/Checker/DeclChecker.cpp` | 改：3 处 `Symbol::where` 填充 + `MethodSig::where` | S1/S2 |
+| `src/Sema/Checker/TypeResolver.cpp` | 改：`declareInterface` 填 `Symbol::where` | S1 |
+| `src/Sema/SemAnalyzer.h` / `.cpp` | 改：`checkGenericWhere` / `evaluateWhere` / `resolveSelfTarget` / `importFuncSymbol` 填 where / `cloneMethodSig` 补字段 / `#fun`·`#type` 遍历 / `ctIndex`·`typeIndex` 注入 / `~SemAnalyzer()` | S1–S4 |
+| `src/Sema/SemType.h` | 改：`MethodSig::where`（S2）、`FuncSemType::where`（S4） | S2/S4 |
+| `src/Sema/SemType.cpp` | 改：`FuncSemType::clone` 复制 where | S4 |
+| `src/Sema/SemTypeUtils.cpp` | 改：`joinOrigins` 保留 where 非空者 | S4 |
+| `src/Sema/GenericSubstitution.cpp` | 改：`checkCallArgs` 末尾 `const WhereClause*` + where 求值 | S2 |
+| `src/Sema/Checker/CallInfer.cpp` | 改：9 处调用点传 where；返回边界挂接（S4） | S2/S4 |
+| `src/Sema/Checker/MetaMountChecker.cpp` | 改：`implHas` 新旧双重重载 + 内置 fallback（S2b） | S2/S2b |
+| `src/Sema/TypeResolution.cpp` | 改：`applyTypeArgs` where 检查（跳过 `GenericTypeRef`）；`resolveType` 接口实例化检查 | S2 |
+| `src/AST/Stmt.h` | 改：`Bound::implArgs`（`shared_ptr<TypeExpr>`） | S2 |
+| `src/Parser/DeclParser.cpp` | 改：`parseBound` 保留 `implArgs` | S2 |
+| `runtime/builtin/interfaces.h` | 改：`#include "string.h"` + `compare_any` / `to_string_any` | S2b |
+| `src/CodeGen/CodeGen.h` | 改：`isUnboundGenericInScope` 私有辅助声明 | S2b |
+| `src/CodeGen/ExprBinary.cpp` | 改：`+` 分支改用该辅助 | S2b |
+| `src/CodeGen/ExprMethodCall.cpp` | 改：泛型 `cmp`/`to_string` 分发 | S2b |
+| `src/CompileTime/Evaluator.h` / `.cpp` | 改：`makeReflectTypeView` public | S3 |
+| `src/main.cpp` | 改：`ctIndex` 生命周期提升 + Sema 注入 | S3 |
+| `test/sema/test_sema_where.cpp` | **新增** W1–W17 | S1–S4 |
+| `READMEs/17-compile-time.md`、`READMEs/03-types.md` | 改：状态 + 语义 | S5 |
 
 ---
 
 ## §2 逐文件改动
 
-### 2.1 `src/CompileTime/Value.h`
+### 2.1 S1：`where` 载体与结构校验
 
-**为什么 `kCodePrefix` 放这里**：`Value::equals` / `toString` 是 inline、在本文件内实现，必须看到常量；而 `Sentinel.h` 已经 `#include "Value.h"`，反向 include 会成环。
+#### 2.1.1 `src/Sema/Symbol.h`
+
+在 `Symbol` 结构内（`kind` 等字段旁）加：
 
 ```cpp
-// ---- 新增 include ----
-#include <memory>
-#include <string_view>
-#include "../AST/Stmt.h"      // BlockStmt / FunExpr 完整定义（shared_ptr 析构要求）
-
-namespace Aura::ct {
-
-// feature-21 Phase 6：`Aura{...}` 的类型名哨兵（1 字节 0x1f + "code"，共 5 字节）。
-// 定义在 Value.h 而非 Sentinel.h：equals/toString 是 inline 且在本文件内。
-// ⚠️ 必须写成相邻字面量拼接：单个 `"\x1fcode"` 里 `\x1fc` 会被当成**一个**十六进制转义
-//    （0x1FC > 0xFF 越界）⇒ GCC 报 `hex escape sequence out of range`，实际退化成 0xfc + "ode"。
-//    这是 P6-A1 实测踩到的坑，后续任何 `Aura{}`/`Code` 相关字面量一律照此写法。
-inline constexpr std::string_view kCodePrefix = "\x1f" "code";
-
-struct Value {
-    // ... 现有字段不动 ...
-
-    // ---- feature-21 Phase 6（C1/H3）----
-    std::shared_ptr<BlockStmt> code;      // 非空 = Code 值（kind=Record, s=kCodePrefix）
-    std::shared_ptr<FunExpr>   funcBody;  // 仅 Target 值：`target.func` 的闭包（§B.3）
-};
+    // feature-21 Phase 7：泛型约束（指向 Decl 持有的 WhereClause；Program 全程存活）
+    // 用 WhereClause* 而非 Decl* —— 只承载「约束」，避免跨模块携带整棵 AST 的耦合。
+    const struct WhereClause* where = nullptr;
 ```
 
-`equals` 的 Record 分支前加一行（`Value.h:73-82` 的 `case Kind::List/Record/Optional/Union:` 里面）：
+> `Symbol` 含 `unique_ptr` ⇒ 不可拷贝，插入走 `defineGlobal(std::move(sym))`，加字段零拷贝风险。
+
+#### 2.1.2 `src/Module/ModuleManager.h`
+
+`struct FuncExport` 加：
 
 ```cpp
-        case Kind::List:
-        case Kind::Record:
-        case Kind::Optional:
-        case Kind::Union: {
-            if (s == kCodePrefix) return ident == o.ident;      // ← 新增：Code 按身份比较
-            if (hasValue != o.hasValue || variant != o.variant || s != o.s) return false;
-            // ... 其余不动 ...
-        }
+    const struct WhereClause* where = nullptr;   // feature-21 Phase 7：跨模块函数的泛型约束
 ```
 
-`toString` 的 `case Kind::Record:` 开头加：
+> **批次要点（终审 P1）**：本字段必须在 **S1** 加（S1 的 `importFuncSymbol` 要用），不是 S2。
+
+#### 2.1.3 `src/Sema/Checker/DeclChecker.cpp`：3 处 `Symbol::where`
+
+| 位置 | 填什么 |
+| :-- | :-- |
+| `:415-472`（`fun` 分支） | `sym.where = f->where.get();`（`f` 是 `FunDecl*`；`Decl::where` 是 `unique_ptr<WhereClause>`） |
+| `:476-498`（方法分支） | `sym.where = m->where.get();` |
+| `:350-356`（`type` 前向） | **`fwd.where = t->where.get();`** —— 审查 1.5：该处变量是 `Symbol fwd;` 与 `TypeDecl* t`（`sym`/`d` 不存在），在 `defineGlobal(std::move(fwd))` **之前**赋值 |
+
+**不要**给 enum 前向（`:532-537`）填——`EnumTypeExpr` 无 `typeParams`，原稿 §5.1 不含 enum。
+
+#### 2.1.4 `src/Sema/Checker/TypeResolver.cpp`：`declareInterface`（`:380`）
 
 ```cpp
-        case Kind::Record: {
-            if (s == kCodePrefix) return "<Code>";               // ← 新增
-            // ... 其余不动 ...
-        }
+    // 审查 1.6：形参是 `const InterfaceDecl& i`（引用），不是 `decl` 指针
+    sym.where = i.where.get();           // interface 的泛型约束
 ```
 
-> ⚠️ `funcBody` **不参与** `equals` / `toString` / `type_of`（与 `ident` 同款旁路）。
-
-### 2.2 `src/CompileTime/Sentinel.h`
-
-`stripMeta` 认 Code 哨兵（`kCodePrefix` 从 `Value.h` 可见——本文件已 include 它）：
+#### 2.1.5 `src/Sema/SemAnalyzer.cpp`：`importFuncSymbol`（`:244-261`）
 
 ```cpp
-// 元数据实例的内部名：`\x1fmeta.<T>` → `<T>`；`\x1fcode` → `Code`（Phase 6）
-inline std::string stripMeta(const std::string& s) {
-    if (s == kCodePrefix) return "Code";
-    return sentinelStrip(s, kMetaPrefix);
-}
+    sym.where = f.where;                 // 跨模块：带出依赖模块的泛型约束（指针指向其 AST，Sema 前已全部加载）
 ```
 
-`reflectViewTypeName` 不用改：`\x1fcode` 既不是 `\x1freflect` 也不是 `\x1fmeta`，会落到 `stripMeta` ⇒ `"Code"`。
+#### 2.1.6 `src/Sema/SemAnalyzer.h` / `.cpp`：`checkGenericWhere`
 
-> `type_of` 的 **kind** 是另一处：见 §2.9 的 `evalReflectTypeOf` 特判（M10）。
-
-### 2.3 `src/CompileTime/ValueAst.h` / `ValueAst.cpp`（新增）
-
-**H2**：把 `EvalPass` 的 private `valueToAst` / `typeExprFromString` 迁出。
-
-`ValueAst.h`：
+声明（`SemAnalyzer.h`，与 `checkMetaMounts` 并列）：
 
 ```cpp
-#pragma once
-// feature-21 Phase 6（H2）：编译期 Value → 运行期 AST 字面量。
-// 从 EvalPass 迁出（原为 private static），供 Evaluator / QuoteSubstitute 共用。
-#include <memory>
-#include <string>
-
-namespace Aura {
-struct ASTNode;
-struct TypeExpr;
-}
-namespace Aura::ct {
-class Value;
-
-// 值 → 字面量 AST。位置由调用点传入（回写点 = 原表达式的位置）。
-std::unique_ptr<ASTNode> valueToAst(const Value& v, int line = 0, int col = 0);
-// 类型串 → TypeExpr（`[T]` ⇒ ListType；`Foo<...>` ⇒ 带 typeArgs 的 NamedType）。
-std::unique_ptr<TypeExpr> typeExprFromString(const std::string& text, int line, int col);
-}
+    // feature-21 Phase 7：`where` 结构校验 + `Self` 的声明期约束检查
+    void checkGenericWhere(const Decl& decl);
+    // `Self` → 方法所属类型（非泛型 receiver；泛型 receiver 返回空并在调用处报错）
+    std::string resolveSelfTarget(const Decl& decl) const;
 ```
 
-`ValueAst.cpp`：**逐字搬运** `EvalPass.cpp:28-65` 的匿名 namespace helpers（`trimCopy` / `hasTopLevel` / `splitTopLevel`）+ `:703-832` 的两个函数体；只做两件事：
-
-1. 去掉 `EvalPass::` 前缀，放进 `namespace Aura::ct`；
-2. `valueToAst` 的**递归调用**改成同文件直接 `valueToAst`。
-
-> **§四-4**：`ValueAst.cpp` 必须 `#include "Value.h"`（`Value::Kind` 完整定义）+ `<memory>` + `<string>`；`ValueAst.h` 里对 `ASTNode`/`TypeExpr` 只需前置声明。
-
-> 搬运后 `EvalPass.cpp` 删除 `:40-65`（若 helpers 仅被这两个函数使用——`grep trimCopy|hasTopLevel|splitTopLevel` 确认）与 `:703-832`，并把 4 处调用点改为 `ct::valueToAst(...)`：
-> `:617`（EvalExpr）、`:636`（EvalBlockExpr）、`:647`（MetaCallExpr）、`:657`（MetaMemberExpr）。
-
-### 2.4 `src/AST/Stmt.h`：`CodeSpliceStmt`
-
-放在 `ReturnStmt` 之前（`Stmt.h:122` 的 `QuoteExpr` 后面即可）：
+实现（`SemAnalyzer.cpp`，紧挨 `checkMetaMounts` 定义之后）：
 
 ```cpp
-// feature-21 Phase 6（R4/戊）：语句位 `#c`（c = #make()）的占位。
-// ExpandConst 产出、AnnotatePass 求值后原地铺开语句。
-struct CodeSpliceStmt : Stmt {
-    std::unique_ptr<ASTNode> value;   // 待求值的 `#make()` 表达式（克隆）
-
-    void print(std::ostream& os, int indent) const override;   // 实现在 ASTPrinter.cpp
-    [[nodiscard]] std::unique_ptr<ASTNode> clone() const override {
-        auto n = std::make_unique<CodeSpliceStmt>();
-        if (value) n->value = value->clone();
-        n->line = line; n->col = col;
-        return n;
+// feature-21 Phase 7：`where` 的结构校验（不依赖 Evaluator/DeclIndex）。
+// 注意：目标集合读 **Parser 之后** 的 decl.typeParams —— bug-126 会把返回类型里的
+//      自由单大写字母（T/U…）自动追加进来，只看显式 `<>` 会误杀 make_mapper。
+// ---- 辅助：收集类型表达式里的 GenericTypeRef 名（MethodDecl 无 typeParams 字段）----
+static void collectGenericRefsFromType(const TypeExpr* t, std::set<std::string>& out) {
+    if (!t) return;
+    if (auto* g = dynamic_cast<const GenericTypeRef*>(t)) { out.insert(g->name); return; }
+    if (auto* n = dynamic_cast<const NamedType*>(t)) {
+        for (const auto& a : n->typeArgs) collectGenericRefsFromType(a.get(), out);
+        return;
     }
-};
-```
+    if (auto* l = dynamic_cast<const ListType*>(t))  { collectGenericRefsFromType(l->elementType.get(), out); return; }
+    if (auto* u = dynamic_cast<const UnionType*>(t)) { for (const auto& v : u->types) collectGenericRefsFromType(v.get(), out); return; }
+    if (auto* f = dynamic_cast<const FunctionType*>(t)) {
+        for (const auto& p : f->paramTypes) collectGenericRefsFromType(p.get(), out);
+        collectGenericRefsFromType(f->returnType.get(), out);
+        return;
+    }
+}
 
-### 2.5 `src/AST/AstWalk.h`：`StmtWalker` 加分支
+// ---- 辅助：某声明「已引入的类型参数」集合（Parser 之后的最终状态）----
+// 终审 P0-1：旧式 `<T>` **不写入 decl->typeParams**（TypeParser.cpp:42-50 直接产 GenericTypeRef）
+// ⇒ 必须扫 params/return；MethodDecl 无 typeParams 字段 ⇒ 只能靠 receiverTypeArgs + 类型扫描。
+// 终审 P2-11 建议：优先复用既有的 `forEachGenericRef`（SemAnalyzer.h:213 / DeclChecker.cpp:59-90），
+// 它已覆盖 RecordType/TupleTypeExpr 全部分支；本函数保留仅作对外壳。
+void SemAnalyzer::collectDeclTypeParams(const Decl& decl, std::set<std::string>& out) const {
+    if (auto* f = dynamic_cast<const FunDecl*>(&decl)) {
+        out.insert(f->typeParams.begin(), f->typeParams.end());
+        for (const auto& p : f->params) collectGenericRefsFromType(p.type.get(), out);   // 旧式 <T>
+        collectGenericRefsFromType(f->returnType.get(), out);
+        return;
+    }
+    if (auto* t = dynamic_cast<const TypeDecl*>(&decl)) {
+        out.insert(t->typeParams.begin(), t->typeParams.end()); return;
+    }
+    if (auto* i = dynamic_cast<const InterfaceDecl*>(&decl)) {
+        out.insert(i->typeParams.begin(), i->typeParams.end()); return;
+    }
+    if (auto* mt = dynamic_cast<const MetaTypeDecl*>(&decl)) {
+        out.insert(mt->typeParams.begin(), mt->typeParams.end()); return;
+    }
+    if (auto* m = dynamic_cast<const MethodDecl*>(&decl)) {
+        out.insert(m->receiverTypeArgs.begin(), m->receiverTypeArgs.end());      // Stack<T> 的 T
+        for (const auto& p : m->params) collectGenericRefsFromType(p.type.get(), out);
+        collectGenericRefsFromType(m->returnType.get(), out);
+    }
+}
 
-`StmtWalker::walk`（`AstWalk.h:189-233`）在 `ExprStmt` 分支后加：
+// ---- 辅助：接口名存在性（符号表查询；接口经 declareInterface 注册为 SymKind::Interface）----
+bool SemAnalyzer::isInterfaceName(const std::string& name) const {
+    const Symbol* s = symtab_.lookupGlobal(name);      // ⚠️ lookupGlobal 的实际名字以 SymbolTable 为准
+    return s && s->kind == SymKind::Interface;
+}
 
-```cpp
-// AstWalk.h 匿名 namespace（astwalk_detail）里先加 concept 守卫：
-template <typename V>
-concept VisitsCodeSplice = requires(V& v, const CodeSpliceStmt& n) { v.visit(n, v); };
+// ---- 前三条校验（结构）；allowSelf=false 用于 `#fun`/`#type` ----
+void SemAnalyzer::checkWhereTargets(const Decl& decl, bool allowSelf) {
+    if (!decl.where) return;
+    std::set<std::string> declared;
+    collectDeclTypeParams(decl, declared);
 
-// StmtWalker 分派链（ExprStmt 之后、声明节点之前）：
-        if (auto* n = dynamic_cast<const CodeSpliceStmt*>(&stmt)) {
-            if constexpr (astwalk_detail::VisitsCodeSplice<V>) return v.visit(*n, v);
-            else { (void)n; return false; }
+    std::function<void(const Bound&)> checkBoundNames = [&](const Bound& b) {
+        if (b.kind == Bound::Kind::Impl && !isInterfaceName(b.name))
+            error(decl, "unknown interface '" + b.name + "' in 'where'");
+        if (b.kind == Bound::Kind::Pack)
+            for (const auto& sub : b.pack) checkBoundNames(sub);
+    };
+
+    for (const auto& item : decl.where->items) {
+        if (item.target == "Self") {
+            if (!allowSelf) error(decl, "'Self' is only allowed in method 'where' clauses");
+            continue;                                   // Self 的约束检查在 checkGenericWhere 第 4 条
         }
-```
+        if (!declared.count(item.target)) {
+            error(decl, "'" + item.target + "' is not a type parameter of this declaration");
+            continue;
+        }
+        if (item.hasBound) checkBoundNames(item.bound);  // ← bound 是**值**（Stmt.h:382-386）
+    }
+}
 
-> **⚠️ 实施修正（P6-A2 实测）**：原先写的 `return v.visit(*n, v);` **编不过**——`StmtWalker` 的 9 个 visitor（`AssignTargetCollector` / `CallTargetScanner` / `CaptureArgScanner` / `CoroScanner` / `IdRefCollector` / `DeclaredCollector` / `CallGraphCollector` / `DeclaredNameCollector` / `SpawnBodyScanner`）**全都没有** `visit(const CodeSpliceStmt&, V&)` 重载，模板实例化直接 `no matching function`。concept 守卫下「未提供重载 ⇒ `return false`」，与本分支加入前的行为等价；将来谁需要遍历，给它补一个重载即自动生效（不必再动 `AstWalk.h`）。
-> `forEachExprChild` **不需要**改：`CodeSpliceStmt` 是 `Stmt`，不进表达式槽。它的 `value` 由 `ExpandConst::TreeWalker::stmtChildren` 与 `EvalPass::walkStmt` 各自处理。另注：`AstWalk.h` 末尾 `forEachExprChild` 的兜底 `assert(false)` 包在 `#if defined(AURA_DEBUG)` 里，而该宏**全仓库从未定义**（P6-A2 核实）⇒ 未处理节点实际是静默 no-op；P6-A5 建议顺手补 `if (dynamic_cast<CodeSpliceStmt*>(&node)) return;` 作为防御。
+// ---- `where` 完整校验：结构 + `Self` 声明期约束 ----
+void SemAnalyzer::checkGenericWhere(const Decl& decl) {
+    if (isComptimeDecl(decl)) return;      // P1-2.1：`#fun`/`#type` 交 checkComptimeWhere，避免重复报错
+    if (!decl.where) return;
 
-### 2.6 `src/ASTPrinter.cpp`：`CodeSpliceStmt::print`
+    const bool isMethod = dynamic_cast<const MethodDecl*>(&decl) != nullptr;
+    checkWhereTargets(decl, isMethod);
+    if (!isMethod) return;
 
-```cpp
-// feature-21 Phase 6（R4）
-void CodeSpliceStmt::print(std::ostream& os, int indent) const {
-    printIndent(os, indent);                 // §三-1：ASTPrinter 用的是 printIndent（不是 pad）
-    os << "CodeSpliceStmt\n";
-    if (value) value->print(os, indent + 1);
+    // 第 4 条：`Self` 的声明期约束（仅方法、仅 impl 界）
+    const std::string selfTarget = resolveSelfTarget(decl);
+    for (const auto& item : decl.where->items) {
+        if (item.target != "Self") continue;
+        if (selfTarget.empty()) {
+            error(decl, "generic receiver is not supported in 'where { Self ... }' (Phase 7)");
+            break;
+        }
+        std::function<void(const Bound&)> checkImpl = [&](const Bound& b) {
+            if (b.kind == Bound::Kind::Impl && isInterfaceName(b.name) && !implHas(selfTarget, b.name))
+                error(decl, "'" + selfTarget + "' does not implement '" + b.name + "'");
+            if (b.kind == Bound::Kind::Pack)
+                for (const auto& sub : b.pack) checkImpl(sub);
+        };
+        if (item.hasBound) checkImpl(item.bound);
+    }
+}
+
+// Self → 方法所属类型（非泛型 receiver 才返回名字）
+std::string SemAnalyzer::resolveSelfTarget(const Decl& decl) const {
+    const auto* m = dynamic_cast<const MethodDecl*>(&decl);
+    if (!m) return {};
+    if (!m->receiverTypeArgs.empty()) return {};     // 泛型 receiver 不支持（Q2）
+    return m->receiverType;                          // 跨模块带限定名时与 recordTypeKey 的一致性见 §5-11
 }
 ```
 
-> `pad` / `print(os, indent + 1)` 用文件内既有写法（与相邻 `print` 实现同款）。
-> **⚠️ 实施修正（P6-A2 实测）**：`ASTPrinter.cpp` **没有**「分派链」——`print` 是每个节点各自的虚成员实现（`grep dynamic_cast` = 0 命中），所以只需写 `CodeSpliceStmt::print` 这一份实现，**不需要挂链**。
+> **`SymbolTable` 查询 API 的实测点**：`symtab_.lookupGlobal` 的实际名字/返回类型以 `src/Sema/SymbolTable.*` 为准（审查 §1.2 指出 plan 里的 `typeSymbols_` 不存在）。同理 `error(decl, ...)` 是 `SemAnalyzer` 既有成员（`const ASTNode&` 重载）。
 
-### 2.7 `src/Module/ExpandConst.cpp`：S-E
-
-`expandStmtUnquote`（`:781-793`）在 `QuoteExpr` 分支后加：
+调用点（`SemAnalyzer.cpp:13-19` 的 `analyze()`，`checkMetaMounts()` 同层之后）：
 
 ```cpp
-        if (dynamic_cast<MetaCallExpr*>(ce->value.get())) {
-            // feature-21 Phase 6（R4/戊）：语句位 Code 注入——使用点克隆，不查表。
-            auto ph = std::make_unique<CodeSpliceStmt>();
-            ph->value = ce->value->clone();
-            ph->line = u.line;
-            ph->col  = u.col;
-            deliverStmt(std::move(ph), sink, depth + 1);
-            return;
-        }
+    for (auto& d : program.decls) if (d) checkGenericWhere(*d);
+    checkComptimeWhere(program);      // 2.1.7
 ```
 
-并在 `TreeWalker::stmtChildren`（`:288-340`）里加 `CodeSpliceStmt` 分支（把 `value` 当表达式槽处理，保证展开 pass 能进入）：
+#### 2.1.7 `#fun` / `#type` 的独立遍历
 
 ```cpp
-    if (auto* cs = dynamic_cast<CodeSpliceStmt*>(&s)) { exprSlot(cs->value); return; }
+// `#fun` / `#type` 是 isComptimeDecl，不走 declareTopLevel ⇒ 单独遍历，只做前三条校验。
+void SemAnalyzer::checkComptimeWhere(const Program& program) {
+    for (auto& d : program.decls) {
+        if (!d || !isComptimeDecl(*d)) continue;
+        checkWhereTargets(*d, /*allowSelf=*/false);
+    }
+}
 ```
 
-`ExpandConst.h` / `.cpp` 的 include 加 `"../AST/Stmt.h"` 已有 ⇒ `CodeSpliceStmt` 可见。
-
-### 2.8 `src/CompileTime/Evaluator.h`
-
-> **§三-1（成员顺序）**：嵌套类 `FunctionFrameGuard` 访问外围类的 `functionFrame_` / `frameTargetParam_` **是合法的**（嵌套类是外围类的成员，可访问其私有成员）——GCC/Clang 均接受。为避免实现者的疑虑，实施时把这两个私有成员声明放在 `FunctionFrameGuard` **之前**（纯风格，不影响合法性）。
-
-**public** 段（与 `callMountPredicate` 并列）：
+**头文件声明**（`SemAnalyzer.h`，全部要补，否则编译失败）：
 
 ```cpp
-    // ---- feature-21 Phase 6（N2）：注解器调用（对照 5c 的 callMountPredicate）----
-    // `targetParam` = 注解器声明的 target 形参名（空串 = 无）；由 AnnotatePass 传入。
-    Value callAnnotator(const FunDecl& f, const std::vector<std::string>& typeParams,
-                        std::vector<Value> args, const std::string& targetParam,
-                        const ASTNode& at);
+    void checkGenericWhere(const Decl& decl);
+    void checkComptimeWhere(const Program& program);
+    void checkWhereTargets(const Decl& decl, bool allowSelf);
+    void collectDeclTypeParams(const Decl& decl, std::set<std::string>& out) const;
+    bool isInterfaceName(const std::string& name) const;
+    std::string resolveSelfTarget(const Decl& decl) const;
+    bool evaluateWhere(const WhereClause& where,
+                       const std::map<std::string, std::unique_ptr<SemType>>& genericMap,
+                       const ASTNode& at);
+    bool evaluateBound(const Bound& b, const SemType& concrete,
+                       const std::string& target, const ASTNode& at);          // ← 审查 1.8：必须声明
+```
 
-    // ---- feature-21 Phase 6（F1 + M2）：函数调用帧守卫 ----
-    // 同时携带本帧的 target 形参名：普通 callFun 传空串 ⇒ 内层 `Aura{}` 不会误用外层注解器的 target。
-    struct FunctionFrameGuard {
-        Evaluator& ev;
-        const Env* savedFrame;
-        std::string savedTarget;
-        FunctionFrameGuard(Evaluator& e, const Env* f, std::string targetParam)
-            : ev(e), savedFrame(e.functionFrame_),
-              savedTarget(std::move(e.frameTargetParam_)) {
-            ev.functionFrame_ = f;
-            ev.frameTargetParam_ = std::move(targetParam);
-        }
-        ~FunctionFrameGuard() {
-            ev.functionFrame_ = savedFrame;
-            ev.frameTargetParam_ = std::move(savedTarget);
-        }
-        FunctionFrameGuard(const FunctionFrameGuard&) = delete;
-        FunctionFrameGuard& operator=(const FunctionFrameGuard&) = delete;
+**S1 验证**：`test/sema/test_sema_where.cpp` 的 W1–W10；全量 ≥ 1825 全绿。
+
+---
+
+### 2.2 S2：`impl` 实例化检查 + `MethodSig` 载体
+
+#### 2.2.1 `src/Sema/SemType.h`：`MethodSig::where`
+
+```cpp
+    struct MethodSig {
+        std::string name;
+        std::vector<std::unique_ptr<SemType>> paramTypes;
+        std::unique_ptr<SemType> returnType;
+        bool throws = false;
+        bool hasDefault = false;
+        bool hasCppImpl = false;
+        size_t defaultCount = 0;
+        const WhereClause* where = nullptr;    // ← 新增（Phase 7）
     };
 ```
 
-**private** 段（与 `evalMetaConstruct` 并列）：
+> `SemType.h` 需前置声明 `struct WhereClause;`（`Aura` 命名空间）。
+
+**5 个构造点**（逐字段赋值即可，全仓无聚合初始化）：
+
+| # | 位置 | 填法 |
+| :-: | :-- | :-- |
+| 1 | `DeclChecker.cpp:195-216`（`buildTypeMethods`） | `sig.where = m->where.get();` |
+| 2 | `GenericSubstitution.cpp:143-151` | 深拷贝时 `n.where = s.where;` |
+| 3 | `SemTypeUtils.cpp:212-221` | `n.where = s.where;` |
+| 4 | `SemTypeUtils.cpp:438-447` | `n.where = s.where;` |
+| 5 | `TypeResolver.cpp:461-466`（interface 方法占位） | `sig.where = nullptr;`（接口方法 where 范围外） |
+
+**+ `cloneMethodSig`**（`SemAnalyzer.cpp:88-98`，在 `:96` 之后补一行）：
 
 ```cpp
-    // ---- feature-21 Phase 6 ----
-    // F1：evalBlock 每层新建 Env（Evaluator.cpp:713-716），形参在 callFun 的 local 里。
-    //     evalQuote 沿 parent 上溯到本帧为止：可见形参/外层 let，不吃调用者局部变量。
-    const Env* functionFrame_ = nullptr;
-    std::string frameTargetParam_;            // M2：当前帧的 target 形参名（普通 #fun = 空串）
-
-    // A 部分：引述求值。`targetParam` = target 形参名（可为空）。
-    Task<Value> evalQuote(const QuoteExpr& q, Env& env, const std::string& targetParam);
+    n.where = s.where;                     // feature-21 Phase 7：跨模块 where 必须随深拷贝带走
 ```
 
-> `evalQuote` 放 **private**（`evalExpr` 是 public 且它内部转发；`QuoteSubstitute` 不直接调它）。
-> **M2 的关键**：`callFun` 增加**带默认值的末尾形参** `const std::string& targetParam = {}`（见 §2.9(a)）——现有 5c 调用点无需改，普通 `#fun` 调用自动清空 target 名。
+#### 2.2.2 `src/Sema/GenericSubstitution.cpp`：`checkCallArgs` 末尾加 where
 
-### 2.9 `src/CompileTime/Evaluator.cpp`
-
-**(a) `callFun` 签名 + 帧守卫**：`callFun`（`Evaluator.cpp:864`）签名末尾加**带默认值的形参**：
+声明（`SemAnalyzer.h:191-198`）——**审查 1.7：前 7 个参数逐字保持源码签名，只追加第 8 个**：
 
 ```cpp
-Task<Value> Evaluator::callFun(const FunDecl& f, const std::vector<std::string>& typeParams,
-                               std::vector<Value> args,
-                               const std::vector<std::string>& explicitTypes, Env& callerEnv,
-                               const std::string& targetParam) {   // M2：仅注解器调用传非空
-    // ... 原有参数绑定逻辑不动 ...
-    CallGuard guard(*this, f.name, f.line, f.col);
-    if (depth_ > limits_.maxCallDepth) fail(f, "compile-time call depth exceeded");
-    FunctionFrameGuard frameGuard(*this, &local, targetParam);   // F1 + M2：帧 + 本帧 target 名
-    EvalResult r = co_await evalBlock(*f.body, local);
-    // ... 其余不动 ...
-}
+    void checkCallArgs(const ASTNode& callNode,                       // ← 不是 CallExpr&
+                       const std::string& calleeName,
+                       const std::string& role,                        // ← 不是 const char*
+                       const std::vector<const SemType*>& formalTypes,
+                       const std::vector<std::unique_ptr<ASTNode>>& args,
+                       std::map<std::string, std::unique_ptr<SemType>>& genericMap,
+                       size_t defaultCount = 0,                        // ← 终审 P0-2：默认值 0 必须保留（CallInfer.cpp:327 只传 6 个实参）
+                       const WhereClause* where = nullptr);
 ```
 
-头文件声明同步加默认值：`..., Env& callerEnv, const std::string& targetParam = {});`（5c 的 `callMountPredicate` 等现有调用点**无需改动**）。
+定义（`GenericSubstitution.cpp:171-178`，**不重复写默认值**）。
 
-**(b) S-A**：`evalExpr` 的 `:249-253` 把 `QuoteExpr` 从 fail 列表里摘出：
+求值插入点：`:229`（conflict 块结束）之后、`:237`（record 字面量传播）之前：
 
 ```cpp
-    if (auto* q = dynamic_cast<const QuoteExpr*>(&node)) {
-        // feature-21 Phase 6：引述求值；target 名取自**当前帧**（M2）
-        co_return co_await evalQuote(*q, env, frameTargetParam_);
-    }
-    if (dynamic_cast<const MetaConstructExpr*>(&node) ||
-        dynamic_cast<const MetaValueRefExpr*>(&node) ||
-        dynamic_cast<const FunExpr*>(&node))
-        fail(node, "expression is not supported in Phase 3 compile-time evaluation");
+    // feature-21 Phase 7：泛型约束的实例化检查（参数位）
+    // 审查 1.2：Sema 没有 ok_ 成员 ⇒ 用 diag_ 的错误状态跳过，避免级联误报
+    if (diag_.hasErrors()) return;
+    if (where) evaluateWhere(*where, genericMap, callNode);
 ```
 
-> **M2 的闭环**：`frameTargetParam_` 由 `FunctionFrameGuard` 在 `callFun` 里设置并随栈恢复——普通 `#fun` 调用传默认空串 ⇒ 内层 `Aura{}` 自动看到空 target，不会误用外层注解器的名字；`callAnnotator` 走非空路径。
-
-**(c) `evalQuote` 实现**：
+#### 2.2.3 `SemAnalyzer::evaluateWhere`
 
 ```cpp
-// feature-21 Phase 6（A 部分）：`Aura{...}` → Code 值。
-Task<Value> Evaluator::evalQuote(const QuoteExpr& q, Env& env, const std::string& targetParam) {
-    if (!q.block) fail(q, "empty quote");
-    // 1. 克隆引述体（写回/展开时还会再 clone，见 §A.1 所有权规则）
-    std::shared_ptr<BlockStmt> body(
-        static_cast<BlockStmt*>(q.block->clone().release()));
-
-    // 2. 作用域感知替换（Part A 独立文件）
-    QuoteSubstitute sub(env, functionFrame_, targetParam, diag_);
-    if (!sub.run(*body)) co_return makeNone();            // 诊断已记
-
-    // 3. 包成 Code 值
-    Value v;
-    v.kind = Value::Kind::Record;
-    v.s    = std::string(kCodePrefix);
-    v.code = std::move(body);
-    v.ident = newIdentity();                              // bug-121 同源（Evaluator.h:219-220）
-    co_return v;
-}
-```
-
-**(d) `callAnnotator`**：
-
-```cpp
-// feature-21 Phase 6（N2）：注解器调用 + 返回 Code 校验（D7）。
-Value Evaluator::callAnnotator(const FunDecl& f, const std::vector<std::string>& typeParams,
-                               std::vector<Value> args, const std::string& targetParam,
-                               const ASTNode& at) {
-    Env env;                                              // 注解器无自由变量（与谓词同口径）
-    Value v = callFun(f, typeParams, std::move(args), {}, env, targetParam).wait();   // M2：随帧携带
-    if (!(v.kind == Value::Kind::Record && v.s == kCodePrefix))
-        fail(at, "annotator '" + f.name + "' must return 'Code'");   // D7
-    return v;
-}
-```
-
-> `targetParam` 的识别（「最后一个形参且类型是 `#reflect.Target`」）在 **`AnnotatePass.cpp` 的匿名 namespace** 里做（Evaluator 不该知道注解器约定），见 §2.11。
-
-**(e) `type_of` 特判**（M10）：`evalReflectTypeOf`（`:445-462`）的 `Kind::Record` 分支：
-
-```cpp
-        case Value::Kind::Record:
-            if (v.s == kCodePrefix) { name = "Code"; kind = "code"; break; }   // ← 新增
-            name = reflectViewTypeName(v.s); kind = "record"; break;
-```
-
-**(f) 身份分配**：复用既有的 `Evaluator::newIdentity()`（`Evaluator.h:219-220`），**不新增计数器**。
-
-### 2.10 `src/CompileTime/QuoteSubstitute.h` / `.cpp`（新增，**Part A**）
-
-`QuoteSubstitute.h`：
-
-```cpp
-#pragma once
-// feature-21 Phase 6（Part A）：`Aura{...}` 的作用域感知名字替换。
-// 归 Part A（H5）——Evaluator::evalQuote 依赖它，必须与 B 部分解耦。
-#include <memory>
-#include <set>          // C1：scopes_ 用 std::set
-#include <string>
-#include <vector>
-#include "../AST/Stmt.h"
-#include "../Diag/DiagnosticEngine.h"   // 实施修正（P6-A2）：DiagnosticEngine 在 Aura 命名空间，
-                                        // `class DiagnosticEngine;` 在 Aura::ct 内会声明出 Aura::ct::DiagnosticEngine ⇒ 实参无法绑定
-
-namespace Aura::ct {
-class Env;
-struct Value;           // C1：Value 只需前置声明（参数/返回都是引用）
-
-class QuoteSubstitute {
-public:
-    QuoteSubstitute(const Env& env, const Env* frame,
-                    std::string targetParam, DiagnosticEngine& diag);
-    // 返回 false = 已产生诊断（调用方不再产出 Code 值）
-    bool run(BlockStmt& body);
-private:
-    bool expr(std::unique_ptr<ASTNode>& slot);
-    bool stmt(Stmt& s);
-    bool block(BlockStmt& b);                       // 已压入作用域
-    bool visible(const std::string& name, Value& out) const;
-    bool shadowed(const std::string& name) const;
-    bool isTarget(const Value& v) const;            // H1：不用 static（与 .cpp 定义一致）
-
-    const Env& env_;
-    const Env* frame_;
-    std::string targetParam_;
-    DiagnosticEngine& diag_;
-    std::vector<std::set<std::string>> scopes_;
-    bool ok_ = true;
-};
-}
-```
-
-> **C1 的三处修正**：① `#include <set>`；② `struct Value;` 前置声明；③ **删除 `bindNames`**（`ForStmt` 没有 `vars`、`ForEachStmt` 不存在——`stmt()` 已内联处理绑定名）。
-> `QuoteSubstitute.cpp` 的 include 必须含 **`../AST/AstWalk.h`**（`forEachExprChild`）+ **`Value.h`**（`Value` 完整定义）+ `Sentinel.h` + `ValueAst.h` + `Evaluator.h` + `../Diag/DiagnosticEngine.h`。
-
-`QuoteSubstitute.cpp` 核心（完整可执行骨架）：
-
-```cpp
-#include "QuoteSubstitute.h"
-#include "Evaluator.h"            // Env
-#include "Sentinel.h"
-#include "Value.h"                // Value 完整定义（.h 里只前置声明）
-#include "ValueAst.h"
-#include "../AST/AstWalk.h"      // H2：forEachExprChild
-#include "../Diag/DiagnosticEngine.h"
-
-namespace Aura::ct {
-
-QuoteSubstitute::QuoteSubstitute(const Env& env, const Env* frame,
-                                 std::string targetParam, DiagnosticEngine& diag)
-    : env_(env), frame_(frame), targetParam_(std::move(targetParam)), diag_(diag) {}
-
-bool QuoteSubstitute::run(BlockStmt& body) {
-    scopes_.clear();
-    scopes_.emplace_back();                       // 函数体最外层作用域
-    if (!block(body)) return false;
-    return ok_;
-}
-
-bool QuoteSubstitute::shadowed(const std::string& name) const {
-    for (const auto& s : scopes_)
-        if (s.count(name)) return true;
-    return false;
-}
-
-bool QuoteSubstitute::visible(const std::string& name, Value& out) const {
-    if (!frame_) return false;                    // §三-7：不在 #fun 帧内 ⇒ 不替换（避免查到 EvalPass 局部变量）
-    for (const Env* e = &env_; e; e = e->parent) {
-        if (auto it = e->locals.find(name); it != e->locals.end()) { out = it->second; return true; }
-        if (e == frame_) break;                   // F1：在函数调用帧处截断
+// feature-21：对一个 where 子句求值（genericMap = 类型参数 → 实际 SemType）。
+// 返回 false = 已报错。Pack 内部 AND。
+bool SemAnalyzer::evaluateWhere(const WhereClause& where,
+                                const std::map<std::string, std::unique_ptr<SemType>>& genericMap,
+                                const ASTNode& at) {
+    bool ok = true;
+    for (const auto& item : where.items) {
+        auto it = genericMap.find(item.target);
+        // 审查 P1-2.3：目标未推断出（未使用的类型参数 / 默认参数）时**跳过**，
+        // 并在 §5 边界 12 写明「这类情况由既有的 cannot infer 诊断兜底，where 不重复报」
+        if (it == genericMap.end() || !it->second) continue;
+        if (!item.hasBound) continue;                           // 审查 1.1：hasBound 是标志，bound 是值
+        ok = evaluateBound(item.bound, *it->second, item.target, at) && ok;
     }
-    return false;
+    return ok;
 }
 
-bool QuoteSubstitute::isTarget(const Value& v) const {
-    return v.kind == Value::Kind::Record && v.s == "\x1freflect.Target";
-}
-
-// R1：`quotable` 必须在 `expr()` **之前**可见（普通函数无「类内后置定义」）
-namespace {
-bool quotable(const Value& v) {
-    return v.kind == Value::Kind::Int   || v.kind == Value::Kind::Float
-        || v.kind == Value::Kind::Bool  || v.kind == Value::Kind::String
-        || v.kind == Value::Kind::None;
-}
-}  // namespace
-
-bool QuoteSubstitute::block(BlockStmt& b) {
-    for (auto& s : b.stmts) {
-        if (!s) continue;
-        if (!stmt(*s)) return false;
-    }
-    return true;
-}
-
-bool QuoteSubstitute::stmt(Stmt& s) {
-    // §三-8：引述体内的 CodeSpliceStmt（`Aura { #c }`）不支持——注入阶段在注解器之前，不会回头处理它
-    if (auto* ph = dynamic_cast<CodeSpliceStmt*>(&s)) {
-        diag_.error(ph->line, ph->col, "code injection is not allowed inside 'Aura{...}'");
-        ok_ = false; return false;
-    }
-    // 块：新作用域
-    if (auto* n = dynamic_cast<BlockStmt*>(&s)) {
-        scopes_.emplace_back();
-        const bool ok = block(*n);
-        scopes_.pop_back();
-        return ok;
-    }
-    // let / const：初始化式**先**处理，名字**后**入栈（M3：`let x = x` 的右侧按外层解析）
-    if (auto* d = dynamic_cast<LetDecl*>(&s)) {
-        if (d->initializer && !expr(d->initializer)) return false;
-        scopes_.back().insert(d->name);
-        return true;
-    }
-    if (auto* d = dynamic_cast<ConstDecl*>(&s)) {
-        if (d->initializer && !expr(d->initializer)) return false;
-        scopes_.back().insert(d->name);
-        return true;
-    }
-    // #fun / method 体不替换（M2）
-    if (dynamic_cast<FunDecl*>(&s) || dynamic_cast<MethodDecl*>(&s)) return true;
-
-    if (auto* n = dynamic_cast<ExprStmt*>(&s))   return expr(n->expr);
-    if (auto* n = dynamic_cast<ReturnStmt*>(&s)) return expr(n->expr);
-    if (auto* n = dynamic_cast<ThrowStmt*>(&s))  return expr(n->expr);
-
-    if (auto* n = dynamic_cast<IfStmt*>(&s)) {
-        if (!expr(n->condition)) return false;
-        if (n->thenBranch) { scopes_.emplace_back(); const bool ok = block(*n->thenBranch); scopes_.pop_back(); if (!ok) return false; }
-        for (auto& ei : n->elseIfs) {
-            if (!expr(ei.condition)) return false;
-            if (ei.body) { scopes_.emplace_back(); const bool ok = block(*ei.body); scopes_.pop_back(); if (!ok) return false; }
+bool SemAnalyzer::evaluateBound(const Bound& b, const SemType& concrete,
+                                const std::string& target, const ASTNode& at) {
+    switch (b.kind) {
+        case Bound::Kind::Impl: {
+            // 约束侧的实参先 resolveType 成 SemType（生命周期：见 2.2.4）
+            std::vector<std::unique_ptr<SemType>> resolved;
+            std::vector<const SemType*> argPtrs;
+            for (const auto& te : b.implArgs) {
+                resolved.push_back(resolveType(*te));          // 存容器保证存活
+                argPtrs.push_back(resolved.back().get());
+            }
+            if (!implHas(concrete, b.name, argPtrs)) {
+                error(at, "'" + semTypeDisplayName(concrete) + "' does not implement '" + b.name + "'"
+                          + " (required by 'where { " + target + " ... }')");
+                return false;
+            }
+            return true;
         }
-        if (n->elseBranch) { scopes_.emplace_back(); const bool ok = block(*n->elseBranch); scopes_.pop_back(); if (!ok) return false; }
-        return true;
-    }
-    if (auto* n = dynamic_cast<WhileStmt*>(&s)) {
-        if (!expr(n->condition)) return false;
-        if (!n->body) return true;
-        scopes_.emplace_back(); const bool ok = block(*n->body); scopes_.pop_back();
-        return ok;
-    }
-    if (auto* n = dynamic_cast<ForStmt*>(&s)) {            // 字段是 itemName（不是 vars）
-        if (!expr(n->iterable)) return false;
-        scopes_.emplace_back();
-        scopes_.back().insert(n->itemName);
-        const bool ok = n->body ? block(*n->body) : true;
-        scopes_.pop_back();
-        return ok;
-    }
-    if (auto* n = dynamic_cast<LoopStmt*>(&s)) {
-        if (!n->body) return true;
-        scopes_.emplace_back(); const bool ok = block(*n->body); scopes_.pop_back();
-        return ok;
-    }
-    if (auto* n = dynamic_cast<TryCatchStmt*>(&s)) {
-        if (n->tryBody) { scopes_.emplace_back(); const bool ok = block(*n->tryBody); scopes_.pop_back(); if (!ok) return false; }
-        if (n->catchBody) {
-            scopes_.emplace_back();
-            if (!n->catchVar.empty()) scopes_.back().insert(n->catchVar);
-            const bool ok = block(*n->catchBody);
-            scopes_.pop_back();
-            if (!ok) return false;
-        }
-        return true;
-    }
-    if (auto* n = dynamic_cast<SyncStmt*>(&s)) {
-        if (n->maxExpr && !expr(n->maxExpr)) return false;
-        if (!n->body) return true;
-        scopes_.emplace_back(); const bool ok = block(*n->body); scopes_.pop_back();
-        return ok;
-    }
-    if (auto* n = dynamic_cast<SyncForStmt*>(&s)) {
-        if (n->maxExpr && !expr(n->maxExpr)) return false;
-        if (!expr(n->iterable)) return false;
-        scopes_.emplace_back();
-        scopes_.back().insert(n->itemName);
-        const bool ok = n->body ? block(*n->body) : true;
-        scopes_.pop_back();
-        return ok;
-    }
-    if (auto* n = dynamic_cast<SpawnStmt*>(&s)) {
-        for (auto& a : n->args) if (!expr(a)) return false;
-        if (n->callExpr && !expr(n->callExpr)) return false;
-        scopes_.emplace_back();
-        for (auto& p : n->params) scopes_.back().insert(p.name);
-        for (auto& b : n->body) if (b && !stmt(*b)) { scopes_.pop_back(); return false; }
-        scopes_.pop_back();
-        return true;
-    }
-    if (auto* n = dynamic_cast<MatchStmt*>(&s)) {
-        if (!expr(n->expr)) return false;
-        for (auto& c : n->cases) {
-            scopes_.emplace_back();
+        case Bound::Kind::Pack: {
             bool ok = true;
-            if (auto* cb = dynamic_cast<BlockStmt*>(c.body.get())) ok = block(*cb);
-            else if (c.body) ok = expr(c.body);
-            scopes_.pop_back();
-            if (!ok) return false;
+            for (const auto& sub : b.pack) ok = evaluateBound(sub, concrete, target, at) && ok;
+            return ok;
         }
-        return true;
+        case Bound::Kind::By:       // S3
+        case Bound::Kind::Throws:
+            return true;
     }
-    if (auto* n = dynamic_cast<LockStmt*>(&s)) {
-        for (auto& e : n->lockExprs) if (!expr(e)) return false;
-        if (!n->body) return true;
-        scopes_.emplace_back(); const bool ok = block(*n->body); scopes_.pop_back();
-        return ok;
-    }
-    // Break / Continue / Import / 其它无表达式槽的语句：不处理
     return true;
 }
 ```
 
-**字段名对照（已逐个核实 `src/AST/Stmt.h`）**：
-
-| 节点 | 字段 |
-| :-- | :-- |
-| `LetDecl` / `ConstDecl` | `name` / `initializer` |
-| `IfStmt` | `condition` / `thenBranch` / `elseIfs[]`（`ElseIfBranch{condition, body}`）/ `elseBranch` |
-| `WhileStmt` | `condition` / `body` |
-| `ForStmt` | **`itemName`** / `iterable` / `body` |
-| `LoopStmt` | `body` |
-| `TryCatchStmt` | `tryBody` / `catchVar` / `catchBody` |
-| `SyncStmt` | `body` / `maxExpr` / `isThread` |
-| `SyncForStmt` | `maxExpr` / **`itemName`** / `iterable` / `body` / `isThread` |
-| `SpawnStmt` | `params[]` / `args[]` / **`body[]`（`vector<unique_ptr<Stmt>>`）** / `callExpr` |
-| `MatchStmt` | `expr` / `cases[]`（`MatchCase{pattern, body}`；body 可能是 `BlockStmt`） |
-| `LockStmt` | `lockExprs[]` / `body` |
-
-> `FunExpr` 体**不进入**（M2）；其余表达式槽经 `expr()` 递归。
-
-`QuoteSubstitute::expr` 关键分支：
+#### 2.2.3b 两个显示名辅助（审查 1.2：`typeNameOf` / `kindOf` 都不存在）
 
 ```cpp
-bool QuoteSubstitute::expr(std::unique_ptr<ASTNode>& slot) {
-    if (!slot) return true;
+std::string SemAnalyzer::semTypeDisplayName(const SemType& t) const {
+    // 终审 P0-5：canonicalNameOf / genericNameOf 全仓不存在 ⇒ 直接取字段
+    if (auto* r = dynamic_cast<const RecordSemType*>(&t))  return r->canonicalName;
+    if (auto* e = dynamic_cast<const EnumSemType*>(&t))    return e->canonicalName;
+    if (auto* g = dynamic_cast<const GenericSemType*>(&t)) return g->name;
+    return t.toString();   // 内置标量（终审 P2-4：实际输出需实测；若为 Int/String 则改查 BuiltinRegistry）
+}
 
-    // C9：`#reflect.target()` 形态 = MetaCallExpr{callee=MetaMemberExpr{base=MetaValueRefExpr("reflect"), member="target"}}
-    //     它若被原样带进 Code，织入后 C 阶段会报 "only available during mount evaluation" ⇒ 这里直接 D19。
-    if (auto* mcall = dynamic_cast<MetaCallExpr*>(slot.get())) {
-        auto* mm = dynamic_cast<MetaMemberExpr*>(mcall->callee.get());
-        auto* mbase = mm ? dynamic_cast<MetaValueRefExpr*>(mm->base.get()) : nullptr;
-        if (mm && mbase && mbase->name == "reflect" && mm->member == "target") {
-            diag_.error(mcall->line, mcall->col,
-                        "'target' may only be used as 'target.func()' in a quote");   // D19
-            ok_ = false; return false;
-        }
-    }
-
-    // target.func() → 闭包调用（§B.5）
-    if (auto* mc = dynamic_cast<MethodCallExpr*>(slot.get())) {
-        if (auto* obj = dynamic_cast<Identifier*>(mc->object.get());
-            obj && targetParam_.size() && obj->name == targetParam_
-            && mc->method == "func" && mc->args.empty()) {
-            Value tv;
-            if (visible(targetParam_, tv) && isTarget(tv) && !shadowed(targetParam_)) {
-                if (!tv.funcBody) { diag_.error(mc->line, mc->col, "'target.func' is unavailable here"); return false; }
-                auto call = std::make_unique<CallExpr>();
-                call->callee = tv.funcBody->clone();
-                for (const auto& p : tv.funcBody->params) {
-                    auto id = std::make_unique<Identifier>();
-                    id->name = p.name; id->line = mc->line; id->col = mc->col;
-                    call->args.push_back(std::move(id));
-                }
-                call->line = mc->line; call->col = mc->col;
-                slot = std::move(call);
-                return true;
-            }
-        }
-        // 兜底递归
-        if (!expr(mc->object)) return false;
-        for (auto& a : mc->args) if (!expr(a)) return false;
-        return true;
-    }
-
-    // 普通标识符
-    if (auto* id = dynamic_cast<Identifier*>(slot.get())) {
-        const std::string name = id->name;
-        if (shadowed(name)) return true;                       // M7：遮蔽优先
-        Value v;
-        if (!visible(name, v)) return true;                    // 其余名字保留
-        if (isTarget(v)) {                                     // target 非 func() 用法
-            diag_.error(id->line, id->col, "'target' may only be used as 'target.func()' in a quote");  // D19
-            ok_ = false; return false;
-        }
-        if (!quotable(v)) {                                    // D20
-            diag_.error(id->line, id->col,
-                "value of type '" + reflectViewTypeName(v.s) + "' cannot be quoted into a Code");
-            ok_ = false; return false;
-        }
-        slot = valueToAst(v, id->line, id->col);
-        return true;
-    }
-
-    // 其余节点：递归（FunExpr 体跳过）
-    if (auto* fe = dynamic_cast<FunExpr*>(slot.get())) return true;    // M2
-    // M2 补充：`forEachExprChild` 会把 `QuoteExpr::block` / `EvalBlockExpr::block` 以
-    // `unique_ptr<ASTNode>` 代理形式回调（AstWalk.h:167-170 + visitBlockSlot）；
-    // 但它是 Stmt，`forEachExprChild` 对 Stmt 会 assert（:182）⇒ 必须在这里跳过。
-    // 语义后果：嵌套 `Aura{}` / `#{...}` 内的名字**不替换**，且 P6 不支持嵌套引述（会留到 Sema → D11）。
-    forEachExprChild(*slot, [&](std::unique_ptr<ASTNode>& child) {
-        if (!ok_ || !child) return;
-        if (dynamic_cast<Stmt*>(child.get())) return;      // Block 代理：不下钻
-        expr(child);
-    });
-    return ok_;
+// 供 `#reflect.Type` 视图的 kind 字段：record/prim/array/optional/interface/generic
+std::string SemAnalyzer::semTypeKind(const SemType& t) const {
+    if (dynamic_cast<const RecordSemType*>(&t))      return "record";
+    if (dynamic_cast<const EnumSemType*>(&t))        return "record";
+    if (dynamic_cast<const ListSemType*>(&t))        return "array";
+    if (dynamic_cast<const OptionalSemType*>(&t))    return "optional";
+    if (dynamic_cast<const InterfaceSemType*>(&t))   return "interface";
+    if (dynamic_cast<const GenericSemType*>(&t))     return "generic";
+    return "prim";                                   // int/float/bool/string
 }
 ```
 
-> `quotable(v)`：`Int/Float/Bool/String/None` 为 true，其余 false（D20）。**定义已上移到 `expr()` 之前**（R1）。
-> `forEachExprChild` 的签名是 `template<class F> void forEachExprChild(ASTNode& node, F&& f)`，回调形参为 `std::unique_ptr<ASTNode>&`（`AstWalk.h:65-70`）——直接照用即可。
+> 两个函数的声明要加进 `SemAnalyzer.h`；`ListSemType`/`OptionalSemType` 的类名以 `SemType.h` 实际为准（`grep 'struct .*SemType'`）。
 
-### 2.11 `src/CompileTime/AnnotatePass.h` / `.cpp`（新增）
+#### 2.2.4 `implHas` 双重重载（`MetaMountChecker.cpp` + `SemAnalyzer.h`）
 
-`AnnotatePass.h`：
+**保留旧重载**（`SemAnalyzer.h:614` / `MetaMountChecker.cpp:100`，3 处既有调用零改动）：
 
 ```cpp
-#pragma once
-// feature-21 Phase 6（B2）：注解器应用 + 织入 + 语句位 Code 注入。
-// 位置：EvalPass A+B 之后、C 之前（main.cpp）。
-#include <map>          // H3：bindArgs 的 std::map
-#include <string>
-#include <vector>
-#include "DeclIndex.h"
-#include "Evaluator.h"
-#include "MountTable.h" // H3：ct::MountRecord 的完整定义（按值定义）
-#include "Value.h"
-#include "../AST/Stmt.h"
-#include "../Diag/DiagnosticEngine.h"
+    bool implHas(const std::string& typeName, const std::string& iface) const;
+```
 
-namespace Aura { struct Program; }
-namespace Aura::ct {
-class MetaRegistry;
-class MountTable;
-class TypeIndex;
+**新增语义类型重载**（`SemAnalyzer.h` 声明 + `MetaMountChecker.cpp` 实现）：
 
-class AnnotatePass {
-public:
-    AnnotatePass(DiagnosticEngine& diag, const DeclIndex& index, std::string modulePath,
-                 const MetaRegistry* registry, const MountTable* mounts,
-                 const TypeIndex* typeIndex);
-    // 返回 false = 有诊断
-    bool run(Program& program);
+```cpp
+// feature-21 Phase 7：SemType 版本。
+// 审查 P1-2.4：recordImplIfaces_ 是 map<string, set<string>>（只存**裸接口名**）
+// ⇒ 本阶段 **忽略 implArgs、按裸名匹配**（不写误导性的半截分支）；精确实参比较留 Phase 8。
+// 该降级同时写进 §5 边界 10 与 W13b 用例。
+bool SemAnalyzer::implHas(const SemType& concrete, const std::string& iface,
+                          const std::vector<const SemType*>& /*implArgs*/) const {
+    return implHas(semTypeDisplayName(concrete), iface);   // 复用旧重载（含 S2b 的内置 fallback）
+}
+```
 
-private:
-    // 语句位 Code 注入（R4/戊）；C7：递归进入所有嵌套 block
-    void injectSplice(Decl& d);
-    bool spliceInBlock(BlockStmt& b);
-    // H6：语句位 `#c` 的「Code 生产者」识别（D1/D2/D21）
-    const FunDecl* resolveCodeProducer(const MetaCallExpr& mc);
-    // 注解器应用（B 部分）
-    void applyAnnotators(Decl& d);
-    void applyOne(FunDecl& f, const MetaCallExpr& mc);
-    // D18：`#fun`/method 体内的 CodeSpliceStmt
-    void scanComptimeBodies(Decl& d);
-    // 实参绑定（D4/D5/D13/D14/D21）；返回不含 target 的业务实参
-    std::vector<Value> bindArgs(const MetaCallExpr& mc, const FunDecl& ann,
-                                const std::string& targetParam);
+> ⚠️ **实施必读**：`implArgs` 的精确比较依赖 `recordImplIfaces_` 的键结构。若它只存裸接口名（当前 `:100-104` 的 `std::set<std::string>`），则 `impl Iterator<int>` 只能做「裸名匹配」——**这属于已知降级**，在 `READMEs/17` 写明「Phase 7 的接口泛型实参只做名字匹配，不做实参精确匹配」，并在 `change.md` 实施偏差里记录。
 
-    DiagnosticEngine& diag_;
-    const DeclIndex& index_;
-    std::string modulePath_;
-    const MetaRegistry* metaRegistry_;
-    const MountTable* mounts_;
-    const TypeIndex* typeIndex_;
-    Evaluator ev_;                    // C2：自建 Evaluator（N2），走构造初始化列表
-    bool ok_ = true;
+#### 2.2.5 `Bound::implArgs`（Q5）
+
+`src/AST/Stmt.h`（`Bound`，`:374-380`）：
+
+```cpp
+struct Bound {
+    // ...
+    std::vector<std::shared_ptr<TypeExpr>> implArgs;   // ← 新增：`impl Iterator<int>` 的实参
 };
+```
+
+> 用 `shared_ptr` 的理由：`Bound` 是**值语义**（无 clone），`WhereClause` 有 3 处 `std::make_unique<WhereClause>(*x)` 拷贝（`Stmt.h:406/442/462`）——`unique_ptr` 会让这 3 处编译失败，`shared_ptr` 无需改。**边界**：`Decl::clone()` 后与克隆体共享 `TypeExpr` 节点（只读，安全），写进 §5。
+
+`src/Parser/DeclParser.cpp`：`parseBound` 两个 impl 分支（`:566-570` Self、`:576-580` 普通）把 `parseType()` 的结果保留：
+
+```cpp
+    // 终审 P1-6 / P1-7：保留既有 consume 诊断 + 空指针保护
+    if (match(TokType::Less)) {
+        while (!check(TokType::Greater) && !atEnd()) {
+            auto te = parseType();                          // 可能返回 nullptr（错误恢复路径）
+            if (!te) break;                                 // 停止收集，避免存入空 shared_ptr
+            b.implArgs.push_back(std::shared_ptr<TypeExpr>(te.release()));
+            if (!match(TokType::Comma)) break;
+        }
+        consume(TokType::Greater, "expected '>' after interface type arguments");   // 与 DeclParser.cpp:569/579 一致
+    }
+```
+
+> 实际 token 名与 `parseType()` 的返回类型（`unique_ptr<TypeExpr>`）以 `Parser.h:249` 为准。
+
+#### 2.2.6 `applyTypeArgs` 检查（`TypeResolution.cpp:272-281`）
+
+```cpp
+    // 审查 1.9：applyTypeArgs 的实际签名 = (unique_ptr<SemType> result, const Symbol& sym, const typeArgs)
+    //           没有 decl / at ⇒ 用 sym.typeParams 与 *typeArgs.front()（TypeExpr : ASTNode ✓）
+    if (sym.where) {
+        std::map<std::string, std::unique_ptr<SemType>> map;
+        for (size_t k = 0; k < sym.typeParams.size() && k < typeArgs.size(); ++k) {
+            if (!typeArgs[k] || dynamic_cast<const GenericTypeRef*>(typeArgs[k].get())) continue;
+            map[sym.typeParams[k]] = resolveType(*typeArgs[k]);
+        }
+        if (!map.empty()) evaluateWhere(*sym.where, map, *typeArgs.front());
+    }
+```
+
+#### 2.2.7 `resolveType` 接口实例化检查（复审 P1-7）
+
+**终审 P1-10**：`TypeResolver.cpp:9` 的 `resolveType` 里，`NamedType*` 变量是 **`n`**，符号变量是 **`sym`**（`auto* sym = symtab_.lookup(fullName);`，`:29` 附近）。在 `sym` 查到之后插：
+
+```cpp
+    // feature-21 Phase 7：interface 实例化的 where 检查（Box<NonComp>）
+    if (sym && sym->kind == SymKind::Interface && sym->where && !n->typeArgs.empty()) {
+        std::map<std::string, std::unique_ptr<SemType>> map;
+        for (size_t k = 0; k < sym->typeParams.size() && k < n->typeArgs.size(); ++k)
+            map[sym->typeParams[k]] = resolveType(*n->typeArgs[k]);
+        evaluateWhere(*sym->where, map, *n);       // NamedType : TypeExpr : ASTNode ✓
+    }
+```
+
+> 插入位置：`TypeResolver.cpp` 的 `resolveType` 中 `auto* sym = symtab_.lookup(fullName);` 之后、`SymKind::TypeAlias` 分支之前/之后均可（两者互斥：interface 与 type 别名是不同 `SymKind`）。
+
+> `#type` 的实例化检查**不在本阶段**（§5 边界 9 / plan §9-6）。
+
+#### 2.2.8 9 个 `checkCallArgs` 调用点传 where
+
+| 位置 | 传什么 |
+| :-- | :-- |
+| `CallInfer.cpp:160`（`inferCall` 函数） | `sym->where` |
+| `:224` | 同上（另一分支） |
+| `:327` | 同上 |
+| `:377`（`inferCallableCall` 单一签名） | **S2 传 `nullptr`**（`FuncSemType::where` 在 S4 才有字段——审查 1.11）；S4 再把该行改为 `sig.where` |
+| `:433` / `:468` | `sym->where` / import 命名空间走 `FuncExport.where` |
+| `:716` / `:793` / `:825` | 方法路径：`findRecordMethod(...)->where` |
+
+> 统一写法：把 `const WhereClause*` 作为第 8 实参追加（默认 `nullptr` ⇒ 未传即不检查）。
+
+**S2 验证**：W11–W13、W17；`max` / `collect` / `Grid<NonComp>`；全量 ≥ 1825。
+
+---
+
+### 2.3 S2b：Q1 的 C′（内置 impl 表 + runtime helper + CodeGen 泛型分发）
+
+#### 2.3.1 `runtime/builtin/interfaces.h`
+
+顶部补 include（`GcString` 完整定义）：
+
+```cpp
+#include "string.h"          // GcString（view/from 重载表）
+```
+
+在 `namespace aura_rt {` 内（`Comparable<T>` 之后）加：
+
+```cpp
+// ============================================================
+// feature-21 Phase 7：泛型比较/字符串化的类型延迟分派
+// 泛型函数体是 C++ 模板，`a.cmp(b)` 会原样生成 ⇒ 实例化成 int32_t/Color 时没有 .cmp()。
+// 与 plus_generic（string.h:181-188）同款：用 if constexpr 延迟到实例化。
+// ============================================================
+template <class T>
+int32_t compare_any(const T& a, const T& b) {
+    if constexpr (std::is_convertible_v<T, GcString*>) {
+        auto va = a->view(), vb = b->view();                   // string：string_view 字典序
+        return va < vb ? -1 : (vb < va ? 1 : 0);
+    } else if constexpr (std::is_arithmetic_v<T>) {
+        return a < b ? -1 : (a > b ? 1 : 0);                   // int/float/bool（NaN 视为相等，见边界）
+    } else if constexpr (std::is_pointer_v<T>) {
+        return a->cmp(b);                                      // record：T*
+    } else {
+        return a.cmp(b);                                       // enum：值语义（`.`, 不是 `->`）
+    }
+}
+
+template <class T>
+GcString* to_string_any(const T& a) {
+    if constexpr (std::is_convertible_v<T, GcString*>) return a;               // string：自身
+    else if constexpr (std::is_arithmetic_v<T>)      return GcString::from(a); // 走既有重载表（bool→"true"）
+    else if constexpr (std::is_pointer_v<T>)         return a->to_string();    // record
+    else                                             return a.to_string();     // enum
 }
 ```
 
-**构造函数实现**（`AnnotatePass.cpp`）：
+#### 2.3.2 `src/Sema/Checker/MetaMountChecker.cpp`：内置 impl fallback
 
 ```cpp
-AnnotatePass::AnnotatePass(DiagnosticEngine& diag, const DeclIndex& index, std::string modulePath,
-                           const MetaRegistry* registry, const MountTable* mounts,
-                           const TypeIndex* typeIndex)
-    : diag_(diag), index_(index), modulePath_(std::move(modulePath)),
-      metaRegistry_(registry), mounts_(mounts), typeIndex_(typeIndex),
-      ev_(diag, index, modulePath_, EvalLimits{}) {          // 注意：modulePath_ 声明在 ev_ 之前
-    ev_.setMetaRegistry(metaRegistry_);
-    ev_.setMountTable(mounts_);
-    ev_.setTypeIndex(typeIndex_);
+// feature-21 Phase 7（Q1-C′）：内置标量视为 Comparable（string 另加 Stringer）
+// 审查 P2-2：内置名与 BuiltinRegistry（int/float/bool/string）对齐，不写 int64/double
+static bool builtinImpl(const std::string& typeName, const std::string& iface) {
+    static const std::map<std::string, std::set<std::string>> kBuiltin = {
+        {"int",    {"Comparable"}},
+        {"float",  {"Comparable"}},
+        {"bool",   {"Comparable"}},
+        {"string", {"Comparable", "Stringer"}},
+    };
+    auto it = kBuiltin.find(typeName);
+    return it != kBuiltin.end() && it->second.count(iface) > 0;
 }
 ```
 
-> **C2**：数据成员与成员函数**必须**在类定义里声明（不能只写在 `.cpp`）；`Evaluator ev_` 无默认构造 ⇒ 必须走初始化列表，且 `modulePath_` 的声明顺序要在 `ev_` 之前。
-
-**前置声明（C1）**：下面这些自由函数在 `applyOne` / `spliceInBlock` 里被调用，但定义写在**本节末尾**——C++ 要求调用点可见声明，所以必须先在**文件顶部**（匿名 namespace 内）声明：
+`implHas(const std::string&, const std::string&)` 的**完整函数体**（审查 P2-3，原函数是单表达式，改写后要保留 `it` 定义）：
 
 ```cpp
-namespace {
-bool isCodeReturn(const Decl& d);
-std::string targetParamName(const FunDecl& f);
-bool hasTargetParam(const FunDecl& f);
-std::shared_ptr<FunExpr> makeClosure(const FunDecl& f);
-void checkNestedAnnotator(const BlockStmt& body, DiagnosticEngine& diag);
+bool SemAnalyzer::implHas(const std::string& typeName, const std::string& iface) const {
+    // recordImplIfaces_ 的键来自 recordTypeKey（DeclChecker.cpp:172），统一走同函数
+    auto it = recordImplIfaces_.find(recordTypeKey(typeName));
+    if (it != recordImplIfaces_.end() && it->second.count(iface) > 0) return true;   // 用户显式 impl 优先
+    return builtinImpl(typeName, iface);                                             // 内置 fallback（S2b）
 }
 ```
 
-`AnnotatePass.cpp` 主流程（可执行骨架）：
+#### 2.3.3 `src/CodeGen/CodeGen.h`：私有辅助
 
 ```cpp
-bool AnnotatePass::run(Program& program) {
-    // ① 语句位 Code 注入（M1：必须在注解器织入之前）
-    for (auto& d : program.decls) if (d) injectSplice(*d);
-    // ② 注解器应用（从近到远）
-    for (auto& d : program.decls) if (d) applyAnnotators(*d);
-    // ③ D18：`#fun`/`#method` 体内残留 CodeSpliceStmt
-    for (auto& d : program.decls) if (d) scanComptimeBodies(*d);
-    return !diag_.hasErrors();
+    // feature-21 Phase 7（S2b）：操作数是否为「本模板内未绑定的泛型参数」。
+    // 原为 ExprBinary.cpp `+` 分支的局部 lambda（:132-139），提为成员供 genMethodCall 共用。
+    bool isUnboundGenericInScope(const SemType* type) const;
+```
+
+实现（`ExprBinary.cpp`，替换原 lambda）：
+
+```cpp
+bool CodeGenerator::isUnboundGenericInScope(const SemType* type) const {
+    if (!type) return false;
+    auto* g = dynamic_cast<const GenericSemType*>(type);
+    if (!g || !g->resolvedName.empty()) return false;
+    return std::ranges::any_of(currentTParams_, [&](const auto& tp) { return tp == g->name; });
 }
 ```
 
-`applyAnnotators`：
+`+` 分支改为调用成员（行为不变）。
+
+#### 2.3.4 `src/CodeGen/ExprMethodCall.cpp`：泛型 `cmp`/`to_string` 分发
+
+`genMethodCall` 开头（union 判定 `:94-97` 之后、`sync` 特判之前）：
 
 ```cpp
-void AnnotatePass::applyAnnotators(Decl& d) {
-    if (isComptimeDecl(d)) {
-        // M2：`#type`/`#fun` 上贴 `#ann()` 不能静默消失
-        for (auto& p : d.metaPrefixes)
-            if (dynamic_cast<MetaCallExpr*>(p.get())) {
-                diag_.error(p->line, p->col, "annotators are only supported on 'fun' in Phase 6");   // D9
-                break;
+    // feature-21 Phase 7（Q1-C′）：泛型 T 上的 cmp/to_string ⇒ runtime if constexpr 分派
+    if (e.object && isUnboundGenericInScope(e.object->inferredType)) {
+        if (e.method == "cmp" && e.args.size() == 1) {
+            std::vector<std::pair<std::string, const SemType*>> gcArgs;
+            gcArgs.emplace_back(genExpr(*e.object, isCoroutine), e.object->inferredType);
+            gcArgs.emplace_back(genExpr(*e.args[0], isCoroutine), e.args[0]->inferredType);
+            return genGcRootedArgs(gcArgs, "aura_rt::compare_any({0}, {1})", isCoroutine);
+        }
+        if (e.method == "to_string" && e.args.empty()) {
+            std::vector<std::pair<std::string, const SemType*>> gcArgs;
+            gcArgs.emplace_back(genExpr(*e.object, isCoroutine), e.object->inferredType);
+            return genGcRootedArgs(gcArgs, "aura_rt::to_string_any({0})", isCoroutine);
+        }
+    }
+```
+
+**S2b 验证**：`max(1, 2)`（int）与 record 版各一遍；`report` 的 `to_string`；全量 + `example/` 回归。
+
+---
+
+### 2.4 S3：`by #f`（泛型侧谓词）
+
+#### 2.4.1 `src/CompileTime/Evaluator.h` / `.cpp`：`makeReflectTypeView` public
+
+```cpp
+    // feature-21 Phase 7：构造 `#reflect.Type` 视图（Sema 侧 `by #f` 用）
+    // 审查 1.14：id 用 **uint32_t**（与匿名 namespace 的 makeTypeView(name, kind, uint32_t id) 一致）
+    ct::Value makeReflectTypeView(const std::string& name, const std::string& kind, std::uint32_t id);
+```
+
+> 审查 1.15：`Value` 在 `namespace Aura::ct` 内（`Value.h:25`）；声明写在 `Evaluator.h`（`namespace Aura::ct`）里可直接用 `Value`，**调用侧在 `Aura` 命名空间必须写 `ct::Value`**。
+
+实现直接转发匿名 namespace 里的 `makeTypeView(name, kind, id)`（`Evaluator.cpp:64-71`）。
+
+#### 2.4.2 `SemAnalyzer` 注入（`SemAnalyzer.h` / `.cpp`）
+
+```cpp
+    // SemAnalyzer.h 的前置声明块（:22-27）**必须补**（终审 P0-4）：
+    // namespace ct { class DeclIndex; class TypeIndex; class Evaluator; }
+
+    // 成员
+    const ct::DeclIndex*  ctIndex_  = nullptr;
+    const ct::TypeIndex*  typeIndex_ = nullptr;
+    std::unique_ptr<ct::Evaluator> evaluator_;        // 每模块一个（Sema 并行安全）
+    ~SemAnalyzer();                                   // ← 必须：unique_ptr<Evaluator> 的不完整类型析构
+```
+
+```cpp
+SemAnalyzer::~SemAnalyzer() = default;                 // 定义放 .cpp（Evaluator 完整类型可见）
+
+// 注入：索引 + modulePath_ 一起给（审查 P1-2.6：plan 没写 modulePath_ 由谁赋值，
+//       而 callTypePredicate 要用 typeIndex_->find(name, modulePath_)）
+void SemAnalyzer::setComptimeDeps(const ct::DeclIndex* idx, const ct::TypeIndex* ti,
+                                  std::string modulePath) {
+    ctIndex_   = idx;
+    typeIndex_ = ti;
+    modulePath_ = std::move(modulePath);              // modulePath_ 是既有成员（SemAnalyzer.h:572）
+    if (idx) {
+        // 审查 1.16：Evaluator 必须在这里**创建并注入**，否则 S3 的 evaluator_-> 是空指针
+        evaluator_ = std::make_unique<ct::Evaluator>(diag_, *idx, modulePath_, ct::EvalLimits{});
+        if (ti) evaluator_->setTypeIndex(ti);
+    }
+}
+```
+
+> `ct::Evaluator` 的构造签名以 `Evaluator.h` 实际为准（Phase 6 的 `AnnotatePass` 用过同一模式：`ev_(diag, index, modulePath_, EvalLimits{})`）。
+
+#### 2.4.3 `SemAnalyzer::callTypePredicate`
+
+```cpp
+// feature-21 Phase 7：调用 `by #f` 谓词（收 #reflect.Type，返 bool）
+bool SemAnalyzer::callTypePredicate(const FunDecl& pred, const SemType& concrete, const ASTNode& at) {
+    if (!evaluator_) return true;                       // 未注入 ⇒ 保守放行（S3 前）
+    const std::string name = semTypeDisplayName(concrete);   // 审查 1.2：typeNameOf 不存在
+    const std::string kind = semTypeKind(concrete);          // 同上
+    // 审查 1.14：TypeIndex::find 返回 const TypeEntry*，不是整数
+    const ct::TypeEntry* e = typeIndex_ ? typeIndex_->find(name, modulePath_) : nullptr;
+    const std::uint32_t id = e ? e->id : 0;
+    ct::Value view = evaluator_->makeReflectTypeView(name, kind, id);   // 审查 1.15：Aura 内要 ct::
+    return evaluator_->callMountPredicate(pred, {}, view, at);
+}
+```
+
+`evaluateBound` 的 `Bound::Kind::By` 分支：
+
+```cpp
+        case Bound::Kind::By: {
+            // 审查 1.16：DeclIndex 的查询 API 以实测为准（plan 的 `index_.fun(name, modulePath_)` 未核实）
+            const FunDecl* f = lookupComptimeFun(b.name);
+            if (!f) { error(at, "unknown compile-time function '#" + b.name + "'"); return false; }
+            if (!callTypePredicate(*f, concrete, at)) {
+                error(at, "constraint 'by #" + b.name + "' returned false for '"
+                          + semTypeDisplayName(concrete) + "'");
+                return false;
             }
-        return;
-    }
-    if (!dynamic_cast<FunDecl*>(&d)) {
-        // 有 MetaCallExpr 前缀但不是 fun ⇒ D9
-        for (auto& p : d.metaPrefixes)
-            if (dynamic_cast<MetaCallExpr*>(p.get())) {
-                diag_.error(p->line, p->col, "annotators are only supported on 'fun' in Phase 6");
-                return;
-            }
-        return;
-    }
-    auto& f = static_cast<FunDecl&>(d);
-    // 从近到远：metaPrefixes 源码序 ⇒ rbegin
-    for (auto it = f.metaPrefixes.rbegin(); it != f.metaPrefixes.rend(); ++it) {
-        auto* mc = dynamic_cast<MetaCallExpr*>(it->get());
-        if (!mc) continue;
-        applyOne(f, *mc);
-        *it = nullptr;                        // 已消费（终审 §三-4）
-    }
-    // C6：真实清除（不是占位）——C++20 的 std::erase_if
-    std::erase_if(f.metaPrefixes,
-                  [](const std::unique_ptr<ASTNode>& p) { return p == nullptr; });
-}
+            return true;
+        }
 ```
 
-`applyOne(f, mc)`：
+`lookupComptimeFun` 的完整实现（审查 1.16：不能留空）：
 
 ```cpp
-void AnnotatePass::applyOne(FunDecl& f, const MetaCallExpr& mc) {
-    // C3：callee 是 unique_ptr<ASTNode>，取 MetaValueRefExpr::name（不是字符串）
-    const auto* ref = dynamic_cast<const MetaValueRefExpr*>(mc.callee.get());
-    if (!ref) { diag_.error(mc.line, mc.col, "annotator name must be a '#fun' identifier"); return; }
-    const std::string name = ref->name;
-
-    // 1. 解析注解器（D1/D2/D3）
+// 从 DeclIndex 查 `#fun` 声明（签名以 src/CompileTime/DeclIndex.h 实测为准）
+const FunDecl* SemAnalyzer::lookupComptimeFun(const std::string& name) const {
+    if (!ctIndex_) return nullptr;
     bool amb = false;
-    const FunInfo* fi = index_.fun(name, modulePath_, &amb);
-    if (amb) { diag_.error(mc.line, mc.col, "ambiguous compile-time function '#" + name + "'"); return; }
-    if (!fi) { diag_.error(mc.line, mc.col, "undefined compile-time function '#" + name + "'"); return; }   // D1
-    if (!fi->isComptime) {
-        diag_.error(mc.line, mc.col, "annotator '" + name + "' must be declared with '#fun'"); return;   // D2
-    }
-    const FunDecl& ann = *fi->decl;
-    if (!isCodeReturn(ann)) {
-        diag_.error(mc.line, mc.col, "annotator '" + name + "' must return 'Code'"); return;              // D3
-    }
-
-    // 2. 目标泛型（D15）
-    if (!f.typeParams.empty()) {
-        diag_.error(mc.line, mc.col,
-                    "annotators on generic functions are not supported (Phase 6)"); return;
-    }
-
-    // 3. 注解器**必须**有 target（主人 2026-11-30：没有 Target 的 `#fun -> Code` 不是注解器，是 Code 生产者）
-    const std::string tParam = targetParamName(ann);      // 仅「末位是 #reflect.Target」时非空
-    if (tParam.empty()) {
-        if (hasTargetParam(ann)) {
-            diag_.error(mc.line, mc.col,
-                        "annotator '" + name + "' must declare 'target' as its last parameter"); return;   // D6
-        }
-        diag_.error(mc.line, mc.col,
-                    "'#" + name + "' is not an annotator (missing a 'target: #reflect.Target' parameter)"); return;  // D22
-    }
-
-    // 4. 绑定实参（D4/D5/D13/D14/D23）
-    std::vector<Value> args = bindArgs(mc, ann, tParam);
-    if (!ok_) return;
-
-    // 5. 构造 Target（funcBody = 当前 body 的闭包）
-    ct::MountRecord rec;
-    rec.decl = &f;
-    rec.at   = &mc;
-    rec.modulePath = modulePath_;
-    Value target = ev_.makeTargetView(rec);
-    target.funcBody = makeClosure(f);                     // §B.5
-    args.push_back(std::move(target));
-
-    // 6. 调用 + 写回（M2：逐注解器捕获；C5：EvalFailure 只有 node）
-    try {
-        Evaluator::CurrentMountGuard g(ev_, &rec);
-        Value code = ev_.callAnnotator(ann, fi->typeParams, std::move(args), tParam, mc);   // C4 顺序
-        if (!code.code) {
-            diag_.error(mc.line, mc.col, "internal error: annotator returned an empty Code value"); return;   // M4
-        }
-        f.body.reset(static_cast<BlockStmt*>(code.code->clone().release()));                // N6
-        // H5：D10——新 body 顶层声明上若还有注解器前缀，说明是嵌套应用
-        checkNestedAnnotator(*f.body, diag_);
-    } catch (const EvalFailure& e) {
-        const int line = e.node ? e.node->line : mc.line;
-        const int col  = e.node ? e.node->col  : mc.col;
-        diag_.error(line, col, e.message);
-    }
-}
-```
-
-> **D22 的语义（主人确认）**：`#fun make(x: int) -> Code` **不是注解器**——它是 Code 生产者，走语句位注入（`#const c = #make(1)` + `#c`）/ `#const` / 表达式位；只有带 `target: #reflect.Target` 形参的才是注解器，才能作声明前缀。
-> **M1/M1-revised**：上一轮「允许无 target 的注解器」已撤销。
-```
-
-> **C5**：`EvalFailure` 只有 `node` / `message` / `stack`（`Evaluator.h:44-47`），**没有** `line`/`col`。
-> **M1**：`targetParamName` 只在「末位形参是 `#reflect.Target`」时返回名字；`hasTargetParam` 判断任意位置是否存在——两者一起才能区分「无 target（合法）」与「有但不在末位（D6）」。
-> **C4**：`callAnnotator(ann, typeParams, args, tParam, mc)`——`tParam` 在 `mc` 之前。
-
-`makeClosure(f)`（§B.5）——**定义见本节「五个 helper」代码块（`:1122` 附近）**，与其余四个 helper 同处一个匿名 namespace（R2）；本节的调用点（`applyOne`）靠 `:769` 的前置声明可见。要点：
-
-- `cloneParam`（`src/AST/Stmt.h:22`，inline）搬形参 —— H1：闭包**带原函数形参**，不靠捕获；
-- 深拷贝 `throws` / `returnType` / `body`，并拷贝 `line`/`col`；
-- **不加 `static`**：匿名 namespace 已提供内部链接，加了反而可能与前置声明的链接性判断混淆。
-
-`injectSplice`（§B.8 / R4）：
-
-```cpp
-void AnnotatePass::injectSplice(Decl& d) {
-    if (isComptimeDecl(d)) return;                        // C8：D18 归 scanComptimeBodies
-    if (auto* f = dynamic_cast<FunDecl*>(&d); f && f->body) spliceInBlock(*f->body);
-    // MethodDecl::body 也是 unique_ptr<BlockStmt>（Stmt.h:651）
-    if (auto* m = dynamic_cast<MethodDecl*>(&d); m && m->body) spliceInBlock(*m->body);
-}
-
-// C7：收集语句的**直接子块**（与 QuoteSubstitute::stmt 同清单；SpawnStmt 体不支持，见下）
-static void childBlocks(Stmt& s, std::vector<BlockStmt*>& out) {
-    if (auto* b = dynamic_cast<BlockStmt*>(&s)) { out.push_back(b); return; }   // H4：裸块 `{ ... }`
-    if (auto* n = dynamic_cast<IfStmt*>(&s)) {
-        if (n->thenBranch) out.push_back(n->thenBranch.get());
-        for (auto& ei : n->elseIfs) if (ei.body) out.push_back(ei.body.get());
-        if (n->elseBranch) out.push_back(n->elseBranch.get());
-        return;
-    }
-    if (auto* n = dynamic_cast<WhileStmt*>(&s))   { if (n->body) out.push_back(n->body.get()); return; }
-    if (auto* n = dynamic_cast<ForStmt*>(&s))     { if (n->body) out.push_back(n->body.get()); return; }
-    if (auto* n = dynamic_cast<LoopStmt*>(&s))    { if (n->body) out.push_back(n->body.get()); return; }
-    if (auto* n = dynamic_cast<TryCatchStmt*>(&s)) {
-        if (n->tryBody)   out.push_back(n->tryBody.get());
-        if (n->catchBody) out.push_back(n->catchBody.get());
-        return;
-    }
-    if (auto* n = dynamic_cast<SyncStmt*>(&s))    { if (n->body) out.push_back(n->body.get()); return; }
-    if (auto* n = dynamic_cast<SyncForStmt*>(&s)) { if (n->body) out.push_back(n->body.get()); return; }
-    if (auto* n = dynamic_cast<LockStmt*>(&s))    { if (n->body) out.push_back(n->body.get()); return; }
-    if (auto* n = dynamic_cast<MatchStmt*>(&s)) {
-        for (auto& c : n->cases)
-            if (auto* cb = dynamic_cast<BlockStmt*>(c.body.get())) out.push_back(cb);
-        return;
-    }
-    // SpawnStmt::body 是 vector<unique_ptr<Stmt>>（不是 BlockStmt）⇒ P6 不注入 spawn 体；
-    // 其中的 CodeSpliceStmt 会留到 C/Sema，命中 D16 泄漏防御。
-}
-
-bool AnnotatePass::spliceInBlock(BlockStmt& b) {
-    // C7：先递归所有嵌套块（自底向上），保证 if/while/for 等内部的占位也被处理
-    std::vector<BlockStmt*> kids;
-    for (auto& s : b.stmts) if (s) childBlocks(*s, kids);
-    for (auto* cb : kids) spliceInBlock(*cb);
-
-    // 再处理当前层的直接 CodeSpliceStmt
-    std::vector<std::unique_ptr<Stmt>> out;
-    out.reserve(b.stmts.size());
-    for (auto& s : b.stmts) {
-        if (!s) { out.push_back(nullptr); continue; }
-        if (auto* ph = dynamic_cast<CodeSpliceStmt*>(s.get())) {
-            // H6：先识别 Code 生产者（D1 未定义 / D2 非 #fun / D21 带 target），再求值
-            if (auto* mcp = dynamic_cast<MetaCallExpr*>(ph->value.get())) {
-                if (!resolveCodeProducer(*mcp)) continue;
-            }
-            try {
-                Env env;
-                Value v = ev_.evalExpr(*ph->value, env).wait();
-                if (!(v.kind == Value::Kind::Record && v.s == kCodePrefix)) {
-                    diag_.error(ph->line, ph->col, "'#c' is not a Code value");   // D17
-                    continue;
-                }
-                if (!v.code) {                                                    // M4：判空
-                    diag_.error(ph->line, ph->col, "internal error: empty Code value");
-                    continue;
-                }
-                for (const auto& st : v.code->stmts) {
-                    if (!st) continue;
-                    auto cp = std::unique_ptr<Stmt>(static_cast<Stmt*>(st->clone().release()));
-                    // 注入进来的语句若自身含嵌套块，也要递归（块里可能还有占位）
-                    std::vector<BlockStmt*> inner;
-                    childBlocks(*cp, inner);
-                    for (auto* ib : inner) spliceInBlock(*ib);
-                    out.push_back(std::move(cp));
-                }
-            } catch (const EvalFailure& e) {
-                const int line = e.node ? e.node->line : ph->line;
-                const int col  = e.node ? e.node->col  : ph->col;
-                diag_.error(line, col, e.message);
-            }
-            continue;
-        }
-        out.push_back(std::move(s));
-    }
-    b.stmts = std::move(out);
-    return true;
-}
-```
-
-**`scanComptimeBodies`（D18）与 `bindArgs`（D4/D5/D13/D14）**：
-
-```cpp
-// D18：`#fun` / `#method` 体内出现 CodeSpliceStmt（injectSplice 已跳过它们）
-void AnnotatePass::scanComptimeBodies(Decl& d) {
-    if (!isComptimeDecl(d)) return;
-    BlockStmt* body = nullptr;
-    if (auto* f = dynamic_cast<FunDecl*>(&d))        body = f->body.get();
-    else if (auto* m = dynamic_cast<MethodDecl*>(&d)) body = m->body.get();
-    if (!body) return;
-    std::vector<BlockStmt*> stack{body};
-    while (!stack.empty()) {
-        BlockStmt* cur = stack.back();
-        stack.pop_back();
-        for (auto& s : cur->stmts) {
-            if (!s) continue;
-            if (auto* ph = dynamic_cast<CodeSpliceStmt*>(s.get())) {
-                diag_.error(ph->line, ph->col,
-                            "code injection is not allowed inside a '#fun' body");   // D18
-                continue;
-            }
-            std::vector<BlockStmt*> kids;
-            childBlocks(*s, kids);
-            for (auto* k : kids) stack.push_back(k);
-        }
-    }
-}
-
-// 注解器实参绑定：全命名、target 不许手写、不支持默认参数
-std::vector<Value> AnnotatePass::bindArgs(const MetaCallExpr& mc, const FunDecl& ann,
-                                          const std::string& targetParam) {
-    std::vector<const Param*> business;
-    for (const auto& p : ann.params)
-        if (p.name != targetParam) business.push_back(&p);
-
-    std::vector<Value> out;                      // ← 按形参序的输出
-    std::map<std::string, Value> named;
-    Env env;                                     // 实参求值环境（注解器无自由变量）
-    for (auto& a : mc.args) {
-        auto* as = a ? dynamic_cast<AssignExpr*>(a.get()) : nullptr;
-        auto* id = as ? dynamic_cast<Identifier*>(as->target.get()) : nullptr;
-        if (!as || !id) {
-            diag_.error(a ? a->line : mc.line, a ? a->col : mc.col,
-                        "annotator arguments must be named ('tag = value')");     // D4
-            ok_ = false; return {};
-        }
-        const std::string n = id->name;
-        if (!targetParam.empty() && n == targetParam) {
-            diag_.error(as->line, as->col, "'target' is injected by the compiler; do not pass it");  // D5
-            ok_ = false; return {};
-        }
-        if (named.count(n)) {
-            diag_.error(as->line, as->col, "duplicate annotator argument '" + n + "'");              // D13
-            ok_ = false; return {};
-        }
-        Value v;
-        try { v = ev_.evalExpr(*as->value, env).wait(); }
-        catch (const EvalFailure& e) {
-            const int line = e.node ? e.node->line : as->line;
-            const int col  = e.node ? e.node->col  : as->col;
-            diag_.error(line, col, e.message);
-            ok_ = false; return {};
-        }
-        named.emplace(n, std::move(v));
-    }
-    // M1（D23）：未知实参名（形参表里没有这个名字）
-    for (const auto& [n, unused] : named) {
-        bool known = false;
-        for (const auto* p : business) if (p->name == n) { known = true; break; }
-        if (!known) {
-            diag_.error(mc.line, mc.col, "unknown annotator argument '" + n + "'");   // D23
-            ok_ = false; return {};
-        }
-    }
-    // P6：不支持默认参数 ⇒ 缺任何业务形参都是 D14（F2）
-    for (const auto* p : business) {
-        auto it = named.find(p->name);
-        if (it == named.end()) {
-            diag_.error(mc.line, mc.col, "missing annotator argument '" + p->name + "'");            // D14
-            ok_ = false; return {};
-        }
-        out.push_back(it->second);
-    }
-    return out;
-}
-```
-
-**五个 helper（R2：前置声明与唯一定义必须在同一个匿名 namespace）**——`AnnotatePass.cpp` 顶部（§2.11「前置声明（C1）」，`:769`）的那段 `namespace { ... }` 只是**声明**；下面这块是五个函数的**唯一**定义处，它们整体包在**同一个** `namespace { ... }` 内。两条 C++ 语义在这里同时成立：
-
-1. 同一 TU 内的多个 `namespace { ... }` 块指的是**同一个**未命名命名空间（`[namespace.unnamed]`），所以 `:769` 的声明与下面这块的定义配对成立，不违反「同一 namespace」；
-2. 但**不能**把定义裸写在全局作用域：那样 `isCodeReturn` 等就成了外部链接的另一个实体，而所有调用点看到的仍是匿名 namespace 里的**声明** ⇒ 链接期 `undefined reference`（R2 的原意）。
-
-`cloneParam` 来自 `Stmt.h:22`（inline），`childBlocks` 在 §B.8 `:923` 已定义（本块之前）。`resolveCodeProducer` 是成员函数，不在此列。
-
-```cpp
-namespace {
-
-// 返回类型是否为 `Code`（NamedType{name:"Code"}）
-bool isCodeReturn(const Decl& d) {
-    const auto* f = dynamic_cast<const FunDecl*>(&d);
-    if (!f || !f->returnType) return false;
-    const auto* nt = dynamic_cast<const NamedType*>(f->returnType.get());
-    return nt && nt->name == "Code" && nt->namespacePrefix.empty();
-}
-
-// 末位形参是 `#reflect.Target` ⇒ 返回其名；否则空串
-std::string targetParamName(const FunDecl& f) {
-    if (f.params.empty()) return {};
-    const Param& p = f.params.back();
-    const auto* nt = dynamic_cast<const NamedType*>(p.type.get());
-    if (!nt || nt->name != "Target" || nt->namespacePrefix.empty()) return {};
-    return nt->namespacePrefix.back() == "#reflect" ? p.name : std::string{};
-}
-
-// 任意位置是否有 `#reflect.Target` 形参（用于区分 D6）
-bool hasTargetParam(const FunDecl& f) {
-    for (const auto& p : f.params) {
-        const auto* nt = dynamic_cast<const NamedType*>(p.type.get());
-        if (nt && nt->name == "Target" && !nt->namespacePrefix.empty()
-            && nt->namespacePrefix.back() == "#reflect") return true;
-    }
-    return false;
-}
-
-// H1 / R2：把注解器的 `#fun` 声明复制成一个可调用的闭包体（带原形参，不靠捕获）
-// 调用点：`§B.5 applyOne` 里的 `target.funcBody = makeClosure(f)`（该处靠顶部前置声明可见）
-std::shared_ptr<FunExpr> makeClosure(const FunDecl& f) {
-    auto c = std::make_unique<FunExpr>();
-    for (const auto& p : f.params) c->params.push_back(cloneParam(p));   // H1：形参搬进闭包
-    c->throws = f.throws;
-    if (f.returnType) c->returnType.reset(static_cast<TypeExpr*>(f.returnType->clone().release()));
-    if (f.body) c->body.reset(static_cast<BlockStmt*>(f.body->clone().release()));
-    c->line = f.line; c->col = f.col;
-    return std::shared_ptr<FunExpr>(c.release());
-}
-
-// H5（D10）：织入后的 body 若还有 `MetaCallExpr` 前缀 ⇒ 嵌套注解器应用（M3：递归进嵌套块）
-void checkNestedAnnotator(const BlockStmt& body, DiagnosticEngine& diag) {
-    std::vector<const BlockStmt*> stack{&body};
-    while (!stack.empty()) {
-        const BlockStmt* cur = stack.back();
-        stack.pop_back();
-        for (const auto& s : cur->stmts) {
-            if (!s) continue;
-            if (const auto* d = dynamic_cast<const Decl*>(s.get())) {
-                for (const auto& p : d->metaPrefixes)
-                    if (dynamic_cast<const MetaCallExpr*>(p.get())) {
-                        diag.error(p->line, p->col,
-                                   "nested annotator application is not supported (Phase 6)");   // D10
-                        return;
-                    }
-            }
-            // M3：递归进所有嵌套块（`childBlocks` 只读收集指针，const_cast 安全）
-            std::vector<BlockStmt*> kids;
-            childBlocks(*const_cast<Stmt*>(s.get()), kids);
-            for (auto* k : kids) stack.push_back(k);
-        }
-    }
-}
-}  // namespace   // R2: 与顶部 :769 的前置声明同属一个未命名命名空间
-```
-
-**`resolveCodeProducer`（成员，H6）**——语句位的「Code 生产者」识别：
-
-```cpp
-const FunDecl* AnnotatePass::resolveCodeProducer(const MetaCallExpr& mc) {
-    const auto* ref = dynamic_cast<const MetaValueRefExpr*>(mc.callee.get());
-    if (!ref) { diag_.error(mc.line, mc.col, "code producer must be a '#fun' identifier"); return nullptr; }
-    bool amb = false;
-    const FunInfo* fi = index_.fun(ref->name, modulePath_, &amb);
-    if (amb) { diag_.error(mc.line, mc.col, "ambiguous compile-time function '#" + ref->name + "'"); return nullptr; }
-    if (!fi) { diag_.error(mc.line, mc.col, "undefined compile-time function '#" + ref->name + "'"); return nullptr; }   // D1
-    if (!fi->isComptime) {
-        diag_.error(mc.line, mc.col, "'#" + ref->name + "' must be declared with '#fun'"); return nullptr;               // D2
-    }
-    if (hasTargetParam(*fi->decl)) {
-        diag_.error(mc.line, mc.col,
-                    "'#" + ref->name + "' requires a target and cannot be used in statement position");                  // D21
-        return nullptr;
-    }
+    const ct::FunInfo* fi = ctIndex_->fun(name, modulePath_, &amb);   // ← 实测签名
+    if (amb || !fi || !fi->isComptime) return nullptr;
     return fi->decl;
 }
 ```
 
-> `#fun` 体内出现 `CodeSpliceStmt` ⇒ **D18**（`scanComptimeBodies`，扫描 `isComptimeDecl` 的 `FunDecl`/`MethodDecl` 体）。
+#### 2.4.4 `src/main.cpp`：`ctIndex` 生命周期提升
 
-### 2.12 `src/CompileTime/EvalPass.h` / `.cpp`
+- 单文件：把 `:218` 的 `Aura::ct::DeclIndex ctIndex;` 从 `{}` 块**提到函数级**（与 `:190` 的 `typeIndex` 同层）；
+- 多文件：把 `:425` 的 `ctIndex` 提到 `:423` `typeIndex` 同层；
+- 注入（**终审 P0-3：三参数 + 取地址**）：
+  - 单文件：`sema.setComptimeDeps(&ctIndex, &typeIndex, opts.inputPath);`（`:253` 之后）
+  - 多文件：`sema.setComptimeDeps(&ctIndex, &typeIndex, mod->sourcePath);`（`runSemaModule` 内、`:530` 附近）
 
-**(a) 删 S-D**：`EvalPass.cpp:195-198` 的 `MetaCallExpr → "annotator metadata is not implemented yet (Phase 6)"` 整段删除（`continue` 保留）。
+> **并发边界**：`std::async`（`:577-578`）下每模块独立 `SemAnalyzer` + 独立 `Evaluator`；`DeclIndex`/`TypeIndex` 只读。**若实测出现竞争 ⇒ Plan B**：EvalPass 阶段单线程预计算 `by #f` 判定表，Sema 只查表。
 
-**(b) `walkStmt` 跳过 `CodeSpliceStmt`**：`walkStmt`（`:467`）开头加：
-
-```cpp
-    if (dynamic_cast<CodeSpliceStmt*>(&s)) return;      // Phase 6：交 AnnotatePass
-```
-
-**(c) 迁移 `valueToAst`**：**按符号名删除**（§三-4：不要按行号，文件可能已漂移）——删 `EvalPass.h` 里 `valueToAst` / `typeExprFromString` 两条声明、`EvalPass.cpp` 里它们的定义与仅供它们使用的匿名 namespace helpers；4 处调用改 `ct::valueToAst(...)`，并 `#include "ValueAst.h"`。
-
-### 2.13 `src/Sema/Checker/ExprInfer.cpp`（S-B）
-
-`:34-42` 的文案：
-
-```cpp
-        error(expr, "compile-time expression cannot be used in runtime code");
-```
-
-> `Meta*` 节点是否各自分流：P6 不动它们的既有文案（本次只改 `QuoteExpr` 的语义；`Meta*` 在运行期表达式位仍按既有诊断）。
-
-### 2.14 `src/CodeGen/ExprGen.cpp`（S-C）
-
-`:271-278` 的静默注释改为诊断：
-
-```cpp
-    if (dynamic_cast<const QuoteExpr*>(&expr) ||
-        dynamic_cast<const MetaConstructExpr*>(&expr) ||
-        dynamic_cast<const EvalExpr*>(&expr) ||
-        dynamic_cast<const EvalBlockExpr*>(&expr) ||
-        dynamic_cast<const MetaValueRefExpr*>(&expr) ||
-        dynamic_cast<const MetaCallExpr*>(&expr) ||
-        dynamic_cast<const MetaMemberExpr*>(&expr))
-        { error(expr, "compile-time expression reached code generation (internal error)"); return "/*error*/"; }
-```
-
-> **C10**：必须保留原始七类——`MetaConstructExpr` / `EvalExpr` / `EvalBlockExpr` 漏掉会落进 `return "/* ??? */"`，行为回归。
-
-> 先确认 CodeGen 有 `hasErrors` gate（M11）：`main.cpp` 在 Sema 有错时不进 CodeGen；多文件 `runCgModule` 也受 `diag.hasErrors()` 门控。若确认，此分支只是防御。
-
-### 2.15 泄漏防御：`CodeSpliceStmt` 到 Sema/CodeGen
-
-- **Sema**：`SemAnalyzer::checkStmt`（[SemAnalyzer.cpp:175](src/Sema/SemAnalyzer.cpp#L175)）开头加
-  ```cpp
-  if (dynamic_cast<const CodeSpliceStmt*>(&stmt)) {
-      error(stmt, "internal error: unresolved code splice");   // Sema 的成员 error(const ASTNode&, const std::string&)
-      return;
-  }
-  ```
-- **CodeGen**：`CodeGenerator::genStmt` 的签名是 **`void genStmt(std::ostream& cpp, const Stmt& stmt, bool isCoroutine)`**（[CodeGen.h:714](src/CodeGen/CodeGen.h#L714)）——**返回 void、写 ostream**，不存在 `return ""`：
-  ```cpp
-  if (dynamic_cast<const CodeSpliceStmt*>(&stmt)) {
-      error(stmt, "internal error: unresolved code splice");
-      return;                       // 不写任何 C++ 文本
-  }
-  ```
-
-> **§三-3 / C3**：两处入口已写死，且按真实签名（Sema 用成员 `error`、CodeGen 用 `void`）。
-
-### 2.16 `src/main.cpp`
-
-**(a) 多文件**：`main.cpp:438`（第一遍 `runMetadata` 循环结束）与 `:440`（第二遍 `runExpressions` 开始）之间插入：
-
-```cpp
-        // ---- feature-21 Phase 6（B2）：注解器应用 + 织入（A+B 之后、C 之前）----
-        for (auto& [path, mod] : mgr.modulesInternal()) {
-            if (mod.isBuiltin || !mod.ast) continue;
-            Aura::ct::AnnotatePass ann(diag, ctIndex, path, &metaReg, &mounts, &typeIndex);
-            if (!ann.run(*mod.ast)) {
-                std::cerr << "Compilation failed with " << diag.errorCount() << " error(s):\n";
-                diag.print(std::cerr);
-                return 1;
-            }
-        }
-```
-
-**(b) 单文件**（`main.cpp:206-222`）：把 `eval.run(*program)` 拆成两段，中间插 AnnotatePass：
-
-```cpp
-    {
-        auto failFast = [&]() {
-            std::cerr << "Compilation failed with " << diag.errorCount() << " error(s):\n";
-            diag.print(std::cerr);
-            return 1;
-        };
-        Aura::ct::DeclIndex ctIndex;
-        ctIndex.addModule(opts.inputPath, *program);
-
-        Aura::ct::EvalPass evalA(diag, ctIndex, opts.inputPath);
-        evalA.setMetaDeps(&metaReg, &mounts);
-        evalA.setTypeIndex(&typeIndex);
-        if (!evalA.runMetadata(*program)) return failFast();
-
-        Aura::ct::AnnotatePass ann(diag, ctIndex, opts.inputPath, &metaReg, &mounts, &typeIndex);
-        if (!ann.run(*program)) return failFast();
-
-        Aura::ct::EvalPass evalC(diag, ctIndex, opts.inputPath);
-        evalC.setMetaDeps(&metaReg, &mounts);
-        evalC.setTypeIndex(&typeIndex);
-        if (!evalC.runExpressions(*program)) return failFast();
-    }
-```
-
-> `runMetadata` / `runExpressions` 都是 public（`EvalPass.h:52-53`）。
-
-### 2.17 构建文件：**不需要改**
-
-> **M3**：根 `CMakeLists.txt:61-64` 是 `file(GLOB_RECURSE AURA_SOURCES CONFIGURE_DEPENDS "src/*.cpp")`；`test/CMakeLists.txt:65-70` 同样是 `GLOB_RECURSE`。
-> 新增的 `src/CompileTime/*.cpp` 与 `test/compile_time/*.cpp` **自动纳入**；`src/CMakeLists.txt` **不存在**。
-> 早期草稿里的「修改 CMake」是错误动作——已删除。新增文件直接落盘即可（`cmake --build` 会自动重新配置）。
+**S3 验证**：W14；谓词内 `#reflect.target()` ⇒ 命中「只在挂载期可用」。
 
 ---
 
-## §3 测试
+### 2.5 S4：Q3 的 B″（隐式闭包约束）
 
-### 3.1 `test/compile_time/test_quote.cpp`（A1–A13）
-
-用项目自研 `TEST(suite, name)` 框架（与 `test_by_predicate.cpp` 同款）。辅助函数：
+#### 2.5.1 `src/Sema/SemType.h`：`FuncSemType::where`
 
 ```cpp
-static std::unique_ptr<Program> parseAura(const std::string& src, DiagnosticEngine& diag);
-static bool hasDiag(const DiagnosticEngine& diag, const std::string& needle);
+struct FuncSemType : SemType {
+    std::vector<std::unique_ptr<SemType>> paramTypes;
+    std::unique_ptr<SemType> returnType;
+    bool throws = false;
+    const WhereClause* where = nullptr;    // ← 新增：来自返回该闭包的声明（Phase 7）
+    // equals / clone / toString 按 §2.5.2 处理
+};
 ```
 
-| # | 源码要点 | 断言 |
+#### 2.5.2 `src/Sema/SemType.cpp`
+
+```cpp
+// clone：复制 where（关键，否则返回边界挂接后一 clone 就丢）
+std::unique_ptr<SemType> FuncSemType::clone() const {
+    auto n = std::make_unique<FuncSemType>();
+    for (const auto& p : paramTypes) n->paramTypes.push_back(p->clone());
+    if (returnType) n->returnType = returnType->clone();
+    n->throws = throws;
+    n->where  = where;                     // ← 新增
+    return n;
+}
+// equals：**忽略** where（保守：签名相同即兼容）
+// toString：忽略 where
+```
+
+#### 2.5.3 返回边界挂接（逐点表）
+
+| 位置 | 载体 | 处置 |
+| :-- | :-- | :-- |
+| `CallInfer.cpp:161-162`（inferCall 函数） | `sym->where` | 挂 |
+| `:303-304`（构造） | 构造器 `Symbol::where` | 挂 |
+| `:328-329`（函数类型变量） | — | **跳过**（已随 `FuncSemType` 携带） |
+| `:469-470`（import 命名空间） | `FuncExport::where` | 挂 |
+| `:717-718`（enum 方法） | `MethodSig::where` | 挂（实际恒空） |
+| `:661-677`（接口方法） | `MethodSig::where` | 挂（实际恒空） |
+| `:794-807`（record 方法） | `findRecordMethod()->where` | 挂 |
+| `:826-827`（record 字段闭包） | — | **跳过** |
+
+统一小工具（`CallInfer.cpp` 内的 lambda 或 `SemAnalyzer` 辅助）：
+
+```cpp
+// 若 where 非空且结果可转 FuncSemType ⇒ 挂上去（必要时先 clone）
+static void attachWhere(std::unique_ptr<SemType>& ret, const WhereClause* where) {
+    if (!where || !ret) return;
+    if (auto* f = dynamic_cast<FuncSemType*>(ret.get())) { f->where = where; return; }
+}
+```
+
+**8 处具体调用（**终审 P1-9**：给出所在函数与返回变量名；实际变量名以源码为准）**：
+
+```cpp
+// inferCall（函数分支，返回点 :205 前）
+attachWhere(applied, sym ? sym->where : nullptr);
+// inferCall（构造，:303-304）
+attachWhere(applied, sym ? sym->where : nullptr);
+// inferCall（import 命名空间，:469-470）
+attachWhere(applied, fe.where);                       // fe = 导入的 FuncExport
+// inferMethodCall（record，:794-807）
+attachWhere(result, sig ? sig->where : nullptr);      // sig = findRecordMethod(...)
+// inferMethodCall（enum，:717-718）
+attachWhere(result, sig ? sig->where : nullptr);
+// inferMethodCall（接口，:661-677）
+attachWhere(result, sig ? sig->where : nullptr);
+// 跳过：inferCall :328-329（函数类型变量）、inferMethodCall :826-827（record 字段闭包）
+//       —— where 已随 FuncSemType（clone 复制）携带，不需再挂
+```
+
+#### 2.5.4 `inferCallableCall` 的检查（`CallInfer.cpp:377` 之后）
+
+```cpp
+        // 审查 1.12：该作用域没有 symWhere；S4 阶段这里用 sig.where（S2 阶段该处传 nullptr）
+        checkCallArgs(..., nullptr /* 或 sig.where（S4） */);
+        // 单一签名分支：闭包调用点的泛型实参已在本函数填充 genericMap
+        if (sig.where) evaluateWhere(*sig.where, genericMap, e);
+```
+
+> **union 分支（`:380-419`）无 `genericMap` ⇒ 降级不检查**（§5 边界 2）。
+
+#### 2.5.5 `joinOrigins`（`SemTypeUtils.cpp:584-594`）保留 where
+
+```cpp
+// 审查 1.13：dst/src 的元素是 shared_ptr<const FuncSemType> ⇒ **不能**对 d.get() 做去 const 的
+// dynamic_cast。改为「相等时用带 where 的 shared_ptr 整体替换」：
+    for (const auto& o : src) {
+        bool hit = false;
+        for (auto it = dst.begin(); it != dst.end(); ++it) {
+            if ((*it)->equals(*o)) {
+                hit = true;
+                if (!(*it)->where && o->where) *it = o;   // 替换成带约束的那份
+                break;
+            }
+        }
+        if (!hit) dst.push_back(o);
+    }
+```
+
+#### 2.5.6 跨模块
+
+`FuncExport::where`（S1 已加）在 `SemAnalyzer.cpp:334`/`:338` 填值（**终审 P1-8：补完整代码**）：
+
+```cpp
+        case SymKind::TypeAlias:                                  // 构造器导出
+            ...
+            e.ctors[name] = buildFuncExport(sym.ctorParams, ctorRet, sym.throws);
+            e.ctors[name].where = sym.where;                       // ← 新增
+            break;
+        case SymKind::Function:                                   // 函数导出
+            ...
+            e.funcs[name] = buildFuncExport(sym.params, sym.type.get(), sym.throws);
+            e.funcs[name].where = sym.where;                       // ← 新增
+            break;
+```
+
+导入侧 `importFuncSymbol`（S1 已改）会带出。
+
+**S4 验证**：W15（`make_mapper` 负例）；W16（`describe` + 跨模块 record 方法）。
+
+---
+
+### 2.6 S5：文档收尾（审查 P2-1：v1 只列了文件、没写内容）
+
+**`READMEs/17-compile-time.md`**：
+
+| 位置 | 改动 |
+| :-- | :-- |
+| `:473` | 「`where` … 当前同样**只解析、不检查**」→ **已实现（Phase 7）**：实例化时检查 `impl I` / `by #f` / 多界包；`Self` 在**声明期**检查 |
+| `:496` | 阶段表 `| where（泛型约束） | ✅ | ⬜ 实例化检查待 Phase 7 |` → `✅ Phase 7` |
+| `:543` | 「泛型侧的 `by #f`（收 `#reflect.Type`）属 Phase 7，本阶段不做」→ `✅ Phase 7 已实现` |
+| §17.6.3 末尾 | 新增「限制」段：union 签名分支不检查 / 泛型转发维持 `cannot infer` / 跨模块泛型 `type` 不检查 / `#type` 只做结构校验 / **接口泛型实参按裸名匹配（已知降级）** / 内置标量视为 `Comparable`（`string` 另有 `Stringer`） |
+
+**`READMEs/03-types.md`**：补 `where` 一节（目标 = 类型参数 + `Self`；界 = `impl I` / `by #f` / `{}`；顶层逗号 AND；实例化时检查；`Self` 例外为声明期；`where { T }` 合法）。
+
+**S5 验证**：全量单测 + `example/` 回归（§4）。
+
+---
+
+## §3 测试：`test/sema/test_sema_where.cpp`（W1–W17）
+
+driver 照 `test/sema/test_sema_meta_mount.cpp` 的 `runMetaPipeline` 扩展（评估 `where` 需要：Parser → 符号表 → `checkGenericWhere` → 实例化点）。
+
+| # | 用例 | 期望 |
 | :-: | :-- | :-- |
-| A1 | `#fun f(x: int) -> Code { return Aura { let y = x; } }` + `#const c = #f(1)` | 求值成功；`type_of` 的 name=`Code`、kind=`code` |
-| A2 | 同上，检查 Code 内 AST | `y` 的初始化式是 `IntLiteral(1)` |
-| A3 | `Aura { let x = 99; let y = x; }` | 内层 `x` 不被替换 |
-| A4 | `Aura { log_enter(tag) }`（tag 形参） | `log_enter` 保留，`tag` → StringLiteral |
-| A5 | `#const Q = Aura{ let x = 1 }` + 语句位 `#Q`（**回归**） | 仍走 Phase 2 拼接 |
-| A6 | `let x = #f(1)`（Code 进运行期表达式位） | `compile-time type 'Code' cannot be used in runtime code` |
-| A7 | 两次 `#f(1)` 的值 `==` | 不相等 |
-| A8 | `#const c = #make()` + 语句位 `#c` | 语句被铺开 |
-| A9 | A8 放在 `if` 块内 | 注入到对应 block |
-| A10 | `#make` 返回 `int` + 语句位 `#c` | `'#c' is not a Code value` |
-| A11 | `Aura { target.name }` / `target.func(1)` / `#reflect.target()` | D19 文案 |
-| A12 | `Aura { cfg }`（cfg 是 record 类型形参） | D20 文案 |
-| A13 | `let t = tag + "!"; return Aura { log(t) }` | `t` 被替换为 `"db!"` |
-
-> **A8/A9/A10 走 AnnotatePass**，需要完整管线（parse → 单文件驱动 → EvalPass → AnnotatePass）。若单测框架难以跑完整管线，改用 `test_annotator_integration.cpp` 的「编译 + 取诊断」模式。
-
-### 3.2 `test/compile_time/test_annotator.cpp`（B1–B6）
-
-| # | 用例 | 断言 |
-| :-: | :-- | :-- |
-| B1 | void `fun` + `#fun Noop(target)->Code{return Aura{}}` + **`#Noop()`（必须带括号，见下）** | 目标体被替换为空 |
-| B2 | 原稿示例（`#Logged(tag="db")` + `query(sql: string)`） | 生成代码含 `log_enter("db")` / `log_exit("db")` |
-
-> **⚠️ 实施修正（P6-B2 实测，必读）**：注解器在**声明前缀位必须写成 `#Name(args)`（可为零参 `#Name()`）**。裸 `#Name`（无括号）会被 `ExpandConst` 当作 **`#const` 引用**处理（`ExpandConst.cpp:722-757` / `resolveConst`）⇒ 报 `'#const' reference '#Noop' is not defined`，**永远到不了 `AnnotatePass`**（`applyAnnotators` 只认 `MetaCallExpr` 前缀）。这是 Phase 2 的既有语义，不是 Phase 6 的缺陷；`plan §B.7` 的 B1 原文写的裸 `#Noop` 是笔误，已同步修正。
-| B3 | 同上运行 | `db.exec(sql)` 被调用，`sql` 作为实参传入 |
-| B4 | `#A` + `#B` 叠加 | 顺序 `A→B→原体→B→A` |
-| B5 | D1–D10、D13–D18、D21–D23 各自最小用例 | 文案匹配 |
-| B6 | `#A` 挂在 `method` 上 | D9 |
-
-### 3.3 `test/compile_time/test_annotator_integration.cpp`（C1–C4）
-
-编译 + 运行 `example/` 之外的临时工程（用 `ModuleManager` + 生成 C++ 字符串断言，或走 `aurac` 子进程——按现有集成测试惯例二选一）。
-
-| # | 断言 |
-| :-: | :-- |
-| C1 | 原稿示例端到端编译通过，生成代码含 enter/exit |
-| C2 | 注解器 Code 里含 `#(...)`，织入后 C 阶段求值成功 |
-| C3 | 注解器读 `#reflect.target().name`（字段）得到 `query` |
-| C4 | `#const c = #make()` 端到端 |
+| W1 | `fun f(a: <T>) -> T where { T impl Comparable }` | 通过 |
+| W2 | `where { T }` | 通过 |
+| W3 | `where { T impl Comparable, U impl Stringer }` | 通过 |
+| W4 | `where { T : {impl Comparable, by #is_short} }` | 通过（S3 后） |
+| W5 | `where { Point impl Comparable }` | 报「不是该声明的类型参数」 |
+| W6 | `where { U impl Comparable }`（U 未引入） | 报 |
+| W7 | `where { T impl NoSuchIface }` | 报 |
+| W8 | `where { T by #notAFun }` | 报（S3） |
+| W9 | `fun (self User) m() where { Self impl Comparable }` | 通过（`User` 实现了 Comparable） |
+| W10 | `fun f(...) where { Self impl Comparable }` | 报「Self 只允许在方法里」 |
+| W11 | `max(1, 2)` | 通过（S2b 的内置表） |
+| W12 | `type Grid<T> where { T impl Comparable }` + `Grid<NonComp>` | 报 |
+| W13 | `collect` + `It impl Iterator<int>` 实参是**接口值** `Iterator<string>` | 报（`implHas` 查 `recordImplIfaces_` 必然找不到） |
+| W13b | 用户 record 写 `impl Iterator<string>`，传给要求 `Iterator<int>` 的 `collect` | **按裸名匹配 ⇒ 通过**（§5 边界 10 的已知降级；精确比较留 Phase 8） |
+| W14 | `#fun is_hashable(t: #reflect.Type) -> bool` + `by #is_hashable` true/false/非 bool | 通过/报/报 |
+| W15 | `make_mapper` 闭包调用点（实参不实现 Comparable） | 报（S4） |
+| W16 | `describe`（`Self`）+ 跨模块 record 方法 | 本模块过；跨模块带 where |
+| W17 | `interface Box<T> where {...}` + `Box<NonComp>` | 报（S2 改动 8） |
 
 ---
 
 ## §4 验证流程
 
 ```powershell
-# 1. 编译
 cmake --build build
-# 2. 单测
-.\test\build\aura_tests.exe
-# 3. 全量回归（example/test.aura 红线 md5 5f1760a5a360f4139d176434775abddd）
-#    aurac 必须在项目根运行
+cmake --build test/build
+.\test\build\aura_tests.exe                      # 基线 1825 → 期望 1825 + 新用例
+# ⚠️ 下面两条需要在项目根**人工**执行（example/ 禁 AI 触碰）
 .\build\aurac.exe example\test.aura --cpp example\test.cpp -o example\test.exe
 .\example\test.exe
-# 4. 基线：1780 → 期望 1780 + 新增（A13 + B6 + C4 + B5 的分条）
+(Get-FileHash example\test.aura -Algorithm MD5).Hash   # 必须 5F1760A5A360F4139D176434775ABDDD
 ```
 
-**每阶段验收**：编译零错误 + 该阶段新增 TEST 全绿 + 全量不低于基线。
+每批结束：编译零错误 + 该批 W 用例全绿 + 全量不低于基线。
 
 ---
 
-## §5 边界与注意（终审 §三）
+## §5 边界与注意
 
-1. **`target.func()` 实参可能被 Code 内同名局部变量遮蔽**（`Aura { let sql = "x"; target.func() }`）——**文档标为限制**，P6 不做唯一名改写。
-2. **`FunctionFrameGuard` 只由 `callFun` 压栈**——`Aura{}` 只支持 `#fun` **函数体**；注解器默认参数已关闭（F2）；方法体（`callMethod`）不支持引述。**普通 `#fun` 的默认参数表达式里也不得出现 `Aura{}`**（此刻帧未建立 ⇒ `visible()` 一律 false，替换不到任何名字）——文档需写明。
-3. **`#fun` 体内 `CodeSpliceStmt` 扫描**要覆盖 `FunDecl` 与 `MethodDecl` 体 ⇒ D18。
-4. **已消费的 `metaPrefixes`** 应用后置空并 erase（避免重复处理）。
-5. **`displayNameOfComptimeValue`**：`\x1fcode` 经 `Sentinel.h::stripMeta` ⇒ `"Code"`，规则 4 的文案自动正确（`compile-time type 'Code' cannot be used in runtime code`）。
-6. **`Value::ident` 分配**：**复用 `Evaluator::newIdentity()`**（`Evaluator.h:219-220`，bug-121 的容器身份分配器），与 list/Optional 共用同一 `nextIdentity_`。
-7. **闭包体内的 `CodeSpliceStmt`（M3，P6 不支持）**：`ExpandConst` 会下钻闭包体（`FunExpr::body`），但 P6 的注入只覆盖 `FunDecl`/`MethodDecl` 的函数体与普通控制流块 ⇒ 闭包体内的占位会残留，最终由 **D16** 泄漏防御报出。`§2.15` 的两处防御文案要写清这一点，且 `childBlocks` **不进入** `FunExpr::body`（有意为之）。
+1. `where` 只校验约束满足，**不校验 body 内接口方法可用性**（Q7）。
+2. **union 签名分支**（`CallInfer.cpp:380-419`）无 `genericMap` ⇒ 不检查。
+3. 泛型转发（`T` → 未绑定 `U`）维持 `cannot infer`（Q6）。
+4. 泛型 receiver 的 `Self` 不支持（Q2）；接口方法的 `Self` 范围外（§9-3）。
+5. **`ModuleExports::types` 不带 where** ⇒ 跨模块泛型 `type` 的约束不检查。
+6. **`Bound::implArgs` 用 `shared_ptr`** ⇒ `Decl::clone()` 后共享 `TypeExpr`（只读，安全）。
+7. 内置标量：`int`/`float`/`bool`/`string` 视为 `Comparable`，`string` 另有 `Stringer`；用户 record 仍需显式 impl。
+8. 浮点 NaN 视为相等（IEEE 全序不要求）。
+9. **`#type` 的实例化检查不做**（只结构校验）。
+10. **接口泛型实参（`impl Iterator<int>`）当前只做裸名匹配**（`recordImplIfaces_` 是 `map<string, set<string>>`，不存实参）——W13b 固化该降级；精确比较留 Phase 8。
+11. **`Self` 的 receiver 名可能带模块限定**（跨模块方法）：旧 `implHas` 内部走 `recordTypeKey`，若限定名与表键不一致会误报——实施时用跨模块 `describe` 用例（W16）验证，必要时在 `resolveSelfTarget` 里做同样的规范化。
+12. **`evaluateWhere` 对 `genericMap` 里缺失的目标静默跳过**（类型参数未被推断 / 未使用）：这类情况由既有的 `cannot infer type parameter(s)` 诊断兜底，`where` 不重复报错（审查 P1-2.3 的裁定）。
 
 ---
 
 ## §6 回滚
 
 ```powershell
-# 只回滚本 Phase 触碰的文件（§三-9：不要 git checkout -- src/ test/ 一把梭）
-git checkout -- src/CompileTime/Value.h src/CompileTime/Sentinel.h `
-  src/CompileTime/Evaluator.h src/CompileTime/Evaluator.cpp `
-  src/CompileTime/EvalPass.h src/CompileTime/EvalPass.cpp `
-  src/AST/Stmt.h src/AST/AstWalk.h src/ASTPrinter.cpp `
-  src/Module/ExpandConst.cpp src/Sema/Checker/ExprInfer.cpp `
-  src/CodeGen/ExprGen.cpp src/main.cpp
+# 按文件逐个回滚（不要 git checkout -- src/ 一把梭）
+git checkout -- src/Sema/Symbol.h src/Module/ModuleManager.h `
+  src/Sema/Checker/DeclChecker.cpp src/Sema/Checker/TypeResolver.cpp `
+  src/Sema/SemAnalyzer.h src/Sema/SemAnalyzer.cpp `
+  src/Sema/SemType.h src/Sema/SemType.cpp src/Sema/SemTypeUtils.cpp `
+  src/Sema/GenericSubstitution.cpp src/Sema/Checker/CallInfer.cpp `
+  src/Sema/Checker/MetaMountChecker.cpp src/Sema/TypeResolution.cpp `
+  src/AST/Stmt.h src/Parser/DeclParser.cpp src/main.cpp `
+  runtime/builtin/interfaces.h src/CodeGen/CodeGen.h `
+  src/CodeGen/ExprBinary.cpp src/CodeGen/ExprMethodCall.cpp `
+  src/CompileTime/Evaluator.h src/CompileTime/Evaluator.cpp
 
-# 新增文件（未追踪）直接删
-Remove-Item -ErrorAction SilentlyContinue `
-  src/CompileTime/ValueAst.h, src/CompileTime/ValueAst.cpp, `
-  src/CompileTime/QuoteSubstitute.h, src/CompileTime/QuoteSubstitute.cpp, `
-  src/CompileTime/AnnotatePass.h, src/CompileTime/AnnotatePass.cpp, `
-  test/compile_time/test_quote.cpp, test/compile_time/test_annotator.cpp, `
-  test/compile_time/test_annotator_integration.cpp
+# 新增文件直接删
+Remove-Item -ErrorAction SilentlyContinue test/sema/test_sema_where.cpp
 ```
-
-> `change.md` / `plan/` / `doc/` 不在 git 追踪范围时（`doc/compile-pipeline.md` 是新增），按需手工删除。
 
 ---
 
-## §7 实施偏差汇总（2026-12-01，全部已实测）
+## §7 实施偏差汇总（Phase 7，实施后回写）
 
-> 本节记录**实施期发现、与上面正文不一致**的 9 条；正文对应处已就地加「⚠️ 实施修正」注记，此处只做总览。
+> 实施顺序 S1 → S2 → S2b → S3 → S4 → S5 **全部完成**；每批均编译 + 全量单测；最终 **1848/1848 / 0 failed**，`example/` 回归 `aurac` rc=0 + 运行 rc=0，`example/test.aura` md5 未变。
+> 下表只记**与本文档原方案不同**的点，实现细节以源码为准。
 
-| # | 位置 | 文档原写 | 实际落地 | 原因 |
-| :-: | :-- | :-- | :-- | :-- |
-| 1 | §2.1 `kCodePrefix` | `"\x1fcode"` | `"\x1f" "code"` | `\x1fc` 是一个越界 hex 转义（0x1FC > 0xFF），GCC 报 `hex escape sequence out of range`，实际退化成 `0xfc + "ode"` |
-| 2 | §2.5 `StmtWalker` | `return v.visit(*n, v);` | `concept VisitsCodeSplice` 守卫 | 9 个 visitor 均无 `visit(const CodeSpliceStmt&, V&)` 重载 ⇒ 模板实例化 `no matching function`；无重载时 `return false` 与旧行为等价 |
-| 3 | §2.6 `ASTPrinter` | 「在分派链里挂上」 | 只写 `CodeSpliceStmt::print` | `ASTPrinter` 没有分派链，`print` 是各节点虚成员实现 |
-| 4 | §2.10 `QuoteSubstitute.h` | `class DiagnosticEngine;` 前置声明 | `#include "../Diag/DiagnosticEngine.h"` | `DiagnosticEngine` 属于 `Aura` 命名空间，在 `Aura::ct` 内前置声明会造出 `Aura::ct::DiagnosticEngine`，实参无法绑定 |
-| 5 | §2.4 `CodeSpliceStmt` | （早期草稿写 `clone` 字段） | `std::unique_ptr<ASTNode> value` | 正文 §2.4 本就是 `value`；`§2.7/§2.10/§2.15` 全部消费 `value` |
-| 6 | §3.2 B1 / `plan §B.7` | `#Noop`（裸名） | **`#Noop()`（必须带括号）** | 裸 `#Name` 走 `#const` 引用通道（`ExpandConst.cpp:722-757`）⇒ `'#const' reference '#Noop' is not defined`，永远到不了 `AnnotatePass` |
-| 7 | `plan:444` D7 文案 | `annotator 'Logged' returned '<T>'; 'Code' expected` | `annotator '<name>' must return 'Code'` | 以本稿 §2.9(d) 的实现为准；plan 表格同步修正 |
-| 8 | §2.12(a) 删 S-D 的批次 | 排在 P6-B5 | **并入 P6-B2** | 管线是 `EvalPass(A+B) → AnnotatePass`；S-D 在 EvalPass 里就把注解器前缀判死，不删则 `AnnotatePass` 永远走不到。配套把 `test_sema_meta_mount.cpp` 的 A9 改为 `A9AnnotatorPrefixSkippedInEvalPass` |
-| 9 | §0 批次划分 | P6-A2 只做 `ValueAst`+`QuoteSubstitute` | **并入 §2.4/2.5/2.6** | `QuoteSubstitute::stmt` 第一段就 `dynamic_cast<CodeSpliceStmt*>` ⇒ 不先定义该节点则 A2 编不过 |
+| # | 批 | 文档怎么写 | 实际怎么做 | 原因 |
+| :-: | :-: | :-- | :-- | :-- |
+| 1 | S2 | §2.2.8 末尾「S2 验证 W11–W13、W17」 | **W11 推迟到 S2b** | `max(1,2)` 需要 `int` 的内置 impl 表（S2b 才加）；S2 阶段 `implHas("int","Comparable")` 必为 false |
+| 2 | S2 | §2.2.3 `evaluateWhere` 只跳过「map 无目标 / 无 bound」 | 额外跳过**未物化**的 `GenericSemType`（`resolvedName` 为空） | `Iterator<string>` 这类**已物化**的内置泛型也以 `GenericSemType` 表示；一律跳过会让 W13 静默通过（假绿）。判据与 `collectGenericMapping`（`GenericSubstitution.cpp:324`）同源 |
+| 3 | S2 | §2.2.6 / §2.2.7 未提空实参 | 跳过空 `typeArgs[k]` 与 `GenericTypeRef` 实参 | 泛型上下文（`Box<T>` 出现在泛型声明里）防误报；与 `applyTypeArgs` 的自跳过口径一致 |
+| 4 | S2 | §2.2.1 「`cloneMethodSig` 在 `:96` 之后补一行」 | 实际插在 `:101` | `cloneMethodSig` 是**匿名 namespace 自由函数**（非成员），末字段是 `defaultCount` |
+| 5 | S2 | §2.2.3b 注「`toString()` 输出需实测」 | 实测 `"int"/"float"/"bool"/"string"`（小写 Aura 名，非 `Int`/`int32_t`） | 测试断言因此只匹配 `does not implement`，不绑类型名 |
+| 6 | S2b | §2.3 未规定 W11 的验证方式 | **三件套**：Sema 通过 + CodeGen 产物含 `aura_rt::compare_any` + 端到端探针 | 泛型函数定义发射到 **`unit.header`**（C++ 模板必须定义可见），不是 `unit.impl`；与 `plus_generic` 用例同口径 |
+| 7 | S3 | §2.4.3 `callTypePredicate` 直接 `return callMountPredicate(...)` | 加 `try/catch (const ct::EvalFailure&)` + `diag_.errorCount()` 前后比较 | `callMountPredicate` 的 bool 校验**抛异常**（`fail` 是 `[[noreturn]]`），不捕获会逃出 `analyze()` 直达 `main`；且避免「非 bool」被 catch 报一条后又被 `returned false` 重复报（实测 2 条 → 现恰好 1 条） |
+| 8 | S4 | §2.5.3 表列 **8 处**挂接 | 实际 **7 处**：`CallInfer.cpp:213/314/470/498/706/750/830` | 表里「`inferCall` 的 import 分支」**不存在**（`lookupGlobal` 全文件只在 `inferMethodCall` 出现）⇒ #3 ≡ #8 |
+| 9 | S4 | §2.5.3 表**漏了** `inferFunctorCall` 返回点 | 补第 8 处（`:470`，挂 `m->where`） | S2 已在 `:434` 给 functor 传 `m->where`；返回边界不挂则 `FuncSemType` 链断在 functor 上 |
+| 10 | S4 | §2.5.4 假设消费端是 `inferCallableCall` 的 `sig.where` | **⚠️ 推翻**：真实消费端是 `inferCall` 的 FuncSemType 变量分支；`CallInfer.cpp:341-342` 改为 `sym->where ? sym->where : fst->where` | V36 实测：① `let m: Callable = make_mapper()` 被 `callableOriginsFromType`（`SemTypeUtils.cpp:636-637`，含未绑定泛型即 `return {}`）剔除成 erased；② 无标注 `let m = make_mapper()` 走变量分支，但 S2 该处传的是**变量符号**的 `sym->where`（恒 nullptr）⇒ 约束被丢。`inferCallableCall` 的 `sig.where` 保留作防御 / Phase 8 |
+| 11 | S4 | §3 测试 W16 一条 | 拆 **W16a/b/c** 三条 | 本模块回归 + 跨模块 `Self` 正例 + 跨模块泛型**负例**（判别用例：只有 `FuncExport.where` 真被填并带过去才会报） |
+| 12 | — | （无此条） | 「返回函数类型 CodeGen 缺口」**是误判，不登记 bug** | 实测 `fun f() -> fun(int) -> int { return fun(...) }` 端到端 `aurac` rc=0 + 运行正常（`scripts/f21_p7_s4_fnret.aura`）；误判来源是探针用 `throw` 占位、无 `return` ⇒ C++ `auto` 推导 void |
 
-**新增缺陷**：`issues/bugs/bug-125-closure-io-param-codegen-internal-error.md`（`pending_fix`）——闭包形参为 `Io` 时 CodeGen 报 `closure reached the removed old-path generator … own unbound generic`；与 Phase 6 无关（手写闭包即可复现），但「织入到带 `io: Io` 形参的目标」会踩。
+### 7.1 已知边界（Phase 7 不解决，已写入 README）
 
-**已知限制（不修，写文档）**：D10 嵌套注解器的防御检查从源码**不可达**（块级 `fun` 被 `ExpandConst.cpp:663-668` 拒、块级元数据前缀被 `DeclParser.cpp:117-127` 拒）；单文件现用两个 `EvalPass` 实例（evalA/evalC）⇒ `nextIdentity_` 在 C 阶段从 1 重数。
+1. `Callable` 标注形态的泛型闭包 ⇒ `where` 不可达（origins 被剔除成 erased）；须用无标注 `let m = ...`。
+2. 跨模块 **impl 关系**不导出（`recordImplIfaces_` 只含本模块）⇒ 拿 `lib::User` 当 `impl Cmp` 正例可能误报。
+3. 接口泛型实参**裸名匹配**（`impl Iterator<int>` ≡ `impl Iterator<string>`），精确实参比较留 Phase 8。
+4. `#type` / `#fun` 的 `where` **只做结构校验**，不做实例化检查。
+5. 跨模块泛型 `type` 的 `where` 不检查（`ModuleExports::types` 不带 where）。
+6. union 签名分支无 `genericMap` ⇒ 不检查；泛型转发（`T` → 未绑定 `U`）维持既有 `cannot infer`。
+7. 泛型侧 `#reflect.Type` 视图只有 `name`/`kind`/`id`（无 `params`）；`kind` 对内置标量恒 `"prim"`，`id` 恒 `0`。
+8. 跨模块 `by #f` 的 `#fun` 必须 `pub`（`DeclIndex::fun` 跨模块只返回 pub 条目）。
+
+

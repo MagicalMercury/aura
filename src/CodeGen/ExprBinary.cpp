@@ -8,6 +8,18 @@
 namespace Aura {
 
 // ============================================================
+// feature-21 Phase 7（S2b）：未绑定泛型参数判定
+// 原为 genBinaryExpr `+` 分支的局部 lambda（行为逐字等价）；提为成员供
+// genMethodCall 的泛型 cmp/to_string 分发共用。
+// ============================================================
+bool CodeGenerator::isUnboundGenericInScope(const SemType* type) const {
+    if (!type) return false;
+    auto* g = dynamic_cast<const GenericSemType*>(type);
+    if (!g || !g->resolvedName.empty()) return false;
+    return std::ranges::any_of(currentTParams_, [&](const auto& tp) { return tp == g->name; });
+}
+
+// ============================================================
 // 链式 + 收集 → concat_multi 脱糖
 // ============================================================
 
@@ -129,14 +141,7 @@ std::string CodeGenerator::genBinaryExpr(const BinaryExpr& e, bool isCoroutine) 
         // 依赖 bug-14 的 if constexpr 延迟判定：T=值类型不生成 GcRootHandle 假根）。
         // 必须置于 substring 判定之前：否则 `x + "!"` 仍被右侧 intern_string 子串抢先判
         // rightIsStr（bug-23 过度判定残留）。
-        auto isUnboundGenericInScope = [this](const SemType* type) -> bool {
-            if (!type) return false;
-            auto* g = dynamic_cast<const GenericSemType*>(type);
-            if (!g || !g->resolvedName.empty()) return false;
-            return std::ranges::any_of(currentTParams_, [&](const auto& tp) {
-                return tp == g->name;
-            });
-        };
+        // （S2b：原局部 lambda 已提为成员 CodeGenerator::isUnboundGenericInScope，本文件顶部）
         if (isUnboundGenericInScope(e.left->inferredType)
             || isUnboundGenericInScope(e.right->inferredType)) {
             std::vector<std::pair<std::string, const SemType*>> gcArgs;

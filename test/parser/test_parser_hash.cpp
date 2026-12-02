@@ -884,3 +884,18 @@ TEST(ParserMeta, AuraAsTypeName) {
     ASSERT_TRUE(nt != nullptr);
     EXPECT_EQ(nt->name, "Aura");
 }
+
+// bug-126：`#fun` 与普通 fun 同款——where 与返回类型都解析完后补扫隐式类型参数。
+TEST(ParserMeta, MetaFunImplicitTParamFromReturnType) {
+    DiagnosticEngine diag;
+    auto prog = parseMetaOk(
+        "#fun make_mapper() -> Mapper<T, U> where { T impl Comparable } { return [] }",
+        diag);
+    auto* fn = as<FunDecl>(declAt(*prog, 0));
+    ASSERT_TRUE(fn != nullptr);
+    EXPECT_EQ(fn->typeParams.size(), (size_t)2);
+    if (fn->typeParams.size() == 2) {
+        EXPECT_EQ(fn->typeParams[0], "T");
+        EXPECT_EQ(fn->typeParams[1], "U");
+    }
+}

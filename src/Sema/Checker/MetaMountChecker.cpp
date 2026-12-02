@@ -18,6 +18,8 @@
 #include "CompileTime/MountTable.h"   // ct::MountRecord
 #include "CompileTime/MountTarget.h"  // feature-21 P5c（F10）：四界目标单一来源
 #include "CompileTime/Value.h"        // ct::Value
+#include <map>
+#include <set>
 #include <utility>
 
 namespace Aura {
@@ -91,6 +93,19 @@ FieldMatch matchDeclaredType(const SemType& declared, const Value& v) {
     return FieldMatch::Unsupported;
 }
 
+// feature-21 Phase 7（Q1-C′）：内置标量视为 Comparable（string 另加 Stringer）
+// 审查 P2-2：内置名与 BuiltinRegistry（int/float/bool/string）对齐，不写 int64/double
+static bool builtinImpl(const std::string& typeName, const std::string& iface) {
+    static const std::map<std::string, std::set<std::string>> kBuiltin = {
+        {"int",    {"Comparable"}},
+        {"float",  {"Comparable"}},
+        {"bool",   {"Comparable"}},
+        {"string", {"Comparable", "Stringer"}},
+    };
+    auto it = kBuiltin.find(typeName);
+    return it != kBuiltin.end() && it->second.count(iface) > 0;
+}
+
 } // namespace
 
 // ============================================================
@@ -100,7 +115,17 @@ FieldMatch matchDeclaredType(const SemType& declared, const Value& v) {
 bool SemAnalyzer::implHas(const std::string& typeName, const std::string& iface) const {
     // recordImplIfaces_ 的键来自 recordTypeKey（DeclChecker.cpp:172），统一走同函数（审查 🔴-4）
     auto it = recordImplIfaces_.find(recordTypeKey(typeName));
-    return it != recordImplIfaces_.end() && it->second.count(iface) > 0;   // 裸名比较（第 3 条 A）
+    if (it != recordImplIfaces_.end() && it->second.count(iface) > 0) return true;   // 用户显式 impl 优先
+    return builtinImpl(typeName, iface);                                             // 内置 fallback（S2b）
+}
+
+// feature-21 Phase 7：SemType 版本。
+// 审查 P1-2.4：recordImplIfaces_ 是 map<string, set<string>>（只存**裸接口名**）
+// ⇒ 本阶段 **忽略 implArgs、按裸名匹配**（不写误导性的半截分支）；精确实参比较留 Phase 8。
+// 该降级同时写进 change.md §5 边界 10 与 W13b 用例。
+bool SemAnalyzer::implHas(const SemType& concrete, const std::string& iface,
+                          const std::vector<const SemType*>& /*implArgs*/) const {
+    return implHas(semTypeDisplayName(concrete), iface);   // 复用旧重载（含 S2b 的内置 fallback）
 }
 
 bool SemAnalyzer::checkBound(const ct::MountRecord& rec, const Decl& decl, const Bound& b,

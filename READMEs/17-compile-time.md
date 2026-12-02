@@ -470,7 +470,7 @@ fun main(io: Io) throws {
 
 ### 17.6.3 泛型约束 `where`（函数）
 
-`where` 写成函数签名后面的约束子句，当前同样**只解析、不检查**：
+`where` 写成函数签名后面的约束子句，**Phase 7 已实现检查**：`impl I` / `by #f` / 多界包 `{ ... }` 在**实例化时**逐项求值（调用点的形参位、`Grid<T>` 实例化、`Box<T>` 接口实例化），只有 `Self` 是例外——它在**声明期**按方法的 receiver 类型校验：
 
 ```aura
 interface Tickable { tick() -> int }
@@ -481,6 +481,25 @@ fun main(io: Io) throws {
     io.println("ok")
 }
 ```
+
+- 界有三种：`impl I`（接口名）、`by #f`（编译期谓词，收 `#reflect.Type`，见 §17.6.6）、多界包 `{ impl I, by #f }`（包内 AND；顶层逗号同样是 AND）；
+- `where { T }`（只有目标、没有界）**合法**：只声明「`T` 属于本声明」，不加任何约束；
+- 契约只保证「界被满足」，**不**保证函数体里调用到的接口方法一定可解析（body 里不调用也合法）。
+
+#### 使用限制（Phase 7 实测）
+
+| 限制 | 说明 |
+| :-- | :-- |
+| **union 签名分支不检查** | callable 持有多份签名（union 返回）时走 `CallInfer.cpp` 的 union 分支，该分支没有 `genericMap` ⇒ 这些签名上的 `where` 不求值。 |
+| **泛型转发维持既有诊断** | `T` 转发给未绑定的 `U` 时仍报 `cannot infer type parameter(s)`；`where` 不另做检查、也不兜底。 |
+| **跨模块泛型 `type` 的 `where` 不检查** | `ModuleExports::types` 不带 where ⇒ 该类型只在**定义模块**内做实例化校验。 |
+| **`#type` 只做结构校验** | `#type` / `#fun` 的 `where` 只走目标名 / 接口名 / 位置校验，**不做**实例化点求值。 |
+| **接口泛型实参按裸名匹配** | `implHas` 只比裸接口名（`recordImplIfaces_` 是 `map<string, set<string>>`），`impl Iterator<int>` 与 `impl Iterator<string>` 视为同一个界——W13b 固化了该降级，精确实参比较留 Phase 8。 |
+| **内置标量走内置表** | `int` / `float` / `bool` 视为 `Comparable`，`string` 另有 `Stringer`；**用户 record 仍需显式 `impl`**，否则报 `does not implement`。 |
+| **`Callable` 标注形态下 `where` 不可达** | `let m: Callable = <泛型闭包>` 会被 `callableOriginsFromType` 剔除成 erased（含未绑定泛型即返回空 origins）⇒ 约束不求值；要写成**无标注**的 `let m = make_mapper()`，再 `m(xs, f)`。 |
+| **跨模块 impl 关系不导出** | `recordImplIfaces_` 只含**本模块**的 impl ⇒ 拿另一模块的 `lib::User` 当 `impl Cmp` 的正例可能误报 `does not implement`；跨模块正例请改用内置界（`Comparable` + `int`）。 |
+| **泛型侧 `#reflect.Type` 只有三个字段** | `name` / `kind` / `id`——**不含** `params`（与挂载侧 `#reflect.Target` 的 `name`/`kind`/`params` 不同）；`kind` 对内置标量恒为 `"prim"`，`id` 对内置标量为 `0`。 |
+| **跨模块 `by #f` 的谓词必须 `pub`** | `DeclIndex::fun` 跨模块只返回 `pub` 条目 ⇒ 非 `pub` 的 `#fun` 会报 `unknown compile-time function '#f'`。 |
 
 ### 17.6.4 阶段表
 
@@ -493,7 +512,7 @@ fun main(io: Io) throws {
 | `#type` | ✅ | ✅ 登记（Phase 4）+ 只发射 `pub` 的 `#type`（P5-D22） |
 | `#where` | ✅ | ✅ 五界校验（Phase 5a）；泛型目标 `T/U` 暂报诊断 |
 | 挂载 `#Name{...}` | ✅ | ✅ 挂载表 + 字段类型校验（Phase 4）；运行期 `collect` 可读（5b） |
-| `where`（泛型约束） | ✅ | ⬜ 实例化检查待 Phase 7 |
+| `where`（泛型约束） | ✅ | ✅ Phase 7：实例化时检查 `impl I` / `by #f` / 多界包；`Self` 在声明期检查 |
 | `#reflect`（编译期 `type`/`type_of`/`type_equal`/`collect`） | ✅ | ✅ Phase 4b + 5a |
 | 运行期 `reflect` 库（`collect`/`type`/`type_equal`/`invoke`/`call`） | ✅ | 🟡 5b：`Any` 仅 C++ 侧构造；`invoke`/`call` 实参形态留 5c |
 | `#where` 的 `by #f`（挂载侧谓词） | ✅ | ✅ Phase 5c：挂载时调用 `#fun`（收 `#reflect.Target`）；失败给一条带原因诊断 |
@@ -540,7 +559,7 @@ fun (self P) four(a: int, b: int, c: int, d: int) { }    // 4 个参数 ⇒ 编�
 - 谓词里可用 `#reflect.target()`（当前挂载点）与 `#reflect.metadata()`（当前声明已挂的 `Metadata{annotator, config}`，`config.get("字段")` 取原值文本）；
 - 失败给**一条**带原因诊断：`metadata 'API' cannot be mounted here: 'by #small_params' predicate returned false`；
 - `#reflect.target()`/`#reflect.metadata()` 只在谓词求值期间可用，其它位置报 `'#reflect.target' is only available during mount evaluation`；
-- 泛型侧的 `by #f`（收 `#reflect.Type`）属 Phase 7，本阶段不做。
+- 泛型侧的 `by #f`（收 `#reflect.Type`）**✅ Phase 7 已实现**：谓词在**实例化点**调用，返回值视为该界的判定；失败报 `constraint 'by #f' returned false for 'Y'`（`Y` 是实参类型名）。
 
 ### 17.6.7 注解器与 Code 生产者（Phase 6）
 
@@ -625,6 +644,13 @@ fun greet() {
 | `code injection is not allowed inside 'Aura{...}'` | `Aura{}` 引述体内出现语句位 `#c`（Phase 6） |
 | `'target' may only be used as 'target.func()' in a quote` | 引述里把 `target` 当值用（`target.name` / `target.func(1)` / `#reflect.target()`） |
 | `value of type 'X' cannot be quoted into a Code` | 引述里引用了不可引述的值（record / list 等），只能引 `int`/`float`/`bool`/`string`/`None` |
+| `'X' is not a type parameter of this declaration` | `where` 的目标不是本声明引入的类型参数（Phase 7）——检查 `<T>` 引入点；方法里想约束 receiver 请写 `Self` |
+| `unknown interface 'X' in 'where'` | 界里的接口名不存在（`impl` / `Self impl` 后面，Phase 7）——查拼写，以及该接口是否在本模块声明 |
+| `'Self' is only allowed in method 'where' clauses` | 在 `fun` / `type` / `#fun` / `#type` 上写了 `where { Self ... }`——`Self` 只属于方法（Phase 7） |
+| `generic receiver is not supported in 'where { Self ... }' (Phase 7)` | 泛型 receiver 的方法（`fun (self Stack<T>) ...`）用了 `Self` 界——改用具体 receiver 类型，或去掉这一条 |
+| `'X' does not implement 'Y' (required by 'where { T ... }')` | 实例化点的实参 `X` 未实现界 `Y`——给 `X` 显式写 `impl Y`，或换一个满足约束的实参；`Self` 的**声明期**版本是同一句式但**不带** `(required by ...)` 后缀 |
+| `unknown compile-time function '#X'` | `by #X` 找不到该 `#fun`（Phase 7）——同模块优先；跨模块必须 `pub`，多 `pub` 同名也视为歧义 |
+| `constraint 'by #X' returned false for 'Y'` | `by #X` 谓词对实参 `Y` 返回 `false`（Phase 7，见 §17.6.3） |
 
 ## 17.8 什么时候值得用编译期
 

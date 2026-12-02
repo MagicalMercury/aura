@@ -199,6 +199,8 @@ std::unique_ptr<SemType> FuncSemType::clone() const {
     }
     n->returnType = returnType ? returnType->clone() : nullptr;
     n->throws = throws;
+    // feature-21 Phase 7（S4）：where 必须随 clone 带走（返回边界挂接 → 调用点检查链）
+    n->where = where;
     return n;
 }
 

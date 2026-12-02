@@ -384,3 +384,90 @@ let op: fun(int, int) -> int = fun(a, b) {   // a, b 从声明类型反推
 let r = apply(fun(n) { return n * 2 }, 5)   // n 从泛型映射反推为 int
 let n = count([])                   // 空列表元素类型从形参 [int] 反推
 ```
+
+## 3.6 泛型约束 `where`（Phase 7 已实现）
+
+泛型声明可以带 `where` 子句，声明「类型参数必须满足什么」。`where` 跟在**函数签名 / 类型声明 / 接口声明**之后：
+
+```aura
+fun max(a: <T>, b: <T>) -> T where { T impl Comparable } {   // 调用点检查 T 是否实现 Comparable
+    if a > b { return a }
+    return b
+}
+```
+
+- **目标**：该声明引入的**类型参数**（`<T>` 引入的 `T`），以及**方法**里的 `Self`（`Self` 只能出现在方法的 `where` 里）；
+- **界**（每个目标身上挂的约束）：
+  - `impl I`：该类型实现了接口 `I`；
+  - `by #f`：编译期谓词 `#f`（收 `#reflect.Type`、返回 `bool`）为 `true`，写法见 [§17.6.6](17-compile-time.md)；
+  - 多界包 `{ ... }`：包内 **AND**；`where { T impl Comparable, U impl Stringer }` 这种顶层逗号分隔的多个条目同样 **AND**；
+- **只有目标也合法**：`where { T }` 只声明「`T` 属于本声明」，等价于没有约束；
+- **约束只保证界被满足**，不保证函数体里调用到的接口方法一定可解析。
+
+### 3.6.1 什么时候检查
+
+| 检查位置 | 时机 | 例子 |
+| :-- | :-- | :-- |
+| 函数 / 方法 / 构造调用 | **调用点**的形参位，按推导出的实参类型检查 | `max(1, 2)` ⇒ `T = int`，`int` 在内置表里实现 `Comparable` ⇒ 通过 |
+| 泛型类型实例化 | `Grid<int>` 这类实例化点（经 `applyTypeArgs`） | `type Grid<T> where { T impl Comparable } = { item: T }`；`Grid<Point>` 且 `Point` 无 `impl` ⇒ 报错 |
+| 泛型接口实例化 | `Box<int>` 这类实例化点（经 `resolveType` 的 interface 分支） | `interface Box<T> where { T impl Comparable }`；`Box<Point>` ⇒ 报错 |
+| 方法里的 `Self` | **声明期**（方法所属 receiver 类型是否实现该界） | `fun (self User) m() where { Self impl Cmp }` ⇒ 声明时检查 `User` 是否实现了 `Cmp` |
+
+目标未出现在约束里、或者实参根本没推出类型参数（`cannot infer type parameter(s)`）时，`where` 不重复报错。
+
+### 3.6.2 示例
+
+**正例 1：`impl` 界**（函数）
+
+```aura
+fun max(a: <T>, b: <T>) -> T where { T impl Comparable } {
+    if a > b { return a }
+    return b
+}
+
+fun main(io: Io) throws {
+    if max(1, 2) == 2 { io.println("max-ok") }   // int 视为 Comparable
+}
+```
+
+**正例 2：类型 / 接口实例化时检查**
+
+```aura
+type Grid<T> where { T impl Comparable } = { item: T, n: int }
+
+fun main(io: Io) throws {
+    let g: Grid<int> = { item = 7, n = 1 }       // Grid<int> 实例化：int 满足 Comparable
+    if g.item == 7 { io.println("grid-ok") }
+}
+```
+
+**正例 3：`by #f` 谓词 + 多界包（包内 AND）**
+
+```aura
+#fun is_short(t: #reflect.Type) -> bool { return t.name.len() <= 4 }
+
+fun need(a: <T>) -> T where { T : { impl Comparable, by #is_short } } { return a }
+// T 必须同时满足两条：实现 Comparable，且 is_short(T 的类型名) 为 true
+
+fun main(io: Io) throws {
+    if need(1) == 1 { io.println("pack-ok") }   // int 满足 Comparable，"int" 长度 3 ⇒ 谓词通过
+}
+```
+
+**负例：实参缺少 `impl`**
+
+```aura
+interface Cmp { score() -> int }
+
+type Point = { x: int }
+
+fun need(a: <T>) -> T where { T impl Cmp } { return a }
+
+fun main(io: Io) throws {
+    let p: Point = { x = 1 }
+    let q = need(p)      // 错误：'Point' does not implement 'Cmp' (required by 'where { T ... }')
+}
+```
+
+> 与 `#where` 的区别：`where` 约束**类型参数**（AND 语义），`#where` 约束**挂载点**（OR 语义）——见 [§17.6.1](17-compile-time.md)。泛型语法细节见 [§6](06-generics.md)。
+

@@ -377,6 +377,11 @@ struct Bound {
     std::string name;            // Impl: 接口名；By: #fun 名
     std::vector<Bound> pack;     // Pack（不嵌套）
     bool selfTarget = false;     // Phase 5：`Self impl I`（Kind::Impl 时有效；Self 不是关键字）
+    // feature-21 Phase 7：`impl Iterator<int>` 的接口泛型实参。
+    // 用 shared_ptr：Bound 是**值语义**（无 clone），WhereClause 有 3 处
+    // `std::make_unique<WhereClause>(*x)` 拷贝（Stmt.h:406/442/462）——unique_ptr 会让
+    // 这 3 处编译失败；Decl::clone() 后与克隆体共享 TypeExpr 节点（只读，安全）。
+    std::vector<std::shared_ptr<TypeExpr>> implArgs;
 };
 
 struct WhereItem {

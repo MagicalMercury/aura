@@ -27,6 +27,16 @@ std::unique_ptr<SemType> SemAnalyzer::resolveType(const TypeExpr& astType) {
         // 若有名称类型且有泛型实参（如 Tree<int>），用 substitute 将泛型形参替换为实参
         if (!n->typeArgs.empty()) {
             auto* sym = symtab_.lookup(fullName);
+            // feature-21 Phase 7：interface 实例化的 where 检查（`Box<Point>` 且 Point 未实现界）
+            if (sym && sym->kind == SymKind::Interface && sym->where && !n->typeArgs.empty()) {
+                std::map<std::string, std::unique_ptr<SemType>> map;
+                for (size_t k = 0; k < sym->typeParams.size() && k < n->typeArgs.size(); ++k) {
+                    if (!n->typeArgs[k]) continue;
+                    if (dynamic_cast<const GenericTypeRef*>(n->typeArgs[k].get())) continue;
+                    map[sym->typeParams[k]] = resolveType(*n->typeArgs[k]);
+                }
+                if (!map.empty()) evaluateWhere(*sym->where, map, *n);   // NamedType : TypeExpr : ASTNode ✓
+            }
             if (sym && sym->kind == SymKind::TypeAlias && !sym->typeParams.empty()) {
                 // 泛型实参数必须与声明一致（缺省/多余均报错，D4）
                 if (n->typeArgs.size() != sym->typeParams.size()) {
@@ -383,6 +393,8 @@ void SemAnalyzer::declareInterface(const InterfaceDecl& i) {
     sym.name = i.name;
     sym.isPublic = i.isPublic;  // Phase B
     sym.typeParams = i.typeParams;  // 泛型参数名（checkMethodBody substitute 用）
+    // feature-21 Phase 7：interface 的泛型约束
+    sym.where = i.where.get();
     // 先注册接口符号（空方法集）：使方法签名可引用接口自身（接口自引用，如
     // interface Node { next() -> Node }）——否则 resolveNamedType 在符号注册前
     // 查不到自身名 → 误报 undefined type。同名前向占位符（本接口方法签名引用后置
@@ -463,6 +475,7 @@ void SemAnalyzer::resolveInterfaceMethods(const InterfaceDecl& i, bool allowForw
         sig.throws = m.throws;
         sig.hasDefault = m.defaultBody != nullptr;   // Aura 默认方法豁免结构匹配
         sig.hasCppImpl = m.bodyKind == InterfaceMethodSig::BodyKind::CppBridge;
+        sig.where = nullptr;   // feature-21 Phase 7：接口方法的 where 范围外（约束在接口上）
         sym->interfaceMethods.push_back(std::move(sig));
     }
     // 第二/三遍：按索引就地覆写 paramTypes/returnType（禁止每轮 clear 后重新 push——

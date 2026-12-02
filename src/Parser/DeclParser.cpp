@@ -13,6 +13,68 @@ bool isMountableDecl(const Decl& d) {
         || dynamic_cast<const TypeDecl*>(&d) != nullptr
         || dynamic_cast<const InterfaceDecl*>(&d) != nullptr;
 }
+
+// ============================================================
+// bug-126：返回类型里的「隐式引入的类型参数」（规范 §5.6）
+// ============================================================
+
+// C3（前半）：单个大写字母 T–Z 视为隐式类型参数的形态特征。
+// 小写单字母（x/y）不命中；多字母名（Ponit）不命中 —— 拼错的类型名不得被静默放行。
+bool isSingleUpperLetter(const std::string& s) {
+    return s.size() == 1 && s[0] >= 'T' && s[0] <= 'Z';
+}
+
+// C4（改写）：递归把命中 C3 的裸 NamedType 替换为 GenericTypeRef —— 与显式 `<T>` /
+// 形参位 `<T>` 产出**同一种 AST 表示**。必要性：Sema 的 checkFunBody 只从
+// registerTypeGenerics（GenericTypeRef）收集泛型名，不读 FunDecl::typeParams；
+// 只追加 typeParams 会让第 2 遍签名解析仍报 undefined type。
+// 顺序 = 书写顺序（`Mapper<T, U>` 先 Mapper 再 T、U）。带实参的 NamedType（T<int>）
+// 只登记名字、不替换（GenericTypeRef 不承载实参）。
+void collectAndRewriteImplicitTypeParams(std::unique_ptr<TypeExpr>& t,
+                                         const std::set<std::string>& whereTargets,
+                                         std::vector<std::string>& out) {
+    if (!t) return;
+    if (auto* n = dynamic_cast<NamedType*>(t.get())) {
+        bool hit = n->namespacePrefix.empty()
+                   && (isSingleUpperLetter(n->name) || whereTargets.count(n->name) > 0);
+        if (hit && std::find(out.begin(), out.end(), n->name) == out.end()) {
+            if (n->typeArgs.empty()) {
+                auto g = std::make_unique<GenericTypeRef>();
+                g->name = n->name;
+                g->line = n->line;
+                g->col = n->col;
+                out.push_back(n->name);
+                t = std::move(g);
+                return;
+            }
+            out.push_back(n->name);
+        }
+        for (auto& a : n->typeArgs)
+            collectAndRewriteImplicitTypeParams(a, whereTargets, out);
+        return;
+    }
+    if (auto* l = dynamic_cast<ListType*>(t.get())) {
+        collectAndRewriteImplicitTypeParams(l->elementType, whereTargets, out);
+        return;
+    }
+    if (auto* u = dynamic_cast<UnionType*>(t.get())) {
+        for (auto& v : u->types) collectAndRewriteImplicitTypeParams(v, whereTargets, out);
+        return;
+    }
+    if (auto* r = dynamic_cast<RecordType*>(t.get())) {
+        for (auto& f : r->fields) collectAndRewriteImplicitTypeParams(f.type, whereTargets, out);
+        return;
+    }
+    if (auto* tp = dynamic_cast<TupleTypeExpr*>(t.get())) {
+        for (auto& e : tp->elementTypes) collectAndRewriteImplicitTypeParams(e, whereTargets, out);
+        return;
+    }
+    if (auto* fn = dynamic_cast<FunctionType*>(t.get())) {
+        for (auto& p : fn->paramTypes) collectAndRewriteImplicitTypeParams(p, whereTargets, out);
+        collectAndRewriteImplicitTypeParams(fn->returnType, whereTargets, out);
+        return;
+    }
+}
 } // namespace
 
 // ============================================================
@@ -368,6 +430,10 @@ std::unique_ptr<FunDecl> Parser::parseMetaFunDecl() {
         decl->mountWhere = parseWhereClause(true);
     }
 
+    // bug-126：`#fun` 与普通 fun 同款 —— where 与返回类型都解析完后补扫隐式类型参数。
+    collectImplicitTypeParams(decl->returnType, decl->where.get(), decl->typeParams);
+    activeTypeParams_ = decl->typeParams;
+
     if (match(TokType::Ellipsis)) {
         decl->hasCppImpl = true;
     } else if (scanOnly_) {
@@ -498,8 +564,13 @@ Bound Parser::parseBound(bool allowMount) {
         b.selfTarget = true;
         b.name = consume(TokType::Identifier, "expected interface name after 'Self impl'").lexeme;
         if (match(TokType::Less)) {                  // Self impl Iterator<int>
-            parseType();
-            while (match(TokType::Comma)) parseType();
+            // feature-21 Phase 7：保留实参（原先 parseType() 结果被丢弃）
+            while (!check(TokType::Greater) && !atEnd()) {
+                auto te = parseType();                   // 可能返回 nullptr（错误恢复路径）
+                if (!te) break;                          // 停止收集，避免存入空 shared_ptr
+                b.implArgs.push_back(std::shared_ptr<TypeExpr>(te.release()));
+                if (!match(TokType::Comma)) break;
+            }
             consume(TokType::Greater, "expected '>' after interface type arguments");
         }
         return b;
@@ -508,8 +579,13 @@ Bound Parser::parseBound(bool allowMount) {
         b.kind = Bound::Kind::Impl;
         b.name = consume(TokType::Identifier, "expected interface name after 'impl'").lexeme;
         if (match(TokType::Less)) {           // impl Iterator<int>
-            parseType();
-            while (match(TokType::Comma)) parseType();
+            // feature-21 Phase 7：保留实参（原先 parseType() 结果被丢弃）
+            while (!check(TokType::Greater) && !atEnd()) {
+                auto te = parseType();                   // 可能返回 nullptr（错误恢复路径）
+                if (!te) break;                          // 停止收集，避免存入空 shared_ptr
+                b.implArgs.push_back(std::shared_ptr<TypeExpr>(te.release()));
+                if (!match(TokType::Comma)) break;
+            }
             consume(TokType::Greater, "expected '>' after interface type arguments");
         }
         return b;
@@ -623,6 +699,24 @@ bool Parser::parseOptionalTypeParams(std::vector<std::string>& out) {
     return true;
 }
 
+// bug-126：返回类型里的隐式类型参数（规范 §5.6 / §5.7 的 make_mapper 形态）。
+// 必须在 where 子句解析之后调用（C3 需要 where 目标集合）。
+void Parser::collectImplicitTypeParams(std::unique_ptr<TypeExpr>& returnType,
+                                       const WhereClause* where,
+                                       std::vector<std::string>& out) {
+    // C2：无 `where` 的声明保持现状 —— 否则 `-> Ponit` 这类拼错的类型名会被
+    // 静默当成隐式类型参数，undefined type 诊断消失。
+    if (!where || !returnType) return;
+
+    // C3（后半）：`where { T impl Comparable }` 的目标集合。
+    std::set<std::string> whereTargets;
+    for (const auto& it : where->items)
+        whereTargets.insert(it.target);
+
+    // C4 + C1 + C3（前半）：递归扫描并按出现顺序追加（去重由 out 承担）。
+    collectAndRewriteImplicitTypeParams(returnType, whereTargets, out);
+}
+
 std::unique_ptr<FunDecl> Parser::parseFunDecl() {
     auto tok = advance(); // fun
     auto decl = std::make_unique<FunDecl>();
@@ -663,6 +757,12 @@ std::unique_ptr<FunDecl> Parser::parseFunDecl() {
         advance(); // 'where'
         decl->where = parseWhereClause(false);
     }
+
+    // bug-126：`where` 与返回类型都解析完之后，补扫返回类型里的隐式类型参数。
+    // 插入点必须在两个 where 分支之后（C3 需要 where 目标集合）。
+    collectImplicitTypeParams(decl->returnType, decl->where.get(), decl->typeParams);
+    // 补扫新增的名字对后续 body 的类型标注同样生效（与显式 `<T>` 同款表示）。
+    activeTypeParams_ = decl->typeParams;
 
     // '...'：C++ 桥接标记（.aurai 声明文件用，aura 无实现 c++ 有实现）
     if (match(TokType::Ellipsis)) {

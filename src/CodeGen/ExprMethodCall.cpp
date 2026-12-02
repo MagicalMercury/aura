@@ -103,6 +103,21 @@ std::string CodeGenerator::genMethodCall(const MethodCallExpr& e, bool isCorouti
     //     （DeclFun.cpp 的 valueTypeVarNames_），本标志只补「object 不是裸 Identifier」的缺口。
     if (enumReceiverOf(e)) enumValueReceiver = true;
 
+    // feature-21 Phase 7（Q1-C′）：泛型 T 上的 cmp/to_string ⇒ runtime if constexpr 分派
+    if (e.object && isUnboundGenericInScope(e.object->inferredType)) {
+        if (e.method == "cmp" && e.args.size() == 1) {
+            std::vector<std::pair<std::string, const SemType*>> gcArgs;
+            gcArgs.emplace_back(genExpr(*e.object, isCoroutine), e.object->inferredType);
+            gcArgs.emplace_back(genExpr(*e.args[0], isCoroutine), e.args[0]->inferredType);
+            return genGcRootedArgs(gcArgs, "aura_rt::compare_any({0}, {1})", isCoroutine);
+        }
+        if (e.method == "to_string" && e.args.empty()) {
+            std::vector<std::pair<std::string, const SemType*>> gcArgs;
+            gcArgs.emplace_back(genExpr(*e.object, isCoroutine), e.object->inferredType);
+            return genGcRootedArgs(gcArgs, "aura_rt::to_string_any({0})", isCoroutine);
+        }
+    }
+
     // sync.Mutex() / sync.RWMutex() / sync.Once() / sync.Channel<T>(cap) 构造特殊处理
     // 解析为 MethodCallExpr(object=Identifier("sync"), method="Mutex"/.../"Channel")
     // Aura 暴露 sync.Channel<T>，C++ Runtime 仍叫 ThreadChannel<T>（与协程 Channel<T> 区分）

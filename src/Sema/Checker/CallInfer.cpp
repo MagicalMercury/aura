@@ -18,6 +18,14 @@ static bool canCarryRecordLiteral(const SemType& t) {
         || dynamic_cast<const UnionSemType*>(&t)
         || dynamic_cast<const GenericSemType*>(&t);
 }
+
+// feature-21 Phase 7（S4）：返回边界挂接——把声明侧的 `where` 约束挂到返回的闭包类型上。
+// 只在结果是 FuncSemType 时挂（ErrorSemType / record / 接口等 dynamic_cast 自然跳过）；
+// 列表/元组内部的闭包不递归（与 change.md §2.5.3 的边界一致）。
+static void attachWhere(std::unique_ptr<SemType>& ret, const WhereClause* where) {
+    if (!where || !ret) return;
+    if (auto* f = dynamic_cast<FuncSemType*>(ret.get())) f->where = where;
+}
 } // namespace
 
 std::unique_ptr<SemType> SemAnalyzer::inferCall(const CallExpr& e,
@@ -157,7 +165,7 @@ std::unique_ptr<SemType> SemAnalyzer::inferCall(const CallExpr& e,
                 }
             }
         }
-        checkCallArgs(e, callee->name, "function", formalTypes, e.args, genericMap, dc);
+        checkCallArgs(e, callee->name, "function", formalTypes, e.args, genericMap, dc, sym->where);
         auto result = sym->type ? sym->type->clone() : ErrorSemType::make();
         auto applied = applyGenericMap(std::move(result), genericMap);
         // G4 修复 2：对列表实参的 inferredType 用 genericMap 代换（与返回类型同机制）。
@@ -202,6 +210,7 @@ std::unique_ptr<SemType> SemAnalyzer::inferCall(const CallExpr& e,
                       + "'; bind them via concrete arguments or explicit type arguments");
             }
         }
+        attachWhere(applied, sym ? sym->where : nullptr);   // S4：闭包带出声明侧约束
         return applied;
     }
     // TypeAlias 有显式构造函数（fun (self T) T(...)）→ 作为构造函数调用
@@ -221,7 +230,7 @@ std::unique_ptr<SemType> SemAnalyzer::inferCall(const CallExpr& e,
                 genericMap[sym->typeParams[k]] = resolveType(*e.typeArgs[k]);
             }
         }
-        checkCallArgs(e, callee->name, "constructor", formalTypes, e.args, genericMap, dc);
+        checkCallArgs(e, callee->name, "constructor", formalTypes, e.args, genericMap, dc, sym->where);
         // 泛型 record 构造调用点 receiver 泛型 T 无法从形参推导时的干净报错。
         // 泛型 record B<T> 的 ctor 形参若不含 T（如 B(f: Transform<int>)），
         // collectMethodTParams 仍按 receiverTypeArgs 模板化 B_ctor → C++ 函数模板
@@ -301,7 +310,9 @@ std::unique_ptr<SemType> SemAnalyzer::inferCall(const CallExpr& e,
         // → Sema 误报 cannot assign。非泛型 record 与形参不含 T 的泛型 ctor（genericMap
         // 空）不受影响。
         auto result = sym->type ? sym->type->clone() : ErrorSemType::make();
-        return applyGenericMap(std::move(result), genericMap);
+        auto applied = applyGenericMap(std::move(result), genericMap);
+        attachWhere(applied, sym ? sym->where : nullptr);   // S4：构造器闭包约束
+        return applied;
     }
     // Variable / Parameter 但类型是函数类型 → 可作为函数调用
     if (sym->kind == SymKind::Variable || sym->kind == SymKind::Parameter) {
@@ -324,7 +335,11 @@ std::unique_ptr<SemType> SemAnalyzer::inferCall(const CallExpr& e,
             checkThrowsContext(e, callee->name, fst->throws);
             std::vector<const SemType*> formalTypes;
             for (auto& pt : fst->paramTypes) formalTypes.push_back(pt.get());
-            checkCallArgs(e, callee->name, "function", formalTypes, e.args, genericMap);
+            // feature-21 Phase 7（S4 / R-S4-4）：B″ 的**真实消费端**在此——变量类型是带
+            // where 的 FuncSemType（`Callable` 标注形态会被 callableOriginsFromType 按
+            // 「含未绑定泛型」剔除，进不到 inferCallableCall）。
+            checkCallArgs(e, callee->name, "function", formalTypes, e.args, genericMap, 0,
+                          sym->where ? sym->where : fst->where);
             auto result = fst->returnType ? fst->returnType->clone() : NoneSemType::make();
             auto applied = applyGenericMap(std::move(result), genericMap);
             if (containsUnresolvedGeneric(applied.get())) {
@@ -374,7 +389,15 @@ std::unique_ptr<SemType> SemAnalyzer::inferCallableCall(
         std::vector<const SemType*> formalTypes;
         for (auto& pt : sig.paramTypes) formalTypes.push_back(pt.get());
         std::map<std::string, std::unique_ptr<SemType>> genericMap;
-        checkCallArgs(e, calleeName, "callable", formalTypes, e.args, genericMap, 0);
+        // R-S4-1：该作用域没有 symWhere ⇒ checkCallArgs 保持传 nullptr，where 在下方
+        // 手动求值（避免 checkCallArgs 内部 + 此处各求一次导致重复报错）。
+        checkCallArgs(e, calleeName, "callable", formalTypes, e.args, genericMap, 0, nullptr);
+        // feature-21 Phase 7（S4）：闭包调用点的隐式约束。
+        // R-S4-1：checkCallArgs 保持传 nullptr（它内部已会 evaluateWhere，传 sig.where 会求值
+        //         两次 → 重复报错）；此处手动求值，genericMap 已由上面的调用填充。
+        // R-S4-2：checkCallArgs 报错时 genericMap 可能不完整 → 不再求值（避免级联误报，
+        //         与 checkCallArgs 内 `diag_.hasErrors()` 同口径）。
+        if (!diag_.hasErrors() && sig.where) evaluateWhere(*sig.where, genericMap, e);
         return sig.returnType ? sig.returnType->clone() : NoneSemType::make();
     }
     // union：实参须与某签名兼容（编译期），返回类型并集去重
@@ -430,7 +453,7 @@ std::unique_ptr<SemType> SemAnalyzer::inferFunctorCall(
     std::vector<const SemType*> formalTypes;
     for (auto& pt : m->paramTypes) formalTypes.push_back(pt.get());
     std::map<std::string, std::unique_ptr<SemType>> genericMap;
-    checkCallArgs(e, calleeName, "function", formalTypes, e.args, genericMap, 0);
+    checkCallArgs(e, calleeName, "function", formalTypes, e.args, genericMap, 0, m->where);
     auto result = m->returnType ? m->returnType->clone() : NoneSemType::make();
     // 泛型 record 实例（canonicalName 含 '<'）：返回类型中 receiver 泛型实参代换
     //（对齐 inferMethodCall record 分支 L595-599）
@@ -444,6 +467,7 @@ std::unique_ptr<SemType> SemAnalyzer::inferFunctorCall(
                     result = substitute(*result, recSym->typeParams[k], *recTypeArgs[k]);
         }
     }
+    attachWhere(result, m->where);   // S4：functor 调用点的隐式约束（R-S4-3）
     return result;
 }
 
@@ -465,9 +489,14 @@ std::unique_ptr<SemType> SemAnalyzer::inferMethodCall(const MethodCallExpr& e) {
                 std::map<std::string, std::unique_ptr<SemType>> genericMap;
                 size_t dc = 0;
                 for (auto it = imported->params.rbegin(); it != imported->params.rend() && it->hasDefault; ++it) ++dc;
-                checkCallArgs(e, e.method, "function", formalTypes, e.args, genericMap, dc);
+                checkCallArgs(e, e.method, "function", formalTypes, e.args, genericMap, dc,
+                              imported->where);
                 auto result = imported->type ? imported->type->clone() : NoneSemType::make();
-                return applyGenericMap(std::move(result), genericMap);
+                auto applied = applyGenericMap(std::move(result), genericMap);
+                // S4：跨模块函数返回闭包时带出 FuncExport.where（importFuncSymbol 已搬到
+                // Symbol::where，此处只需挂到返回的 FuncSemType 上）
+                attachWhere(applied, imported->where);
+                return applied;
             }
             error(e, "module '" + id->name + "' has no exported symbol '" + e.method + "'");
             return ErrorSemType::make();
@@ -674,6 +703,7 @@ std::unique_ptr<SemType> SemAnalyzer::inferMethodCall(const MethodCallExpr& e) {
                                                  *iface->typeArgs[k]);
                 }
             }
+            attachWhere(retType, m.where);   // S4：接口方法返回闭包带出约束
             return retType;
             }
         }
@@ -713,9 +743,12 @@ std::unique_ptr<SemType> SemAnalyzer::inferMethodCall(const MethodCallExpr& e) {
                 std::vector<const SemType*> formalTypes;
                 for (auto& pt : m.paramTypes) formalTypes.push_back(pt.get());
                 std::map<std::string, std::unique_ptr<SemType>> genericMap;
-                checkCallArgs(e, e.method, "method", formalTypes, e.args, genericMap, m.defaultCount);
+                checkCallArgs(e, e.method, "method", formalTypes, e.args, genericMap, m.defaultCount,
+                              m.where);
                 auto result = m.returnType ? m.returnType->clone() : NoneSemType::make();
-                return applyGenericMap(std::move(result), genericMap);
+                auto applied = applyGenericMap(std::move(result), genericMap);
+                attachWhere(applied, m.where);   // S4：enum 方法返回闭包带出约束
+                return applied;
             }
         }
         std::string hint;
@@ -790,9 +823,11 @@ std::unique_ptr<SemType> SemAnalyzer::inferMethodCall(const MethodCallExpr& e) {
                         }
                     }
                     std::map<std::string, std::unique_ptr<SemType>> genericMap;
-                    checkCallArgs(e, e.method, "method", formalTypes, e.args, genericMap, m.defaultCount);
+                    checkCallArgs(e, e.method, "method", formalTypes, e.args, genericMap, m.defaultCount,
+                                  m.where);
                     auto result = m.returnType ? m.returnType->clone() : NoneSemType::make();
                     result = applyGenericMap(std::move(result), genericMap);
+                    attachWhere(result, m.where);   // S4：record 方法返回闭包带出约束
                     // 泛型 record：返回类型可引用 receiver 类型参数 T（如
                     // getTransforms() -> [Transform<T>]）。genericMap 只含实参推导的
                     // 绑定，不含 receiver 泛型实参（Runner<int> 的 int）；canonicalName
@@ -822,7 +857,8 @@ std::unique_ptr<SemType> SemAnalyzer::inferMethodCall(const MethodCallExpr& e) {
                 std::vector<const SemType*> formalTypes;
                 for (auto& pt : ft->paramTypes) formalTypes.push_back(pt.get());
                 std::map<std::string, std::unique_ptr<SemType>> genericMap;
-                checkCallArgs(e, e.method, "method", formalTypes, e.args, genericMap, 0);
+                // 字段闭包的 FuncSemType 无 where 字段（S4 才有）⇒ S2 传 nullptr
+                checkCallArgs(e, e.method, "method", formalTypes, e.args, genericMap, 0, nullptr);
                 auto result = ft->returnType ? ft->returnType->clone() : NoneSemType::make();
                 return applyGenericMap(std::move(result), genericMap);
             }

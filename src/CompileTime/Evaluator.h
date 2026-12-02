@@ -94,6 +94,9 @@ public:
     // feature-21 Phase 5c（§3.2/N7）：`#reflect.Target` 视图构造器——`EvalPass` 的
     // 谓词求值阶段要调它，故必须 public（N7）。
     Value makeTargetView(const ct::MountRecord& rec);
+    // feature-21 Phase 7：构造 `#reflect.Type` 视图（Sema 侧 `by #f` 用）
+    // 审查 1.14：id 用 **uint32_t**（与匿名 namespace 的 makeTypeView(name, kind, uint32_t id) 一致）
+    Value makeReflectTypeView(const std::string& name, const std::string& kind, std::uint32_t id);
     // feature-21 Phase 5c（§3.1/N1）：bool 返回的挂载谓词调用包装——`EvalPass::evalOneBy`
     // 直接调用，故必须 public。唯一的 bool 返回值校验点（M2/F5）。
     bool callMountPredicate(const FunDecl& f, const std::vector<std::string>& typeParams,
