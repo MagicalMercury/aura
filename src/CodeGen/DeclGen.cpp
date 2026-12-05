@@ -344,7 +344,15 @@ void CodeGenerator::genInterfaceDecl(std::ostream& h,
             currentMethodThisHandle_ = "_self_root";
             viewRootVarNames_.insert("self");
             viewRootTypes_["self"] = name;
+            // bug-84（B6）：接口默认方法体的「方法体氛围」补齐 —— 形参含 io 时置
+            // ioInScope_（与 genMethodDecl 的 DeclFun.cpp:684 同款）。此前该分支从不
+            // 设置 ⇒ 体内 spawn 报 "spawn requires an 'io' variable"（明明形参就有 io）。
+            // 作用域仅覆盖本默认方法体：genBlock 之后立即复位。
+            const bool savedIoInScope = ioInScope_;
+            for (const auto& p : m.params)
+                if (p.name == "io") ioInScope_ = true;
             genBlock(h, *m.defaultBody, /*isCoroutine=*/ifaceCoro);
+            ioInScope_ = savedIoInScope;
             currentReceiverName_ = savedRecvName;
             currentReceiverCppType_ = savedRecvType;
             currentMethodThisHandle_ = savedThisHandle;

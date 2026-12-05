@@ -1017,16 +1017,20 @@ void CodeGenerator::genMainEntry(std::ostream& cpp, const FunDecl& mainDecl,
     // 分派键 = main 函数名（与 funSignature:228 同一查表 coroutineFunctions_）：
     // main 含挂起点（io 异步 / sync / spawn / channel / 调协程函数）→ 协程 → task<void>；
     // 否则非协程 → aura_main 返回 void，直接调用（无挂起点，不需事件循环）。
-    // ⚠️ 两分支假设差异：ioSync_ 分支假设 aura_main 返回 void（ioSync_ 下 io 异步方法
-    // 走 _sync 版本无挂起点，main 判非协程，假设成立）；但 CoroDecide 对 channel
-    // send/receive（L183-188）与协程函数/方法传播（L195-209）不豁免 ioSync_——
-    // #io.sync=true + main 含 channel/协程调用时 main 仍判协程 → funSignature 生成
-    // task<void>，ioSync_ 分支直接调用会丢弃 task（懒启动协程体静默不执行）。
-    // 该形态为现存独立隐患（bug-36-iosync-coro-main-task-dropped），本分支保持现状
-    // 行为（无回归），仅在此注明假设差异。
     const bool mainIsCoro = coroutineFunctions_.contains(mainDecl.name);
-    if (ioSync_ || !mainIsCoro) {
-        // 同步模式 或 main 非协程：aura_main 返回 void，直接调用
+    // bug-36（B6）：判据只看 mainIsCoro，**不再**按 ioSync_ 直接调用。
+    //   `#io.sync = true` 指令已在 feature-21 Phase 1 移除（`ioSync_` 当前恒 false），
+    //   但 CoroDecide 对 channel send/receive（CoroDecide.cpp:196-201）与协程函数/
+    //   方法传播（:203-225）**不豁免 ioSync_** —— 因此 ioSync_ 一旦重新接线
+    //   （feature-21 Phase 5+ 的 `#io{ sync = true }`），「ioSync_ + main 含
+    //   channel/协程调用」仍会判协程（`aura_main` 返回 task<void>）；旧 ioSync_ 分支
+    //   按「返回 void」假设直接调用 ⇒ task 析构、懒启动协程体**静默不执行**。
+    //   修法 b：协程 main 一律由 run_event_loop 驱动（与 ioSync_ 无关）。
+    //   修法 a（isSuspending 在 ioSync_ 下豁免 channel/协程传播）**未采用**：
+    //   异步 channel 无同步版本、协程调用必须 co_await，豁免只会产出非协程函数里的
+    //   `co_await` ⇒ 坏 C++。
+    if (!mainIsCoro) {
+        // main 非协程：aura_main 返回 void，直接调用（无挂起点，不需事件循环）
         cpp << "  " << callPrefix << "(io);\n";
         cpp << "  return 0;\n";
     } else {

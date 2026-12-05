@@ -3,7 +3,7 @@ type: bug_report
 module: CodeGen
 sub_module: 接口默认方法体内 spawn/sync 整体不可用（ioInScope_ 从未设置 / sync 静默产出坏 C++）
 status:
-  - blocked
+  - fixed
 severity:
   - medium
 discover_date: 2026-09-16
@@ -20,11 +20,11 @@ tags:
   - silent-corruption
 ---
 
-# 【接口默认方法体内 spawn/sync 不可用】`spawn` 报 "requires an 'io' variable"；`sync` 无诊断直接产出坏 C++（`co_await` 出现在非协程函数）
+# [x] 【接口默认方法体内 spawn/sync 不可用】`spawn` 报 "requires an 'io' variable"；`sync` 无诊断直接产出坏 C++（`co_await` 出现在非协程函数）
 
-**状态：部分修复（2026-09-16）**
+**状态：已修复（2026-09-16 sync 侧 / 2026-12-05 spawn 侧）**
 - ✅ **`sync` 子项已修复** —— 见文末「## 8. 修复记录（sync 侧）」（feature-12 批次 3 · 5.1b）
-- ⏳ **`spawn` 子项待处理** —— 属「spawn 语义改动」独立课题（词法约束 → 动态上下文约束）
+- ✅ **`spawn` 子项已修复** —— 见文末「## 9. 修复记录（spawn 侧，B6）」
 
 
 > **一句话摘要**：接口默认方法体（`DeclGen.cpp` 的 `m.defaultBody` 分支）**从不设置
@@ -200,3 +200,57 @@ error: unable to find the promise type for this coroutine
 （编译期调用图分析 + 运行时上下文检查）。这是**语言语义级改动**，需独立立项设计。
 
 → 详见主 Agent 将另写的《spawn 同步上下文约束设计草案》。
+
+---
+
+## 9. 修复记录（spawn 侧，B6，2026-12-05，基线 `489d2da`）
+
+### 9.1 复现（先复现后修）
+
+`.tmpout/b6/repro_bug84.aura`（接口默认方法**形参含 `io`**，体内
+`sync thread { spawn (io: Io) { io.println(...) } }`）：
+
+```
+error: codegen: spawn requires an 'io' variable in the enclosing scope;
+       add an 'io: Io' parameter to the enclosing function
+```
+
+与 §2.1 完全一致：形参明明有 `io: Io`，仍报缺 io。
+
+### 9.2 根因（复核）
+
+`src/CodeGen/DeclGen.cpp` 的接口默认方法分支（`if (m.defaultBody)`）**从不设置
+`ioInScope_`**（全仓设置点只在 `DeclFun.cpp` 的普通函数/方法/ctor 与
+`StmtSpawn.cpp`/`StmtSync.cpp` 的 save/restore）⇒ `StmtSpawn.cpp:79` 的
+`if ((hasIo || bodyRefsIo) && !ioInScope_)` 命中 ⇒ 干净报错。
+
+### 9.3 修复（1 处，`src/CodeGen/DeclGen.cpp`）
+
+在默认方法分支 `genBlock` 前后：
+
+```cpp
+const bool savedIoInScope = ioInScope_;
+for (const auto& p : m.params)
+    if (p.name == "io") ioInScope_ = true;
+genBlock(h, *m.defaultBody, /*isCoroutine=*/ifaceCoro);
+ioInScope_ = savedIoInScope;
+```
+
+- 只由**形参名**置位（与 `DeclFun.cpp:684` 同款）；作用域仅覆盖本默认方法体，
+  结束即复位 ⇒ 不泄漏到其它接口/后续生成。
+- 未改 `sync` 侧（§8 已修）；未改 spawn 语义（见 §9.5）。
+
+### 9.4 验证
+
+| 项 | 结果 |
+| :-- | :-- |
+| 正例 `.tmpout/b6/repro_bug84.aura` | 修复前 `codegen: spawn requires an 'io' variable` → 修复后 **compile=0、run=0**，输出 `spawn-in-default` / `bug84-ran r=7` |
+| 单测 `CodeGenB6.IfaceDefaultMethodSpawnSeesIoParam` | 绿：`task<int32_t> work(`（默认方法协程化）+ `_stx.submit`（线程提交）+ `println_sync`（io 同步版） |
+| 负例 `CodeGenB6.IfaceDefaultMethodSpawnWithoutIoStillDiagnosed` | 绿：**没有** io 形参却引用 io ⇒ 仍报错（防修复过宽） |
+| 全量 / example / used / md5 | 1941/1941；rc=0；全 0/0；`example/test.aura` 未变 |
+
+### 9.5 与 §8.4「spawn 语义改动」的关系
+
+§8.4 记录的语言层目标是「spawn 可写在任意位置，约束改为必须被 sync 块动态调用」。
+本修复**不涉及**该语义改动：只让「默认方法**有** io 形参」这一本就合法的形态能编译运行；
+无 io 形参仍干净报错。后续动态上下文约束的统一仍可独立立项。
