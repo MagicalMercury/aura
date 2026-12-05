@@ -60,18 +60,6 @@ void CodeGenerator::registerRawParamTracking(const Param& p) {
 void CodeGenerator::genFunDecl(std::ostream& h, std::ostream& cpp,
                                 const FunDecl& decl, const bool declarationsOnly) {
     const bool isCoro = coroutineFunctions_.contains(decl.name);
-    currentFunctionIsCoroutine_ = isCoro;
-    // Bug 2-B: 函数入口重置闭包协程标记——genFunExpr 在 return 语句中不会被
-    // genLetStmt 消费 lastClosureIsCoro_，残留会污染下一个函数的 let 绑定
-    lastClosureIsCoro_ = false;
-    // feature-14 P2（§3.5）：future 表**按函数隔离**。
-    // ⚠️ 这是实测暴露的必需项（首轮探针 p3 报错）：同名变量在函数 A 的 sync 块内
-    //    被登记为 future 后，函数 B 里的同名 let 会被消费点误判成 future →
-    //    对已是完成值的变量再插一次 co_await（g++: "awaitable type 'int32_t'
-    //    is not a structure"）。future 是**词法作用域内**的属性，不是函数级属性，
-    //    更不是模块级属性 —— 入口清空是最粗粒度也最安全的隔离点。
-    futureVars_.clear();
-    futureAliasOf_.clear();
 
     std::vector<std::string> tparams = collectFunTParams(decl);
     currentTParams_ = tparams;
@@ -86,7 +74,20 @@ void CodeGenerator::genFunDecl(std::ostream& h, std::ostream& cpp,
         tprefix += ">\n";
     }
 
-    const std::string sig = funSignature(decl, tparams);
+    // 原：const std::string sig = funSignature(decl, tparams);
+    FunctionBodyCtx fctx;
+    const std::string sig = funSignature(decl, tparams, fctx);
+    // Bug 2-B: 函数入口重置闭包协程标记——genFunExpr 在 return 语句中不会被
+    // genLetStmt 消费 lastClosureIsCoro_，残留会污染下一个函数的 let 绑定
+    // feature-14 P2（§3.5）：future 表**按函数隔离**。
+    // ⚠️ 这是实测暴露的必需项（首轮探针 p3 报错）：同名变量在函数 A 的 sync 块内
+    //    被登记为 future 后，函数 B 里的同名 let 会被消费点误判成 future →
+    //    对已是完成值的变量再插一次 co_await（g++: "awaitable type 'int32_t'
+    //    is not a structure"）。future 是**词法作用域内**的属性，不是函数级属性，
+    //    更不是模块级属性 —— 入口清空是最粗粒度也最安全的隔离点。
+    // feature-15 S1：以上「闭包协程标记重置」与「future 表入口清空」职责均由
+    //   FunctionCtxGuard 接管（构造时清零、析构时恢复入口快照），不再手写。
+    FunctionCtxGuard funcGuard(*this, fctx);   // 作用域覆盖到函数末尾（含 genBlock）
 
     // 注册回调类型参数（必须在 declarationsOnly return 之前，确保其他函数闭包体可见）
     fnInterfaceParams_.erase(decl.name);
@@ -203,8 +204,7 @@ void CodeGenerator::genFunDecl(std::ostream& h, std::ostream& cpp,
         : static_cast<std::ostream&>(cpp);
 
     out << tprefix << sig << " {\n";
-    // C3.2: 跟踪当前函数返回 Optional<T> 的元素类型（none() 直转 make_none<T> 用）
-    currentReturnElem_ = optionalElemOf(decl.returnType.get());
+    // C3.2 的 returnElem（Optional<T> 的元素类型）现由 fillReturnCtx 在 funSignature 内统一设置
     // Bug B 修复：函数体入口为堆类型参数生成 GcRootHandle 包装
     // 签名形如 `Tree<T>* node_raw`，此处生成 `GcRootHandle<decltype(node_raw)> node(node_raw);`
     // 用 decltype 而非显式 ptype，避免泛型闭包（compose(auto transforms)）中
@@ -319,8 +319,62 @@ bool CodeGenerator::bodyReturnsFunExpr(const Stmt* s) {
     return false;
 }
 
+// feature-15 S1：返回上下文推导（唯一来源）。
+//   · returnCppType 用调用方传入的**已降级**值（不重算 mapType，避免复制判据）
+//   · variant/none 逐字搬自原 funSignature:357-377 / genMethodDecl:714-734
+//   · elem 搬自原 genFunDecl:207 / genMethodDecl:806
+void CodeGenerator::fillReturnCtx(const TypeExpr* retType, const std::string& retCppType,
+                                  FunctionBodyCtx& out, const bool allowAstFallback) {
+    out.returnCppType = retCppType;
+    out.returnVariantCppTypes.clear();
+    out.returnHasNoneVariant = false;
+    out.returnElem = optionalElemOf(retType);   // C3.2：Optional<T> 的 T（none() → make_none<T>）
+    if (!retType) return;
+
+    // ① 首选：SemType 路径（E1/E2 —— BodyChecker 已填 inferredType）
+    if (retType->inferredType) {
+        if (auto* u = dynamic_cast<const UnionSemType*>(retType->inferredType)) {
+            std::vector<std::string> cppTypes;
+            bool hasHeap = false;
+            for (auto& v : u->variants) {
+                cppTypes.push_back(v ? mapSemType(*v) : "void");
+                // P1-2：与 genUnionBoxing（StmtGen.cpp）一致用 isUnionHeapVariant——
+                // 接口/Iterator 视图变体（isIfaceView 含 self GC 指针）也需 Variant 堆封装，
+                // 不能用 isHeapSemType（对视图返回 false）否则 `-> Iterator<int>|None`
+                // 返回 range() 不装箱 → C++ 编译失败。
+                if (v && isUnionHeapVariant(v.get())) hasHeap = true;
+                if (v && dynamic_cast<const NoneSemType*>(v.get()))
+                    out.returnHasNoneVariant = true;
+            }
+            if (hasHeap) out.returnVariantCppTypes = std::move(cppTypes);
+            return;
+        }
+    }
+
+    // ② 回退：AST UnionType 路径（**E5 接口默认方法必经此路**；其它入口必须关掉，见 §2.1.1）
+    //    审查 P1-1：接口方法的 AST `m.returnType` 只经 TypeResolver.cpp:547 的 resolveType，
+    //    不填 inferredType ⇒ `m.returnType->inferredType == nullptr`。
+    //    AST 节点是 `src/AST/Type.h:77` 的 UnionType，成员名 `types`（不是 variants）。
+    if (!allowAstFallback) return;
+    if (auto* ut = dynamic_cast<const UnionType*>(retType)) {
+        std::vector<std::string> cppTypes;
+        bool hasHeap = false;
+        for (auto& v : ut->types) {
+            if (!v) { cppTypes.push_back("void"); continue; }
+            std::string ct = mapType(*v);
+            cppTypes.push_back(ct);
+            // 堆变体判据：GC 指针 或 接口/Iterator 视图（视图含 self GC 指针，需 Variant 封装）
+            if (isGcPointerType(ct) || isIfaceViewTypeName(ct)) hasHeap = true;
+            if (auto* nt = dynamic_cast<const NamedType*>(v.get()))
+                if (nt->name == "None") out.returnHasNoneVariant = true;
+        }
+        if (hasHeap) out.returnVariantCppTypes = std::move(cppTypes);
+    }
+}
+
 std::string CodeGenerator::funSignature(const FunDecl& decl,
-                                         const std::vector<std::string>& tparams) {
+                                         const std::vector<std::string>& tparams,
+                                         FunctionBodyCtx& outCtx) {
     bool isCoro = coroutineFunctions_.contains(decl.name);
     std::ostringstream sig;
 
@@ -354,27 +408,9 @@ std::string CodeGenerator::funSignature(const FunDecl& decl,
             aliasRetTransparentFns_.insert(decl.name);
     }
 
-    currentReturnCppType_ = retType;
-    // P3b：填充当前函数返回"含堆联合"的变体 C++ 类型列表（供 genReturnStmt 隐式装箱）
-    currentReturnVariantCppTypes_.clear();
-    currentReturnHasNoneVariant_ = false;
-    if (decl.returnType && decl.returnType->inferredType) {
-        if (auto* u = dynamic_cast<const UnionSemType*>(decl.returnType->inferredType)) {
-            std::vector<std::string> cppTypes;
-            bool hasHeap = false;
-            for (auto& v : u->variants) {
-                cppTypes.push_back(v ? mapSemType(*v) : "void");
-                // P1-2：与 genUnionBoxing（StmtGen.cpp）一致用 isUnionHeapVariant——
-                // 接口/Iterator 视图变体（isIfaceView 含 self GC 指针）也需 Variant 堆封装，
-                // 不能用 isHeapSemType（对视图返回 false）否则 `-> Iterator<int>|None`
-                // 返回 range() 不装箱 → C++ 编译失败。
-                if (v && isUnionHeapVariant(v.get())) hasHeap = true;
-                if (v && dynamic_cast<const NoneSemType*>(v.get()))
-                    currentReturnHasNoneVariant_ = true;   // P1-2：return none() 装箱用
-            }
-            if (hasHeap) currentReturnVariantCppTypes_ = std::move(cppTypes);
-        }
-    }
+    // feature-15 S1：返回上下文写入调用方的 ctx（不再直接写成员）
+    fillReturnCtx(decl.returnType.get(), retType, outCtx);
+    outCtx.isCoroutine = isCoro;
 
     std::string fn = safeName(decl.name);
     // 所有协程：NoneType 返回 → void（task<void> 有 return_void()，task<NoneType> 没有）
@@ -583,12 +619,8 @@ void CodeGenerator::genMethodDecl(std::ostream& h, std::ostream& cpp,
     if (declarationsOnly) return;  // 方法声明已在 struct 内部，无需重复
 
     bool isCoro = coroutineFunctions_.contains(decl.receiverType + "." + decl.name);
-    currentFunctionIsCoroutine_ = isCoro;
-    // Bug 2-B: 方法入口同样重置闭包协程标记（防跨函数泄漏，见 genFunDecl）
-    lastClosureIsCoro_ = false;
-    // feature-14 P2（§3.5）：future 表按方法隔离（同 genFunDecl，实测必需）
-    futureVars_.clear();
-    futureAliasOf_.clear();
+    // feature-15 S1：方法入口的协程标记 / 闭包协程标记 / future 表清空，以及返回上下文，
+    //   统一由下方 FunctionCtxGuard 接管（构造时建立、析构时恢复入口快照），不再手写。
 
     std::vector<std::string> tparams = collectMethodTParams(decl);
     currentTParams_ = tparams;
@@ -711,27 +743,11 @@ void CodeGenerator::genMethodDecl(std::ostream& h, std::ostream& cpp,
     }
 
     // 存储 C++ 返回类型，供 genReturnStmt 生成正确 RecordExpr
-    currentReturnCppType_ = retType;
-    // P3b：填充当前方法返回"含堆联合"的变体 C++ 类型列表（供 genReturnStmt 隐式装箱）
-    currentReturnVariantCppTypes_.clear();
-    currentReturnHasNoneVariant_ = false;
-    if (decl.returnType && decl.returnType->inferredType) {
-        if (auto* u = dynamic_cast<const UnionSemType*>(decl.returnType->inferredType)) {
-            std::vector<std::string> cppTypes;
-            bool hasHeap = false;
-            for (auto& v : u->variants) {
-                cppTypes.push_back(v ? mapSemType(*v) : "void");
-                // P1-2：与 genUnionBoxing（StmtGen.cpp）一致用 isUnionHeapVariant——
-                // 接口/Iterator 视图变体（isIfaceView 含 self GC 指针）也需 Variant 堆封装，
-                // 不能用 isHeapSemType（对视图返回 false）否则 `-> Iterator<int>|None`
-                // 返回 range() 不装箱 → C++ 编译失败。
-                if (v && isUnionHeapVariant(v.get())) hasHeap = true;
-                if (v && dynamic_cast<const NoneSemType*>(v.get()))
-                    currentReturnHasNoneVariant_ = true;   // P1-2：return none() 装箱用
-            }
-            if (hasHeap) currentReturnVariantCppTypes_ = std::move(cppTypes);
-        }
-    }
+    // feature-15 S1：返回上下文写入 ctx
+    FunctionBodyCtx mctx;
+    fillReturnCtx(decl.returnType.get(), retType, mctx);
+    mctx.isCoroutine = isCoro;
+    FunctionCtxGuard funcGuard(*this, mctx);   // 作用域覆盖到方法末尾（含 genBlock）
 
     // 检测方法名与 receiver 的字段名是否冲突，冲突时加 _fun 后缀
     std::string methodCppName = safeName(decl.name);
@@ -803,7 +819,6 @@ void CodeGenerator::genMethodDecl(std::ostream& h, std::ostream& cpp,
         out << "  aura_rt::GcRootHandle<" << recvFullType << "*> _this(this, aura_rt::GcRootScope::"
             << (isCoro ? "Global" : "ThreadLocal") << ");\n";
     }
-    currentReturnElem_ = optionalElemOf(decl.returnType.get());
     // Bug B 同步修复：方法体入口为堆类型参数生成 GcRootHandle 包装
     // 签名形如 `Tree<T>::map(Tree<U>* node_raw)`，此处生成 `GcRootHandle<decltype(node_raw)> node(node_raw);`
     // 用 decltype 避免泛型方法中未绑定模板参数无法解析的问题
@@ -923,6 +938,9 @@ void CodeGenerator::genConstructor(std::ostream& cpp, const MethodDecl& decl) {
     gcRootTypes_[recvName] = fullType + "*";
     // #46：ctor 形参含 io（record 构造带 Io 形参）→ 体生成期间 ioInScope_ = true
     ioInScope_ = false;
+    // feature-15 S1：ctor 函数体上下文（修 H1/H2）—— 不接管 ioInScope_（:973/:1001/:1016 自管）
+    FunctionBodyCtx cctx;                        // isCoroutine=false，返回上下文全空
+    FunctionCtxGuard funcGuard(*this, cctx);     // 作用域到函数末尾
     const auto savedCtorCallableObjVars = callableObjVars_;   // feature-06：ctor 级快照（尾部恢复）
     // bug-69：ctor body 入口为堆类型/接口视图形参生成 GcRootHandle/ViewRoot 包装
     // （对照 genFunDecl / genMethodDecl 的形参包装循环）。ctor 形参未持根时，
@@ -958,6 +976,7 @@ void CodeGenerator::genConstructor(std::ostream& cpp, const MethodDecl& decl) {
         if (isFunctionTypedParam(p))
             callableObjVars_.insert(safeName(p.name));
         // bug-69：注册形参根/视图跟踪 → body 内引用生成 `p.get()`（而非裸 p_raw）
+        registerParamTracking(p);   // feature-15 S1：ctor 形参值类型身份（io 等）⇒ 体内用 `.` 而非 `->`
         registerRawParamTracking(p);
     }
     if (decl.body) genBlock(out, *decl.body, false);

@@ -395,6 +395,30 @@ public:
 
 private:
 
+    // ════════════════════════════════════════════════════════════════════
+    // feature-15 S1：函数体上下文 —— 嵌套 RAII Guard
+    //   4 个入口（genFunDecl / genMethodDecl / genConstructor / 接口默认方法）
+    //   在 genBlock 之前构造；构造=保存旧值+建立本次值，析构=恢复旧值。
+    //   不接管 ioInScope_（各入口已按形参名条件管理）与 ioSync_（全局配置）。
+    // ════════════════════════════════════════════════════════════════════
+    struct FunctionBodyCtx {
+        bool isCoroutine = false;
+        std::string              returnCppType;          // "" = 无
+        std::vector<std::string> returnVariantCppTypes;  // 空 = 无堆联合
+        bool                     returnHasNoneVariant = false;
+        std::string              returnElem;             // "" = 非 Optional
+        // ⚠️ 不含 coroTaskRetCpp：currentCoroTaskRetCpp_ 只由闭包生成器赋值
+        //    （ExprClosureCallableObj.cpp:126 / ExprClosureOldPath.cpp:229，均自带 saved/restore）
+    };
+
+    // 从「返回类型 AST」+「已降级的 C++ 返回类型串」推导返回上下文。
+    // ⚠️ 非 const（内部调 mapSemType / optionalElemOf，见 CodeGen.h:468/:505）
+    // ⚠️ retCppType 必须是调用方**已经过入口专属降级**的值（auto 降级判据在入口，不得重算）
+    // ⚠️ allowAstFallback：是否允许 AST `UnionType` 回退路径（见 §2.1.1 的事故记录）
+    //    默认 false。**只有 DeclGen.cpp 的接口默认方法传 true**。
+    void fillReturnCtx(const TypeExpr* retType, const std::string& retCppType,
+                       FunctionBodyCtx& out, bool allowAstFallback = false);
+
     // ============================================================
     // 泛型模板参数收集
     // ============================================================
@@ -746,7 +770,8 @@ private:
 
     // --- 函数签名 ---
     [[nodiscard]] std::string funSignature(const FunDecl& decl,
-                                              const std::vector<std::string>& tparams = {});
+                                          const std::vector<std::string>& tparams,
+                                          FunctionBodyCtx& outCtx);
     // feature-12 批次 1（缺陷 B）：扫描函数体是否存在「return <FunExpr>」——用于
     // 区分「签名降 auto 的函数」是否真的产出 F 产物（泛型闭包字面量）。
     // 递归进入 BlockStmt/IfStmt/TryCatchStmt/MatchStmt 等语句容器，
@@ -1775,6 +1800,101 @@ private:
     // 错误类型泄漏兜底：error_type 到达 CodeGen 时只报一次干净错误
     // （Sema 应已拦截；此处防漏网之鱼变成 C++ 模板错误）
     bool reportedErrorType_ = false;
+
+    // ──────────────── feature-15 S1：函数体上下文 RAII Guard ────────────────
+    //   构造保存 18 个状态成员并建立本次函数的值；析构逐项恢复。
+    //   嵌套类 ⇒ 可直接访问 CodeGenerator 私有成员（不需要 friend）。
+    //   本类在类末尾定义，此时 FunctionBodyCtx 与全部状态成员均已可见。
+    class FunctionCtxGuard {
+    public:
+        FunctionCtxGuard(CodeGenerator& cg, const FunctionBodyCtx& ctx) : cg_(cg) {
+            // ① 保存旧值
+            oldIsCoro_          = cg_.currentFunctionIsCoroutine_;
+            oldInsideSpawn_     = cg_.insideSpawn_;
+            oldSuppressDrive_   = cg_.suppressSyncDriveCoroCall_;
+            oldInSyncThread_    = cg_.inSyncThreadBlock_;
+            oldInsideSyncBlk_   = cg_.insideSyncBlock_;
+            oldRetCppType_      = cg_.currentReturnCppType_;
+            oldCoroTaskRet_     = cg_.currentCoroTaskRetCpp_;
+            oldRetVariantTypes_ = cg_.currentReturnVariantCppTypes_;
+            oldRetHasNone_      = cg_.currentReturnHasNoneVariant_;
+            oldRetElem_         = cg_.currentReturnElem_;
+            oldFutureVars_      = cg_.futureVars_;
+            oldFutureAlias_     = cg_.futureAliasOf_;
+            oldClsIsCoro_       = cg_.lastClosureIsCoro_;
+            oldClsIsCoroTask_   = cg_.lastClosureIsCoroTask_;
+            oldClsIsGcU_        = cg_.lastClosureIsGcU_;
+            oldClsGcUBase_      = cg_.lastClosureGcUBase_;
+            oldClsCppBaseCoro_  = cg_.lastClosureCppBaseIsCoro_;
+            oldClsCppBase_      = cg_.lastClosureCppBase_;
+
+            // ② 建立本次函数的值
+            cg_.currentFunctionIsCoroutine_ = ctx.isCoroutine;
+            cg_.insideSpawn_                = false;
+            cg_.suppressSyncDriveCoroCall_  = false;
+            cg_.inSyncThreadBlock_          = false;
+            cg_.insideSyncBlock_            = false;
+            cg_.currentReturnCppType_         = ctx.returnCppType;
+            cg_.currentCoroTaskRetCpp_.clear();     // 入口清空（值不来自 ctx）
+            cg_.currentReturnVariantCppTypes_ = ctx.returnVariantCppTypes;
+            cg_.currentReturnHasNoneVariant_  = ctx.returnHasNoneVariant;
+            cg_.currentReturnElem_            = ctx.returnElem;
+            cg_.futureVars_.clear();
+            cg_.futureAliasOf_.clear();
+            cg_.lastClosureIsCoro_        = false;
+            cg_.lastClosureIsCoroTask_    = false;
+            cg_.lastClosureIsGcU_         = false;
+            cg_.lastClosureGcUBase_.clear();
+            cg_.lastClosureCppBaseIsCoro_ = false;
+            cg_.lastClosureCppBase_.clear();
+        }
+
+        ~FunctionCtxGuard() {
+            // ③ 恢复旧值
+            cg_.currentFunctionIsCoroutine_ = oldIsCoro_;
+            cg_.insideSpawn_                = oldInsideSpawn_;
+            cg_.suppressSyncDriveCoroCall_  = oldSuppressDrive_;
+            cg_.inSyncThreadBlock_          = oldInSyncThread_;
+            cg_.insideSyncBlock_            = oldInsideSyncBlk_;
+            cg_.currentReturnCppType_         = oldRetCppType_;
+            cg_.currentCoroTaskRetCpp_        = oldCoroTaskRet_;
+            cg_.currentReturnVariantCppTypes_ = oldRetVariantTypes_;
+            cg_.currentReturnHasNoneVariant_  = oldRetHasNone_;
+            cg_.currentReturnElem_            = oldRetElem_;
+            cg_.futureVars_                   = oldFutureVars_;
+            cg_.futureAliasOf_                = oldFutureAlias_;
+            cg_.lastClosureIsCoro_        = oldClsIsCoro_;
+            cg_.lastClosureIsCoroTask_    = oldClsIsCoroTask_;
+            cg_.lastClosureIsGcU_         = oldClsIsGcU_;
+            cg_.lastClosureGcUBase_       = oldClsGcUBase_;
+            cg_.lastClosureCppBaseIsCoro_ = oldClsCppBaseCoro_;
+            cg_.lastClosureCppBase_       = oldClsCppBase_;
+        }
+
+        FunctionCtxGuard(const FunctionCtxGuard&)            = delete;
+        FunctionCtxGuard& operator=(const FunctionCtxGuard&) = delete;
+
+    private:
+        CodeGenerator& cg_;
+        bool oldIsCoro_ = false;
+        bool oldInsideSpawn_ = false;
+        bool oldSuppressDrive_ = false;
+        bool oldInSyncThread_ = false;
+        bool oldInsideSyncBlk_ = false;
+        std::string              oldRetCppType_;
+        std::string              oldCoroTaskRet_;
+        std::vector<std::string> oldRetVariantTypes_;
+        bool                     oldRetHasNone_ = false;
+        std::string              oldRetElem_;
+        std::set<std::string>              oldFutureVars_;
+        std::map<std::string, std::string> oldFutureAlias_;
+        bool oldClsIsCoro_ = false;
+        bool oldClsIsCoroTask_ = false;
+        bool oldClsIsGcU_ = false;
+        std::string oldClsGcUBase_;
+        bool oldClsCppBaseCoro_ = false;
+        std::string oldClsCppBase_;
+    };
 
     // 错误列表
     DiagnosticEngine& diag_;

@@ -348,6 +348,13 @@ void CodeGenerator::genInterfaceDecl(std::ostream& h,
             // ioInScope_（与 genMethodDecl 的 DeclFun.cpp:684 同款）。此前该分支从不
             // 设置 ⇒ 体内 spawn 报 "spawn requires an 'io' variable"（明明形参就有 io）。
             // 作用域仅覆盖本默认方法体：genBlock 之后立即复位。
+            // feature-15 S1：接口默认方法体的函数体上下文（修 H6/H7）
+            FunctionBodyCtx ich;
+            ich.isCoroutine = ifaceCoro;
+            fillReturnCtx(m.returnType.get(), retType, ich, /*allowAstFallback=*/true);
+            FunctionCtxGuard funcGuard(*this, ich);   // 作用域到本方法体结束
+            // feature-15 S1（S1-0 新发现）：接口默认方法形参的值类型身份登记
+            for (const auto& p : m.params) registerParamTracking(p);
             const bool savedIoInScope = ioInScope_;
             for (const auto& p : m.params)
                 if (p.name == "io") ioInScope_ = true;
