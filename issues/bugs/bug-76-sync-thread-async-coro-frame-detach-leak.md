@@ -169,3 +169,26 @@ feature-14 P2 的只读清点（`scripts/f14_p2_survey_report.md` §5.5）发现
 
 **当前状态**：`2026-09-10` 已确认（探针 + 诊断原文）；`2026-09-20` 追加 §8 修复方向调研（「额外事件循环 / EventLoop 单例改造」议题 + 与 feature-16 的层级关系）。
 **架构性限制**，**blocked**——彻底修复落在 **feature-16 v2**（worker 线程内完整协程执行环境），**不单独立项**。feature-14 P2 对该形态采用保守处理（`sync thread` 系不做隐式 future，保持现状）。
+
+---
+
+## 9. 2026-12-05 复核实测（bugfix B8 批，裁定保持 blocked）
+
+**实测命令与结果**（`executable` 由 `aurac` 生成，项目根运行）：
+```
+example/used/leakcheck/_repro/f07_verify/probe_bug73_async.aura
+→ aurac rc=0；运行 stdout: "R done"；stderr:
+  [aura_rt] run_to_completion: spawned coroutine suspended on an async point that needs an event loop;
+  a sync thread worker has none, so it cannot be driven to completion (frame detached).
+  运行 rc=0（无崩溃、无挂起）
+```
+⇒ §4 矩阵第 1 行的现状在 `2026-12-05` 仍**完全一致**：优雅降级（detach + stderr），非静默、非崩溃。
+
+**归属核实**：`issues/features/feature-16-sync-block-mn-parallel.md` 当前 `status: designing`（尚未实现）⇒ 本缺陷的彻底修复路径（§8.4 的 feature-16 v2）仍未到实施条件。
+
+**裁定（主人 2026-12-05 确认）**：**保持 blocked，不在 bugfix 批次硬上路线 C**。理由：
+1. 修复需 worker 线程恢复循环 / 帧回投主循环（§8.3 路线 B/C），属 runtime 线程模型重构；
+2. §8.4 已明确「本缺陷 = feature-16 v2 阶段」，重复实施会与 feature-16 冲突返工；
+3. 现状是**有诊断的优雅降级**（stderr 明确告知、不崩溃），不是静默错误。
+
+**升级条件（不变）**：feature-16 进入 v2 实施（worker 内协程执行环境）时，本缺陷随同批解决；届时按 §6 回归清单验证。
