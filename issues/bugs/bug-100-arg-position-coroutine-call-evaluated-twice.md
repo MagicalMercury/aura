@@ -3,7 +3,7 @@ type: bug_report
 module: src/CodeGen（**实参位置**的协程调用被求值两次）
 sub_module: f(coro(...)) / str(coro(...)) 这类「协程调用出现在**实参**位置」的表达式 ⇒ 同一源码调用生成**两份** `co_await <call>` 物化（其中第二份是**死值**）⇒ 被调协程体**真的执行两次**、副作用（I/O / 计数 / 写文件 / 发消息）重复
 status:
-  - blocked
+  - fixed
 severity:
   - high
 discover_date: 2026-10-02
@@ -20,7 +20,7 @@ tags:
   - codegen
 ---
 
-# [ ] bug-100 —— 实参位置的协程调用被**求值两次**（副作用重复执行）
+# [x] bug-100 —— 实参位置的协程调用被**求值两次**（副作用重复执行）
 
 > **阻塞（2026-10-03）**：实参位置重复求值中「含 io 目标」的那一半由 `[[feature-19-io-offload-decoupling]]` 消除；**纯计算协程做实参**的形态不在该 feature 范围内，须另立。
 
@@ -92,4 +92,75 @@ pB = 2
 - 同批发现的另一族：[[bug-99]]（`sync` 块内裸协程调用静默丢弃 / 非绑定消费点坏 C++）
 
 ---
-**当前状态**：`2026-10-02` 发现并经主 Agent 独立复跑确认（**待修复**）
+
+## 7. 修复记录（B7，2026-12-05，基线 `52c8fe1`）
+
+> 本批按任务书只做**纯计算协程**形态；含 io 的形态维持现状（等 feature-19）。
+
+### 7.1 复现（先复现后修）
+
+`.tmpout/b7/repro_bug100.aura`（**无 io** 的计数协程做实参）：
+
+```aura
+fun bump(arr: [int]) -> int {
+    arr[0] = arr[0] + 1
+    sync { let unused: int = 0 }     // 空 sync ⇒ 判协程，无 io 依赖
+    return arr[0]
+}
+fun main(io: Io) {
+    let a: [int] = [0]
+    io.println("v=" + str(bump(a)))
+    io.println("final=" + str(a[0]))
+}
+```
+
+修复前实测：`v=1` / **`final=2`**（协程体真的执行两次；返回值取第一份 ⇒ 输出断言抓不到）。
+
+### 7.2 根因（复核后修正 §2 的「初判」）
+
+不是「两条 GC 根化通道」，而是 **`ExprBinary.cpp` 的字符串链脱糖预收集**：
+
+- `genBinaryExpr` 在 `leftIsStr || rightIsStr` 时**无条件**调
+  `collectStringChain(e, isCoroutine)`（`ExprBinary.cpp:193`）；
+- 该函数对链的**每个叶子**调 `genExpr`（`:41` / `:46`）—— 协程调用实参会生成
+  `co_await <IIFE>` 物化、递增 `argHandleCounter_`、向 `hoistPrefixPending_` 累积；
+- 但只有「链长 ≥ 3 且链根为 string」才真正用这些产物（concat_multi）；
+  链长 < 3 时 chain 被丢弃 ⇒ **同一协程调用被求值两次**，第二份是死值。
+
+生成码实证（修复前）：`_a1_0`（被 `string_of` 使用）+ `_a3_0`（死值），两处
+`co_await … return bump(…)`。
+
+### 7.3 修复（1 处，`src/CodeGen/ExprBinary.cpp`）
+
+新增纯结构计数 `stringChainLen(const BinaryExpr&)`（不调 genExpr、无副作用；
+规则与 collectStringChain 一致：左子为 `BinaryExpr("+")` 递归、否则叶子；右子恒叶子），
+并把脱糖入口改为：
+
+```cpp
+if ((leftIsStr || rightIsStr) && stringChainLen(e) >= 3) {
+    auto chain = collectStringChain(e, isCoroutine);
+    if (chain.size() >= 3 && isStringExprInChain(chain[0])) { ... }
+}
+```
+
+⇒ 链长 <3 时不再收集，正常路径的 `left`/`right` 各生成一次。
+
+### 7.4 验证
+
+| 项 | 结果 |
+| :-- | :-- |
+| 探针 `.tmpout/b7/repro_bug100.aura` | 修复前 `final=2` → 修复后 **`v=1` / `final=1`**，rc=0 |
+| 单测 `CodeGenB7.ArgPositionPureComputeCoroEvaluatedOnce` | impl 里 `return bump(` 计数 **== 1** |
+| 对照 `CodeGenB7.StringChainStillDesugarsToConcatMulti` | 链长 ≥3 仍生成 `concat_multi`（未关掉正常脱糖） |
+| 全量 | **1945 / 1945 / 0 failed** |
+| example / used / md5 | rc=0 / 全 0/0 / 未变 |
+
+### 7.5 遗留
+
+- **含 io 的实参位形态**（原 §1 的 `pB`）保持现状，等 `feature-19-io-offload-decoupling`
+  的 io 退普通函数改造；本修复对它是**同一根因**（链预收集），会一并消除重复求值，
+  但副作用观测仍依赖 io 形态的既有语义。
+
+---
+
+**当前状态**：`2026-12-05` **已修复**（B7，纯计算形态）；含 io 形态按 feature-19 路线保持现状。

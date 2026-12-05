@@ -3,7 +3,7 @@ type: bug_report
 module: CodeGen
 sub_module: StmtSpawn.cpp 线程版块形态（:706-728）
 status:
-  - blocked
+  - fixed
 severity:
   - medium
 discover_date: 2026-10-03
@@ -16,7 +16,7 @@ tags:
   - block-form
 ---
 
-# 【sync thread 块形态 spawn 体内 let 绑定协程调用】生成码把 `task<T>` 绑进 `T` ⇒ 坏 C++（bug-99 族；与 bug-98 未覆盖的第三条入口同源）
+# [x] 【sync thread 块形态 spawn 体内 let 绑定协程调用】生成码把 `task<T>` 绑进 `T` ⇒ 坏 C++（bug-99 族；与 bug-98 未覆盖的第三条入口同源）
 
 > **登记来源**：2026-10-03 bug-93/94/97 实施批**线程块形态探针**实测转红（`scripts/fix_b939497_impl_report.md` §2.3），主 Agent 复核后登记。
 > **一句话摘要**：`sync thread { spawn (io) { let r = worker(io, i) } }`（`worker` 含 io ⇒ 判为协程）中，线程版 spawn 的 body 被生成为**非协程** lambda（`genStmt(cpp, *s, false)`），`let r = <协程调用>` 于是被生成成 `int32_t r = <task<int>>` ⇒ **g++ 编译失败**（`cannot convert 'aura_rt::task<int>' to 'int32_t'`）。`aurac` 本身 `rc=0`（只跑一步看不出来）。
@@ -111,4 +111,54 @@ g++ -std=gnu++20 -fsyntax-only -w -I runtime $TMP/b93_tb.cpp   # ⇒ rc=1（缺�
 
 ---
 
-**当前状态**：`2026-10-03` 已登记（探针实测转红，未修；路线待主人裁定）
+## 8. 修复记录（B7，2026-12-05，基线 `52c8fe1`）
+
+### 8.1 复现（先复现后修）
+
+`.tmpout/b7/repro_bug104.aura`（§1 原样）：
+
+```
+aurac rc=0 → g++ rc=1
+.tmpout/b7/repro_bug104.cpp:89: error: cannot convert 'aura_rt::task<int>' to 'int32_t'
+    int32_t r = [&]() -> auto { ... return worker(_h2_0.get(), _a2_1); }();
+```
+
+### 8.2 根因
+
+线程块形态 body 以 `genStmt(cpp, *s, false)`（非协程）生成（`StmtSpawn.cpp:725`），
+`let r = worker(io, i)` 走 `genCallExpr(e, isCoroutine=false)` ⇒ 旧逻辑只在该分支
+生成裸调用（`task<int>`），既没驱动也没解包。
+
+### 8.3 修复（路线 A 的实现方式：就地同步驱动）
+
+**没有**采用「线程 body 按协程体生成（`genStmt(..., true)`）」：线程 lambda 是普通
+`std::function<void()>`（`bug-73`：submit 会擦掉 task 求值），体内出现 `co_await`
+即坏 C++。采用与调用形态 spawn（`StmtSpawn.cpp:443`）同款思路 —— **worker 线程内
+显式驱动至完成再取 T**：
+
+| # | 文件 | 改动 |
+| :-: | :-- | :-- |
+| S1 | `runtime/task.h` | 新增 `template<typename T> T run_to_completion_value(task<T>)`（resume 至完成 → 取 `promise().value_`；空 task / 真挂起 / promise 错误 ⇒ 抛 `Error`，真挂起时先 detach 保帧）；另加 `inline void run_to_completion_value(task<void>)` 重载（语句位置） |
+| S2 | `src/CodeGen/ExprCall.cpp` | `needSyncDrive = isCoroCall && !suppressSyncDriveCoroCall_`（`!isCoroutine` 分支）；三处 return 经 `wrapSyncDrive` 包 `aura_rt::run_to_completion_value(...)` |
+| S3 | `src/CodeGen/StmtSpawn.cpp` | 调用形态 spawn 生成 callText 期间置 `suppressSyncDriveCoroCall_=true`（它自己包 void 版 `run_to_completion`）⇒ **产物与 bug-73 逐字一致**、不双层包装 |
+| S4 | `src/CodeGen/CodeGen.h` | 新增 `suppressSyncDriveCoroCall_` 成员 |
+
+### 8.4 验证
+
+| 项 | 结果 |
+| :-- | :-- |
+| 探针 `.tmpout/b7/repro_bug104.aura` | 修复前 g++ 失败 → 修复后 **compile=0、run=0**，输出 `worker 0` / `r=0` / `worker 1` / `r=1` / `bug104 tb ok` |
+| 单测 `CodeGenB7.ThreadSpawnBodyCoroLetUsesRunToCompletionValue` | 生成 `run_to_completion_value`；坏形态 `int32_t r = [&]() -> auto` 不残留 |
+| 对照 `CodeGenB7.ThreadSpawnBodyBareCoroCallIsDriven` | 裸调用协程同样被驱动（原为 task 被 submit 擦除 ⇒ 静默不执行） |
+| **旧断言零改动** | `CodeGen.Bug73SyncThreadSpawnCoroutineCallRunToCompletion` 仍绿（S3 保住调用形态原产物） |
+| 全量 | **1945 / 1945 / 0 failed** |
+| example / used / md5 | rc=0 / 全 0/0 / 未变 |
+
+### 8.5 影响与遗留
+
+- 覆盖范围比原笔记更广：**任何非协程上下文**（线程 spawn body、`sync` 块内的线程
+  形态等）里对协程函数/闭包值的调用都会被 `run_to_completion_value` 驱动。
+- 真挂起（异步 IO / Future）在 worker 线程内仍无法完成：`run_to_completion_value`
+  与 `run_to_completion` 一样 detach 帧 + stderr 诊断 + 抛 `Error`（不静默、不 UAF）。
+- 协程**方法**调用（`let r = obj.coroMethod()`）在非协程上下文未纳入本批（本批只覆盖
+  函数/闭包值调用路径）；如后续出现同类形态，按 S2 同款在 `genMethodCall` 补。

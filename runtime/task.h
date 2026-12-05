@@ -378,6 +378,42 @@ void run_to_completion(task<T> t) {
 }
 
 // ============================================================
+// run_to_completion_value ─ 同 run_to_completion，但**取回 T**（bug-104，B7）
+//
+// 用途：非协程上下文（典型 = `sync thread { spawn {...} }` 的线程 body：普通
+//   lambda，禁止 co_await；submit 的 std::function<void()> 又会擦掉 task）里
+//   `let r = worker(io, i)`（worker 是协程）需要 T 而不是 task<T>。
+// 失败语义与 run_to_completion 同源：空 task / 真挂起 / promise 错误 ⇒ 抛 Error；
+//   真挂起时先 detach 保帧（理由见上方 run_to_completion 注释）。
+// ============================================================
+template <typename T>
+T run_to_completion_value(task<T> t) {
+    if (!t)
+        throw Error(make_string("RuntimeError"),
+                    make_string("run_to_completion_value: empty task"));
+    auto h = t.handle();
+    resumeWithRestore(h);                 // lazy：必须显式启动（同 run_to_completion）
+    if (!h.done()) {
+        (void)new task<T>(std::move(t));  // detach：保帧存活（防外部等待者 UAF）
+        std::fprintf(stderr,
+            "[aura_rt] run_to_completion_value: spawned coroutine suspended on an async "
+            "point that needs an event loop; a sync thread worker has none, so it "
+            "cannot be driven to completion (frame detached).\n");
+        throw Error(make_string("RuntimeError"),
+                    make_string("run_to_completion_value: coroutine cannot complete "
+                                "without an event loop"));
+    }
+    if (h.promise().has_error_)
+        throw h.promise().error_;
+    return std::move(h.promise().value_);
+}
+
+// task<void> 重载：语句位置驱动（无值可取；与模板版同语义，void 版不实例化 value_）。
+inline void run_to_completion_value(task<void> t) {
+    run_to_completion(std::move(t));
+}
+
+// ============================================================
 // run_event_loop ─ 简单协作式事件循环
 //
 // plan §5:

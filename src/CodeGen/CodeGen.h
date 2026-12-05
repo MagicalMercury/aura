@@ -1395,6 +1395,10 @@ private:
 
     // 当前是否在 spawn 块内生成代码（避免嵌套协程 co_await）
     bool insideSpawn_ = false;
+    // bug-104（B7）：抑制「非协程上下文中的协程调用自动包 run_to_completion_value」。
+    //   `genSpawnCallAsThread` 的调用形态自己包 `run_to_completion`（bug-73 产物形态，
+    //   语句位置丢弃值）⇒ 生成 callText 期间置位，避免双层包装。
+    bool suppressSyncDriveCoroCall_ = false;
 
     // 当前是否在 sync thread 块内（控制 spawn 生成分派到 genSpawnAsThread）
     bool inSyncThreadBlock_ = false;

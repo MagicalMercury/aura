@@ -477,7 +477,8 @@ std::string CodeGenerator::genCallExpr(const CallExpr& e, bool isCoroutine) {
     }
 
     bool needAwait = false;
-    if (isCoroutine && !isCtor) {
+    bool needSyncDrive = false;   // bug-104（B7）：非协程上下文中的协程调用 ⇒ 就地同步驱动
+    if (!isCtor) {
         // feature-07 Step 4（B1）：新路径协程闭包变量（task 形态 CallableObj）以
         // closureTaskVars_ 为 needAwait 信号源。⚠️ 必须用 calleeName（裸标识符名，L267-269）
         // 而非 calleeExpr：根化变量的 calleeExpr == "c.get()"，与登记键
@@ -485,12 +486,21 @@ std::string CodeGenerator::genCallExpr(const CallExpr& e, bool isCoroutine) {
         bool isCoroCall = coroutineFunctions_.contains(calleeExpr)
                        || coroClosureNames_.contains(calleeExpr)
                        || (!calleeName.empty() && closureTaskVars_.contains(calleeName));
-        // feature-14 P2（§3.5 隐式 future）：sync 块内不再「调用点立即 co_await」——
-        // 调用只返回 lazy task，真正的等待由消费点（genExpr 对 future 变量做 co_await）
-        // 兑现。块外保持现状（change.md §8.3 约束 1：f14 与 feature-17 的分界线）。
-        // ⚠️ 范围：本判据只关掉「等待」，不关掉「调用」——实参与 callee 物化路径
-        //    （genGcRootedArgs / IIFE 包装）照旧生成。
-        needAwait = isCoroCall && !isDeferredCoroutineCall();
+        if (isCoroutine) {
+            // feature-14 P2（§3.5 隐式 future）：sync 块内不再「调用点立即 co_await」——
+            // 调用只返回 lazy task，真正的等待由消费点（genExpr 对 future 变量做 co_await）
+            // 兑现。块外保持现状（change.md §8.3 约束 1：f14 与 feature-17 的分界线）。
+            // ⚠️ 范围：本判据只关掉「等待」，不关掉「调用」——实参与 callee 物化路径
+            //    （genGcRootedArgs / IIFE 包装）照旧生成。
+            needAwait = isCoroCall && !isDeferredCoroutineCall();
+        } else {
+            // bug-104（B7）：**非协程上下文**（典型 = `sync thread { spawn {...} }` 的
+            // 线程 body：普通 lambda，禁止 co_await；submit 的 std::function<void()>
+            // 又会擦掉 task 求值）里调用协程函数 ⇒ 之前生成裸调用，`let r = worker(io,i)`
+            // 变成 `int32_t r = task<int>` 坏 C++。与调用形态 spawn 同款
+            // （StmtSpawn.cpp:443）：在当前线程显式驱动至完成再取 T。
+            needSyncDrive = isCoroCall && !suppressSyncDriveCoroCall_;
+        }
     }
 
     // 接口参数自动包装（双源：具体 record → 适配器；闭包 → IfaceFunc；接口变量 → 透传）
@@ -759,6 +769,12 @@ std::string CodeGenerator::genCallExpr(const CallExpr& e, bool isCoroutine) {
     // 备份见 `scripts/_f12_batch2_del3/ExprCall.before_delete.cpp`。
 
     std::string prefix = needAwait ? "co_await " : "";
+    // bug-104（B7）：非协程上下文里的协程调用就地同步驱动（run_to_completion）。
+    // `prefix` 为空（无 co_await 可用）⇒ 把整个调用表达式包成
+    // `aura_rt::run_to_completion(<call>)`，返回 T 而非 task<T>。
+    auto wrapSyncDrive = [needSyncDrive](std::string s) -> std::string {
+        return needSyncDrive ? ("aura_rt::run_to_completion_value(" + s + ")") : std::move(s);
+    };
     // feature-06（阶段 C）：functor record 变量调用（a(5) → record->invoke(args)，
     // C4d）。判别：callee 为根化 record 值（Sema 已挂 inferredType=RecordSemType，
     // 且 record 必有 invoke——无 invoke 的 record 变量调用已被 Sema 拦截）。
@@ -827,7 +843,7 @@ std::string CodeGenerator::genCallExpr(const CallExpr& e, bool isCoroutine) {
     }
     if (calleeGuardEmitted) {
         // 已就地生成（实参全非堆，无需 GcRootHandle 保护）
-        return oss.str();
+        return wrapSyncDrive(oss.str());
     }
     if (isRecordFunctorCall) {
         // record 成员 invoke 直调（self 隐含；receiver 由 calleeExpr 句柄 .get() 提供）
@@ -887,7 +903,7 @@ std::string CodeGenerator::genCallExpr(const CallExpr& e, bool isCoroutine) {
             if (anyValueArgs.contains(i)) ty = nullptr;
             gcArgs.emplace_back(argExprs[i], ty);
         }
-        return genGcRootedArgs(gcArgs, callExpr, isCoroutine);
+        return wrapSyncDrive(genGcRootedArgs(gcArgs, callExpr, isCoroutine));
     }
 
     // 无堆类型参数 → 直接生成
@@ -904,7 +920,7 @@ std::string CodeGenerator::genCallExpr(const CallExpr& e, bool isCoroutine) {
         oss2 << argExprs[i];
     }
     oss2 << ")";
-    return oss2.str();
+    return wrapSyncDrive(oss2.str());
 }
 
 } // namespace Aura

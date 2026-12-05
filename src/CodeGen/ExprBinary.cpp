@@ -7,6 +7,19 @@
 
 namespace Aura {
 
+namespace {
+// bug-100（B7）：`+` 字符串链的**纯结构**链长（不调 genExpr、无副作用）。
+//   `collectStringChain` 会对每个叶子调 genExpr（协程调用实参会生成 co_await
+//   物化并递增 argHandleCounter_）；链长 < 3 时其产物被丢弃 ⇒ 同一协程调用被
+//   求值两次（副作用重复）。故先用本函数量长度，>=3 才真正收集。
+int stringChainLen(const BinaryExpr& e) {
+    int leftLen = 1;
+    if (auto* lb = dynamic_cast<const BinaryExpr*>(e.left.get()); lb && lb->op == "+")
+        leftLen = stringChainLen(*lb);
+    return leftLen + 1;   // 右子恒为叶子（与 collectStringChain 的收集规则一致）
+}
+} // namespace
+
 // ============================================================
 // feature-21 Phase 7（S2b）：未绑定泛型参数判定
 // 原为 genBinaryExpr `+` 分支的局部 lambda（行为逐字等价）；提为成员供
@@ -189,7 +202,11 @@ std::string CodeGenerator::genBinaryExpr(const BinaryExpr& e, bool isCoroutine) 
         // 链式 + 脱糖为 concat_multi（链长 ≥ 3 且链根为 string 时）
         // 放宽触发条件：leftIsStr || rightIsStr（链中可含 int/bool/double）
         // 非 string 节点用 GcString::from 包装
-        if (leftIsStr || rightIsStr) {
+        // 🔴 bug-100（B7）：**只有确实要脱糖时才收集链** —— collectStringChain 会对每个
+        //    叶子调 genExpr（协程调用实参 ⇒ 生成 co_await 物化 / argHandleCounter_ 递增），
+        //    链长 < 3 时这些产物被丢弃 ⇒ 同一协程调用被求值两次（副作用重复执行；实测
+        //    `str(bump(a))` 生成两份 co_await，第二份是死值）。故先纯结构量链长。
+        if ((leftIsStr || rightIsStr) && stringChainLen(e) >= 3) {
             auto chain = collectStringChain(e, isCoroutine);
             if (chain.size() >= 3 && isStringExprInChain(chain[0])) {
                 // 用 IIFE + GcRootHandle 包裹每个参数，compact 移动对象后自动更新指针

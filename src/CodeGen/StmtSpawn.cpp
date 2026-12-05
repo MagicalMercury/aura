@@ -438,7 +438,14 @@ void CodeGenerator::genSpawnCallAsThread(std::ostream& cpp, const SpawnStmt& stm
     // std::function<void()> 会擦除返回值并立即析构（initial_suspend = suspend_always）
     // → 协程体静默不执行。改在 worker 内显式驱动至完成（run_to_completion 内部
     // resume 至 completion + 异常重抛；抛出后由 workerLoop 记入 group 异常列表）。
+    // bug-104（B7）：本形态**自己**包 void 版 run_to_completion（语句位置丢弃值）⇒
+    //   生成 callText 期间抑制 genCallExpr 的 run_to_completion_value 自动包装，
+    //   避免 `run_to_completion(run_to_completion_value(...))` 双层（产物形态与
+    //   bug-73 断言逐字一致）。
+    const bool savedSuppressSyncDrive = suppressSyncDriveCoroCall_;
+    suppressSyncDriveCoroCall_ = true;
     std::string callText = genExpr(*stmt.callExpr, false);
+    suppressSyncDriveCoroCall_ = savedSuppressSyncDrive;
     if (spawnCallTargetIsCoroutine(*stmt.callExpr))
         callText = "aura_rt::run_to_completion(" + callText + ")";
     writeLine(cpp, callText + ";");
