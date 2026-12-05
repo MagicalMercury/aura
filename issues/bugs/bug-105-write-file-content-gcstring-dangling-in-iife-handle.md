@@ -3,7 +3,7 @@ type: bug_report
 module: Runtime / CodeGen
 sub_module: io.write_file 实参物化 / 惰性协程 + IIFE 内 GcRootHandle
 status:
-  - pending_fix
+  - fixed
 severity:
   - medium
 discover_date: 2026-10-04
@@ -19,7 +19,7 @@ tags:
   - theoretical-risk
 ---
 
-# [ ] bug-105 惰性协程 `write_file` 的 `content`（`GcString*`）实参在 IIFE 内句柄析构后于挂起窗口悬垂（理论风险，本批未复现）
+# [x] bug-105 惰性协程 `write_file` 的 `content`（`GcString*`）实参在 IIFE 内句柄析构后于挂起窗口悬垂（经验证不可达 + 守护测试）
 
 **状态**：`[ ] 待修复`（2026-10-04 登记；**理论风险，本批未能复现**）
 **严重度**：**medium** —— 结构上属 bug-102 同族的「GC 变体」（「惰性协程 + IIFE 内 GcRootHandle + 协程帧存裸指针」）；但当前 `write_file` 实现体无挂起窗口 ⇒ 实测不可达。
@@ -55,6 +55,10 @@ tags:
 | `scripts/_b102103/b105/gc_force_probe.aura` | 长路径 `write_file` + 同 sync 域并发 `gcHammer`（200000× `gc_force()`）+ 每轮回读校验（800 轮） | 内容损坏 / 崩溃 | **`OK=800 BAD=0`**，连跑 5/5 无崩溃、`RUN=0` | ❌ **未复现** |
 | 生成码形态直核（`probe.cpp:99-107`） | `write_file(path, content)` 实参通道 | `_hN_M` 位于 IIFE 内 | ✅ 实证：`_hN_M` 声明在 `co_await [&]() -> auto {` **之内**，IIFE 返回即析构 | ⚠️ 结构问题确认 |
 | `write_file` 实现体（`io.cpp:181-195`） | 是否有真挂起窗口 | — | **无 `co_await`**（`std::ofstream` 同步写） | ⚠️ 未复现根因 |
+| **B5 机制反证 A**（`.tmpout/b5/probe_lazy_arg.cpp` mode 0） | IIFE 返回后**立即** resume（= 生成码真实顺序） | 内容正确 | **`OK got_len=76` / rc=0** | ✅ 正常路径无窗口 |
+| **B5 机制反证 B**（mode 1） | 在「IIFE 返回」与「resume」之间**强行**插 3 轮（4000 分配 + `gc_force_major`） | 必悬垂（窗口敏感） | **`RC=-1073741819`（0xC0000005）** | ✅ 证明窗口真实的敏感 |
+| **B5 机制反证 C**（mode 2） | 体内加一个真挂起点（`co_await SuspendOnce{}`），挂起后同样压力 | 必悬垂 | **`RC=-1073741819`（0xC0000005）** | ✅ 与 `write_file` 唯一差异 |
+| **B5 单线程压测**（`.tmpout/b5/wf_gc.aura`） | 800 轮 `write_file`+回读，轮间 250 次 `gc_force` + 动态分配（共 20 万次） | 内容损坏 / 崩溃 | **`OK=800 BAD=0` / rc=0 / 34 s** | ❌ 未复现 |
 
 ## 5. 修复方案（Fix Plan）
 > 本批**只登记，不修**（任务书 §C：不许顺手修）。
@@ -113,6 +117,40 @@ tags:
 - **⚠️ 升级观察点（最重要）**：`[[feature-19-io-offload-decoupling]]`（io 卸载到专用 io 线程 / 写型 io 真异步化）**正是「给写型 io 凑齐 ③」的候选路线** —— 一旦写型 io 体内出现未就绪 `co_await`，本缺陷**立即从理论变可达**。⇒ **feature-19 实施批必须把 §6 第一条判据（复跑本探针 + `BAD=0` 且无崩溃）纳入验收清单**；本笔记与 feature-19 互链。
 - **优先级**：维持 `pending_fix` / **低**（当前不可达）；**feature-19 进入实施时升为高**。
 
+## 9. B5 判定与收口（2026-12-05，基线 `d3c8255`）
+
+> 本批任务 = **判定可达性**（`scripts/f21_p8_bugfix_plan.md` §五）。结论：**经验证不可达**，未改任何生产代码。
+
+### 9.1 结论
+
+三元组判据（§8.2）中，**第③条「实现体内有真挂起点」在 `write_file` 上实测缺失**；且「IIFE 返回 → 协程首次 resume」之间是**同一 C++ 栈上的对称转移**，GC 无任何插入点。⇒ 当前基线**不可达**。
+
+### 9.2 证据链（四条，全部本批实读/实测）
+
+| # | 证据 | 取证 | 结果 |
+| :-: | :-- | :-- | :-- |
+| E1 | 第③条缺失 | `grep -n 'co_await' runtime/builtin/io.cpp` | 全文仅 `:99`（FutureAwaiter）、`:147`（`read_file` IOCP）⇒ `write_file` 体 `:181-195` 只有 `co_return` |
+| E2 | 生成码顺序 | `.tmpout/b5/wf.cpp:74-83`（`aurac --cpp -S` 生成） | `co_await [&]() -> auto { auto _a1_1 = content.get(); GcRootHandle _h1_1(_a1_1, ...); ... return io.write_file(_h1_0.get(), _h1_1.get()); }();` ⇒ 句柄在 IIFE 内，IIFE 返回即注销 |
+| E3 | 注销→resume 无插入点 | `runtime/task.h:212`（`await_ready`）、`:215-228`（`await_suspend`） | `await_ready` = `!handle \|\| handle.done()`（新建 task 未完成 ⇒ false）；`await_suspend` **无条件** `return handle`（`:225`）⇒ 对称转移，同一 C++ 栈立即 resume；其间只有 task 移动、awaiter 构造、`snapshotStack`（`coro_snapshot.h:103`，`std::map` 系统堆，**非** Aura GC 分配） |
+| E4 | 窗口敏感性 + 真实顺序 | `.tmpout/b5/probe_lazy_arg.cpp`（日志 `.tmpout/b5/probe_abc.log`） | A（立即 resume，= 生成码）：`OK got_len=76`；B（强行插 GC）：`0xC0000005`；C（体内真挂起点）：`0xC0000005` ⇒ 窗口真实敏感，但正常路径插不进去 |
+
+补充压测（plan §五 第 1 步「先尝试构造复现窗口」）：`.tmpout/b5/wf_gc.aura` 单线程 800 轮 `write_file` + 回读校验，轮间 250 次 `gc_force()` + 动态分配（合计 20 万次 GC）⇒ **`OK=800 BAD=0`，rc=0，34 s**。
+
+### 9.3 守护测试（新增 2 条，`test/rt/test_io.cpp`）
+
+1. **`RtIo.WriteFileHasNoSuspensionPointAfterFirstResume`** —— 把「无挂起点」变成可执行断言：`resume()` 一次后 `handle().done()` 为真。**将来若有人给 `write_file` 加 `co_await`（如 feature-19 真异步写），本断言立即转红**，强制处置本缺陷。
+2. **`RtIo.WriteFileSurvivesGcPressure`** —— 调用前后各 200 次动态分配 + `gc_force_major()`（compact 搬移），写入内容逐字节一致；顺序与生成码一致（取根槽最新值 → 建帧 → 立即 resume）。
+
+判别力来源：探针 B/C 已证明「resume 前插 GC」与「体内挂起点」都会 `0xC0000005` ⇒ 上述顺序是承重的，不是摆设。
+
+测试计数：**1934 → 1936**（只新增，既有断言一字未改）。
+
+### 9.4 未改代码 / 升级条件（不变）
+
+- `git status` 只有 `test/rt/test_io.cpp`；生产代码零改动（判定不可达，按 plan §五 第 2 条「不修代码」）。
+- **升级条件不变**：`feature-19-io-offload-decoupling` 若给写型 io 引入真 `co_await` ⇒ 本缺陷立即可达。补根落点（届时）：`src/CodeGen/ExprClosure.cpp` 堆实参通道把 `GcRootHandle` **提升到 IIFE 外**（与 bug-102 修复的 A 同款），或 `write_file` 内部用 promise 根化形参。
+- **观察项（非本缺陷）**：并发争用探针 `.tmpout/b5/wf_gc_mt.aura`（spawn 线程狂 `gc_force` ＋ writer 线程狂 `write_file`）运行 >300 s **无输出、无崩溃**，疑似 STW 与 spawn join 的交互挂起，未定位 ⇒ 仅记录，不作为本缺陷证据。
+
 ---
 
-**当前状态**：`2026-10-04` 登记完成（**理论风险，本批未复现**，待观察；若 `write_file` 改真异步须优先处置）
+**当前状态**：`2026-12-05` B5 判定 **经验证不可达**（证据见 §9；守护测试 2 条锁死结构前提）。若 `write_file` 改真异步（feature-19）须优先处置。
