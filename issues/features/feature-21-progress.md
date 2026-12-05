@@ -23,7 +23,7 @@ related_issues:
 > **取代关系**：本锚点取代已删除的 `issues/features/hash-v03-feature-rewrite-progress.md`——那是 v0.3 **文档重写阶段**的占位锚点，该阶段已完成，其产物已被 v0.4.1 规范（feature-21）取代。
 >
 > **权威文档链（按优先级）**：
-> 1. **规范正文**：`question.txt`（v0.4.1，1105 行 / 66 轮问答）= feature-21 **附录 A**（逐字收录；2026-10-18 校验：806 个非空行 0 缺失）
+> 1. **规范正文**：`../../plan/done/question.txt`（v0.4.1，1105 行 / 66 轮问答）= feature-21 **附录 A**（逐字收录；2026-10-18 校验：806 个非空行 0 缺失）
 > 2. **实现分期与验收**：feature-21 §5（Phase 0–8）/ §6（验收）
 > 3. **reflect 库落地**：[[feature-10-reflection-library]]（§12 明确与本文分工）
 > 4. **实施文档**：`change.md`（**尚未建立**；Phase 1 动工前必须写完并通过审查）
@@ -52,7 +52,7 @@ related_issues:
 
 **当前断点（2026-11-14，Phase 3 V 批 + v0.4.2 完成）**：
 
-- **Phase 3 两项出口已闭合**：① 独立验证批 V（fresh eyes，29 正例 / 47 负例全 PASS，主 Agent 已独立复跑 F1/F2/F3 与 P23）；② v0.4.2 规范修订（生效文本落 **§9**，`question.txt` 原稿未动）。
+- **Phase 3 两项出口已闭合**：① 独立验证批 V（fresh eyes，29 正例 / 47 负例全 PASS，主 Agent 已独立复跑 F1/F2/F3 与 P23）；② v0.4.2 规范修订（生效文本落 **§9**，`../../plan/done/question.txt` 原稿未动）。
 - **提交**：全量 1713/1713/0 failed（2026-11-14 复跑，35.2s）；`example/compile.cmd` + `test.exe` 全绿；`example/test.aura` md5 `5f1760a5…` 未变；V 批用例保留在 `_v_batch\`。
 - **Phase 3 关门待裁定**：V 批报出 **2 项严重缺陷**（下表 bug-120 / bug-121），规范门禁「上限必须编译错误、不挂死」「禁止静默错值」当前未达标。建议先修这两项再开 Phase 4。
 
@@ -97,7 +97,7 @@ related_issues:
 | **21** | 「类型作编译期一等值」的语法 | 5 / 6 | 与 #20 同批 |
 | **26** | enum 替换：enum 成员名能否是关键字（`string`/`union`/`interface`/`fun`） | 8 | enum v1.1 已落地，**可直接写探针实测**，不必等实现 |
 
-> **裁定回写格式**：在本表对应行追加「**裁定（YYYY-MM-DD）**：…」，并同步 feature-21 §4「未决前置」；若主人允许，另同步 `question.txt` §13 状态列。
+> **裁定回写格式**：在本表对应行追加「**裁定（YYYY-MM-DD）**：…」，并同步 feature-21 §4「未决前置」；若主人允许，另同步 `../../plan/done/question.txt` §13 状态列。
 
 ## 3. 已锁定契约（实施中不得擅自改）
 
@@ -196,7 +196,7 @@ related_issues:
 | `issues/features/feature-08/09/11-*.md` | `M` | 已标弃用 |
 | `issues/features/feature-10-reflection-library.md` | `M` | §12 对接 + 指针更新 |
 | `issues/features/hash-v03-feature-rewrite-progress.md` | **已删除** | 占位锚点，由本文件取代 |
-| `question.txt` | `??` 未跟踪 | 规范手稿；是否入库待主人定（附录 A 已逐字收录） |
+| `../../plan/done/question.txt` | `??` 未跟踪 | 规范手稿；是否入库待主人定（附录 A 已逐字收录） |
 
 > 工作区另有 enum v1.1 + bug-89/110/111/112/113 的一大批未提交改动（与本文无关，见 `scripts/commit_msg_draft.txt`）。
 
@@ -227,7 +227,7 @@ related_issues:
 
 | 日期 | 事件 |
 | :--- | :--- |
-| 2026-10-17 | v0.4.1 规范定稿（`question.txt`，1105 行）；feature-21 建立；feature-08/09/11 标弃用；feature-10 更新（§12 + 指针） |
+| 2026-10-17 | v0.4.1 规范定稿（`../../plan/done/question.txt`，1105 行）；feature-21 建立；feature-08/09/11 标弃用；feature-10 更新（§12 + 指针） |
 | 2026-10-18 | 本锚点建立；删除 `hash-v03-feature-rewrite-progress.md`（v0.3 文档重写阶段已完成，产物被取代） |
 | 2026-10-19 | 外审 F/H/N 三轮修订完成；**S1 完成并复核**（1607/1607）；`change.md` = 1295 行 / `f0eaabc3…`；发现并修掉 S1 顺序缺口（`parseHashDecl` 在 S3 才存在，S1 用内联过渡诊断） |
 | 2026-11-01 | Phase 2 实施稿写入 `change.md`（870 行 / `34981465`）：`#const` 展开、`Aura{}` unquote、引述体声明、裸名延迟、`ConstTable`+`pub`、宏 import 边集不动点、节点上限；Phase 1 原稿备份 `backups/change-md/change.md.20261101_105720.pre-f21-phase2.md`（md5 `0d729c8f…`）。**待外审** |
@@ -237,7 +237,7 @@ related_issues:
 | 2026-11-08 | Phase 3 S0 / S0.5 / S1 完成：A15 显式进入 `EvalBlockExpr`、L1 泛型可选 `<...>`、只读核查报告（33✅/10❌/8⚠️，`change.md` 据其修正）；1701/1701 |
 | 2026-11-09 | Phase 3 S2–S6 完成（Value/TypeInfo + DeclIndex、Evaluator 表达式/语句层、EvalPass/valueToAst/main、12 新用例）→ **1713/1713**；R7 探针条件通过（payload 回写通过；“`Value::Union` 标签保留”登记为后续增强）；`change.md` 增 §13 → 2364 行 / `ae9ee0cf` |
 | 2026-11-10 | 会话迁入新框架并复核：`cmake --build build` = `no work to do`、全量 1713/1713/0 failed、`example/test.aura` md5 未变、`change.md` 2364 行 / `ae9ee0cf` 一致；**修正本文件过期的状态总览与「当前断点」**（原仍写 Phase 2/3「未开工」、断点在 Phase 0-a），并把“Phase 3 缺 V 批 + v0.4.2 文档”写成硬门禁 |
-| 2026-11-14 | **Phase 3 出口两项闭合**：① 独立验证批 V 完成（fresh eyes，29 正例 / 47 负例全 PASS，F1–F7 台账，主 Agent 独立复跑 F1/F2/F3/P23）；② v0.4.2 规范修订落 **§9**（11 条生效文本 + 阶段表 + 已知缺口，`question.txt` 原稿未动）；③ 文档：新增 `READMEs/17-compile-time.md`、`02-lexical` 交叉链接、`change.md` §10 落点；④ 缺陷登记 bug-119 / bug-120（含 V 批第二形态）/ bug-121 / bug-122 / bug-123 / bug-124；全量 1713/1713 |
+| 2026-11-14 | **Phase 3 出口两项闭合**：① 独立验证批 V 完成（fresh eyes，29 正例 / 47 负例全 PASS，F1–F7 台账，主 Agent 独立复跑 F1/F2/F3/P23）；② v0.4.2 规范修订落 **§9**（11 条生效文本 + 阶段表 + 已知缺口，`../../plan/done/question.txt` 原稿未动）；③ 文档：新增 `READMEs/17-compile-time.md`、`02-lexical` 交叉链接、`change.md` §10 落点；④ 缺陷登记 bug-119 / bug-120（含 V 批第二形态）/ bug-121 / bug-122 / bug-123 / bug-124；全量 1713/1713 |
 | 2026-11-14（晚） | **4 项编译期缺陷修复闭环**：bug-122（`callMethodOn` 链式调用）、bug-121（`===` + `Value.ident` 身份语义 + Sema/CodeGen 双保险）、bug-120（方案 B：`task.h` trampoline + 19 函数协程化 + Env 迭代）、bug-124（收窄登记）；全量 **1741/1741**、`used/1–6` 全过、`example/test.aura` md5 未变；手册 §17.3.2 新增「`==` 与 `===`」（验证脚本 33/33）；执行记录见 `plan/编译期缺陷修复-bug120-124.md` §12 |
 | 2026-11-15 | **Phase 4a/4b 实施完成**（`change.md` v3，四轮外审定稿）：新建 `MetaRegistry`（`#type` 登记 + 可见性）/ `MountTable`（挂载表）；`EvalPass` 三子阶段（A 元数据求值 → B 挂载表 → C 普通表达式，均含 `EvalFailure` 捕获）；`evalMetaConstruct`（构造值 + 独立值限定编译期语境）；Sema `MetaMountChecker`（record `canonicalName`、int 严格/float 收 int、泛型 `T` 跳过、`ErrorSemType` 单独文案、`#where`/注解器报未支持）；4b 编译期 reflect（`\x1f` 哨兵 + `type_of`/`type_equal`/`collect` + 容器递归回写守卫）；`main` 单/多文件两遍接线。全量 **1746/1746**、`example/test.aura` md5 未变、example 冒烟通过、A1–A11/B1–B9 探针全 PASS；两支子 Agent 均由主 Agent 独立复核。**未提交** |
 | 2026-11-15（晚） | **4a/4b 测试批**：新增 `test/sema/test_sema_meta_mount.cpp`（15 个 TEST，A1–A11）+ `test/compile_time/test_eval.cpp` 追加 8 个 TEST（B1/B2/B4/B5/B7/B8/B9/A10，纯追加 268 行）；**全量 1769/1769 / 0 failed**（主 Agent 独立复跑同）；driver 补 `#const` 展开（与 `main.cpp:155-165` 同序）——`change.md §6.1` 骨架漏此步；测试批中发现并沉淀技能 `aura-ct-meta-test-harness`。**未提交** |

@@ -27,7 +27,7 @@ supersedes:
 
 # 【编译期元数据体系（`#` 语法 v0.4.1）】[ ] **主标题：`#type` / `#fun` / `#const` / `where` / `#where` / `#reflect` 的统一规范与落地**
 
-> **一句话摘要**：把 `#` 从「一条 `#io.sync` 指令前缀」升级为一套统一的编译期体系——`#type` 定义元数据结构、`#X{...}` 挂载、`#fun` + 编译期方法做编译期计算、`#const` 作 AST 宏、`#(...)` / `#{...}` 求值、`where` / `#where` 分别约束类型参数与挂载点、`#reflect` 读元数据；**规范正文 = 附录 A**（逐字收录 `question.txt` v0.4.1 完整版，66 轮问答）。
+> **一句话摘要**：把 `#` 从「一条 `#io.sync` 指令前缀」升级为一套统一的编译期体系——`#type` 定义元数据结构、`#X{...}` 挂载、`#fun` + 编译期方法做编译期计算、`#const` 作 AST 宏、`#(...)` / `#{...}` 求值、`where` / `#where` 分别约束类型参数与挂载点、`#reflect` 读元数据；**规范正文 = 附录 A**（逐字收录 `../../plan/done/question.txt` v0.4.1 完整版，66 轮问答）。
 >
 > **定位**：本笔记是**规范载体**（What）+ 初步实施分期（How）。reflect 库的实现细节以 [[feature-10-reflection-library]] 为载体；enum 值域扩展以 [[feature-20-enum-type]] 已落地为前提。
 >
@@ -54,7 +54,7 @@ supersedes:
   - `builtins/` 无 `reflect`；`runtime/meta.h` 只有类型元数据表（`kTypeTable` + `TypeKindBits`），没有任何注解/挂载数据。
 - **为什么现在做**：
   - enum v1.1 已于 2026-10-17 收官（[[feature-20-enum-type]]），`enum type` 可以开始承担 `reflect.kind` 等固定值域（手稿 §13-26）；
-  - v0.3（`plan/hash-metadata-requirements.md`，818 行）→ v0.4.1（`question.txt`，1105 行 / 66 轮问答）已把设计收敛为完整规范，**先冻结规范、再分期实现**，避免边写边改。
+  - v0.3（`plan/hash-metadata-requirements.md`，818 行）→ v0.4.1（`../../plan/done/question.txt`，1105 行 / 66 轮问答）已把设计收敛为完整规范，**先冻结规范、再分期实现**，避免边写边改。
 - **预期收益**：
   - 注解/反射从「每个特性各做一套」收敛为「一张编译期符号元数据表 + 四条读取路径」（§12.3）；
   - 零成本裁剪：无 `import reflect` 且无注解 ⇒ 产物零变化（§10.4 / §12.2）；
@@ -142,7 +142,7 @@ supersedes:
 > 原则：**一期一闭环**——每期都能独立编译、独立回归、独立验收；不做「半套语法先合入」。期次顺序按依赖排列，可并行的是文档与探针。
 
 ### Phase 0：规范冻结
-- 主人审 `question.txt` v0.4.1 → 定稿；把 §13 的未决项逐条裁定（至少 #4 / #11 / #12 / #19 / #20 / #26）。
+- 主人审 `../../plan/done/question.txt` v0.4.1 → 定稿；把 §13 的未决项逐条裁定（至少 #4 / #11 / #12 / #19 / #20 / #26）。
 - 产出：定稿版规范（本笔记附录 A）+ `plan/` 实施草案。
 
 ### Phase 1：词法 / 语法骨架
@@ -214,7 +214,7 @@ supersedes:
 ## 7. 相关资源与参考
 
 - **进度锚点（断点续传权威）**：[[feature-21-progress]]（Phase 0–8 状态 / 待裁定 / 契约 / 下一步）。
-- **规范正文（权威）**：`question.txt`（仓库根，v0.4.1 完整版，1105 行 / 66 轮问答）——逐字收录于附录 A。
+- **规范正文（权威）**：`../../plan/done/question.txt`（仓库根，v0.4.1 完整版，1105 行 / 66 轮问答）——逐字收录于附录 A。
 - **上一版规范**：`plan/hash-metadata-requirements.md`（v0.3，818 行）。
 - **v0.3 → v0.4.1 差异**：`plan/hash-v0.3-feature-deltas.md`（D-01…D-21，多数已在 v0.4.1 中收敛，落地前逐条复核）。
 - **已弃用（历史存档）**：[[feature-08-configurator-reflection]] · [[feature-09-annotator]] · [[feature-11-compile-time-functions]]。
@@ -239,7 +239,7 @@ supersedes:
 
 ## 9. v0.4.2 规范修订（2026-11-14，生效文本；待并入原稿）
 
-> **性质**：`question.txt` 是主人的设计原稿（v0.4.1），**不可改动**。本节是 Phase 3 实施后经主人裁定的**生效修订**——与附录 A 冲突时以本节为准；待主人并入手稿时逐条采纳。
+> **性质**：`../../plan/done/question.txt` 是主人的设计原稿（v0.4.1），**不可改动**。本节是 Phase 3 实施后经主人裁定的**生效修订**——与附录 A 冲突时以本节为准；待主人并入手稿时逐条采纳。
 > **依据**：`plan/feature-21-phase3.md` **v4 裁定**（§0.2 / §5 A 表 / §7 边界 / §10.2）+ `change.md` §10 的 11 条。
 > **实测**：下列「实测」列均为 2026-11-14 在本机 `aurac` 实跑结果（命令：`build\aurac.exe x.aura --cpp x.cpp -S`，PATH 前置 `C:\msys64\ucrt64\bin`）。
 
@@ -352,7 +352,7 @@ supersedes:
 
 ---
 
-## 附录 A：规范正文（v0.4.1 完整版，逐字收录自 `question.txt`）
+## 附录 A：规范正文（v0.4.1 完整版，逐字收录自 `../../plan/done/question.txt`）
 
 > 本版基于 v0.4 + 第 63–66 轮问答整合。**全部章节完整展开，不使用「同 v0.4，略」的省略。**
 >

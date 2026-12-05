@@ -20,7 +20,7 @@
 7. **内置 4 标量 `TypeInfo` 导出到 `aura_rt::meta`**（`kBuiltinInt/Float/Bool/String`），定义落 `reflect_tables.cpp`，**不加 weak**；生成表用 `&kBuiltinInt` 等，**不许 `nullptr`**。
 8. **`typeInfoOf` 兜底 = 断言**：Debug `<cassert>` 的 `assert`（`#ifndef NDEBUG`），Release 返回静态 `kUnknownTypeInfo`；**禁止**函数内临时合成。
 9. **D8 / D9 / D11 已裁定**：`target.func` 不改实现（只补文档）；内置标量表 `int/float/bool→Comparable`、`string→+Stringer` 保留；`TypeInfo` 扩 `auraName`。
-10. **禁碰**：`question.txt`（规范原稿）、`problem.txt`（已废弃）、`example/`（md5 红线）、`READMEs/` 之外的第三方文档、其他阶段的 plan 文件（阶段 6 对 phase7 plan 只**加注记**一行）。
+10. **禁碰**：`plan/done/question.txt`（规范原稿）、`problem.txt`（已废弃）、`example/`（md5 红线）、`READMEs/` 之外的第三方文档、其他阶段的 plan 文件（阶段 6 对 phase7 plan 只**加注记**一行）。
 
 ---
 

@@ -28,7 +28,7 @@ related_issues:
 > **① 收集形态**（表里放什么、怎么组织、怎么裁剪）
 > **② 运行时形态**（表落地成什么 + reflect API 怎么读 + 与 CallableObj 的联动契约）
 >
-> **明确留空（不在本文范围）**：`#` 语法设计（注解怎么写 / 守卫块 / 标记）、**编译期形态**（编译期类型一等值 / comptime 查询）、宏系统。这些**统一由 [[feature-21-compile-time-metadata-system]] 规范**（`#` 元数据与编译期体系 v0.4.1；规范正文 = 该笔记附录 A，逐字收录自 `question.txt`）。原 feature-08 / feature-09 / feature-11 已于 2026-10-17 标记弃用，仅作历史存档。
+> **明确留空（不在本文范围）**：`#` 语法设计（注解怎么写 / 守卫块 / 标记）、**编译期形态**（编译期类型一等值 / comptime 查询）、宏系统。这些**统一由 [[feature-21-compile-time-metadata-system]] 规范**（`#` 元数据与编译期体系 v0.4.1；规范正文 = 该笔记附录 A，逐字收录自 `../../plan/done/question.txt`）。原 feature-08 / feature-09 / feature-11 已于 2026-10-17 标记弃用，仅作历史存档。
 >
 > **与 v0.3 不一致、已移出正文的内容**：`construct` / `get` / `set` + `reflect.Instance`（**D-12**）、`reflect.Type.type_params()`（**D-13**）、各 `*Entry` 的逐条 `kind` 值域细分（**D-14**）、§3.3/§3.4 的旧命名 / 字段式写法（**D-15**）、`typeof` 内建提议（**D-17**）、§11.6 派生「已定」判定（**D-18**）—— 集中登记于 `plan/hash-v0.3-feature-deltas.md`，本文正文只保留指向它的引用行。
 
@@ -350,7 +350,7 @@ reflect.call("Player", "heal", [Any.of(p), Any.of(10)])   // -> reflect.Any
 
 ## 8. 相关资源与参考
 
-- **权威语法规范**：`question.txt`（v0.4.1，逐字收录于 [[feature-21-compile-time-metadata-system]] 附录 A）—— 本文 §11.1/§11.5/§11.6 的上游语法引用一律以其为准（六种角色 §1.2 / 精确语义 §1.3 / 骨架 §3.1 / `#type`·元数据 §4 / `#fun`·`Code` §7.4 / 值注入 §8.4 / `#c` 展开 §8.6 / `reflect` 库 §10 / 待裁定 §13）。
+- **权威语法规范**：`../../plan/done/question.txt`（v0.4.1，逐字收录于 [[feature-21-compile-time-metadata-system]] 附录 A）—— 本文 §11.1/§11.5/§11.6 的上游语法引用一律以其为准（六种角色 §1.2 / 精确语义 §1.3 / 骨架 §3.1 / `#type`·元数据 §4 / `#fun`·`Code` §7.4 / 值注入 §8.4 / `#c` 展开 §8.6 / `reflect` 库 §10 / 待裁定 §13）。
 - **差异登记**：`plan/hash-v0.3-feature-deltas.md`—— 与 v0.3 有区别 / 需裁定项（**D-12** `construct`/`get`/`set`+`reflect.Instance` / **D-13** `type_params()` / **D-14** `*Entry` 逐条 kind 值域 / **D-15** §3.3 旧命名·字段式 / **D-16** §2.3 kind 补 `fun` / **D-17** `typeof` / **D-18** §11.6 派生「已定」）集中登记于此，本文正文只保留指向它的引用行。
 - **上游**：[[feature-21-compile-time-metadata-system]]（`#` 元数据与编译期体系 v0.4.1 的统一规范；取代已弃用的 feature-08 / feature-09 / feature-11）。
 - **依赖**：[[feature-05-unify-variant-replace-std-variant]]（Variant → Any）、[[feature-06-unified-callable-origins]]（CallableObj / CallableErased）、[[feature-07-callableobj-remaining-forms-migration]]（协程闭包 = `CallableObj<task<R>,A...>`，使协程动态调用可行）、bug-79 修复（GcRootHandle Value）。
@@ -458,7 +458,7 @@ feature-13 两遍扫描 → 全局符号表（编译期唯一真相源）
 
 ### 11.1 上游 `#` 语法族契约（引用，不含规范正文）
 
-> **本节只列引用行与落位**：`#` 语法的**规范正文以 v0.4.1 为准**（`question.txt`，逐字收录于 [[feature-21-compile-time-metadata-system]] 附录 A）—— 六种角色（**§1.2**）/ 精确语义（**§1.3**）/ 形态骨架（**§3.1**）/ 编译期类型与元数据（**§4**）/ `#fun` 与 `Code`（**§7.4**）/ 值注入（**§8.4**）/ `#c` 展开（**§8.6**）/ `reflect` 库（**§10**）。本文不重复定义。
+> **本节只列引用行与落位**：`#` 语法的**规范正文以 v0.4.1 为准**（`../../plan/done/question.txt`，逐字收录于 [[feature-21-compile-time-metadata-system]] 附录 A）—— 六种角色（**§1.2**）/ 精确语义（**§1.3**）/ 形态骨架（**§3.1**）/ 编译期类型与元数据（**§4**）/ `#fun` 与 `Code`（**§7.4**）/ 值注入（**§8.4**）/ `#c` 展开（**§8.6**）/ `reflect` 库（**§10**）。本文不重复定义。
 
 | 上游项 | 归属 | 与本文的关系 |
 | :--- | :--- | :--- |
@@ -674,7 +674,7 @@ CodeGen 收集 → 收集形态（全量符号表）                        （�
 
 ## 12. 与 feature-21（`#` 元数据体系 v0.4.1）的对接（2026-10-17）
 
-> **分工**：元数据的**语法与编译期语义**以 [[feature-21-compile-time-metadata-system]] 为准（规范正文 = `question.txt` v0.4.1，逐字收录于该笔记附录 A）；本笔记只负责 **reflect 库**这一侧的落地——类型族、静态表、裁剪规则、运行期 API。
+> **分工**：元数据的**语法与编译期语义**以 [[feature-21-compile-time-metadata-system]] 为准（规范正文 = `../../plan/done/question.txt` v0.4.1，逐字收录于该笔记附录 A）；本笔记只负责 **reflect 库**这一侧的落地——类型族、静态表、裁剪规则、运行期 API。
 
 ### 12.1 本笔记中已被 v0.4.1 收敛 / 改写的口径
 
