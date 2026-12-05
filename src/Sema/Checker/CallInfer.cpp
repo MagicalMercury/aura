@@ -99,6 +99,57 @@ std::unique_ptr<SemType> SemAnalyzer::inferCall(const CallExpr& e,
             }
             // 与 inferMethodCall 对齐：推断参数类型（CodeGen GcRootHandle 依赖 inferredType）
             for (auto& arg : e.args) if (arg) (void)inferExpr(*arg, elemExpected);
+            // ============================================================
+            // bug-119（B2）：`str(x)` 实参白名单校验（否则静默输出 `true`）
+            // ------------------------------------------------------------
+            // 前提（实测，勿改）：
+            //   · `str` 在 `builtins/builtin.aurai:18-21` 声明为 **4 个重载**
+            //     （int/float/bool/string，均 `...` C++ 桥接）；同名 `define` 只保留第一个
+            //     ⇒ `symtab_.lookup("str")` **查不到**，调用点走本 BuiltinRegistry 分支，
+            //     `findFunction("str", 1)` 命中第一个重载 `str(x: int)`；
+            //   · 本分支**原本完全不做实参类型检查**（只推断实参 + 返回类型）⇒
+            //     `str([1,2,3])` / `str(record)` / `str(Optional<T>)` 全部零诊断通过，
+            //     CodeGen 生成 `aura_rt::string_of(ptr)`，g++ 经 `GcObject* → bool`
+            //     隐式转换命中 `string_of(bool)` ⇒ **静默得到 "true"**。
+            // 判据：可字符串化 = 标量（int/float/bool）/ `string` / **实现 `Stringer` 的
+            //   record**（CodeGen 已有 to_string 分派；实测 `str(P impl Stringer)` 输出
+            //   正确，不走 string_of）。ErrorSemType 放行（已有诊断不叠加）。
+            // 注意：不放行 enum / 接口视图 / Optional / 容器 / 函数值 / `Any` —— 它们
+            //   同样会落到 `string_of(bool)`。匿名 record（canonicalName 空）无法查 impl
+            //   ⇒ 拒绝（用户可先绑定到有 impl 的具体 record 变量）。
+            // ============================================================
+            if (fn->name == "str" && e.args.size() == 1 && e.args[0]
+                && e.args[0]->inferredType) {
+                const SemType* argT = e.args[0]->inferredType;
+                auto stringifiable = [this](const SemType* t) -> bool {
+                    if (!t) return true;                                   // 防御：无类型信息
+                    if (dynamic_cast<const ErrorSemType*>(t)) return true; // 已有诊断不叠加
+                    if (auto* p = dynamic_cast<const PrimSemType*>(t)) {
+                        switch (p->kind) {
+                            case PrimSemType::Int:
+                            case PrimSemType::Float:
+                            case PrimSemType::Bool:
+                            case PrimSemType::String: return true;
+                        }
+                        return false;
+                    }
+                    // 未绑定的泛型形参（泛型函数/方法体内的 `self.v` 类型 T）：实例化后
+                    // 才知具体类型 ⇒ 放行（宁漏勿误；实测 test_codegen_coro 的
+                    // `fun (self Box<T>) runGen(io: Io) { io.println(str(self.v)) }` 必须绿）。
+                    // 已物化泛型（resolvedName 非空，如 `Optional<int>`）不放行。
+                    if (auto* g = dynamic_cast<const GenericSemType*>(t))
+                        return g->resolvedName.empty();
+                    if (auto* r = dynamic_cast<const RecordSemType*>(t))
+                        return !r->canonicalName.empty()
+                            && hasIface(r->canonicalName, "Stringer");
+                    return false;
+                };
+                if (!stringifiable(argT)) {
+                    error(*e.args[0],
+                          "'str' expects a scalar, 'string', or a type implementing "
+                          "'Stringer' (got '" + argT->toString() + "')");
+                }
+            }
             // some(v)/none()：Optional 构造（T 从实参 / 未知，返回 Optional）
             if (fn->name == "some") {
                 auto ot = OptionalSemType::make(

@@ -603,6 +603,11 @@ private:
     // 同一 UnionType 变体 AST 节点会被 resolveType 多次解析（如 checkLetDecl 的
     // 占位符号 + 显式类型），P0 错误只对每个变体节点报一次
     std::unordered_set<const TypeExpr*> p0ReportedVariants_;
+    // ============ bug-129（B2）内置类型实参校验去重 ============
+    // 同一 `NamedType`（如 `Callable<int>`）在声明期会被 resolveType 多次
+    // （占位符号 / 初始化器推断 / 声明类型解析）⇒ `expects 0 type arguments` 只报一次，
+    // 与 p0ReportedVariants_ 同款去重（否则实测报 2 条相同位置的错误）。
+    std::unordered_set<const TypeExpr*> reportedBuiltinTypeArgs_;
 
     // ============ #config 配置 ============
     bool ioSync_ = false;       // #io.sync = true → 同步模式

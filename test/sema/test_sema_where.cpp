@@ -239,31 +239,35 @@ TEST(sema_where, t48_union_eq_requires_comparable_on_each_variant) {
     EXPECT_DIAG_CONTAINS(diag, "does not implement Comparable");
 }
 
-// T49（= change.md §3.7 的 T49）——**P8 收口（方案 B）后由「无错」改为「预期该错误」**：
-// 泛型函数值（签名含自由泛型）不能存入 `Callable`，**含 `Callable<int>` 这种带参写法**。
+// T49（= change.md §3.7 的 T49）——**B2（bug-129）起测「内置类型实参校验」**：
+// `Callable` 是内置**非泛型**类型（BuiltinRegistry.h:295），带类型实参 ⇒ 编译期报错。
 //
-// 判据链：
-//   · `g<T>(x: T) -> T` 的函数值签名 `(<T>) -> <T>` 含自由泛型 ⇒ rejectPolymorphicCallableInit
-//     命中（target 是 CallableSemType、init 是 FuncSemType、containsUnresolvedGeneric）。
-//   · `Callable` 是**内置非泛型类型**（BuiltinRegistry.h:295），`semTypeFromAuraName` 对名字
-//     "Callable" 无条件返回 CallableSemType（SemTypeUtils.cpp:98-101）⇒ `Callable<int>` 的
-//     `<int>` **被静默忽略**（既有缺口，Sema 不校验内置类型参数个数；本批不改，已列遗留）。
-//   · 旧行为为何不成立（实测证据，本批 T49 改造时复跑）：关掉判据后该形态 Sema 放行，
-//     产物为 `int32_t need(aura_rt::CallableErased<int32_t>* f_raw);` /
+// 语义与落点：
+//   · `semTypeFromAuraName("Callable")` 无条件返回 `CallableSemType`（SemTypeUtils.cpp:98-101），
+//     旧行为把 `<int>` **静默丢弃** ⇒ 用户以为拿到「具体签名的 Callable」，实际是类型擦除容器；
+//   · bug-129 修法：`resolveType` 的 `NamedType + typeArgs` 块对「命中 BuiltinRegistry 且
+//     不在真泛型白名单 `{Optional, Iterator, channel, sync.Channel}`」的内置类型报
+//     `'<name>' expects 0 type arguments (got N)`（TypeResolver.cpp）。
+//   · 旧产物为何不被支持（实测）：关掉判据时产物为
+//     `int32_t need(aura_rt::CallableErased<int32_t>* f_raw);` /
 //     `aura_rt::CallableErased<int32_t>* c_raw = g;` ⇒ g++ 直接报
-//     `error: 'aura_rt::CallableErased' is not a template`（runtime/builtin/callable.h:133
-//     是 `struct CallableErased final : GcObject`，非模板）——即**该形态本来就不被支持**。
-TEST(sema_where, t49_callable_annotation_rejects_generic_function) {
+//     `error: 'aura_rt::CallableErased' is not a template`
+//     （runtime/builtin/callable.h:133 是 `struct CallableErased final : GcObject`，非模板）。
+//
+// 源码取**单点**（只在 let 标注处写一次 `Callable<int>`）⇒ 恰好 1 条诊断，判据更锐。
+// 「多态函数值拒绝」的覆盖由 W15b 承担（`w15b_callable_annotation_rejects_polymorphic_value`，
+// 不带 `<int>` ⇒ 走方案 B 判据 rejectPolymorphicCallableInit）。
+TEST(sema_where, t49_builtin_type_args_rejected_on_callable) {
     DiagnosticEngine diag;
     analyzeSource(
-        "fun need(f: Callable<int>) -> int { return f(1) }"
         " fun g<T>(x: T) -> T { return x }"
-        " fun caller() { let c: Callable<int> = g  need(c) }",
+        " fun caller() { let c: Callable<int> = g }",
         diag);
     EXPECT_TRUE(diag.hasErrors());
-    EXPECT_EQ(diag.errorCount(), 1);   // 恰好 1 条（不级联到 need(c) 的 erased 调用）
-    EXPECT_DIAG_CONTAINS(diag, "polymorphic function value");
-    // 反向断言：不得级联出 erased 调用文案（inferCallableCall 的「已有诊断不叠加」守卫）
+    EXPECT_EQ(diag.errorCount(), 1);   // 恰好 1 条（不级联出多态/erased 文案）
+    EXPECT_DIAG_CONTAINS(diag, "'Callable' expects 0 type arguments (got 1)");
+    // 反向断言：类型实参错误之后不再叠加方案 B 的多态判据 / erased 调用文案
+    EXPECT_FALSE(hasErrorContaining(diag, "polymorphic function value"));
     EXPECT_FALSE(hasErrorContaining(diag, "erased 'Callable' call"));
 }
 

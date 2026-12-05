@@ -3,6 +3,23 @@
 namespace Aura {
 
 // ============================================================
+// bug-129（B2）：**真泛型**内置容器的白名单（带类型实参合法）
+// ------------------------------------------------------------
+// 背景：`semTypeFromAuraName` 对 `Callable`/`Any` 特判（CallableSemType / AnySemType），
+//   对其余内置类型（含 `Type/Field/Method/Entry/Config/VariantSpec`）**一律**返回
+//   `GenericSemType{name}`（`SemTypeUtils.cpp:114-118`）——而真泛型容器（Optional /
+//   Iterator / channel / sync.Channel）也是同一表示 ⇒ **不能**用「result 是否
+//   GenericSemType」当放行判据（那会把 `Type<int>` 一起放行）。
+// 事实来源（BuiltinRegistry types_ 表 + 全仓 Aura 源码扫描）：Aura 侧用 `<...>` 实参的
+//   内置容器只有这四个；数组是 `[T]` 语法、不入表。
+// ============================================================
+namespace {
+const std::set<std::string> kGenericBuiltinTypes = {
+    "Optional", "Iterator", "channel", "sync.Channel",
+};
+} // namespace
+
+// ============================================================
 // AST 类型 → 语义类型
 // ============================================================
 
@@ -54,9 +71,37 @@ std::unique_ptr<SemType> SemAnalyzer::resolveType(const TypeExpr& astType) {
                 // 实参数与接口 typeParams 一致性由 DeclChecker 接口声明阶段检查。
                 for (auto& a : n->typeArgs)
                     is->typeArgs.push_back(a ? resolveType(*a) : ErrorSemType::make());
+            } else if (kGenericBuiltinTypes.contains(fullName)) {
+                // 内置泛型（如 sync.Channel<int> / channel<int> / Optional<T> / Iterator<T>）：
+                // result 为 GenericSemType 无 typeParams 可替换，仅设置 resolvedName 供
+                // CodeGen / for-in 提取元素类型
+                materializeCanonicalName(result, *n);
+            } else if (BuiltinRegistry::get().findType(fullName)
+                       || BuiltinRegistry::get().findType(n->name)) {
+                // ============================================================
+                // bug-129（B2）：内置**非泛型**类型带类型实参 ⇒ 编译期报错。
+                // ------------------------------------------------------------
+                // 修前：`Callable<int>` 的 `<int>` 被 `semTypeFromAuraName` 静默丢弃
+                //   （`SemTypeUtils.cpp:98-101` 对名字 "Callable" 无条件返回 CallableSemType），
+                //   `Type<int>`/`Field<int>` 等则走 materializeCanonicalName 拼出
+                //   `aura_rt::reflect::Type<int>` —— 二者都产出**坏 C++ 或错语义**且零诊断
+                //   （s6-fix3 实测：`Callable<int>` 产物 `CallableErased<int32_t>*` ⇒ g++
+                //   `error: 'aura_rt::CallableErased' is not a template`）。
+                // 判据：命中 BuiltinRegistry 且**不在** kGenericBuiltinTypes 白名单 ⇒
+                //   该内置类型不接受类型实参。真泛型容器走上一分支（白名单），
+                //   用户泛型 record/别名与泛型接口走上方 TypeAlias / InterfaceSemType 分支。
+                // 位置指向类型标注节点（用户写法），文案给出实参个数。
+                // 去重：同一 NamedType 节点在声明期会被 resolveType 多次
+                //（占位符号 / 初始化器推断 / 声明类型解析）⇒ 只报一次
+                //（与 p0ReportedVariants_ 同款；否则实测同位置 2 条）
+                // ============================================================
+                if (reportedBuiltinTypeArgs_.insert(static_cast<const TypeExpr*>(n)).second) {
+                    error(*n, "'" + n->name + "' expects 0 type arguments (got "
+                          + std::to_string(n->typeArgs.size()) + ")");
+                }
             } else {
-                // 内置泛型（如 sync.Channel<int> / channel<int>）：result 为 GenericSemType
-                // 无 typeParams 可替换，仅设置 resolvedName 供 CodeGen / for-in 提取元素类型
+                // 其余（未命中 registry 的自定义类型/未解析类型）：保持既有兜底行为
+                // （ErrorSemType / 其它形态在 materializeCanonicalName 内自然跳过）
                 materializeCanonicalName(result, *n);
             }
         }

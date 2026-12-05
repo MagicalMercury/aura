@@ -3,7 +3,7 @@ type: bug_report
 module: runtime
 sub_module: builtin/string
 status:
-  - pending_fix
+  - fixed
 severity: high
 discover_date: 2026-11-14
 related_issues:
@@ -16,8 +16,8 @@ tags:
   - codegen
 ---
 
-# 【标题】`str()` 对容器/记录/Optional 静默输出 `true` 而不报错
-[ ] **runtime/Sema：`str([1,2,3])` / `str(record)` / `str(Optional)` 全部输出 `"true"`，编译器零诊断**
+# [x] 【标题】`str()` 对容器/记录/Optional 静默输出 `true` 而不报错
+[x] **runtime/Sema：`str([1,2,3])` / `str(record)` / `str(Optional)` 全部输出 `"true"`，编译器零诊断**
 
 > **一句话摘要**：`string_of` 只有 `int32/int64/double/bool/GcString*` 五个重载，任何 GC 堆指针类型（列表、record、Optional、视图等）都会隐式转换为 `bool` 命中 `string_of(bool)`，于是 `str(...)` 得到字面量 `true`；Sema 层也不拦截，属于**静默错值**。
 
@@ -90,3 +90,28 @@ fun main(io: Io) throws {
 
 ---
 **当前状态**：`2026-11-14` 调研完成（待修复）
+
+---
+
+## 8. 修复记录（2026-12-05，B2 批）
+
+- **状态**：`fixed`（采用原「方案 A」：Sema 调用点拦截；runtime 侧不改——见末尾说明）
+- **根因（确认，与调研一致 + 一条新事实）**：
+  - `runtime/builtin/string.h:218-223` 的 `string_of` 只有 `int32/int64/double/bool/GcString*` 五个重载 ⇒ 任何 GC 堆指针经 `GcObject* → bool` 隐式转换命中 `string_of(bool)`；
+  - **新事实**：`str` 在 `builtins/builtin.aurai:18-21` 声明为 4 个重载（int/float/bool/string），同名 `define` 只保留第一个 ⇒ `symtab_.lookup("str")` **查不到**，调用点走 `CallInfer.cpp` 的 **BuiltinRegistry 分支**（`findFunction("str", 1)` 命中 `str(x: int)`），而该分支**原本完全不做实参类型检查**（只推断实参 + 返回类型）⇒ 这就是「Sema 零诊断」的确切位置。
+- **修法**：在 `CallInfer.cpp` 的 BuiltinRegistry 分支对 `fn->name == "str"` 做实参白名单校验：
+  - 放行：标量（`int/float/bool`）/ `string` / **实现 `Stringer` 的具名 record**（`hasIface(canonicalName, "Stringer")`）/ 未绑定泛型形参（泛型函数体内 `str(self.v)`，实例化后再判）/ `ErrorSemType`（已有诊断不叠加）；
+  - 其余（list / 无 Stringer 的 record / Optional / enum / 接口视图 / 函数值 / `Any`）⇒ 恰好 1 条：
+    `'str' expects a scalar, 'string', or a type implementing 'Stringer' (got '<T>')`。
+  - 未用 `= delete` 模板重载；runtime `string_of` 保持原样（Sema 已封住入口，方案 B 留作后续加固）。
+- **改动文件与行号**：
+  - `src/Sema/Checker/CallInfer.cpp:103-152`（`str` 实参判据 + 前提注释）；
+  - `test/sema/test_sema_b2.cpp`（新增 `SemaB2.Bug119StrRejectsNonStringifiableTypes`：list / 无 Stringer record / Optional 三个负例各恰 1 条；标量+string、`P impl Stringer` 两组正例零诊断）；
+  - `test/codegen/test_codegen_concurrency_gc.cpp:604-610`（既有用例对齐新语义：`str(r)` → `str(r.unwrap())`，经主 Agent 批准；该 TEST 只验证 Optional 装箱断言 `make_optional<int32_t>(`，断言一条不动）。
+- **验证**：
+  - 探针 `.tmpout/b2/p_str_list.aura` ⇒ rc=1，1 条 `got '[int]'`；
+    `p_str_record.aura` ⇒ rc=1，1 条 `got '{ x: int }'`；
+    `p_str_opt.aura` ⇒ rc=1，1 条 `got 'aura_rt::Optional<int32_t>'`；
+  - 对照 `p_str_ctrl.aura`（`str(42)`）⇒ rc=0；`p_str_stringer.aura`（`P impl Stringer`）⇒ aurac 0 + g++ 0 + 运行输出 `P{Stringer}`；
+  - 全量 **1924 / 1924 / 0 failed**（基线 1922 + 本批新增 2 条）；`example/compile.cmd` + `test.exe` 双 rc=0；`used/1..6` 0/0/0；`example/test.aura` md5 未变。
+- **遗留**：runtime `string_of` 仍无容器重载（Sema 放行的 `T` 泛型形参在实例化为容器时不会被二次检查）⇒ 「方案 B」的 runtime 加固可作为后续独立项。

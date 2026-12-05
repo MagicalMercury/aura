@@ -603,7 +603,11 @@ TEST(CodeGen, CrossModuleOptionalParamBoxed) {
         "pub fun retOpt(o: Optional<int>) -> Optional<int> { return o }\n");
     std::string entry = writeCgModAura(dir, "main.aura",
         "import \"mod_opt.aura\" as m\n"
-        "fun main(io: Io) { let r = m.retOpt(5); io.println(str(r)) }\n");
+        // B2（bug-119）：`str(x)` 实参校验落地后，`str(Optional<int>)` 是编译期错误
+        //（它此前会静默变成 `string_of(bool)` ⇒ "true"）。本 TEST 的意图是验证跨模块
+        // Optional 形参的**装箱**（断言 `make_optional<int32_t>(`），`str` 只是打印 ⇒
+        // 对齐新语义取内层标量 `r.unwrap()`；下方断言一条不动。
+        "fun main(io: Io) { let r = m.retOpt(5); io.println(str(r.unwrap())) }\n");
     Aura::DiagnosticEngine diag;
     auto unit = compileMultiModuleCg(entry, diag);
     EXPECT_FALSE(diag.hasErrors());
