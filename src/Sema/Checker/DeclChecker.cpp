@@ -1,5 +1,6 @@
 #include "Sema/SemAnalyzer.h"
 #include <functional>
+#include <algorithm>
 
 namespace Aura {
 
@@ -173,6 +174,11 @@ std::string SemAnalyzer::recordTypeKey(const std::string& receiverType) const {
     if (sym && sym->kind == SymKind::TypeAlias && sym->type) {
         if (auto* rec = dynamic_cast<const RecordSemType*>(sym->type.get()))
             return rec->canonicalName;   // 空 = 匿名 record（无法实现接口）
+        // enum（§4.4-④）：键 = 类型名。
+        // 🔴 不改此处 ⇒ buildTypeMethods（:187 if (key.empty()) continue;）继续跳过、
+        //    findRecordMethod 查不到 ⇒ enum 方法 / impl / 跨模块方法导出【全线静默失效】
+        if (auto* en = dynamic_cast<const EnumSemType*>(sym->type.get()))
+            return en->canonicalName;
     }
     return "";   // 非 record 接收者（v1 接口仅支持 record 实现）
 }
@@ -181,6 +187,7 @@ std::string SemAnalyzer::recordTypeKey(const std::string& receiverType) const {
 void SemAnalyzer::buildTypeMethods(const Program& program) {
     typeMethods_.clear();
     for (auto& d : program.decls) {
+        if (isComptimeDecl(*d)) continue;   // feature-21：`#` 接收者方法不进接口结构匹配数据
         if (auto* m = dynamic_cast<const MethodDecl*>(d.get())) {
             if (m->isConstructor || m->receiverType.empty()) continue;
             std::string key = recordTypeKey(m->receiverType);
@@ -206,6 +213,7 @@ void SemAnalyzer::buildTypeMethods(const Program& program) {
             // 尾部默认参数个数（checkCallArgs 参数数量检查用，C3.1 保证连续）
             for (auto& p : m->params)
                 if (p.defaultExpr) ++sig.defaultCount;
+            sig.where = m->where.get();   // feature-21 Phase 7：方法 own 的 where 约束
             typeMethods_[key].push_back(std::move(sig));
         }
     }
@@ -228,13 +236,17 @@ void SemAnalyzer::declareTopLevel(const Program& program) {
     // recordTypeKey 的 resolveType 安全（declareDecl 阶段前向/自引用类型可能未注册）
     buildTypeMethods(program);
     // 显式 impl 收集（第 1 遍末尾，record 类型已全部注册，recordTypeKey 安全）
-    recordImplIfaces_.clear();
+    // feature-21 P8（B8/6.4）：**不 clear** —— `importExports` 在 `analyze` 之前已把依赖
+    //   模块的 impls 注入本表（键 = `alias::recordKey`）。旧代码在此 clear 会把跨模块
+    //   impl 关系全部丢弃 ⇒ 导入方 `where { T impl I }` 对依赖模块类型误报。
+    //   每模块一个 SemAnalyzer 且 analyze 只调用一次（main.cpp:536-557）⇒ 无需清空。
     for (auto& d : program.decls) {
+        if (isComptimeDecl(*d)) continue;   // feature-21：`#` 方法的 impl 不污染 recordImplIfaces_
         if (auto* m = dynamic_cast<const MethodDecl*>(d.get())) {
             if (m->implInterface.empty() || m->receiverType.empty()) continue;
             std::string key = recordTypeKey(m->receiverType);
             if (!key.empty())
-                recordImplIfaces_[key].insert(m->implInterface);
+                recordImplIfaces_[key].push_back(ImplRec{ m->implInterface, m });   // P8：保留 AST 节点（实参比较时现解析）
         }
     }
     // 显式 impl 完整性验证：record 声明 impl 接口 → 接口所有非默认方法必须已实现
@@ -245,8 +257,12 @@ void SemAnalyzer::declareTopLevel(const Program& program) {
 // 显式 impl 完整性验证（第 1 遍末尾）
 // ============================================================
 void SemAnalyzer::verifyImplCompleteness(const Program& program) {
-    for (auto& [recKey, ifaces] : recordImplIfaces_) {
-        for (auto& ifaceName : ifaces) {
+    for (auto& [recKey, recs] : recordImplIfaces_) {
+        // feature-21 P8（B8/6.4）：跨模块导入的 impl（键 `alias::recordKey`）由依赖模块自己
+        //   完成完整性验证；本模块 typeMethods_ 不含其方法 ⇒ 在此重验会误报。
+        if (recKey.find("::") != std::string::npos) continue;
+        for (const ImplRec& rec : recs) {
+            const std::string& ifaceName = rec.iface;
             auto* sym = symtab_.lookup(ifaceName);
             if (!sym || sym->kind != SymKind::Interface) continue;  // 未找到接口 → 已报错
             auto tmIt = typeMethods_.find(recKey);
@@ -315,14 +331,21 @@ void SemAnalyzer::verifyImplCompleteness(const Program& program) {
 }
 
 void SemAnalyzer::declareDecl(const Decl& decl) {
+    // feature-21：编译期声明不注册运行期符号
+    if (isComptimeDecl(decl)) return;
     // 模块级 pub 策略：pub 仅可修饰声明（type/fun/方法/构造函数）
-    // pub import 为错误（C6-3）；config 语法待定，不参与策略（C6-4）
+    // pub import 为错误（C6-3）；config 指令已在 feature-21 S1 废弃
     if (decl.isPublic && dynamic_cast<const ImportDecl*>(&decl)) {
         error(decl, "pub cannot be applied to import declarations");
-    } else if (decl.isPublic && !dynamic_cast<const ConfigDecl*>(&decl)) {
+    } else if (decl.isPublic) {
         hasAnyPub_ = true;
     }
     if (auto* t = dynamic_cast<const TypeDecl*>(&decl)) {
+        // enum（方案 B：TypeDecl + EnumTypeExpr）走独立注册/校验路径（§4.4-④⑤）
+        if (dynamic_cast<const EnumTypeExpr*>(t->type.get())) {
+            declareEnumDecl(*t);
+            return;
+        }
         // 注册类型泛型参数（如 type Stack<T> 中的 T）
         for (auto& tp : t->typeParams) {
             Symbol tpSym;
@@ -338,6 +361,7 @@ void SemAnalyzer::declareDecl(const Decl& decl) {
         fwd.isPublic = t->isPublic;  // Phase B
         fwd.typeParams = t->typeParams;    // 泛型参数名列表
         fwd.type = ErrorSemType::make();  // 占位符，resolveType 完成后覆盖
+        fwd.where = t->where.get();       // feature-21 Phase 7：泛型约束载体
         symtab_.defineGlobal(std::move(fwd));
         resolvingTypes_.insert(t->name);
 
@@ -406,6 +430,16 @@ void SemAnalyzer::declareDecl(const Decl& decl) {
         // 先注册泛型参数（从参数类型中提取 <T>/<U> 等），
         // 再解析参数类型和返回类型，这样 Tree<U> 中的 U 才能正确解析。
         symtab_.enterScope(ScopeKind::Function);
+        // feature-21 Phase 3（L1）：显式泛型表 `fun f<T, U>` 先注册为 GenericParam，
+        // 再解析参数/返回类型（否则标注里的 T 会被当作未定义类型）。与旧式 `<T>` 的
+        // registerTypeGenerics 用同一 SymKind ⇒ Sema 泛型机制不变；旧式声明
+        // typeParams 为空 ⇒ 本循环不执行（零行为变化）。
+        for (const std::string& tp : f->typeParams) {
+            Symbol g;
+            g.kind = SymKind::GenericParam;
+            g.name = tp;
+            symtab_.define(std::move(g));
+        }
         for (auto& p : f->params) {
             if (p.type) registerTypeGenerics(symtab_, *p.type);
             // bug-07：参数直接写泛型函数类型（`f: fun(U) -> U`）时 U 是裸 NamedType，
@@ -425,8 +459,26 @@ void SemAnalyzer::declareDecl(const Decl& decl) {
             sym.params.push_back(std::move(sp));
         }
         sym.type = f->returnType ? resolveType(*f->returnType) : nullptr;
+        // feature-21 Phase 3（L1）：调用位显式类型实参（`f<int>(...)`）按本表位置绑定
+        //（CallInfer 消费）。显式声明优先；为空时按签名首次出现顺序收集旧式 `<T>`
+        // 泛型名 —— 旧式声明的行为与 L1 前逐字一致（此前 typeParams 恒为空 ⇒
+        // 调用位显式实参只落在构造器分支）。
+        sym.typeParams = f->typeParams;
+        if (sym.typeParams.empty()) {
+            auto addUnique = [&](const TypeExpr* t) {
+                if (!t) return;
+                forEachGenericRef(*t, [&](const std::string& g) {
+                    if (std::find(sym.typeParams.begin(), sym.typeParams.end(), g)
+                        == sym.typeParams.end())
+                        sym.typeParams.push_back(g);
+                });
+            };
+            for (const auto& p : f->params) addUnique(p.type.get());
+            addUnique(f->returnType.get());
+        }
         symtab_.exitScope();
 
+        sym.where = f->where.get();   // feature-21 Phase 7：泛型约束载体
         symtab_.defineGlobal(std::move(sym));
         return;
     }
@@ -453,9 +505,185 @@ void SemAnalyzer::declareDecl(const Decl& decl) {
         }
         sym.type = m->returnType ? resolveType(*m->returnType) : nullptr;
         symtab_.exitScope();
+        sym.where = m->where.get();   // feature-21 Phase 7：泛型约束载体
         symtab_.defineGlobal(std::move(sym));
         return;
     }
+}
+
+// ============================================================
+// enum 声明的注册与校验（change.md §4.4-④ 改动 4 / §4.4-⑤）
+// ============================================================
+
+// enum 声明的注册与校验（形态 1 / 形态 2；形态 3 明确报错）
+// 两段式与 TypeDecl 同款：先前向占位（解决自引用），解析后回填 existing->type
+void SemAnalyzer::declareEnumDecl(const TypeDecl& t) {
+    const auto* et = dynamic_cast<const EnumTypeExpr*>(t.type.get());
+    if (!et) return;
+
+    // ---- (0) 形态 3（泛型绑定）拦截：v1 不做，不留半实现 ----
+    if (et->bindingTypes.size() > 1) {
+        error(t, "enum type supports at most one type binding; "
+                 "generic enum type binding (spectrum 3) is not supported in v1");
+        return;
+    }
+    std::unique_ptr<SemType> binding;
+    if (et->bindingTypes.size() == 1) {
+        binding = resolveType(*et->bindingTypes[0]);
+        if (dynamic_cast<const ErrorSemType*>(binding.get())) {
+            // `<T>`：resolveType 已报 undefined type 'T'；此处补一条可操作的说明
+            error(*et->bindingTypes[0],
+                  "generic enum type binding (spectrum 3) is not supported in v1; "
+                  "bind a concrete type instead (e.g. enum type Code<string>)");
+            return;
+        }
+    }
+
+    // ---- (1) 前向占位（与 TypeDecl 分支同款）----
+    Symbol fwd;
+    fwd.kind = SymKind::TypeAlias;
+    fwd.name = t.name;
+    fwd.isPublic = t.isPublic;
+    fwd.type = ErrorSemType::make();
+    symtab_.defineGlobal(std::move(fwd));
+
+    auto es = std::make_unique<EnumSemType>();
+    es->name = t.name;
+    es->canonicalName = t.name;
+    es->declModule = "";     // F-1：本模块声明 ⇒ 限定名留空；跨模块导入副本由
+                             //      qualifyRecordTypes（SemAnalyzer.cpp:52–75）填成别名
+    es->plainInt = !binding;
+    es->bindingType = binding ? binding->clone() : nullptr;
+
+    checkEnumVariants(t, *et, *es);     // ← §4.4-⑤（约束与常量求值）
+
+    // ---- (2) 回填 ----
+    auto* existing = symtab_.lookupGlobal(t.name);
+    if (existing) existing->type = std::move(es);
+    // 🔴 feature-20 批 3（报红 B3-1）：把 `EnumSemType` 真源**回填到 AST**。
+    //   CodeGen 侧**没有** SemAnalyzer / symtab 通路（`CodeGenerator::generate()` 的形参被
+    //   feature-18 锁定、不含 SemAnalyzer；`symtab_` 是 SemAnalyzer 的 private 成员），
+    //   因此「CodeGen 从 `Symbol::type` 自行装填 `enumTypes_`」只能经此一跳落地：
+    //   回填的指针**就是** `Symbol::type` 的同一对象 ⇒ CodeGen 第一遍据此装填
+    //   `enumTypes_`（§4.4-⑨「SemType 获取约定」(a) 的主路径 / §4.8 Step 0 准入 gate）。
+    //   仓内既有写法用 `const_cast` 写回语义标注（先例：ExprInferMisc.cpp 的
+    //   `const_cast<MemberAccessExpr&>(e).enumVariantAccess = true`）。
+    if (existing && existing->type)
+        const_cast<TypeDecl&>(t).inferredType = existing->type.get();
+}
+
+// 「编译期常量」白名单判定（v1 最小实现；无常量求值器，故只认这几类 AST 形态）
+// 返回 true = 编译期常量；false 时 why 写入可读原因（逐条给出反例提示）
+bool SemAnalyzer::isCompileTimeConstant(const ASTNode& e, const EnumSemType& curEnum,
+                                       std::string& why) const {
+    if (dynamic_cast<const IntLiteral*>(&e) ||
+        dynamic_cast<const FloatLiteral*>(&e) ||
+        dynamic_cast<const BoolLiteral*>(&e) ||
+        dynamic_cast<const StringLiteral*>(&e) ||
+        dynamic_cast<const NoneLiteral*>(&e)) {
+        return true;
+    }
+    // 另一 enum 的变体（EnumName.Variant）——跨声明引用；恒量（variant 身份）
+    if (auto* ma = dynamic_cast<const MemberAccessExpr*>(&e)) {
+        if (auto* id = dynamic_cast<const Identifier*>(ma->object.get())) {
+            auto* sym = symtab_.lookup(id->name);
+            if (sym && sym->kind == SymKind::TypeAlias && sym->type) {
+                if (auto* en2 = dynamic_cast<const EnumSemType*>(sym->type.get())) {
+                    for (auto& v : en2->variants) if (v.name == ma->member) return true;
+                    why = "enum type '" + en2->name + "' has no variant '" + ma->member + "'";
+                    return false;
+                }
+            }
+        }
+        (void)curEnum;
+    }
+    // record / 元组构造（Player{...}）：Sema 只做类型检查，不产生值（S3 §5 推论 4）
+    // ⇒ v1 允许其作为关联值，实际构造交给 CodeGen（§4.4-⑩ 批 B）
+    // 注：仓内该节点统一为 RecordExpr（`e.typeName` 非空即具名字面量；不存在独立的
+    //     NamedRecordExpr 类型 —— 实施批 2 最小修正，见报告 §报红 B2-2）
+    if (dynamic_cast<const RecordExpr*>(&e)) {
+        return true;
+    }
+    why = "expression is not a compile-time constant (v1 allows literals, "
+          "enum variants and record/tuple literals)";
+    return false;
+}
+
+// variant 约束校验（形态 1 / 形态 2）
+void SemAnalyzer::checkEnumVariants(const TypeDecl& t, const EnumTypeExpr& et, EnumSemType& es) {
+    std::set<std::string> seenNames;
+    std::set<int64_t>     seenInts;     // 裁定 B：显式值必须互不相同
+    int64_t nextAuto = 0;               // 未写值 ⇒ 自增（首个从 0 起）
+
+    for (const auto& v : et.variants) {
+        // (a) variant 名唯一
+        if (!seenNames.insert(v.name).second) {
+            error(v.line, v.col, "duplicate enum variant '" + v.name + "' in enum '" + t.name + "'");
+            continue;
+        }
+        // (a2) 壳保留名（§4.4-⑨ 改动 4）：生成的壳自带 `_Tag`（嵌套 `enum class`）与
+        //      `_tag`（身份字段）⇒ 变体名撞这两个名字会让 `Color::_Tag` 一词两义
+        //      （既是嵌套类型名、又要做静态单例名）⇒ 直接报错，不留坏 C++、不做半实现。
+        if (v.name == "_Tag" || v.name == "_tag") {
+            error(v.line, v.col, "'" + v.name + "' is reserved for the generated enum shell "
+                  "(the shell has a nested 'enum class _Tag' and a '_tag' identity field); "
+                  "rename this variant");
+            continue;
+        }
+        EnumVariantSem sv;
+        sv.name = v.name;
+
+        if (es.plainInt) {
+            // ---- 形态 1 ----
+            if (v.value) {
+                auto* i = dynamic_cast<const IntLiteral*>(v.value.get());
+                if (!i) {
+                    error(v.line, v.col, "explicit enum variant value must be an integer constant "
+                          "(spectrum 1); got a non-integer expression");
+                    continue;
+                }
+                if (i->value < 0) {
+                    error(v.line, v.col, "explicit enum variant value must be non-negative "
+                          "(int-backed enum, spectrum 1)");
+                    continue;
+                }
+                if (!seenInts.insert(i->value).second) {
+                    error(v.line, v.col, "duplicate explicit enum value " + std::to_string(i->value)
+                          + "; each explicit value may appear only once (it would break "
+                            "identity-based equality)");
+                    continue;
+                }
+                sv.hasExplicitValue = true;
+                sv.intValue = i->value;
+                nextAuto = i->value + 1;      // 后续未写值继续自增
+            } else {
+                sv.intValue = nextAuto++;
+            }
+        } else {
+            // ---- 形态 2 ----
+            if (!v.value) {
+                error(v.line, v.col, "enum variant of a type-bound enum must have an explicit value "
+                      "(e.g. " + v.name + " = <constant>)");
+                continue;
+            }
+            std::string why;
+            if (!isCompileTimeConstant(*v.value, es, why)) {
+                error(v.line, v.col, "enum variant value must be a compile-time constant: " + why);
+                continue;
+            }
+            auto vt = inferExpr(*v.value);       // 复用既有推断（含 record 字面量类型检查）
+            if (es.bindingType && !isAssignable(*es.bindingType, *vt)) {
+                error(v.line, v.col, "enum variant value type '" + vt->toString()
+                      + "' does not match enum binding type '" + es.bindingType->toString() + "'");
+                continue;
+            }
+            sv.valueType = std::move(vt);
+            sv.valueExpr = v.value.get();
+        }
+        es.variants.push_back(std::move(sv));
+    }
+    // (b) 底层类型选择所需信息（CodeGen 用；此处仅记录最大值/数量，见 §4.4-⑨）
+    //     空 enum（0 variant）合法：不选底层宽度以外的任何值语义
 }
 
 } // namespace Aura

@@ -61,6 +61,12 @@ static bool needsExpectedType(const ASTNode& arg) {
 
 std::unique_ptr<SemType> SemAnalyzer::substitute(
     const SemType& type, const std::string& genericName, const SemType& concrete) {
+    // feature-21 P8：Any 的 inner 递归替换（applyGenericMap 经本函数实现 2.7 的要求）
+    if (auto* a = dynamic_cast<const AnySemType*>(&type)) {
+        auto n = std::make_unique<AnySemType>();
+        if (a->inner) n->inner = substitute(*a->inner, genericName, concrete);
+        return n;
+    }
     // GenericSemType(name) → concrete；否则深拷贝
     if (auto* g = dynamic_cast<const GenericSemType*>(&type)) {
         if (g->name == genericName) return concrete.clone();
@@ -148,6 +154,7 @@ std::unique_ptr<SemType> SemAnalyzer::substitute(
             ms.throws = m.throws;
             ms.hasDefault = m.hasDefault;
             ms.hasCppImpl = m.hasCppImpl;
+            ms.where = m.where;   // feature-21 Phase 7：约束随深拷贝带走
             n->methods.push_back(std::move(ms));
         }
         return n;
@@ -175,7 +182,8 @@ void SemAnalyzer::checkCallArgs(
     const std::vector<const SemType*>& formalTypes,
     const std::vector<std::unique_ptr<ASTNode>>& args,
     std::map<std::string, std::unique_ptr<SemType>>& genericMap,
-    size_t defaultCount) {
+    size_t defaultCount,
+    const WhereClause* where) {
     // 参数数量检查（支持默认参数：实参数量在 [min, total] 内合法）
     size_t total = formalTypes.size();
     size_t min   = total - defaultCount;
@@ -227,6 +235,10 @@ void SemAnalyzer::checkCallArgs(
     if (conflict) {
         error(callNode, "conflicting type arguments for generic parameter(s) in call to '" + calleeName + "'");
     }
+    // feature-21 Phase 7：泛型约束的实例化检查（参数位）
+    // 审查 1.2：Sema 没有 ok_ 成员 ⇒ 用 diag_ 的错误状态跳过，避免级联误报
+    if (diag_.hasErrors()) return;
+    if (where) evaluateWhere(*where, genericMap, callNode);
     // #1：record 字面量实参 canonicalName 传播——inferRecordExpr 只按期望反推字段、
     // 不写 canonicalName；必须由 propagateCanonicalName 写入（含 GenericSemType{Optional}
     // / OptionalSemType / UnionSemType 分支对 some(record) 实参的下钻），否则

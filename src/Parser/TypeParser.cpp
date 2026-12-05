@@ -28,6 +28,17 @@ std::unique_ptr<TypeExpr> Parser::parseUnionType() {
 }
 
 std::unique_ptr<TypeExpr> Parser::parsePrimaryType() {
+    // feature-21：编译期类型引用 #Name / #ns.Name
+    if (check(TokType::Hash)) return parseMetaTypeName();
+    // feature-21：`type` 作为类型表达式（#T: type）
+    if (check(TokType::Type)) {
+        auto tok = advance();
+        auto n = std::make_unique<NamedType>();
+        setNodePos(n.get(), tok);
+        n->name = "type";
+        return n;
+    }
+
     // 泛型类型引用 <T>
     if (check(TokType::Less)) {
         advance(); // <
@@ -92,6 +103,18 @@ std::unique_ptr<TypeExpr> Parser::parsePrimaryType() {
         }
 
         return ft;
+    }
+
+    // feature-21 Phase 3（L1）：显式泛型声明 `fun f<T>(x: T)` —— 类型标注中命中当前
+    // 声明的泛型名的裸标识符直接解析为 GenericTypeRef（与旧式 `<T>` 同一个 AST 表示，
+    // Sema 无需第二套机制）。activeTypeParams_ 为空时（含旧式 `fun f(x: <T>)`）本分支
+    // 恒不命中 ⇒ 既有解析路径逐字不变。
+    if (check(TokType::Identifier) && isActiveTypeParam(peek().lexeme)) {
+        auto tok = advance();
+        auto n = std::make_unique<GenericTypeRef>();
+        setNodePos(n.get(), tok);
+        n->name = tok.lexeme;
+        return n;
     }
 
     // 命名类型，可能是泛型实例化: Name<T> 或 Name<A, B>
@@ -170,6 +193,24 @@ std::unique_ptr<TypeExpr> Parser::parsePrimaryType() {
     return nullptr;
 }
 
+// feature-21 Phase 1（S4）：`#Name` / `#ns.Name`（进入时 current = `#`）。
+// 名字以 `#` 前缀形式存进 NamedType::name（Sema 侧靠前缀识别编译期类型引用）。
+std::unique_ptr<TypeExpr> Parser::parseMetaTypeName() {
+    auto tok = advance(); // '#'
+    if (!(check(TokType::Identifier) || isKeywordIdent(peek().type))) {
+        error("expected type name after '#'");
+        return nullptr;
+    }
+    auto n = std::make_unique<NamedType>();
+    setNodePos(n.get(), tok);
+    n->name = "#" + advance().lexeme;
+    while (match(TokType::Dot)) {
+        n->namespacePrefix.push_back(n->name);
+        n->name = consume(TokType::Identifier, "expected type name after '.'").lexeme;
+    }
+    return n;
+}
+
 // ============================================================
 // 模式解析
 // ============================================================
@@ -213,7 +254,24 @@ std::unique_ptr<Pattern> Parser::parseSinglePattern() {
         return pat;
     }
 
+    // enum 变体【限定名】模式（Color.Red）：与 ExprParser.cpp:261–285 的成员访问同形，
+    // 复用 parseCall() 建 MemberAccessExpr；是否真的是变体由 Sema 按 scrutinee
+    // 类型定向判定（本处只解决「当前是硬语法错误」的问题，见 S2 §8-R2）
+    // ⚠️ 报红（见 scripts/enum_impl_b1_report.md §「报红」R-3）：change.md §4.4-③ 原文写
+    //    `pat->value = parsePrimary();`（注释称「直接复用 parsePrimary() 建 MemberAccessExpr」），
+    //    但成员访问**不在** `parsePrimary()`（ExprParser.cpp:325–444）里，而在
+    //    `parseCall()`（:184–323，成员访问构造点 :261–285）⇒ 照原文落地只消费 `Color`、
+    //    把 `.` 留给 `consume('=>')`，恰好复现本改动要修掉的那条
+    //    `expected '=>' in match case`。故此处改为 `parseCall()`（最小语义修正）。
+    if (check(TokType::Identifier) && peekNext().type == TokType::Dot) {
+        auto pat = std::make_unique<ConstantPattern>();
+        pat->value = parseCall();
+        return pat;
+    }
+
     // 类型模式: TypeName [variableName]
+    // ⚠️ 裸名 variant（Red）与类型模式（int n / User）语法同形 ⇒ 保持 TypePattern，
+    //    由 Sema 按 scrutinee 类型的 variant 表定向解析（裁定 C；Sema 侧见 §4.4-⑧）
     if (check(TokType::Identifier)) {
         auto pat = std::make_unique<TypePattern>();
         pat->typeName = advance().lexeme;
@@ -233,13 +291,34 @@ std::unique_ptr<Pattern> Parser::parseSinglePattern() {
 
 Param Parser::parseParam() {
     Param p;
-    auto& nameTok = consume(TokType::Identifier, "expected parameter name");
-    p.name = nameTok.lexeme;
+    // feature-21 Phase 1（S4）：`#T` 形参（编译期类型/值参数），名字保留 `#` 前缀。
+    bool hashParam = match(TokType::Hash);
+    auto& nameTok = consume(TokType::Identifier,
+                            hashParam ? "expected type parameter name after '#'"
+                                      : "expected parameter name");
+    p.name = (hashParam ? "#" : "") + nameTok.lexeme;
 
     if (match(TokType::Colon)) {
         p.type = parseType();
         // 默认参数：name: type = expr
         if (match(TokType::Assign)) {
+            // feature-13 C2（第二轮修正）：默认值改用真实表达式解析，与完整解析路径同构。
+            //
+            // 旧做法（已废）：扫描态调 trySkipValueTokens() 跳 token。实测失败 ——
+            // 该函数为防向逆吞声明，显式拒绝把 Fun 当作值的首 token，
+            // 而默认值恰好可以是闭包字面量 fun() -> int { ... }，
+            // 所以该迴避策略对这一形态天然不成立。
+            //
+            // 为何用 parseExpr：默认值的结束边界（逗号 / 右括号）是语法
+            // 事实，只有真实语法分析器能全面覆盖；自写跳 token 近似实现
+            // 必然在新形态上翻车。默认值属声明签名的一部分（不知道它
+            // 从哪里结束就无法确定参数列表的边界），与「扫描跳过
+            // body」并不矛盾：不建 body 节点依然由 parseFunDecl/
+            // parseMethodDecl 的 skipBlockTokens() 分支保证。
+            //
+            // 不再区分 scanOnly_ 的理由：存下 defaultExpr 对扫描产物无害
+            // （FuncSkeleton 只取参数类型串），且保留了两条路径对同一源
+            // 码产出相同 params 这一性质。
             p.defaultExpr = parseExpr();
         }
     }
@@ -276,8 +355,15 @@ InterfaceMethodSig Parser::parseInterfaceMethodSig() {
     //   ...      → C++ 桥接方法（CppBridge，aura 无实现 c++ 有实现）
     //   无       → 纯虚（record 必须实现）
     if (check(TokType::LBrace)) {
-        sig.bodyKind = InterfaceMethodSig::BodyKind::DefaultAura;
-        sig.defaultBody = parseBlock();
+        if (scanOnly_) {
+            // feature-13 C2：声明级扫描 —— 默认方法体只跳过，不建 AST。
+            // bodyKind 保持 Pure：扫描段的用途是「声明骨架」（接口名/方法名/签名），
+            // 默认方法体本身不属于骨架；C3 汇总段需要 body 时走完整解析路径。
+            skipBlockTokens();
+        } else {
+            sig.bodyKind = InterfaceMethodSig::BodyKind::DefaultAura;
+            sig.defaultBody = parseBlock();
+        }
     } else if (match(TokType::Ellipsis)) {
         sig.bodyKind = InterfaceMethodSig::BodyKind::CppBridge;
     }

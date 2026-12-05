@@ -1,4 +1,4 @@
-﻿cmake_minimum_required(VERSION 4.1)
+cmake_minimum_required(VERSION 4.1)
 
 # 深度调试选项：开启后切换到 MSYS2 CLANG64 的 clang 并启用 AddressSanitizer
 # 默认关闭，使用环境变量配置的 g++（UCRT64 GCC，即当前常规模式）
@@ -15,6 +15,13 @@ else()
 endif()
 
 project(Aura)
+
+# ccache：重复构建/切分支后命中对象缓存（2026-11-08）
+find_program(CCACHE_PROGRAM ccache)
+if(CCACHE_PROGRAM)
+    set(CMAKE_CXX_COMPILER_LAUNCHER "${CCACHE_PROGRAM}")
+    message(STATUS ">>> ccache: ${CCACHE_PROGRAM}")
+endif()
 
 # 默认 Debug 编译
 if(NOT CMAKE_BUILD_TYPE)
@@ -47,86 +54,39 @@ endif()
 # 禁用 C++20 模块自动扫描（本项目不使用模块）
 set(CMAKE_CXX_SCAN_FOR_MODULES OFF)
 
-set(AURA_SOURCES
-    src/main.cpp
-    src/TokType.cpp
-    src/Lexer.cpp
-    src/ASTPrinter.cpp
-    src/Parser/Parser.cpp
-    src/Parser/DeclParser.cpp
-    src/Parser/StmtParser.cpp
-    src/Parser/ExprParser.cpp
-    src/Parser/TypeParser.cpp
-    src/Sema/SemType.cpp
-    src/Sema/SymbolTable.cpp
-    src/Sema/SemAnalyzer.cpp
-    src/Sema/SemTypeUtils.cpp
-    src/Sema/Assignability.cpp
-    src/Sema/GenericSubstitution.cpp
-    src/Sema/TypeResolution.cpp
-    src/Sema/CanonicalPropagation.cpp
-    src/Sema/Checker/DeclChecker.cpp
-    src/Sema/Checker/TypeResolver.cpp
-    src/Sema/Checker/BodyChecker.cpp
-    src/Sema/Checker/StmtChecker.cpp
-    src/Sema/Checker/StmtFlow.cpp
-    src/Sema/Checker/StmtSync.cpp
-    src/Sema/Checker/ExprInfer.cpp
-    src/Sema/Checker/CallInfer.cpp
-    src/Sema/Checker/ExprInferMisc.cpp
-    src/CodeGen/CodeGen.cpp
-    src/CodeGen/TypeMap.cpp
-    src/CodeGen/DeclGen.cpp
-    src/CodeGen/DeclFun.cpp
-    src/CodeGen/DeclTParams.cpp
-    src/CodeGen/StmtGen.cpp
-    src/CodeGen/ExprGen.cpp
-    src/CodeGen/ExprBinary.cpp
-    src/CodeGen/ExprCall.cpp
-    src/CodeGen/ExprMethodCall.cpp
-    src/CodeGen/ExprAccess.cpp
-    src/CodeGen/ExprClosure.cpp
-    src/CodeGen/ExprClosureArgs.cpp
-    src/CodeGen/ExprClosureCallableObj.cpp
-    src/CodeGen/ExprClosureCaptures.cpp
-    src/CodeGen/ExprClosureOldPath.cpp
-    src/CodeGen/CoroDecide.cpp
-    src/CodeGen/StmtLet.cpp
-    src/CodeGen/UnionBoxing.cpp
-    src/CodeGen/StmtControl.cpp
-    src/CodeGen/StmtTry.cpp
-    src/CodeGen/StmtSync.cpp
-    src/CodeGen/StmtSpawn.cpp
-    src/CodeGen/StmtMatch.cpp
-    src/Module/ModuleManager.cpp
-    src/Diag/DiagnosticEngine.cpp
-)
-
-set(AURA_HEADERS
-    src/ASTWalker.h
-    src/TokType.h
-    src/Token.h
-    src/Lexer.h
-    src/ASTPrinter.h
-    src/Parser.h
-    src/AST/ASTNode.h
-    src/AST/Expr.h
-    src/AST/Stmt.h
-    src/AST/Type.h
-    src/Sema/SemType.h
-    src/Sema/Symbol.h
-    src/Sema/SymbolTable.h
-    src/Sema/SemAnalyzer.h
-    src/Sema/BuiltinRegistry.h
-    src/CodeGen/CodeGen.h
-    src/Module/ModuleManager.h
-    src/Diag/Diagnostic.h
-    src/Diag/DiagnosticEngine.h
-)
+# ---- 源码：递归收集，不再手动维护列表 ----
+# CONFIGURE_DEPENDS：新增/删除 .cpp/.h 时由构建系统自动检测并重新配置；
+# 没有文件变化时不触发 reconfigure（增量构建保持原样）。
+# 排除构建产物目录（若 build 目录误落在 src 下）。
+file(GLOB_RECURSE AURA_SOURCES CONFIGURE_DEPENDS
+    "${CMAKE_CURRENT_SOURCE_DIR}/src/*.cpp")
+file(GLOB_RECURSE AURA_HEADERS CONFIGURE_DEPENDS
+    "${CMAKE_CURRENT_SOURCE_DIR}/src/*.h")
+list(FILTER AURA_SOURCES EXCLUDE REGEX "/build/")
+list(FILTER AURA_HEADERS EXCLUDE REGEX "/build/")
 
 add_executable(aurac ${AURA_SOURCES} ${AURA_HEADERS})
 
 target_include_directories(aurac PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src)
+
+# ---- 运行期库子模块 ----
+# runtime/ 作为子目录参与根构建：`cmake --build build` 会一并增量构建 aura_rt；
+# runtime 没有变化时 ninja 不会重编。runtime/CMakeLists.txt 仍可单独配置：
+#   cmake -S runtime -B runtime/build   （ASAN_Test.ps1 走这条路径）
+add_subdirectory(runtime)
+
+# ---- 单元测试（可选，默认关）----
+# 打开后 test/ 作为子模块进入根构建，CLion 的 CMake 面板就能看到
+# `aura_tests` / `aura_tests_<category>` 目标并直接右键运行。
+#   · 命令行：cmake -S . -B build -DAURA_BUILD_TESTS=ON
+#   · CLion ：Settings → Build, Execution, Deployment → CMake → Debug
+#             → CMake options 追加 -DAURA_BUILD_TESTS=ON → Reload CMake Project
+# 关着的时候 test/build 仍可独立构建（`cmake -S test -B test/build`）。
+option(AURA_BUILD_TESTS "把 test/ 作为子模块一起构建（CLion 可见测试目标）" OFF)
+if(AURA_BUILD_TESTS)
+    enable_testing()
+    add_subdirectory(test)
+endif()
 
 # ASAN 模式下：编译后将 ASAN 动态运行时 DLL 复制到 aurac 输出目录
 # 这样 aurac.exe 同目录就有 libclang_rt.asan_dynamic-x86_64.dll，运行时自动找到

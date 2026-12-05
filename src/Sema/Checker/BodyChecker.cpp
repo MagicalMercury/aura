@@ -1,3 +1,5 @@
+#include <algorithm>
+
 #include "Sema/SemAnalyzer.h"
 
 namespace Aura {
@@ -10,33 +12,33 @@ namespace Aura {
 void SemAnalyzer::checkDefaultArgRules(const ASTNode& declNode,
                                        const std::vector<Param>& params) {
     bool seenDefault = false;
-    for (auto& p : params) {
-        if (!p.defaultExpr) {
+    for (const auto& [name, type, defaultExpr] : params) {
+        if (!defaultExpr) {
             if (seenDefault)
-                error(declNode, "parameter '" + p.name
+                error(declNode, "parameter '" + name
                       + "': default argument must be trailing");
             continue;
         }
         seenDefault = true;
         // v1 限制：泛型参数不支持默认值（isAssignable 对未绑定 T 语义未定义）
-        if (p.type && dynamic_cast<const GenericTypeRef*>(p.type.get())) {
-            error(declNode, "parameter '" + p.name
+        if (type && dynamic_cast<const GenericTypeRef*>(type.get())) {
+            error(declNode, "parameter '" + name
                   + "': default argument not supported on generic parameter");
         }
         // 默认值表达式声明处求值检查（inferExpr 写入 defaultExpr->inferredType，C5 复用）。
         // 带参数类型作为期望（P1-1）：`x: Optional<float> = none()` 的默认 none() 需形参
         // Optional<float> 反推元素，否则推断为 Optional<error> → CodeGen none() 分支报错
         std::unique_ptr<SemType> pt;
-        if (p.type) pt = resolveType(*p.type);
-        auto dt = inferExpr(*p.defaultExpr, pt ? pt.get() : nullptr);
+        if (type) pt = resolveType(*type);
+        auto dt = inferExpr(*defaultExpr, pt ? pt.get() : nullptr);
         if (dynamic_cast<const ErrorSemType*>(dt.get())) {
-            error(*p.defaultExpr, "invalid default argument for parameter '" + p.name + "'");
+            error(*defaultExpr, "invalid default argument for parameter '" + name + "'");
             continue;
         }
-        if (p.type) {
+        if (type) {
             if (!isAssignable(*pt, *dt))
-                error(*p.defaultExpr, "default argument type mismatch for parameter '"
-                      + p.name + "': expected '" + pt->toString() + "', got '"
+                error(*defaultExpr, "default argument type mismatch for parameter '"
+                      + name + "': expected '" + pt->toString() + "', got '"
                       + dt->toString() + "'");
         }
     }
@@ -47,12 +49,9 @@ void SemAnalyzer::checkDefaultArgRules(const ASTNode& declNode,
 // 递归判断语句是否在所有路径上以 return/throw 终结（终结后语句不可达）
 // ============================================================
 bool SemAnalyzer::blockAllPathsReturn(const BlockStmt& block) {
-    for (auto& s : block.stmts) {
-        if (!s) continue;
-        // 一旦遇到终结语句（return/throw），其后的语句不可达
-        if (stmtAllPathsReturn(*s)) return true;
-    }
-    return false;
+    return std::ranges::any_of(block.stmts, [](const auto& s) {
+        return s && stmtAllPathsReturn(*s);
+    });
 }
 
 bool SemAnalyzer::stmtAllPathsReturn(const Stmt& stmt) {
@@ -77,16 +76,14 @@ bool SemAnalyzer::stmtAllPathsReturn(const Stmt& stmt) {
     }
     if (auto* m = dynamic_cast<const MatchStmt*>(&stmt)) {
         if (m->cases.empty()) return false;
-        for (auto& c : m->cases) {
-            if (!c.body) return false;
-            // case body 可为 BlockStmt 或表达式
-            if (auto* blk = dynamic_cast<const BlockStmt*>(c.body.get())) {
-                if (!blockAllPathsReturn(*blk)) return false;
-            } else {
-                return false;  // 表达式体不可能含 return
-            }
-        }
-        return true;
+        return std::ranges::all_of(m->cases, [](const auto& mc) {
+            if (!mc.body) return false;
+
+            auto* blk = dynamic_cast<const BlockStmt*>(mc.body.get());
+            // 如果 blk 为空（转换失败），直接返回 false (对应原代码的 else 分支)
+            // 如果 blk 不为空，则判断 blockAllPathsReturn
+            return blk && blockAllPathsReturn(*blk);
+        });
     }
     // 循环（while/loop/for/sync for）可能执行 0 次 → 视为可落入函数尾
     // lock/sync/spawn/表达式/声明等 → 保守不返回
@@ -147,7 +144,7 @@ void SemAnalyzer::checkFunBody(const FunDecl& decl) {
     // G4：压入泛型函数栈（函数体/闭包体检查期间 containsUnresolvedGeneric 据此
     // 判定签名引用的泛型参数可引用），退出函数体时恢复
     fnGenericStack_.push_back(std::move(fnGenerics));
-    FnCtxGuard fc(*this, retType ? retType->clone() : nullptr, decl.throws);
+    [[maybe_unused]] FnCtxGuard fc(*this, retType ? retType->clone() : nullptr, decl.throws);
 
     // 默认参数声明规则检查（尾部连续、类型可赋值、泛型参数拒绝）
     checkDefaultArgRules(decl, decl.params);
@@ -228,7 +225,7 @@ void SemAnalyzer::checkMethodBody(const MethodDecl& decl) {
     // G4：压入泛型函数栈（方法体/闭包体检查期间 containsUnresolvedGeneric 据此
     // 判定签名引用的泛型参数可引用），退出方法体时恢复
     fnGenericStack_.push_back(std::move(fnGenerics));
-    FnCtxGuard fc(*this, retType ? retType->clone() : nullptr, decl.throws);
+    [[maybe_unused]] FnCtxGuard fc(*this, retType ? retType->clone() : nullptr, decl.throws);
 
     // 默认参数声明规则检查（尾部连续、类型可赋值、泛型参数拒绝）
     checkDefaultArgRules(decl, decl.params);

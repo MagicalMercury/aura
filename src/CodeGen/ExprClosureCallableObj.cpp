@@ -9,43 +9,54 @@ namespace Aura {
 namespace {
 
 // 参数/返回值 C++ 类型 → CallArg 形态判定与装拆箱转换（erased 边界专用）
+//
+// 🔴 feature-20 批 8（bug-108）：与 `ExprClosureArgs.cpp` 的同一组助手**逐字同步**
+//   （两处曾各持一份旧判据 ⇒ 同族的「判据分叉」风险）。本 TU 当前**未调用**这些助手
+//   （死代码，仅保持两份不漂移；如需清理请单独批处理），但一旦被启用，`isEnum` 必须由
+//   调用点用 `isEnumValueSemType(sem)`（CodeGen.h / ExprGen.cpp 的判据同源入口）算出。
+//   值语义枚举经 **I64 槽** 承载 `_tag`（零 runtime 改动；`CallArg` 无值类型槽）。
 bool erasedIsPtrCpp(const std::string& t) {
     if (t == "int32_t" || t == "double" || t == "bool") return false;
     if (t == "void" || t == "aura_rt::NoneType") return false;
     return true;   // 其余一律 GC 指针（T*/Optional*/Variant*/CallableObj*/auto 保守为指针）
 }
-std::string erasedKindName(const std::string& t) {
+std::string erasedKindName(const std::string& t, bool isEnum) {
+    if (isEnum) return "aura_rt::CallArg::Kind::I64";
     if (t == "double") return "aura_rt::CallArg::Kind::F64";
     if (!erasedIsPtrCpp(t)) return "aura_rt::CallArg::Kind::I64";
     return "aura_rt::CallArg::Kind::Ptr";
 }
-// 实参表达式 → CallArg::of 参数（值提升 / GC 指针上转 GcObject*）
-std::string erasedArgToCallArg(const std::string& cppTy, const std::string& expr) {
+// 实参表达式 → CallArg::of 参数（值提升 / GC 指针上转 GcObject* / enum 取 _tag）
+std::string erasedArgToCallArg(const std::string& cppTy, const std::string& expr, bool isEnum) {
+    if (isEnum) return "(int64_t)((" + expr + ")._tag)";
     if (!erasedIsPtrCpp(cppTy))
         return cppTy == "double" ? "(double)(" + expr + ")" : "(int64_t)(" + expr + ")";
     return "static_cast<aura_rt::GcObject*>(" + expr + ")";
 }
 // 适配函数内：CallArg 槽值 → 目标形参 C++ 值
-std::string erasedSlotToParam(const std::string& cppTy, const std::string& slot) {
+std::string erasedSlotToParam(const std::string& cppTy, const std::string& slot, bool isEnum) {
+    if (isEnum) return cppTy + "{static_cast<" + cppTy + "::_Tag>(" + slot + ".v.i)}";
     if (!erasedIsPtrCpp(cppTy)) {
         if (cppTy == "double") return "(" + slot + ".v.f)";
-        std::string castTy = cppTy == "bool" ? "bool" : "int32_t";
+        const std::string castTy = cppTy == "bool" ? "bool" : "int32_t";
         return "(" + castTy + ")(" + slot + ".v.i)";
     }
     return "static_cast<" + cppTy + ">(" + slot + ".v.p)";
 }
 // 适配函数内：invoke 返回值 → CallArg（void/None 先执行调用后返回 none）
-std::string erasedRetToCallArg(const std::string& retCpp, const std::string& call) {
+std::string erasedRetToCallArg(const std::string& retCpp, const std::string& call, bool isEnum) {
     if (retCpp == "void" || retCpp == "aura_rt::NoneType")
         return call + ";\n" + std::string(10, ' ') + "return aura_rt::CallArg::none();";
-    std::string cast = !erasedIsPtrCpp(retCpp)
+    if (isEnum) return "return aura_rt::CallArg::of((int64_t)((" + call + ")._tag));";
+    const std::string cast = !erasedIsPtrCpp(retCpp)
         ? (retCpp == "double" ? "(double)(" + call + ")"
                               : "(int64_t)(" + call + ")")
         : "static_cast<aura_rt::GcObject*>(" + call + ")";
     return "return aura_rt::CallArg::of(" + cast + ");";
 }
 // 调用端：invokeErased 返回 CallArg → 期望 C++ 返回类型
-std::string erasedResultUnpack(const std::string& retCpp, const std::string& var) {
+std::string erasedResultUnpack(const std::string& retCpp, const std::string& var, bool isEnum) {
+    if (isEnum) return retCpp + "{static_cast<" + retCpp + "::_Tag>(" + var + ".v.i)}";
     if (retCpp == "int32_t") return "(int32_t)(" + var + ".v.i)";
     if (retCpp == "bool")    return "(bool)(" + var + ".v.i)";
     if (retCpp == "double")  return "(" + var + ".v.f)";
@@ -119,7 +130,7 @@ std::string CodeGenerator::genFunExprCallableObj(const ClosureGenSpec& spec)
     for (size_t i = 0; i < e.params.size(); ++i) paramCpp.push_back(paramCppType(i));
     std::string base = "aura_rt::CallableObj<" + retCpp;
     for (auto& pc : paramCpp) base += ", " + pc;
-    base += ">";
+    base += '>';
 
     // ---- 捕获槽三源（B1：this/receiver、GC 根变量 .get()、普通变量 decltype）----
     struct CapSlot { std::string auraKey; std::string slotName; std::string cppType; std::string initExpr; };
@@ -143,15 +154,28 @@ std::string CodeGenerator::genFunExprCallableObj(const ClosureGenSpec& spec)
     // captured）。此处返回该名在当前作用域的表达式串；空串 = 非嵌套情形（原生成
     // 路径逐字不变，最小改动面）。键为 safeName(名)，与 addSlot 的 auraKey 同源。
     auto nestedSlotExpr = [&](const std::string& sn) -> std::string {
-        if (currentClosureCaptures_.empty()) return std::string();
-        auto it = currentClosureCaptures_.find(sn);
+        if (currentClosureCaptures_.empty()) return {};
+        const auto it = currentClosureCaptures_.find(sn);
         return it == currentClosureCaptures_.end() ? std::string() : it->second;
     };
     if (needsThisCapture) {
         // this/receiver 槽（cap_recv）：源取 receiverThisSourceExpr()（方法入口句柄
         // .get()，捕获时点求值——句柄保护窗口在闭包构造前）
-        addSlot(safeName(currentReceiverName_), "cap_recv",
-                currentReceiverCppType_ + "*", receiverThisSourceExpr());
+        // feature-12 批次 3（5.1）：按 receiver 类型分流——
+        //   • 接口/迭代器视图 receiver（isIfaceViewTypeName）：receiver 是【栈上
+        //     视图值】{fnPtr, self}，不能作 `T*` 指针槽（逃逸即悬垂，主 Agent 探针
+        //     实测段错误 0xC0000005）→ 走【视图值槽】：槽按值存整个视图，desc 由
+        //     GcViewSlot traits 复合偏移 + sizeof(void*) 追踪 self（与下方 L175-185
+        //     的 viewSlots 分支同机制，零新增机制）；init 取 ViewRoot::get()（视图值
+        //     拷贝，捕获时点求值——与栈上源解耦）。
+        //   • record 等 GC 指针 receiver：保持 `T*` 指针槽 + `.get()` 取最新地址。
+        if (isIfaceViewTypeName(currentReceiverCppType_)) {
+            addSlot(safeName(currentReceiverName_), "cap_recv",
+                    currentReceiverCppType_, receiverThisSourceExpr());
+        } else {
+            addSlot(safeName(currentReceiverName_), "cap_recv",
+                    currentReceiverCppType_ + "*", receiverThisSourceExpr());
+        }
     }
     for (auto& cn : captures) {
         if (needsThisCapture && cn == currentReceiverName_) continue;
@@ -172,7 +196,7 @@ std::string CodeGenerator::genFunExprCallableObj(const ClosureGenSpec& spec)
         // （捕获时点求值——句柄保护窗口在闭包构造前；与栈上源解耦）。机制性消灭
         // 旧路径 ViewRoot Global init-capture「句柄值随 lambda 拷贝进 GC 堆对象 →
         // 依赖 relocateGlobalRootPtrs 手术」缺陷面。
-        if (spec.viewSlots.count(cn)) {
+        if (spec.viewSlots.contains(cn)) {
             // bug-71：init 走作用域映射（嵌套捕获外层视图槽 → __c->cap_x）；类型优先
             // 沿用 viewRootTypes_（纯类型串，与新作用域无关）——仅当其为 decltype(<裸名>)
             // 形态（形参捕获，DeclFun.cpp:47）且确实发生嵌套捕获时才在内层断链，
@@ -184,7 +208,7 @@ std::string CodeGenerator::genFunExprCallableObj(const ClosureGenSpec& spec)
                     nestedSrc.empty() ? sn + ".get()" : nestedSrc);
             continue;
         }
-        if (gcRootVarNames_.count(cn)) {
+        if (gcRootVarNames_.contains(cn)) {
             // GC 根变量：槽位直接存指针（.get() 取值——槽即 GC 追踪对象，
             // 机制性消灭 GcRootHandle init-capture 缺陷族 #14/#32/#52）
             // bug-71 同款：嵌套捕获时 init 取外层槽值（槽即指针，无需再 .get()）；
@@ -198,8 +222,14 @@ std::string CodeGenerator::genFunExprCallableObj(const ClosureGenSpec& spec)
             // 普通变量（值捕获）：类型 decltype（[&] IIFE 内可见，捕获时点拷贝）
             // bug-71：init / 类型同源走作用域表达式——嵌套捕获时为 __c->cap_x，
             // decltype(成员访问) 即外层槽类型（合法且同型）
+            // bug-113：源变量若 cv 限定（enum 值接收者的 `const Color self`、`const n = 5`
+            // 等），`decltype(src)` 即 const 限定 ⇒ 槽成员是只读的，而下方填槽生成
+            // `槽 = 变量` ⇒ g++ "assignment of read-only member" / "passing 'const T' as
+            // 'this'"（aurac 抛的是生 C++ 错误）。值捕获是**拷贝**语义，源的只读限定
+            // 不必带到槽上 ⇒ remove_const_t 去限定（不用 decay_t：数组/函数退化会改动
+            // 槽类型，可能影响 GcViewSlot/desc 的判定）。
             const std::string src = nestedSrc.empty() ? sn : nestedSrc;
-            addSlot(sn, "cap_" + sn, "decltype(" + src + ")", src);
+            addSlot(sn, "cap_" + sn, "std::remove_const_t<decltype(" + src + ")>", src);
         }
     }
 
@@ -223,6 +253,15 @@ std::string CodeGenerator::genFunExprCallableObj(const ClosureGenSpec& spec)
     }
     oss << ") {\n";
     indentLevel_++;
+    // 🔵 feature-18 P4b-1 B5 ④-a（change.md 裁定④/⑧、§9-V4）：**闭包**的协程上下文匿名帧。
+    //   ⚠️ **落点订正（如实登记，见回报 §6）**：change.md §3.2 的表述是「lambda 头的 `{` 之后」，
+    //      但**新路径（CallableObj）的闭包体不是 lambda** —— 它是 IIFE 内那个派生 struct 的
+    //      `static … __invoke(…) { … }`（本行就是 `__invoke` 的体首）。若按字面注入到外层
+    //      IIFE（`:221` 的 `[&]() -> base* {`）⇒ 帧会跟着**闭包对象构造**而不是**调用**
+    //      压/弹，语义错位。⇒ 本批取「**调用边界**」= `__invoke` 体首（与 P4a 的函数帧同语义）。
+    //   ⚠️ 门控：仅 `closureIsCoro`（**协程上下文**；非协程闭包不注入 ⇒ 收窄影响面）。
+    if (closureIsCoro)
+        emitAnonFrame(oss, "closure", static_cast<uint32_t>(e.line), e);
     // GC 安全（feature-06 核心 + bug-79 A 方案）：__c 局部变量由 GcRootHandle
     // **Value 模式**（ThreadLocal 作用域）包裹——句柄自持 val_，compact 原位重写 val_；
     // 句柄 non-trivial 析构使该存储在其生命周期内不可被编译器复用，机制性消灭
@@ -233,8 +272,7 @@ std::string CodeGenerator::genFunExprCallableObj(const ClosureGenSpec& spec)
     oss << indentStr() << "aura_rt::GcRootHandle<" << cls << "*> __c_h(__c, aura_rt::GcRootScope::ThreadLocal);\n";
     // GC 指针参数 → 入口 GcRootHandle 包裹（先于体内任何 GC 触发点）
     for (size_t i = 0; i < e.params.size(); ++i) {
-        std::string ptype = paramCpp[i];
-        if (!isGcPointerType(ptype)) continue;
+        if (const std::string& ptype = paramCpp[i]; !isGcPointerType(ptype)) continue;
         std::string vn = safeName(e.params[i].name);
         oss << indentStr() << "aura_rt::GcRootHandle<decltype(" << vn
             << "_raw)> " << vn << "(" << vn << "_raw, aura_rt::GcRootScope::ThreadLocal);\n";
@@ -280,7 +318,7 @@ std::string CodeGenerator::genFunExprCallableObj(const ClosureGenSpec& spec)
     // 参数跟踪注册（stringVarNames_/valueTypeVarNames_ + GC 参数根集合）
     for (size_t pi = 0; pi < e.params.size(); ++pi) {
         registerParamTracking(e.params[pi]);
-        std::string ptype = paramCpp[pi];
+        const std::string& ptype = paramCpp[pi];
         if (isGcPointerType(ptype)) {
             std::string vn = safeName(e.params[pi].name);
             gcRootVarNames_.insert(vn);
@@ -338,7 +376,7 @@ std::string CodeGenerator::genFunExprCallableObj(const ClosureGenSpec& spec)
     // 产物），字符串白名单无法匹配，交由 traits 在实例化期给出正确判定（否则 used/6.aura
     // 该形态回归红线被误伤）。
     for (auto& s : slots) {
-        if (!viewSlotNames.count(s.slotName)) continue;
+        if (!viewSlotNames.contains(s.slotName)) continue;
         if (s.cppType.rfind("decltype(", 0) == 0) continue;
         if (!isIfaceViewTypeName(s.cppType))
             error(e, "closure view capture '" + s.auraKey + "' slot type '" + s.cppType
@@ -346,21 +384,44 @@ std::string CodeGenerator::genFunExprCallableObj(const ClosureGenSpec& spec)
     }
     oss << indentStr() << "static const aura_rt::TypeDescriptor& desc() {\n";
     indentLevel_++;
+    // feature-21 P8（D13）：Any 捕获槽 —— 槽类型 = Any 时**不进** _ptrs（v.p 子偏移会
+    //   让 GC 无条件解引用；I64/F64 的 v.p 是位模式 ⇒ 0xC0000005），改入 _anys（槽起始
+    //   偏移，GC 按 Any::kind 判定）。生成期按 anyValueVarNames_ 选择；生成代码里用
+    //   std::is_same_v 复核，复核失败时该槽不计数（安全地退化为不追踪而非崩）。
+    std::vector<size_t> anySlotIdx;
+    std::vector<std::string> ptrSlotDescs;
+    for (size_t i = 0; i < slots.size(); ++i) {
+        if (anyValueVarNames_.contains(slots[i].auraKey)) anySlotIdx.push_back(i);
+        else ptrSlotDescs.push_back(slotDescs[i]);
+    }
+    // 第 k 个（1-based）「确为 Any」的槽偏移的嵌套选择表达式（与 genDeferredSelectExpr 同型）
+    auto anySelectExpr = [&](auto&& self, size_t pos, size_t k) -> std::string {
+        if (pos >= anySlotIdx.size()) return "0";
+        const auto& s = slots[anySlotIdx[pos]];
+        const std::string cond = "(std::is_same_v<decltype(" + cls + "::" + s.slotName
+            + "), aura_rt::reflect::Any>";
+        const std::string condFull = cond + ")";
+        const std::string off = "__builtin_offsetof(" + cls + ", " + s.slotName + ")";
+        if (k == 1)
+            return "(" + condFull + " ? " + off + " : " + self(self, pos + 1, 1) + ")";
+        return "(" + condFull + " ? " + self(self, pos + 1, k - 1) + " : "
+            + self(self, pos + 1, k) + ")";
+    };
     if (slots.empty()) {
         oss << indentStr() << "static const aura_rt::TypeDescriptor d = { sizeof(" << cls
             << "), 0, nullptr };\n";
     } else {
         oss << indentStr() << "static const size_t _ptrs[] = {\n";
-        for (size_t k = 0; k < slots.size(); ++k) {
+        for (size_t k = 0; k < ptrSlotDescs.size(); ++k) {
             // 第 k+1 个"有效"槽的偏移；有效 = is_convertible(GC指针) || self 成员为
             // GcObject*(视图)；偏移 = GC 指针槽取槽偏移 / 视图槽取槽偏移 + sizeof(void*)
             // （G5 常量；视图布局 {fnPtr, self}）。嵌套条件表达式保证有效槽稳定排前。
             oss << indentStr() << "  " << genDeferredSelectExpr(
-                cls, slotDescs, /*idx=*/0, /*kth=*/k + 1, /*viewSlots=*/viewSlotNames) << ",\n";
+                cls, ptrSlotDescs, /*idx=*/0, /*kth=*/k + 1, /*viewSlots=*/viewSlotNames) << ",\n";
         }
         oss << indentStr() << "};\n";
         oss << indentStr() << "static constexpr size_t _cnt = 0";
-        for (auto& sd : slotDescs) {
+        for (auto& sd : ptrSlotDescs) {
             auto bar = sd.find('|');
             std::string dt = sd.substr(bar + 1);            // decltype 表达式
             // 判据由 viewSlotCoreCond 单点产出 —— 与 _ptrs 内 genDeferredSelectExpr 的
@@ -369,8 +430,23 @@ std::string CodeGenerator::genFunExprCallableObj(const ClosureGenSpec& spec)
             oss << "\n    + ((" << viewSlotCoreCond(dt) << ") ? 1 : 0)";
         }
         oss << ";\n";
-        oss << indentStr() << "static const aura_rt::TypeDescriptor d = { sizeof(" << cls
-            << "), _cnt, _ptrs };\n";
+        if (anySlotIdx.empty()) {
+            oss << indentStr() << "static const aura_rt::TypeDescriptor d = { sizeof(" << cls
+                << "), _cnt, _ptrs };\n";
+        } else {
+            oss << indentStr() << "static const size_t _anys[] = {\n";
+            for (size_t k = 0; k < anySlotIdx.size(); ++k)
+                oss << indentStr() << "  " << anySelectExpr(anySelectExpr, 0, k + 1) << ",\n";
+            oss << indentStr() << "};\n";
+            oss << indentStr() << "static constexpr size_t _anyCnt = 0";
+            for (auto i : anySlotIdx) {
+                oss << "\n    + ((std::is_same_v<decltype(" << cls << "::" << slots[i].slotName
+                    << "), aura_rt::reflect::Any>) ? 1 : 0)";
+            }
+            oss << ";\n";
+            oss << indentStr() << "static const aura_rt::TypeDescriptor d = { sizeof(" << cls
+                << "), _cnt, _ptrs, _anyCnt, _anys };\n";
+        }
     }
     oss << indentStr() << "return d;\n";
     indentLevel_--;

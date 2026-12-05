@@ -6,6 +6,8 @@
 
 其中 `None` 既是值（表示"无"），也是类型标记（表示函数无返回值）。`None` 不能作为变量的声明类型（联合类型除外，如 `int | None`），但函数的返回类型可以写 `None`。
 
+> **标量与 `where` 约束的交叉引用**：`int` / `float` / `bool` 在泛型约束里**内置**视为 `Comparable`，`string` 另有 `Stringer`（内置豁免，不是隐式 `impl`；标量无法声明 impl 方法）。详见 [§17.6.3 使用限制](17-compile-time.md#1763-泛型约束-where函数) 与 [§7.4 内置接口](07-methods-interfaces.md#74-内置接口)。
+
 ```aura
 // --- 基础类型变量声明与使用 ---
 let age: int = 25                // int
@@ -233,7 +235,7 @@ let callback: fun() -> None = fun() {
 callback()                       // 调用
 ```
 
-> **运行时表示与语义**（feature-06）：`fun(A...) -> R` 类型的值运行时为 **GC 堆对象 `CallableObj`**（C++ 侧 `aura_rt::CallableObj<R, A...>*`），与 record/string 同为 GC 托管：闭包捕获槽注册进对象 desc（与 record 字段同构），`mark_sweep` / `compact` 自动追踪/重写捕获指针——**拷贝语义 = 引用语义**（`let g = f` 复制句柄指针，原/副本调用一致；GC 压实后双引用仍有效）。
+> **运行时表示与语义**（feature-06；feature-07 补全各形态）：`fun(A...) -> R` 类型的值运行时为 **GC 堆对象 `CallableObj`**（C++ 侧 `aura_rt::CallableObj<R, A...>*`），与 record/string 同为 GC 托管：闭包捕获槽注册进对象 desc（与 record 字段同构），`mark_sweep` / `compact` 自动追踪/重写捕获指针——**拷贝语义 = 引用语义**（`let g = f` 复制句柄指针，原/副本调用一致；GC 压实后双引用仍有效）。
 >
 > 函数名、闭包字面量、方法值（`p.next`）、构造器引用（`let k = Point`）都可赋给函数类型变量：
 >
@@ -243,6 +245,18 @@ callback()                       // 调用
 > let h: fun() -> int = p.next             // 方法值一等化（绑定 receiver）
 > let k: fun(int, int) -> Point = Point    // 构造器引用
 > ```
+>
+> **feature-07 起，以下形态同样统一为 `CallableObj`**（运行时表示不再有分叉）：
+>
+> | 形态 | 承载类型 | 说明 |
+> |---|---|---|
+> | 递归闭包 | `CallableObj<R, A...>` | 自引用槽（分配后回填），**可逃逸**（见 §5.3.1） |
+> | 捕获视图值（迭代器等） | `CallableObj<R, A...>` | 视图槽，`self` 按子偏移扫描 |
+> | `fun` 类型形参 | `CallableObj<R, A...>*` 直接承载 | 免 `F&&` 转发包装；先物化 callee 再求值实参 |
+> | **协程闭包** | `CallableObj<task<R>, A...>` | `__invoke` 返回 `task<R>`，调用点 `await`（见 §5.6） |
+>
+> **保留边界**（有意设计，非遗漏）：闭包自身泛型（`genericParams` / `returnOnlyGenerics`）与
+> 接口默认方法 receiver 仍打印为 C++ 模板 lambda；对用户**语义一致**（见 §5.7）。
 
 **裸 `Callable` 类型**（feature-06，第 3 层擦除边界）：
 
@@ -284,6 +298,25 @@ let s = t._1                   // "ab"
 - **解构声明**：`let x, y = f()` 按元组字段顺序逐字段绑定；与 const 声明（`const` 不可变）同样支持。
 - **上限 8 个元素**：超过报编译期错误（暂不支持）。
 - **嵌套元组**：元组字段可为元组/任意 GC 类型，GC 按字段类型精确扫描（指针/接口视图字段注册偏移，值字段过滤）。
+
+**枚举类型（`enum type`，feature-20 v1.1）**：
+
+```aura
+enum type Color = { Red, Green, Blue }                        // 形态 1：无关联值（tag = 变体下标）
+enum type WebColor = { Red = 0xFF0000, Green = 0x00FF00 }     // 显式 int 支撑值
+enum type ErrorCode<string> = { not_found = "NOT_FOUND" }     // 形态 2：string 关联值
+```
+
+- **变体访问**：`Color.Red`（类型名 + `.` + 变体名），可赋给带标注的变量（`let c: Color = Color.Red`）；
+- **比较**：`c == Color.Red` / `c != Color.Green` 按**变体身份**比较，不比较关联值；
+- **方法**：`fun (self Color) code() -> int { ... }` 与 record 同款（见 [§7](07-methods-interfaces.md)）；
+- **空枚举**：`enum type Never = { }` 合法（但没有可构造的值）；
+- **`match`**：按变体穷尽匹配，见 [§9](09-pattern-matching.md)；
+- **限制**：形态 3（泛型绑定，如 `enum type Option<T> = { Some }`）v1 **未支持**，Sema 报 `generic enum type binding (spectrum 3) is not supported in v1`；`None` 不能作变体名。
+
+运行期 `reflect` 视角（Phase 8 阶段 3）：`reflect.type("Color").unwrap().kind()` 返回 `"enum"`；`variants()` 返回 `[VariantSpec]`（`name()` / `tag()` / `value()`），`value()` 对无关联值的变体返回 `none()`，对有值变体按 kind 1/2/3（int / float / GC 指针）装箱为 `Any`。跨模块同名类型靠 `TypeInfo.auraName`（Aura 限定名 = 文件 stem + "." + 类型名，如 `a.Color`）区分——`Type.name()` 仍是裸名。
+
+> 实测（2026-12-04）：`reflect.type("Color").unwrap()` ⇒ `name() == "Color"`、`kind() == "enum"`、`variants()` 依次为 `Red` / `Green` / `Blue`、`tag()` 为 `0` / `1` / `2`；`ErrorCode<string>` 的 `not_found.value().unwrap().as_string()` ⇒ `"NOT_FOUND"`。
 
 **接口类型**：
 
@@ -372,3 +405,106 @@ let op: fun(int, int) -> int = fun(a, b) {   // a, b 从声明类型反推
 let r = apply(fun(n) { return n * 2 }, 5)   // n 从泛型映射反推为 int
 let n = count([])                   // 空列表元素类型从形参 [int] 反推
 ```
+
+## 3.6 泛型约束 `where`（Phase 7 已实现）
+
+泛型声明可以带 `where` 子句，声明「类型参数必须满足什么」。`where` 跟在**函数签名 / 类型声明 / 接口声明**之后：
+
+```aura
+fun max(a: <T>, b: <T>) -> T where { T impl Comparable } {   // 调用点检查 T 是否实现 Comparable
+    if a > b { return a }
+    return b
+}
+```
+
+- **目标**：该声明引入的**类型参数**（`<T>` 引入的 `T`），以及**方法**里的 `Self`（`Self` 只能出现在方法的 `where` 里）；
+- **界**（每个目标身上挂的约束）：
+  - `impl I`：该类型实现了接口 `I`；
+  - `by #f`：编译期谓词 `#f`（收 `#reflect.Type`、返回 `bool`）为 `true`，写法见 [§17.6.6](17-compile-time.md)；
+  - 多界包 `{ ... }`：包内 **AND**；`where { T impl Comparable, U impl Stringer }` 这种顶层逗号分隔的多个条目同样 **AND**；
+- **只有目标也合法**：`where { T }` 只声明「`T` 属于本声明」，等价于没有约束；
+- **约束只保证界被满足**，不保证函数体里调用到的接口方法一定可解析。
+
+### 3.6.1 什么时候检查
+
+| 检查位置 | 时机 | 例子 |
+| :-- | :-- | :-- |
+| 函数 / 方法 / 构造调用 | **调用点**的形参位，按推导出的实参类型检查 | `max(1, 2)` ⇒ `T = int`，`int` 在内置表里实现 `Comparable` ⇒ 通过 |
+| 泛型类型实例化 | `Grid<int>` 这类实例化点（经 `applyTypeArgs`） | `type Grid<T> where { T impl Comparable } = { item: T }`；`Grid<Point>` 且 `Point` 无 `impl` ⇒ 报错 |
+| 泛型接口实例化 | `Box<int>` 这类实例化点（经 `resolveType` 的 interface 分支） | `interface Box<T> where { T impl Comparable }`；`Box<Point>` ⇒ 报错 |
+| 方法里的 `Self` | **声明期**（方法所属 receiver 类型是否实现该界） | `fun (self User) m() where { Self impl Cmp }` ⇒ 声明时检查 `User` 是否实现了 `Cmp` |
+
+目标未出现在约束里、或者实参根本没推出类型参数（`cannot infer type parameter(s)`）时，`where` 不重复报错。
+
+### 3.6.2 示例
+
+**正例 1：`impl` 界**（函数）
+
+```aura
+fun max(a: <T>, b: <T>) -> T where { T impl Comparable } {
+    if a > b { return a }
+    return b
+}
+
+fun main(io: Io) throws {
+    if max(1, 2) == 2 { io.println("max-ok") }   // int 视为 Comparable
+}
+```
+
+**正例 2：类型 / 接口实例化时检查**
+
+```aura
+type Grid<T> where { T impl Comparable } = { item: T, n: int }
+
+fun main(io: Io) throws {
+    let g: Grid<int> = { item = 7, n = 1 }       // Grid<int> 实例化：int 满足 Comparable
+    if g.item == 7 { io.println("grid-ok") }
+}
+```
+
+**正例 3：`by #f` 谓词 + 多界包（包内 AND）**
+
+```aura
+#fun is_short(t: #reflect.Type) -> bool { return t.name.len() <= 4 }
+
+fun need(a: <T>) -> T where { T : { impl Comparable, by #is_short } } { return a }
+// T 必须同时满足两条：实现 Comparable，且 is_short(T 的类型名) 为 true
+
+fun main(io: Io) throws {
+    if need(1) == 1 { io.println("pack-ok") }   // int 满足 Comparable，"int" 长度 3 ⇒ 谓词通过
+}
+```
+
+**负例：实参缺少 `impl`**
+
+```aura
+interface Cmp { score() -> int }
+
+type Point = { x: int }
+
+fun need(a: <T>) -> T where { T impl Cmp } { return a }
+
+fun main(io: Io) throws {
+    let p: Point = { x = 1 }
+    let q = need(p)      // 错误：'Point' does not implement 'Cmp' (required by 'where { T ... }')
+}
+```
+
+> 与 `#where` 的区别：`where` 约束**类型参数**（AND 语义），`#where` 约束**挂载点**（OR 语义）——见 [§17.6.1](17-compile-time.md)。泛型语法细节见 [§6](06-generics.md)。
+
+## 3.7 `Any` 类型（reflect 边界，Phase 8）
+
+`Any` 只出现在 **`reflect` 边界**（`[Any]` 实参、`Entry.metadata()` 的字段投影、`VariantSpec.value()` 等）。语义由四条铁律锁定（`plan/reflect-any-design.md` §1.2，Phase 8 全部落地）：
+
+| # | 铁律 | 实现含义 / 实测行为 |
+| :-- | :-- | :-- |
+| **A1** | 能推断 ⇒ **编译期替换为具体类型**（零成本，不产生 `Any`） | `let a: Any = 5` 的产物是 `int32_t a = 5`，`a + 1` 可直接计算（= 6） |
+| **A2** | 推断不出 ⇒ 留 `Any`，**运行期首次定型** | `Any = { type_; Kind; union }`：第一次写入确定 `type_` / `kind`，之后固定 |
+| **A3** | **定型后不可换类型**（编译期或运行期） | 编译期：`let a: Any = 5` 后 `a = "s"` ⇒ `assignment type mismatch: cannot assign 'string' to 'Any<int>'`；运行期：动态 `Any` 首次定型后换 kind/type ⇒ `TypeError: 'Any' already holds 'int', cannot store 'string'` |
+| **A4** | **所有可推导类型都能装箱**（禁止降级） | `list` / `optional` / `union` 都有 `TypeInfo` 生产者；`typeInfoOf` 查不到 = **编译器 bug**（Debug 断言 / Release 返回 `<unknown>`，绝不静默合成临时 `TypeInfo`） |
+
+- **`[2, "d"]` 是允许的**：`let xs: [Any] = [2, "d"]` 的**元素位**按元素自身推断，推断为**联合** `int | string`（C++ `Variant<int32_t, GcString*>*`），不是「一个 `Any` 混两种类型」。A3 禁止的是**同一位置定型后换类型**。
+- **四类表示**：`I64`（`int` / `bool`）、`F64`（`float`）、`Ptr`（GC 指针：`string` / record / `[T]` / `Optional<T>`）、`Nonev`；读取面 `as_int()` / `as_float()` / `as_string()` **按 kind 取值、不跨 kind 转换**（跨 kind 读返回零值 / 空串；`as_string()` 只在 `Ptr` + 类型为内置 `string` 时转型）。
+- **GC 契约**：`v.p` 是 GC 指针（`GcPtrLayout<Any>` 子偏移 + `Array` / `Optional` / record 字段的子偏移追踪），可安全进堆、跨 GC 存活。
+- 运行期 API 见 [§17.6.5](17-compile-time.md#1765-运行期读取挂载reflect-库phase-5b)；`reflect.type_of(v)` 由 `Any` 值探类型。
+

@@ -23,12 +23,10 @@ void CodeGenerator::genSpawnStmt(std::ostream& cpp, const SpawnStmt& stmt,
     }
 
     // === 显式传参模式（spawn (io: Io, n: int) { ... }） ===
-    // 检查用户是否已声明 io / _tasks
+    // 检查用户是否已声明 io（feature-14 P2：_tasks 形参已整体退役，不再检测）
     bool hasIo = false;
-    bool hasTasks = false;
     for (auto& p : stmt.params) {
         if (p.name == "io") hasIo = true;
-        if (p.name == "_tasks") hasTasks = true;
     }
 
     // bug-24：spawn 绑定列表引用 receiver（self/p）→ 该参数是 this 别名（body 内经
@@ -39,12 +37,18 @@ void CodeGenerator::genSpawnStmt(std::ostream& cpp, const SpawnStmt& stmt,
         if (!currentReceiverName_.empty() && p.name == currentReceiverName_)
             needsThisCapture = true;
 
-    // 整条 _tasks.push_back(...) 先写入缓冲 out：显式实参需经 genGcRootedArgs 包装
-    // （bug-42）保护，须在实参求值前备好完整调用串（占位符 {i}）；同名自动绑定路径
-    // 无堆临时值风险，直接透出缓冲。
+    // 整条 requireSync()->addTask(...) 先写入缓冲 out：显式实参需经
+    // genGcRootedArgs 包装（bug-42）保护，须在实参求值前备好完整调用串
+    // （占位符 {i}）；同名自动绑定路径无堆临时值风险，直接透出缓冲。
+    //
+    // feature-14 P2：spawn 产物不再经词法 _tasks 形参传递，改为「生成时刻求值
+    // 最近的 sync 域」——requireSync() 在无域时运行时 panic（change.md §3.1 / Q5），
+    // SyncContext::addTask 内部绑定 SpawnTask{body, owner}（GC-4 创建时绑定）。
+    // ⚠️ 收尾括号配对：本行多一层 '(' （addTask( ），故下方 ":161 的 \"))\" 必须同步
+    //    改为 \")\" —— 那行不含 _tasks，grep 不命中，漏改即坏 C++。
     std::ostringstream out;
     // 生成 lambda 签名为显式参数
-    out << indentStr() << "_tasks.push_back([";
+    out << indentStr() << "aura_rt::requireSync()->addTask([";
     // #56 §1.8：方法上下文 spawn lambda 引用 receiver → init-capture 专属句柄
     //（Global 根：spawn 跨线程/跨挂起逃逸；_sp_this 避免与 _this/_this_root 冲突）。
     // 缺口 3：capture-init 源不写裸 this——闭包/spawn 体内（this 不可见）取外层句柄
@@ -54,13 +58,13 @@ void CodeGenerator::genSpawnStmt(std::ostream& cpp, const SpawnStmt& stmt,
             << "*>(" << receiverThisSourceExpr() << ", aura_rt::GcRootScope::Global)";
     out << "](";
     bool firstParam = true;
-    for (size_t i = 0; i < stmt.params.size(); ++i) {
-        if (!currentReceiverName_.empty() && stmt.params[i].name == currentReceiverName_)
+    for (const auto & param : stmt.params) {
+        if (!currentReceiverName_.empty() && param.name == currentReceiverName_)
             continue;   // receiver 参数 → this 捕获，不声明为参数
         if (!firstParam) out << ", ";
         firstParam = false;
-        out << (stmt.params[i].type ? mapParamType(*stmt.params[i].type) : "auto")
-            << " " << safeName(stmt.params[i].name);
+        out << (param.type ? mapParamType(*param.type) : "auto")
+            << " " << safeName(param.name);
     }
     // #46：body 是否实际引用 io（穿透嵌套 spawn/语言闭包，IdRefCollector 保守收集）。
     // 用户已显式声明 io 参数（hasIo）时无需收集（body 中 io 即该参数）。
@@ -69,7 +73,7 @@ void CodeGenerator::genSpawnStmt(std::ostream& cpp, const SpawnStmt& stmt,
         std::set<std::string> refs;
         IdRefCollector ioCol(refs);
         for (auto& s : stmt.body) if (s) ioCol.collectStmt(*s);
-        bodyRefsIo = refs.count("io") > 0;
+        bodyRefsIo = refs.contains("io");
     }
     // #46 兜底：调用需要 io（显式声明同名绑定 / body 引用需追加）但外层无 io → 干净报错
     if ((hasIo || bodyRefsIo) && !ioInScope_) {
@@ -77,11 +81,28 @@ void CodeGenerator::genSpawnStmt(std::ostream& cpp, const SpawnStmt& stmt,
                     "add an 'io: Io' parameter to the enclosing function");
         return;
     }
-    // 自动追加 io（仅 body 实际引用 io 时，按需）和 _tasks（如果用户未声明）
+    // 自动追加 io（仅 body 实际引用 io 时，按需）
+    // feature-14 P2：_tasks 形参不再追加（域归属改由 requireSync() 运行时解析）
     if (!hasIo && bodyRefsIo) out << ", aura_rt::Io& io";
-    if (!hasTasks) out << ", std::vector<aura_rt::task<void>>& _tasks";
     out << ") -> aura_rt::task<void> {\n";
+    // 🔵 feature-18 P4b-1 B5 ①（change.md 裁定④/⑧、§8.2 B0b）：**协程上下文 lambda 头注入**
+    //   —— 注入点 = lambda 头的 `{` 之后（本行即 `…task<void> {`）⇒ 匿名帧区编号。
+    //   🔴 门控：`emitAnonFrame` 内部随 `metaCollector_` 门控（`NullMetadata` ⇒ 零注入）。
+    emitAnonFrame(out, "spawn", static_cast<uint32_t>(stmt.line), stmt);
     insideSpawn_ = true;
+    // ============================================================
+    // 🔴 bug-98（A″，2026-10-02）：块形态 spawn lambda 体**同样不继承**外层 sync
+    //    块的「延迟协程调用」语义（与调用形态同一条契约，CodeGen.h:1205）。
+    //    lambda 本身是 `-> aura_rt::task<void>` 协程 ⇒ 体内协程调用应立即 co_await，
+    //    而不是登记为 future 等「本块块尾驱动」—— 该 lambda 体并**不** push
+    //    futureBlockStack_ 帧（genSpawnStmt 逐条 genStmt，不走 genBlock）⇒ 延迟登记
+    //    会挂到**外层** frame 上，块尾生成引用越界变量 `co_await r;` 的坏 C++
+    //    （实测：`sync { spawn (io) { let r = worker2(13, io) … } }` ⇒
+    //      `error: 'r' was not declared in this scope`，见 scripts/_bug98/m6d_*）。
+    //    置 false 后该形态生成 `auto r = co_await worker2(13, io);`（正确）。
+    // ============================================================
+    bool savedInsideSyncBlockSpawnBlock = insideSyncBlock_;
+    insideSyncBlock_ = false;
     // #56 §1.8：spawn lambda 体生成期间隔离外层闭包/方法句柄映射（外层闭包内再
     // spawn 引用 self 亦映射自身捕获句柄，不依赖外层 _this_root 可见性）；体后恢复。
     // 缺口 1：协程 lambda init-capture 的 GcRootHandle 存在 g++ 暂存窗口（globalRoots_
@@ -131,6 +152,7 @@ void CodeGenerator::genSpawnStmt(std::ostream& cpp, const SpawnStmt& stmt,
     ioInScope_ = savedIoInScope;
 
     insideSpawn_ = false;
+    insideSyncBlock_ = savedInsideSyncBlockSpawnBlock;   // 🔴 bug-98（A″）：恢复外层 sync 块语义
     currentClosureThisHandle_ = savedClosureHandle;
     currentMethodThisHandle_ = savedMethodHandle;
     out << indentStr() << "    co_return;\n";
@@ -145,19 +167,23 @@ void CodeGenerator::genSpawnStmt(std::ostream& cpp, const SpawnStmt& stmt,
         }
     } else {
         bool firstArg = true;
-        for (size_t i = 0; i < stmt.params.size(); ++i) {
-            if (!currentReceiverName_.empty() && stmt.params[i].name == currentReceiverName_)
+        for (const auto & param : stmt.params) {
+            if (!currentReceiverName_.empty() && param.name == currentReceiverName_)
                 continue;   // receiver 参数不传实参（由 [this] 捕获提供）
             if (!firstArg) out << ", ";
             firstArg = false;
             // 同名自动绑定：外层 GcRootHandle 变量 → 传 .get() 裸指针（guards 已析构，
             // gcRootVarNames_ 已恢复外层状态）
-            std::string pname = safeName(stmt.params[i].name); // 同名自动绑定
-            out << (gcRootVarNames_.count(pname) ? pname + ".get()" : pname);
+            std::string pname = safeName(param.name); // 同名自动绑定
+            out << (gcRootVarNames_.contains(pname) ? pname + ".get()" : pname);
         }
     }
     if (!hasIo && bodyRefsIo) out << ", io";   // #46：仅 body 实际引用 io 时传 io
-    if (!hasTasks) out << ", _tasks";
+    // feature-14 P2：实参不再追加 _tasks。
+    // ⚠️ 收尾括号必须是 "))" —— 两层：
+    //    ① 闭合任务体 lambda 的立即调用 `}(io`  → 一个 ')'
+    //    ② 闭合 L47/L51 的 `addTask(`             → 一个 ')'
+    //    （曾误改为单个 ")" → 生成 `}(io);` 少一层 → g++ 报 "expected ')' before ';'"）
     out << "))";
 
     if (!stmt.args.empty()) {
@@ -167,8 +193,8 @@ void CodeGenerator::genSpawnStmt(std::ostream& cpp, const SpawnStmt& stmt,
         // 调用；实参 inferredType 由 bug-21 Sema 校验（inferExpr）提供。
         std::vector<std::pair<std::string, const SemType*>> gcArgs;
         gcArgs.reserve(stmt.args.size());
-        for (size_t i = 0; i < stmt.args.size(); ++i)
-            gcArgs.emplace_back(genExpr(*stmt.args[i], true), stmt.args[i]->inferredType);
+        for (const auto & arg : stmt.args)
+            gcArgs.emplace_back(genExpr(*arg, true), arg->inferredType);
         std::string callText = genGcRootedArgs(gcArgs, out.str(), true);
         flushHoistPrefix(cpp);   // #31：实参协程 outer 前缀先落盘
         cpp << callText << ";\n";
@@ -178,16 +204,17 @@ void CodeGenerator::genSpawnStmt(std::ostream& cpp, const SpawnStmt& stmt,
 }
 
 // 调用形态（协程 sync 块内）：spawn func(args)
-// 生成：_tasks.push_back([](auto fv..., Io& io, taskvec& _tasks)
-//           -> task<void> { 调用; co_return; }(fv..., io, _tasks));
+// 生成：aura_rt::requireSync()->addTask(
+//           [](auto fv..., Io& io) -> task<void> { 调用; co_return; }(fv..., io));
 void CodeGenerator::genSpawnCallAsCoro(std::ostream& cpp, const SpawnStmt& stmt) {
     // 1. 自由变量 = 调用表达式中所有 Identifier - 函数/类型名 - 内置
     std::set<std::string> allRefs;
     IdRefCollector idCol(allRefs);
     idCol.collectExpr(*stmt.callExpr);   // 含 callee + args
     // #46：callExpr 是否实际引用 io（builtins 排除前记录——io 不进 freeVars）
-    bool refsIo = allRefs.count("io") > 0;
-    std::set<std::string> builtins = {"io", "_tasks"};
+    const bool refsIo = allRefs.contains("io");
+    // feature-14 P2：_tasks 已从闭包自由变量排除集移除（不再有该内部名）
+    const std::set<std::string> builtins = {"io"};
     std::vector<std::string> freeVars;
     // bug-24：调用表达式引用 receiver（self/p）→ 不进 freeVars（this 别名），lambda 改 [this] 捕获
     bool needsThisCapture = false;
@@ -196,8 +223,8 @@ void CodeGenerator::genSpawnCallAsCoro(std::ostream& cpp, const SpawnStmt& stmt)
             needsThisCapture = true;
             continue;
         }
-        if (builtins.count(name)) continue;
-        if (registeredTypes_.count(name)) continue;  // 函数名/类型名不捕获
+        if (builtins.contains(name)) continue;
+        if (registeredTypes_.contains(name)) continue;  // 函数名/类型名不捕获
         // 内置函数名不捕获（同 StmtSync——关联调研发现 (a)：gc_force 等被当自由变量）
         if (BuiltinRegistry::get().hasFunctionName(name)) continue;
         freeVars.push_back(name);
@@ -212,18 +239,48 @@ void CodeGenerator::genSpawnCallAsCoro(std::ostream& cpp, const SpawnStmt& stmt)
     // 2. 协程 lambda：引用 receiver 时 init-capture 专属句柄 _sp_this（#56 §1.8，
     //    Global 根跨线程/跨挂起；capture-init 源同 genSpawnStmt——缺口 3 取外层句柄
     //    .get() / 入口句柄 .get()，不写裸 this）
-    cpp << indentStr() << "_tasks.push_back([";
+    cpp << indentStr() << "aura_rt::requireSync()->addTask([";
     if (needsThisCapture)
         cpp << "_sp_this = aura_rt::GcRootHandle<" << currentReceiverCppType_
             << "*>(" << receiverThisSourceExpr() << ", aura_rt::GcRootScope::Global)";
     cpp << "](";
-    for (auto& v : freeVars)
-        cpp << "auto " << safeName(v) << ", ";
-    if (refsIo) cpp << "aura_rt::Io& io, ";   // #46：callExpr 实际引用 io 才追加
-    cpp << "std::vector<aura_rt::task<void>>& _tasks"
-        << ") -> aura_rt::task<void> {\n";
+    // feature-14 P2：_tasks 形参已移除。原尾部为 `..., Io& io, taskvec& _tasks)`
+    // 或 `..., taskvec& _tasks)`；去掉 _tasks 后逗号归属重新计算（trailing 参数的前
+    // 导逗号）、再补 ")" —— 避免生成 `Io& io, )` 或 `auto fv, )` 坏 C++。
+    bool firstParamDone = false;
+    for (auto& v : freeVars) {
+        if (firstParamDone) cpp << ", ";
+        cpp << "auto " << safeName(v);
+        firstParamDone = true;
+    }
+    if (refsIo) {   // #46：callExpr 实际引用 io 才追加
+        if (firstParamDone) cpp << ", ";
+        cpp << "aura_rt::Io& io";
+        firstParamDone = true;
+    }
+    (void)firstParamDone;
+    cpp << ") -> aura_rt::task<void> {\n";
+    // 🔵 feature-18 P4b-1 B5 ②（change.md 裁定④/⑧、§8.2 B0b / §6.2 C7）：**调用形态 spawn**
+    //   的协程 lambda 头注入（与块形态①**同款同源**：同一 `emitAnonFrame`）。
+    emitAnonFrame(cpp, "spawn(call)", static_cast<uint32_t>(stmt.line), stmt);
     indentLevel_++;
     insideSpawn_ = true;
+    // ============================================================
+    // 🔴 bug-98（A″，2026-10-02）：spawn lambda 体**不继承**外层 sync 块的
+    //    「延迟协程调用」语义 —— CodeGen.h:1205 早已把该不变量写成契约，但此前
+    //    从未实现（`grep -n insideSyncBlock_ src/CodeGen/StmtSpawn.cpp` 曾命中 0）。
+    //
+    //    该 lambda 自身就是 `-> aura_rt::task<void>` 协程、由 sync 域驱动 ⇒ 体内
+    //    协程调用必须在**调用点立即 co_await**。若继承 insideSyncBlock_ == true，
+    //    ExprCall/ExprMethodCall 走 `needAwait = isCoroCall && !isDeferredCoroutineCall()`
+    //    的「延迟」支（feature-14 P2）⇒ 不生成 co_await，且本形态体内**没有 let 绑定**
+    //    ⇒ 不登记 futureVars_ ⇒ 无人驱动 ⇒ 返回的 lazy task 被当表达式语句丢弃
+    //    ⇒ 被 spawn 的协程体**永不启动**（静默无效）。
+    //    置 false 后 genExpr 自行按 isCoroCall 决定（协程目标 ⇒ co_await；非协程
+    //    目标 ⇒ 普通调用），无需任何字符串拼接（避免双源漂移）。
+    // ============================================================
+    bool savedInsideSyncBlockSpawnCall = insideSyncBlock_;
+    insideSyncBlock_ = false;
     // #56 §1.8：spawn lambda 体生成期间隔离外层闭包/方法句柄映射；体后恢复
     std::string savedClosureHandle = currentClosureThisHandle_;
     std::string savedMethodHandle = currentMethodThisHandle_;
@@ -248,16 +305,27 @@ void CodeGenerator::genSpawnCallAsCoro(std::ostream& cpp, const SpawnStmt& stmt)
     // isCoroutine=true：若 callee 为协程函数，genExpr 自动加 co_await；返回值丢弃
     writeLine(cpp, genExpr(*stmt.callExpr, true) + ";");
     insideSpawn_ = false;
+    insideSyncBlock_ = savedInsideSyncBlockSpawnCall;   // 🔴 bug-98（A″）：恢复外层 sync 块语义
     callableObjVars_ = savedSpawnCallableVarsC;   // bug-75: 恢复外层集合
     currentClosureThisHandle_ = savedClosureHandle;
     currentMethodThisHandle_ = savedMethodHandle;
     writeLine(cpp, "co_return;");
     indentLevel_--;
     cpp << indentStr() << "}(";
-    for (auto& v : freeVars)
-        cpp << safeName(v) << ", ";
-    if (refsIo) cpp << "io, ";   // #46：追加了 io 参数才传 io
-    cpp << "_tasks));\n";
+    // feature-14 P2：_tasks 实参已移除；逗号归属重新计算 + 收尾 ")" 配对 addTask(
+    bool firstArgDone = false;
+    for (auto& v : freeVars) {
+        if (firstArgDone) cpp << ", ";
+        cpp << safeName(v);
+        firstArgDone = true;
+    }
+    if (refsIo) {   // #46：追加了 io 参数才传 io
+        if (firstArgDone) cpp << ", ";
+        cpp << "io";
+        firstArgDone = true;
+    }
+    (void)firstArgDone;
+    cpp << "));\n";
 }
 
 // bug-73：调用形态 spawn 的目标是否为协程函数（具名函数 / 协程闭包 / 协程方法）。
@@ -274,8 +342,8 @@ bool CodeGenerator::spawnCallTargetIsCoroutine(const ASTNode& callExpr) const {
     if (auto* call = dynamic_cast<const CallExpr*>(&callExpr)) {
         auto* id = dynamic_cast<const Identifier*>(call->callee.get());
         if (!id) return false;
-        return coroutineFunctions_.count(id->name) > 0
-            || coroClosureNames_.count(id->name) > 0;
+        return coroutineFunctions_.contains(id->name)
+            || coroClosureNames_.contains(id->name);
     }
     if (auto* mc = dynamic_cast<const MethodCallExpr*>(&callExpr)) {
         if (!mc->object || !mc->object->inferredType) return false;
@@ -284,7 +352,7 @@ bool CodeGenerator::spawnCallTargetIsCoroutine(const ASTNode& callExpr) const {
         std::string recvKey = rec->canonicalName;
         size_t lt = recvKey.find('<');
         if (lt != std::string::npos) recvKey = recvKey.substr(0, lt);
-        return coroutineFunctions_.count(recvKey + "." + mc->method) > 0;
+        return coroutineFunctions_.contains(recvKey + "." + mc->method);
     }
     return false;
 }
@@ -301,7 +369,7 @@ void CodeGenerator::genSpawnCallAsThread(std::ostream& cpp, const SpawnStmt& stm
     std::set<std::string> allRefs;
     IdRefCollector idCol(allRefs);
     idCol.collectExpr(*stmt.callExpr);
-    std::set<std::string> builtins = {"io", "_tasks"};
+    std::set<std::string> builtins = {"io"};   // feature-14 P2: _tasks 退役
     std::vector<std::string> freeVars;
     bool ioUsed = false;
     // bug-24：调用表达式引用 receiver（self/p）→ 不进 freeVars（this 别名），lambda 改 [this] 捕获
@@ -312,8 +380,8 @@ void CodeGenerator::genSpawnCallAsThread(std::ostream& cpp, const SpawnStmt& stm
             continue;
         }
         if (name == "io") { ioUsed = true; continue; }
-        if (builtins.count(name)) continue;
-        if (registeredTypes_.count(name)) continue;
+        if (builtins.contains(name)) continue;
+        if (registeredTypes_.contains(name)) continue;
         // 内置函数名不捕获（同 StmtSync——关联调研发现 (a)：gc_force 等被当自由变量）
         if (BuiltinRegistry::get().hasFunctionName(name)) continue;
         freeVars.push_back(name);
@@ -337,12 +405,12 @@ void CodeGenerator::genSpawnCallAsThread(std::ostream& cpp, const SpawnStmt& stm
             << "*>(" << receiverThisSourceExpr() << ", aura_rt::GcRootScope::Global)";
         firstCapture = false;
     }
-    for (size_t i = 0; i < freeVars.size(); ++i) {
+    for (const auto & freeVar : freeVars) {
         if (!firstCapture) cpp << ", ";
         firstCapture = false;
         // bug-72：GC 根 / 视图根自由变量 → Global 根 init-capture（ThreadLocal 句柄副本
         // 在提交线程注册、worker 线程析构 → 摘错 thread-local 根链表 → 扫根 GC UAF）
-        cpp << crossThreadCaptureItem(freeVars[i]);
+        cpp << crossThreadCaptureItem(freeVar);
     }
     if (ioUsed) {
         if (!firstCapture) cpp << ", ";
@@ -370,7 +438,14 @@ void CodeGenerator::genSpawnCallAsThread(std::ostream& cpp, const SpawnStmt& stm
     // std::function<void()> 会擦除返回值并立即析构（initial_suspend = suspend_always）
     // → 协程体静默不执行。改在 worker 内显式驱动至完成（run_to_completion 内部
     // resume 至 completion + 异常重抛；抛出后由 workerLoop 记入 group 异常列表）。
+    // bug-104（B7）：本形态**自己**包 void 版 run_to_completion（语句位置丢弃值）⇒
+    //   生成 callText 期间抑制 genCallExpr 的 run_to_completion_value 自动包装，
+    //   避免 `run_to_completion(run_to_completion_value(...))` 双层（产物形态与
+    //   bug-73 断言逐字一致）。
+    const bool savedSuppressSyncDrive = suppressSyncDriveCoroCall_;
+    suppressSyncDriveCoroCall_ = true;
     std::string callText = genExpr(*stmt.callExpr, false);
+    suppressSyncDriveCoroCall_ = savedSuppressSyncDrive;
     if (spawnCallTargetIsCoroutine(*stmt.callExpr))
         callText = "aura_rt::run_to_completion(" + callText + ")";
     writeLine(cpp, callText + ";");
@@ -473,7 +548,7 @@ void CodeGenerator::genLockStmt(std::ostream& cpp, const LockStmt& stmt,
             if (i > 0) arrInit += ", ";
             arrInit += locks[i].cppExpr;
         }
-        arrInit += "}";
+        arrInit += '}';
         writeLine(cpp, "aura_rt::Mutex* _ms[] = " + arrInit + ";");
         // 2. GcRootHandle 保护每个元素（GC compact 时自动更新指针）
         for (size_t i = 0; i < locks.size(); ++i) {
@@ -502,13 +577,12 @@ void CodeGenerator::genLockStmt(std::ostream& cpp, const LockStmt& stmt,
     indentLevel_++;
     writeLine(cpp, "std::vector<aura_rt::LockGuardVariant> _guards;");
     writeLine(cpp, "_guards.reserve(" + std::to_string(locks.size()) + ");");
-    for (size_t i = 0; i < locks.size(); ++i) {
-        const auto& lk = locks[i];
-        if (lk.typeName == "RWMutexReadView" || lk.typeName == "RWMutexWriteView") {
-            writeLine(cpp, "_guards.emplace_back(" + lk.cppExpr + ");");
+    for (const auto & [cppExpr, typeName] : locks) {
+        if (typeName == "RWMutexReadView" || typeName == "RWMutexWriteView") {
+            writeLine(cpp, "_guards.emplace_back(" + cppExpr + ");");
         } else {
             // Mutex
-            writeLine(cpp, "_guards.emplace_back(aura_rt::__acquire_lock(" + lk.cppExpr + "));");
+            writeLine(cpp, "_guards.emplace_back(aura_rt::__acquire_lock(" + cppExpr + "));");
         }
     }
     if (stmt.body) genBlock(cpp, *stmt.body, false);
@@ -620,13 +694,13 @@ void CodeGenerator::genSpawnAsThread(std::ostream& cpp, const SpawnStmt& stmt) {
 
     // 堆类型显式实参：body 生成期间注册 gcRootVarNames_/gcRootTypes_，参数名引用自动
     // 生成 .get()（闭包体内 GcRootHandle 解引用取最新指针）；body 结束后恢复外层状态
-    struct SavedHeapRoot { std::string name; bool wasRoot; bool hadType; std::string savedType; };
+    struct SavedHeapRoot { std::string name; bool wasRoot{}; bool hadType{}; std::string savedType; };
     std::vector<SavedHeapRoot> savedHeapRoots;
     savedHeapRoots.reserve(heapInitNames.size());
     for (auto& hp : heapInitNames) {
         SavedHeapRoot sr;
         sr.name = hp.first;
-        sr.wasRoot = gcRootVarNames_.count(hp.first) > 0;
+        sr.wasRoot = gcRootVarNames_.contains(hp.first);
         auto it = gcRootTypes_.find(hp.first);
         sr.hadType = it != gcRootTypes_.end();
         if (sr.hadType) sr.savedType = it->second;
@@ -693,15 +767,13 @@ void CodeGenerator::genSpawnAsThread(std::ostream& cpp, const SpawnStmt& stmt) {
 // 返回：未命中 → 裸名（原行为不变）。
 // ============================================================
 std::string CodeGenerator::crossThreadCaptureItem(const std::string& rawName) const {
-    const std::string cn = safeName(rawName);
-    if (gcRootVarNames_.count(cn)) {
-        auto it = gcRootTypes_.find(cn);
-        if (it != gcRootTypes_.end())
+    std::string cn = safeName(rawName);
+    if (gcRootVarNames_.contains(cn)) {
+        if (const auto it = gcRootTypes_.find(cn); it != gcRootTypes_.end())
             return cn + " = aura_rt::GcRootHandle<" + it->second + ">(" + cn
                    + ".get(), aura_rt::GcRootScope::Global)";
-    } else if (viewRootVarNames_.count(cn)) {
-        auto it = viewRootTypes_.find(cn);
-        if (it != viewRootTypes_.end())
+    } else if (viewRootVarNames_.contains(cn)) {
+        if (const auto it = viewRootTypes_.find(cn); it != viewRootTypes_.end())
             return cn + " = aura_rt::ViewRoot<" + it->second + ">(" + cn + ".v, " + cn
                    + ".h.get(), aura_rt::GcRootScope::Global)";
     }
@@ -712,15 +784,13 @@ std::string CodeGenerator::crossThreadCaptureItem(const std::string& rawName) co
 // 形参同样是句柄副本（注册于创建线程、随协程帧在任意线程析构）→ 实参改传 Global 根临时值；
 // `auto` 推导类型与修复前完全一致（GcRootHandle<T> / ViewRoot<T>），lambda 体生成零改动。
 std::string CodeGenerator::crossThreadGlobalArg(const std::string& rawName) const {
-    const std::string cn = safeName(rawName);
-    if (gcRootVarNames_.count(cn)) {
-        auto it = gcRootTypes_.find(cn);
-        if (it != gcRootTypes_.end())
+    std::string cn = safeName(rawName);
+    if (gcRootVarNames_.contains(cn)) {
+        if (const auto it = gcRootTypes_.find(cn); it != gcRootTypes_.end())
             return "aura_rt::GcRootHandle<" + it->second + ">(" + cn
                    + ".get(), aura_rt::GcRootScope::Global)";
-    } else if (viewRootVarNames_.count(cn)) {
-        auto it = viewRootTypes_.find(cn);
-        if (it != viewRootTypes_.end())
+    } else if (viewRootVarNames_.contains(cn)) {
+        if (const auto it = viewRootTypes_.find(cn); it != viewRootTypes_.end())
             return "aura_rt::ViewRoot<" + it->second + ">(" + cn + ".v, " + cn
                    + ".h.get(), aura_rt::GcRootScope::Global)";
     }

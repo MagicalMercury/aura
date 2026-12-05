@@ -3,6 +3,7 @@
 #include "../Sema/SemType.h"
 #include <algorithm>
 #include <functional>
+#include <ranges>
 #include <sstream>
 
 namespace Aura {
@@ -30,7 +31,8 @@ CodeGenerator::collectClosureCaptures(const FunExpr& e) {
     std::set<std::string> paramNames;
     for (auto& p : e.params) paramNames.insert(p.name);
 
-    std::set<std::string> builtins = {"_tasks"};
+    // feature-14 P2：_tasks 内部名已整体退役（spawn 不再有该形参），排除集清空。
+    const std::set<std::string> builtins = {};
     std::vector<std::string> captures;
     // bug-24：方法体内闭包引用 receiver（self）→ 不按普通变量捕获；receiver 由
     // genIdentifier 映射为 this / GcRootHandle（协程形态），捕获列表显式输出 [this]。
@@ -42,10 +44,10 @@ CodeGenerator::collectClosureCaptures(const FunExpr& e) {
             needsThisCapture = true;
             continue;
         }
-        if (declared.count(name))     continue;
-        if (paramNames.count(name))   continue;
-        if (builtins.count(name))     continue;
-        if (registeredTypes_.count(name)) continue;
+        if (declared.contains(name))     continue;
+        if (paramNames.contains(name))   continue;
+        if (builtins.contains(name))     continue;
+        if (registeredTypes_.contains(name)) continue;
         // 内置函数（some/none/str/range/Iterator 等）不捕获——调用点直转 runtime
         if (BuiltinRegistry::get().hasFunctionName(name)) continue;
 
@@ -96,14 +98,14 @@ CodeGenerator::analyzeClosureGenerics(const FunExpr& e) {
                     if (j == i) continue;
                     std::set<std::string> other;
                     if (e.params[j].type) collectTParams(*e.params[j].type, other);
-                    if (other.count(g)) { appearsElsewhere = true; break; }
+                    if (other.contains(g)) { appearsElsewhere = true; break; }
                 }
                 if (!appearsElsewhere && e.returnType) {
                     std::set<std::string> rtGen;
                     collectTParams(*e.returnType, rtGen);
                     // 注意：retGen 就已经是返回类型的泛型，e.returnType 可能包含更多
                     // 简化：检查 g 是否还在闭包级别的返回类型中（非 FunctionType 内部）
-                    if (rtGen.count(g) && !retGen.count(g))
+                    if (rtGen.contains(g) && !retGen.contains(g))
                         appearsElsewhere = true;
                 }
                 if (!retGenStr.empty()) retGenStr += ", ";
@@ -123,7 +125,7 @@ CodeGenerator::analyzeClosureGenerics(const FunExpr& e) {
         for (auto& p : e.params)
             if (p.type) collectTParams(*p.type, paramGen);
         for (auto& g : retGen) {
-            if (!paramGen.count(g)) {
+            if (!paramGen.contains(g)) {
                 genericParams.erase(g);
                 returnOnlyGenerics.insert(g);
             }
@@ -139,7 +141,7 @@ CodeGenerator::analyzeClosureGenerics(const FunExpr& e) {
     // 物化后闭包按具体类型生成普通 lambda（[](int32_t x)->int32_t），不得再声明模板
     // 参数——模板 lambda 无法向具体 std::function<int(int)> 函数模板形参推导匹配。
     std::vector<std::string> excludeNames = currentTParams_;
-    for (auto& [g, cpp] : defaultArgMaterializedTypes_) excludeNames.push_back(g);
+    for (const auto& g : defaultArgMaterializedTypes_ | std::views::keys) excludeNames.push_back(g);
     for (auto& tp : excludeNames) {
         genericParams.erase(tp);
         returnOnlyGenerics.erase(tp);
@@ -153,10 +155,8 @@ CodeGenerator::analyzeClosureGenerics(const FunExpr& e) {
                 size_t comma = cs.find(',', pos);
                 std::string part = cs.substr(pos, comma == std::string::npos
                                                  ? std::string::npos : comma - pos);
-                size_t ts = part.find_first_not_of(" \t");
-                if (ts != std::string::npos) part = part.substr(ts);
-                size_t te = part.find_last_not_of(" \t");
-                if (te != std::string::npos) part = part.substr(0, te + 1);
+                if (size_t ts = part.find_first_not_of(" \t"); ts != std::string::npos) part = part.substr(ts);
+                if (size_t te = part.find_last_not_of(" \t"); te != std::string::npos) part = part.substr(0, te + 1);
                 if (!part.empty() && part != tp) {
                     if (!firstPart) filtered += ", ";
                     filtered += part;

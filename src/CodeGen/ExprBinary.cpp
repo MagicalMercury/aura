@@ -1,3 +1,5 @@
+#include <algorithm>
+
 #include "CodeGen.h"
 #include "../Sema/BuiltinRegistry.h"
 #include "../Sema/SemType.h"
@@ -5,12 +7,37 @@
 
 namespace Aura {
 
+namespace {
+// bug-100（B7）：`+` 字符串链的**纯结构**链长（不调 genExpr、无副作用）。
+//   `collectStringChain` 会对每个叶子调 genExpr（协程调用实参会生成 co_await
+//   物化并递增 argHandleCounter_）；链长 < 3 时其产物被丢弃 ⇒ 同一协程调用被
+//   求值两次（副作用重复）。故先用本函数量长度，>=3 才真正收集。
+int stringChainLen(const BinaryExpr& e) {
+    int leftLen = 1;
+    if (auto* lb = dynamic_cast<const BinaryExpr*>(e.left.get()); lb && lb->op == "+")
+        leftLen = stringChainLen(*lb);
+    return leftLen + 1;   // 右子恒为叶子（与 collectStringChain 的收集规则一致）
+}
+} // namespace
+
+// ============================================================
+// feature-21 Phase 7（S2b）：未绑定泛型参数判定
+// 原为 genBinaryExpr `+` 分支的局部 lambda（行为逐字等价）；提为成员供
+// genMethodCall 的泛型 cmp/to_string 分发共用。
+// ============================================================
+bool CodeGenerator::isUnboundGenericInScope(const SemType* type) const {
+    if (!type) return false;
+    auto* g = dynamic_cast<const GenericSemType*>(type);
+    if (!g || !g->resolvedName.empty()) return false;
+    return std::ranges::any_of(currentTParams_, [&](const auto& tp) { return tp == g->name; });
+}
+
 // ============================================================
 // 链式 + 收集 → concat_multi 脱糖
 // ============================================================
 
 std::vector<std::string> CodeGenerator::collectStringChain(const BinaryExpr& e,
-                                                           bool isCoroutine) {
+                                                           const bool isCoroutine) {
     std::vector<std::string> parts;
 
     // 递归左子树：仅当左子是 BinaryExpr(+) 时继续收集
@@ -49,7 +76,7 @@ bool CodeGenerator::isStringExprInChain(const std::string& s) const {
             return in.substr(0, in.size() - 6);
         return in;
     };
-    return stringVarNames_.count(stripGet(s)) > 0;
+    return stringVarNames_.contains(stripGet(s));
 }
 
 // ============================================================
@@ -57,6 +84,14 @@ bool CodeGenerator::isStringExprInChain(const std::string& s) const {
 // ============================================================
 
 std::string CodeGenerator::genBinaryExpr(const BinaryExpr& e, bool isCoroutine) {
+    // bug-121 双保险：`===` 是编译期专用运算符（主闸门在 Sema::inferBinaryExpr）。
+    // 若 Sema 报错后调用方仍继续生成，这里报同义诊断并返回安全占位，
+    // **绝不生成 `a === b`**（C++ 无该运算符）。
+    if (e.op == "===") {
+        error(e, "'===' is compile-time only");
+        return "false";
+    }
+
     // bug-64：比较（==/!=）一侧为裸 none()，另一侧为 Optional<T>（元素可为模板期
     // 未绑定泛型名）时，把对端元素 C++ 名临时注入 currentReturnElem_，使 genCallExpr
     // none() 分支生成 make_none<elem>()（elem 为模板参数名时由 g++ 实例化推导）。
@@ -86,13 +121,13 @@ std::string CodeGenerator::genBinaryExpr(const BinaryExpr& e, bool isCoroutine) 
             && lt->canonicalName == rt->canonicalName) {
             auto recIt = interfaceImplementations_.find(lt->canonicalName);
             if (recIt != interfaceImplementations_.end()
-                && recIt->second.count("Comparable") > 0) {
+                && recIt->second.contains("Comparable")) {
                 static const std::map<std::string, std::string> kOpToMethod = {
                     {"<",  "less"}, {"<=", "le"}, {">", "greater"}, {">=", "ge"},
                     {"==", "equal"}, {"!=", "ne"},
                 };
                 std::string adapter = safeName(lt->canonicalName) + "Comparable";
-                std::string method = kOpToMethod.at(e.op);
+                const std::string& method = kOpToMethod.at(e.op);
                 std::vector<std::pair<std::string, const SemType*>> cmpArgs;
                 cmpArgs.emplace_back(left, e.left->inferredType);
                 cmpArgs.emplace_back(right, e.right->inferredType);
@@ -119,14 +154,7 @@ std::string CodeGenerator::genBinaryExpr(const BinaryExpr& e, bool isCoroutine) 
         // 依赖 bug-14 的 if constexpr 延迟判定：T=值类型不生成 GcRootHandle 假根）。
         // 必须置于 substring 判定之前：否则 `x + "!"` 仍被右侧 intern_string 子串抢先判
         // rightIsStr（bug-23 过度判定残留）。
-        auto isUnboundGenericInScope = [this](const SemType* type) -> bool {
-            if (!type) return false;
-            auto* g = dynamic_cast<const GenericSemType*>(type);
-            if (!g || !g->resolvedName.empty()) return false;
-            for (const auto& tp : currentTParams_)
-                if (tp == g->name) return true;
-            return false;
-        };
+        // （S2b：原局部 lambda 已提为成员 CodeGenerator::isUnboundGenericInScope，本文件顶部）
         if (isUnboundGenericInScope(e.left->inferredType)
             || isUnboundGenericInScope(e.right->inferredType)) {
             std::vector<std::pair<std::string, const SemType*>> gcArgs;
@@ -156,8 +184,8 @@ std::string CodeGenerator::genBinaryExpr(const BinaryExpr& e, bool isCoroutine) 
                 return s.substr(0, s.size() - 6);
             return s;
         };
-        if (!leftIsStr && stringVarNames_.count(stripGet(left))) leftIsStr = true;
-        if (!rightIsStr && stringVarNames_.count(stripGet(right))) rightIsStr = true;
+        if (!leftIsStr && stringVarNames_.contains(stripGet(left))) leftIsStr = true;
+        if (!rightIsStr && stringVarNames_.contains(stripGet(right))) rightIsStr = true;
 
         // 兜底：基于 Sema 推断类型识别 string（最可靠）
         // 覆盖从函数参数、字段赋值等路径流入的 string 变量，
@@ -174,7 +202,11 @@ std::string CodeGenerator::genBinaryExpr(const BinaryExpr& e, bool isCoroutine) 
         // 链式 + 脱糖为 concat_multi（链长 ≥ 3 且链根为 string 时）
         // 放宽触发条件：leftIsStr || rightIsStr（链中可含 int/bool/double）
         // 非 string 节点用 GcString::from 包装
-        if (leftIsStr || rightIsStr) {
+        // 🔴 bug-100（B7）：**只有确实要脱糖时才收集链** —— collectStringChain 会对每个
+        //    叶子调 genExpr（协程调用实参 ⇒ 生成 co_await 物化 / argHandleCounter_ 递增），
+        //    链长 < 3 时这些产物被丢弃 ⇒ 同一协程调用被求值两次（副作用重复执行；实测
+        //    `str(bump(a))` 生成两份 co_await，第二份是死值）。故先纯结构量链长。
+        if ((leftIsStr || rightIsStr) && stringChainLen(e) >= 3) {
             auto chain = collectStringChain(e, isCoroutine);
             if (chain.size() >= 3 && isStringExprInChain(chain[0])) {
                 // 用 IIFE + GcRootHandle 包裹每个参数，compact 移动对象后自动更新指针
@@ -231,8 +263,8 @@ std::string CodeGenerator::genBinaryExpr(const BinaryExpr& e, bool isCoroutine) 
                 return s.substr(0, s.size() - 6);
             return s;
         };
-        if (!leftIsStr && stringVarNames_.count(stripGet70(left))) leftIsStr = true;
-        if (!rightIsStr && stringVarNames_.count(stripGet70(right))) rightIsStr = true;
+        if (!leftIsStr && stringVarNames_.contains(stripGet70(left))) leftIsStr = true;
+        if (!rightIsStr && stringVarNames_.contains(stripGet70(right))) rightIsStr = true;
 
         auto isStringSemType70 = [](const SemType* type) -> bool {
             if (!type) return false;
@@ -262,7 +294,7 @@ std::string CodeGenerator::genBinaryExpr(const BinaryExpr& e, bool isCoroutine) 
 }
 
 std::string CodeGenerator::genUnaryExpr(const UnaryExpr& e, bool isCoroutine) {
-    std::string operand = genExpr(*e.operand, isCoroutine);
+    const std::string operand = genExpr(*e.operand, isCoroutine);
     if (e.op == "not") return "!(" + operand + ")";
     return "(" + e.op + operand + ")";
 }

@@ -22,9 +22,9 @@ bool CodeGenerator::semTypeIsConcrete(const SemType* t) {
         return semTypeIsConcrete(o->elementType.get());
     if (auto* f = dynamic_cast<const FuncSemType*>(t)) {
         if (!semTypeIsConcrete(f->returnType.get())) return false;
-        for (auto& p : f->paramTypes)
-            if (!semTypeIsConcrete(p.get())) return false;
-        return true;
+        return std::ranges::all_of(f->paramTypes, [](const auto& p) {
+            return semTypeIsConcrete(p.get());
+        });
     }
     return true;   // Prim/None/Record/Union/Interface → 具体
 }
@@ -55,8 +55,7 @@ std::string CodeGenerator::genGcRootedArgs(
     // 无法静态决定是否包装，生成 if constexpr 延迟判定（方案 A）。
     std::vector<bool> deferred(args.size(), false);
     for (size_t i = 0; i < args.size(); ++i) {
-        const SemType* type = args[i].second;
-        if (isHeapSemType(type) && !isIfaceView(type)) {
+        if (const SemType* type = args[i].second; isHeapSemType(type) && !isIfaceView(type)) {
             hasHeap = true;
             deferred[i] = isUnboundGenericSemType(type);
         }
@@ -111,7 +110,17 @@ std::string CodeGenerator::genGcRootedArgs(
         } else if (deferred[i]) {
             // 未绑定泛型实参：仅绑定值（协程参数因 co_await 语法限制放 IIFE 外），
             // GcRootHandle 包装由下方 if constexpr 延迟判定（值类型不包装 / 堆类型保护）
-            if (argIsAwait) {
+            //
+            // 🔴 bug-102(A,2026-10-04)：**惰性协程调用**时（awaitPrefix 非空）本实参无论
+            //   是否自身含 co_await，都必须提升到 IIFE 外 —— 否则 IIFE 返回即析构，
+            //   而惰性协程帧（initial_suspend=suspend_always）存的是引用 ⇒ 悬垂 UAF。
+            //   本例：`io.read_file(<Path 值>)`（Path 命中 deferred 判定，见 ExprGen.cpp
+            //   isDeferredGcRoot）。非协程调用（awaitPrefix 空且非 argIsAwait）保持 IIFE 内
+            //   （IIFE 立即调用 ⇒ 生存期自洽，形态逐字节不变）。
+            //   ⚠️ 安全前提 P1/P2：惰性协程的 `const&` 形参目前仅 io 5 个（已按值化，
+            //   bug-102 B）；用户函数恒按值收参（TypeMap.cpp mapParamType 从不生成 const&）。
+            //   若引入 const& 形参传递，须先修本覆盖条件（反向红线见 mapParamType）。
+            if (!awaitPrefix.empty() || argIsAwait) {
                 outer << "auto " << vi << " = (" << argExpr << ");\n";
             } else {
                 inner << "    auto " << vi << " = (" << argExpr << ");\n";
@@ -184,13 +193,13 @@ std::string CodeGenerator::genGcRootedArgs(
     // Variant*（均继承 GcObject）→ 仍保护（不漏保护）。协程 outer 分支（L85-89 对应
     // argIsAwait）同样覆盖：绑定在 IIFE 外、判定在 IIFE 内，跨 co_await 生命周期保护。
     std::function<std::string(size_t, std::vector<bool>&)> genRegion;
-    genRegion = [&](size_t dIdx, std::vector<bool>& prot) -> std::string {
+    genRegion = [&](const size_t dIdx, std::vector<bool>& prot) -> std::string {
         if (dIdx == deferredIndices.size())
             return "    return " + buildCall(prot) + ";\n";
-        size_t k = deferredIndices[dIdx];
-        std::string vi = "_a" + std::to_string(hid) + "_" + std::to_string(k);
-        std::string hi = "_h" + std::to_string(hid) + "_" + std::to_string(k);
-        std::string cond = "std::is_convertible_v<decltype(" + vi + "), aura_rt::GcObject*>";
+        const size_t k = deferredIndices[dIdx];
+        const std::string vi = "_a" + std::to_string(hid) + "_" + std::to_string(k);
+        const std::string hi = "_h" + std::to_string(hid) + "_" + std::to_string(k);
+        const std::string cond = "std::is_convertible_v<decltype(" + vi + "), aura_rt::GcObject*>";
         std::ostringstream s;
         s << "    if constexpr (" << cond << ") {\n";
         s << "        aura_rt::GcRootHandle<decltype(" << vi << ")> " << hi
@@ -230,10 +239,10 @@ void CodeGenerator::collectMaterializedFromType(
     const TypeExpr& formal, const SemType& arg,
     std::map<std::string, std::string>& out)
 {
-    auto notInOuter = [this](const std::string& name) {
-        for (auto& tp : currentTParams_)
-            if (tp == name) return false;
-        return true;
+    auto notInOuter = [this](const std::string& name) -> bool {
+        return std::ranges::none_of(currentTParams_, [&](const auto& tp) {
+            return tp == name;
+        });
     };
     // 是否为已注册 Aura 类型名（内置/用户 record/接口）。bug-61：Stringer/Comparable
     // 等内置接口仅存于 BuiltinRegistry::auraiInterfaces()（不在 registeredTypes_/
@@ -241,7 +250,7 @@ void CodeGenerator::collectMaterializedFromType(
     // 待绑定泛型形参名 → fnCallMat 裸词替换坏 C++（用户接口 Greeter 命中 interfaceNames_
     // 不受影响，实证根因）。与 collectMaterializedFromSemType 的 isRegisteredName 对齐。
     auto isRegisteredAuraName = [this](const std::string& nm) -> bool {
-        if (registeredTypes_.count(nm)) return true;
+        if (registeredTypes_.contains(nm)) return true;
         if (interfaceNames_.contains(nm)) return true;
         if (BuiltinRegistry::get().findType(nm)) return true;
         for (auto& ai : BuiltinRegistry::get().auraiInterfaces())
@@ -265,8 +274,7 @@ void CodeGenerator::collectMaterializedFromType(
     // <T> 泛型引用：实参可物化时绑定
     if (auto* g = dynamic_cast<const GenericTypeRef*>(&formal)) {
         if (notInOuter(g->name)) {
-            std::string cpp = argCpp(arg);
-            if (!cpp.empty()) out[g->name] = cpp;
+            if (const std::string cpp = argCpp(arg); !cpp.empty()) out[g->name] = cpp;
         }
         return;
     }
@@ -274,8 +282,7 @@ void CodeGenerator::collectMaterializedFromType(
         // 裸名泛型形参（v: T，TypeParser 解析为 NamedType）→ 绑定
         if (n->typeArgs.empty() && notInOuter(n->name)
             && !isRegisteredAuraName(n->name)) {
-            std::string cpp = argCpp(arg);
-            if (!cpp.empty()) out[n->name] = cpp;
+            if (const std::string cpp = argCpp(arg); !cpp.empty()) out[n->name] = cpp;
             return;
         }
         // #48 镜像：显式 Optional<T> 形参（NamedType{name=="Optional", [T]}）——实参与
@@ -296,8 +303,8 @@ void CodeGenerator::collectMaterializedFromType(
                 static const std::string optPrefix = "aura_rt::Optional<";
                 if (auto* gs = dynamic_cast<const GenericSemType*>(&arg)) {
                     if (gs->name == "Optional" && !gs->resolvedName.empty()) {
-                        std::string m = mapSemType(arg);   // "aura_rt::Optional<X...>*"
-                        size_t rt = m.rfind('>');
+                        const std::string m = mapSemType(arg);   // "aura_rt::Optional<X...>*"
+                        const size_t rt = m.rfind('>');
                         if (m.rfind(optPrefix, 0) == 0 && rt != std::string::npos
                             && rt > optPrefix.size())
                             elemCpp = m.substr(optPrefix.size(), rt - optPrefix.size());
@@ -341,7 +348,7 @@ void CodeGenerator::collectDefaultArgGenericMap(
     const std::vector<std::unique_ptr<ASTNode>>& args,
     std::map<std::string, std::string>& out)
 {
-    auto pIt = fnParamTypeExprs_.find(calleeName);
+    const auto pIt = fnParamTypeExprs_.find(calleeName);
     if (pIt == fnParamTypeExprs_.end()) return;
     for (size_t i = 0; i < args.size() && i < pIt->second.size(); ++i) {
         const TypeExpr* ft = pIt->second[i];
@@ -359,10 +366,10 @@ void CodeGenerator::collectMaterializedFromSemType(
     const SemType& formal, const SemType& arg,
     std::map<std::string, std::string>& out)
 {
-    auto notInOuter = [this](const std::string& name) {
-        for (auto& tp : currentTParams_)
-            if (tp == name) return false;
-        return true;
+    auto notInOuter = [this](const std::string& name) -> bool {
+        return std::ranges::none_of(currentTParams_, [&](const auto& tp) {
+            return tp == name;
+        });
     };
     // 实参 → 可物化的 C++ 类型串；返回空表示不可物化（Error / 未绑定泛型且非外层
     // 模板参数）。未绑定泛型实参仅当它是外层模板参数时有 C++ 名（其模板参数名）。
@@ -384,14 +391,14 @@ void CodeGenerator::collectMaterializedFromSemType(
     auto templateInner = [](const std::string& s) -> std::string {
         static const std::string prefix = "aura_rt::Optional<";
         if (s.rfind(prefix, 0) != 0) return "";
-        size_t rt = s.rfind('>');
+        const size_t rt = s.rfind('>');
         if (rt == std::string::npos || rt <= prefix.size()) return "";
         return s.substr(prefix.size(), rt - prefix.size());
     };
     // 是否为已注册类型名（内置/用户/接口）——元素为具体注册名时无需绑定（防误替换）
     auto isRegisteredName = [this](const std::string& name) {
-        if (registeredTypes_.count(name)) return true;
-        if (interfaceNames_.count(name)) return true;
+        if (registeredTypes_.contains(name)) return true;
+        if (interfaceNames_.contains(name)) return true;
         if (BuiltinRegistry::get().findType(name)) return true;
         for (auto& ai : BuiltinRegistry::get().auraiInterfaces())
             if (ai->name == name) return true;
@@ -414,13 +421,13 @@ void CodeGenerator::collectMaterializedFromSemType(
         if (g->name == "Optional" && !g->resolvedName.empty()) {
             // formal 元素（resolvedName <...> 内层）为裸泛型词（如 "T"）、非外层模板参数
             //（外层模板参数由声明提供，闭包直接引用即可）且未注册 → 待绑
-            std::string elem = templateInner(g->resolvedName);
+            const std::string elem = templateInner(g->resolvedName);
             bool bareId = !elem.empty();
-            for (char c : elem)
+            for (const char c : elem)
                 if (!((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z')
                       || (c >= '0' && c <= '9') || c == '_')) { bareId = false; break; }
             if (bareId && notInOuter(elem) && !isRegisteredName(elem)) {
-                std::string cpp = argElemCpp(arg);
+                const std::string cpp = argElemCpp(arg);
                 // bug-62：resolvedName 是 C++ 形态——具体元素（跨模块 Optional<int> 的
                 // "int32_t"，Aura 名 "int" 不在注册表故 isRegisteredName 落空）会被误判
                 // 为裸泛型词。绑定 elem→cpp 只对「真·待实例化泛型形参」有意义：elem 是
@@ -435,8 +442,7 @@ void CodeGenerator::collectMaterializedFromSemType(
         // #48：其余物化 GenericSemType（resolvedName 非空）非裸形参名——不在此绑定
         if (!g->resolvedName.empty()) return;
         if (notInOuter(g->name)) {
-            std::string cpp = argCpp(arg);
-            if (!cpp.empty()) out[g->name] = cpp;
+            if (const std::string cpp = argCpp(arg); !cpp.empty()) out[g->name] = cpp;
         }
         return;
     }
@@ -521,9 +527,9 @@ std::string CodeGenerator::mapSemTypeKeepGeneric(const SemType& semType) {
         // mapSemType 同构；内嵌未绑定泛型递归保留原串，供外层模板作用域引用）
         std::string sig = "aura_rt::CallableObj<";
         sig += f->returnType ? mapSemTypeKeepGeneric(*f->returnType) : "void";
-        for (size_t i = 0; i < f->paramTypes.size(); ++i) {
+        for (const auto & paramType : f->paramTypes) {
             sig += ", ";
-            sig += f->paramTypes[i] ? mapSemTypeKeepGeneric(*f->paramTypes[i]) : "auto";
+            sig += paramType ? mapSemTypeKeepGeneric(*paramType) : "auto";
         }
         sig += ">*";
         return sig;
@@ -538,20 +544,20 @@ std::string CodeGenerator::genFunExpr(const FunExpr& e, bool isCoroutine) {
     // Bug 2-A: 外层函数返回 std::function<...>（fun 类型）时，闭包必须是普通 lambda
     // （协程闭包返回 task<T>，与 std::function<T()> 不兼容），不能协程化。
     // currentReturnCppType_ 在 funSignature/methodSignature 中已赋值。
-    bool outerRetIsFunction = currentReturnCppType_.find("std::function<") != std::string::npos;
+    const bool outerRetIsFunction = currentReturnCppType_.find("std::function<") != std::string::npos;
     // bug-78：改用 closureBodyIsCoro（CoroScanner 同源判据 + 闭包信号集），替代原
     // IoDetector::scan 的「仅 io.xxx 语句」启发式——后者漏判「调用其它协程闭包」与
     // 「纯挂起表达式（无 io.xxx）」两类形态，导致 __invoke 非 task 但 body 含 co_await。
-    bool closureIsCoro = isCoroutine && !ioSync_ && !outerRetIsFunction
+    const bool closureIsCoro = isCoroutine && !ioSync_ && !outerRetIsFunction
                          && closureBodyIsCoro(*e.body);
 
     // === 1. 捕获分析（提取到 collectClosureCaptures） ===
-    ClosureCaptureInfo capInfo = collectClosureCaptures(e);
+    const ClosureCaptureInfo capInfo = collectClosureCaptures(e);
     const std::vector<std::string>& captures = capInfo.captures;
     const bool needsThisCapture = capInfo.needsThisCapture;
 
     // === 2. 泛型分析（提取到 analyzeClosureGenerics） ===
-    ClosureGenericInfo genInfo = analyzeClosureGenerics(e);
+    const ClosureGenericInfo genInfo = analyzeClosureGenerics(e);
 
     // === 3. 检测是否修改捕获变量（决定 mutable 关键字） ===
     bool needsMutable = !captures.empty() && AssignTargetCollector::anyMatch(*e.body, captures);
@@ -561,7 +567,7 @@ std::string CodeGenerator::genFunExpr(const FunExpr& e, bool isCoroutine) {
         needsMutable = CallTargetScanner::anyMatch(*e.body, captures);
 
     // 收集在闭包体内被引用（作为调用参数或直接调用）的捕获变量名
-    std::set<std::string> calledCaptures = CaptureArgScanner::collectMatched(*e.body, captures);
+    const std::set<std::string> calledCaptures = CaptureArgScanner::collectMatched(*e.body, captures);
 
     // === 3.5 feature-06（阶段 B）：CallableObj 路径分流 ===
     // 新路径（GC 堆 CallableObj 派生 + 捕获槽 desc 追踪）迁移：非泛型非协程闭包
@@ -579,10 +585,16 @@ std::string CodeGenerator::genFunExpr(const FunExpr& e, bool isCoroutine) {
         //（视图捕获改走新路径视图值槽；其依赖的 compact globalRoots_ 重定位面收窄）。
         std::set<std::string> viewCaptures;
         for (auto& cn : captures)
-            if (viewRootVarNames_.count(cn)) viewCaptures.insert(cn);
-        bool hasRecursiveCapture = !currentLetName_.empty()
-            && std::find(captures.begin(), captures.end(), currentLetName_) != captures.end();
-        const FuncSemType* inferFst = dynamic_cast<const FuncSemType*>(e.inferredType);
+            if (viewRootVarNames_.contains(cn)) viewCaptures.insert(cn);
+        // feature-12 批次 3（5.1）：接口默认方法 receiver 也是【视图值】——
+        // DeclGen.cpp 默认方法分支把 "self" 注册进 viewRootVarNames_/viewRootTypes_，
+        // 但 receiver 不在 captures（needsThisCapture 单独承载），此处按需补入
+        // viewCaptures，使 cap_recv 槽走视图值槽分支（ExprClosureCallableObj.cpp）。
+        if (needsThisCapture && viewRootVarNames_.contains(currentReceiverName_))
+            viewCaptures.insert(currentReceiverName_);
+        const bool hasRecursiveCapture = !currentLetName_.empty()
+            && std::ranges::find(captures, currentLetName_) != captures.end();
+        const auto* inferFst = dynamic_cast<const FuncSemType*>(e.inferredType);
         // 签名 C++ 可静态映射判定（CallableObj<...> 模板实参必须为合法 C++ 类型）：
         // 形参类型不可含 "auto"/未知占位（未标注且无 Sema 具体反推时兜底 "auto"——
         // 模板 lambda 的 [](auto) 形态，新路径无法表达）；返回类型同理。
@@ -607,9 +619,43 @@ std::string CodeGenerator::genFunExpr(const FunExpr& e, bool isCoroutine) {
         // 判断依据从「闭包自身泛型」剥离：hasGeneric 不再计入 callableParamIndices。
         // feature-07 Step 4: 协程闭包（closureIsCoro）不再排除——走新路径（__invoke 返回
         // aura_rt::task<T>）。签名可静态映射仍为前提（形参/返回类型均合法 C++ 类型）。
-        bool useCallableObj = sigMappable && genInfo.genericParams.empty()
-            && genInfo.returnOnlyGenerics.empty()
-            && !(needsThisCapture && currentReceiverCppType_.empty())
+        // feature-12 批次 1（方案 F）：判据 1/2（genericParams / returnOnlyGenerics）
+        // 不再排除——这两类形态改走 F（具名模板 struct + 成员函数模板
+        // operator()），多态值语义保留。仍排除：接口默认方法 receiver（批次 3）、
+        // 形参自身含未绑定泛型（funcTypeHasOwnUnboundGeneric，仍走旧路径）。
+        // feature-12 批次 2（bug-83 修复，2026-09-15）：条件 2 从「
+        // callableParamIndices 非空即否决」细化为「其中任一形参自身含未绑定泛型才否决」。
+        // 依据（主 Agent 探针实测 used/2 / r3 / probe_g6 三例完全一致）：
+        // callableParamIndices 收的是【所有】FunctionType 形参，而「具体函数类型形参」
+        //（如 fun(int,int)->int）已可由 CallableObj<U,T>* 承载，不应被否决；
+        // 被否决时会落旧路径，而旧路径参数侧 F<idx> 发射不受 hasGeneric 门控
+        //（模板头 L107-111 受门控）→ 发射 F0 形参而模板头未声明 = bug-83。
+        // ⚠️ feature-12 批次 1 修复（2026-09-13，GLM5.3 指令 ①）：判据回退——
+        // 不是「凡 needsThisCapture 一律排除」（那会把 record receiver 闭包也推出
+        // CallableObj 路径，破坏 feature-07 既有行为），而是恢复原判据：
+        // 仅【接口默认方法】（receiver C++ 类型为空）排除——它需要 [this] 裸捕获
+        // 语义（视图地址稳定 + ViewRoot 保活），F/CallableObj 路径都不支持。
+        // 逐形参精确判定：callableParamIndices 中任一形参自身含未绑定泛型 → 才否决
+        //（此时该形参确实无法由 CallableObj 的静态签名承载）。其 SemType 在
+        // inferFst->paramTypes[ci] 直接可取（与 e.params 同序，同为 FuncSemType）。
+        auto hasUnboundGenericCallableParam = [&]() -> bool {
+            if (!inferFst) return false;
+            return std::ranges::any_of(genInfo.callableParamIndices, [&](const size_t ci) {
+                // 1. 越界检查：原代码里的 continue 等价于在这里返回 false (表示当前元素不满足条件，继续找下一个)
+                if (ci >= inferFst->paramTypes.size()) return false;
+
+                // 2. 类型转换与条件判断：原代码里的嵌套 if 等价于这里的 && 短路求值
+                auto* pfs = dynamic_cast<const FuncSemType*>(inferFst->paramTypes[ci].get());
+                return pfs != nullptr && funcTypeHasOwnUnboundGeneric(pfs);
+            });
+        };
+        // feature-12 批次 3（5.1）：条件 3（`needsThisCapture && currentReceiverCppType_
+        // .empty()` 否决）已移除——接口默认方法分支（DeclGen.cpp）现已设
+        // currentReceiverCppType_（接口视图裸名）+ currentMethodThisHandle_（_self_root），
+        // receiver 捕获走【视图值槽】，逃逸安全（含 compact 压实）。仍保留形态：
+        // sigMappable（签名需静态可映射）+ 未绑定泛型形参/闭包自身泛型（F 域）。
+        const bool useCallableObj = sigMappable
+            && !hasUnboundGenericCallableParam()
             && !(inferFst && funcTypeHasOwnUnboundGeneric(inferFst));
         // feature-07 Step 1：递归自引用捕获不再排除——hasRecursiveCapture 传入新路径
         // （cap_self 槽 + IIFE 尾部自填），消灭 `&f` 按引用捕获（栈帧绑定/不可逃逸/
@@ -619,7 +665,50 @@ std::string CodeGenerator::genFunExpr(const FunExpr& e, bool isCoroutine) {
                                           hasRecursiveCapture, viewCaptures, closureIsCoro});
     }
 
-    // === 4. 生成 C++ lambda（提取到 genOldPathLambda） ===
-    return genOldPathLambda(e, capInfo, genInfo, needsMutable, calledCaptures, closureIsCoro);
+    // === 4. 生成 C++ 闭包（feature-12 批次 1 修复：双分支）===
+    // feature-12 批次 1（GLM5.3 指令 ②③）：F 只服务【泛型域】——闭包自身泛型
+    //（genericParams / returnOnlyGenerics）非空时走 genGcUClosure（具名模板 struct
+    // + header 通道 + 多态值保留）。
+    //
+    // ⚠️ feature-12 批次 3 · 5.2（2026-09-16）：判据**合并为单点** `isFClosureDomain`
+    // （与 genGcUClosure 的入口守卫共调），消除"两处拷贝、改动需双改"的隐患。
+    // 该单点现含【形参含未绑定泛型】（方案 D 扩展）——这类签名无法由 CallableObj
+    // 静态承载，改由 F 的成员函数模板表达；若签名引用了外层模板参数（如
+    // `fun (self Box<A>)` 的 A），F 通过「借用参数」（类模板参数）处理，见 genGcUClosure。
+    if (isFClosureDomain(genInfo, dynamic_cast<const FuncSemType*>(e.inferredType)))
+        return genGcUClosure(e, capInfo, genInfo, needsMutable, calledCaptures, closureIsCoro);
+    // ============================================================
+    // feature-12 批次 3 · 5.2 收口完成（2026-09-16）：旧路径 `genOldPathLambda`
+    // 已**正式删除**（415 行）。此处为**永久防御性断言**：若未来有形态落到这里，
+    // 干净报错并打印触发原因，而非静默产出坏 C++。
+    //
+    // 归零证据（2026-09-16 实测，三重）：
+    //   ① 全量回归零触发：1322 单测 + 100 个 .aura 用例（used/1-6 / f07_verify /
+    //      f12_batch3 / f12_defectB）；
+    //   ② 产物逐字比对：删除态 vs 注释态 **94/94 一致、0 差异**；
+    //   ③ 最后一个形态（函数式类型别名引入外层模板参数，`Mapper<A,U>`）已由
+    //      **方案 D「借用参数」**迁入 F 域（见 genGcUClosure）。
+    // ============================================================
+    (void)calledCaptures;
+    {
+        const auto* dbgFst = dynamic_cast<const FuncSemType*>(e.inferredType);
+        std::string why = "unknown";
+        if (dbgFst) {
+            bool cpiGen = false;
+            for (const size_t ci : genInfo.callableParamIndices) {
+                if (ci >= dbgFst->paramTypes.size()) continue;
+                if (auto* pfs = dynamic_cast<const FuncSemType*>(dbgFst->paramTypes[ci].get()))
+                    if (funcTypeHasOwnUnboundGeneric(pfs)) cpiGen = true;
+            }
+            if (cpiGen) why = "callableParamIndices with unbound generic";
+            else if (funcTypeHasOwnUnboundGeneric(dbgFst)) why = "closure own unbound generic";
+            else why = "signature not statically mappable (auto fallback)";
+        }
+        error(e, "internal: closure reached the removed old-path generator "
+                 "(feature-12 batch 3 · 5.2 收口). Trigger: " + why +
+                 ". Please report this .aura source — it should be routed to "
+                 "CallableObj (useCallableObj) or GcUClosure (isFClosureDomain).");
+    }
+    return "";   // 不可达（error 已记录）；返回空串防未定义行为
 }
 } // namespace Aura

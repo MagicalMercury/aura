@@ -113,7 +113,7 @@ struct RangeIter : GcObject {
     T cur_, end_, step_;
     RangeIter(T start, T end, T step) : cur_(start), end_(end), step_(step) {}
     static const TypeDescriptor& desc() {
-        static const TypeDescriptor d = { sizeof(RangeIter<T>), 0, nullptr, 0, nullptr, nullptr };
+        static const TypeDescriptor d = { sizeof(RangeIter<T>), 0, nullptr, 0, nullptr, 0, nullptr, nullptr };
         return d;
     }
     static Optional<T>* nextFn(GcObject* self) {
@@ -148,7 +148,7 @@ struct MapIter : GcObject {
     static const TypeDescriptor& desc() {
         static const size_t offsets[] = { offsetof(Self, src_) + offsetof(Iterator<T>, self) };
         static const TypeDescriptor d = {
-            sizeof(MapIter<T, F>), 1, offsets, 0, nullptr,
+            sizeof(MapIter<T, F>), 1, offsets, 0, nullptr, 0, nullptr,
             [](GcObject* obj) { static_cast<MapIter<T, F>*>(obj)->fn_.~F(); }
         };
         return d;
@@ -207,7 +207,7 @@ struct MapFnIter : GcObject {
             offsetof(Self, fn_)
         };
         static const TypeDescriptor d = {
-            sizeof(MapFnIter<T, U>), 2, offsets, 0, nullptr, nullptr };
+            sizeof(MapFnIter<T, U>), 2, offsets, 0, nullptr, 0, nullptr, nullptr };
         return d;
     }
     static Optional<U>* nextFn(GcObject* self) {
@@ -253,7 +253,7 @@ struct FilterIter : GcObject {
     static const TypeDescriptor& desc() {
         static const size_t offsets[] = { offsetof(Self, src_) + offsetof(Iterator<T>, self) };
         static const TypeDescriptor d = {
-            sizeof(FilterIter<T, F>), 1, offsets, 0, nullptr,
+            sizeof(FilterIter<T, F>), 1, offsets, 0, nullptr, 0, nullptr,
             [](GcObject* obj) { static_cast<FilterIter<T, F>*>(obj)->pred_.~F(); }
         };
         return d;
@@ -304,7 +304,7 @@ struct FilterFnIter : GcObject {
             offsetof(Self, pred_)
         };
         static const TypeDescriptor d = {
-            sizeof(FilterFnIter<T>), 2, offsets, 0, nullptr, nullptr };
+            sizeof(FilterFnIter<T>), 2, offsets, 0, nullptr, 0, nullptr, nullptr };
         return d;
     }
     static Optional<T>* nextFn(GcObject* self) {
@@ -342,7 +342,7 @@ struct FuncIter : GcObject {
     F fn_;
     FuncIter(F fn) : fn_(std::move(fn)) {}
     static const TypeDescriptor& desc() {
-        static const TypeDescriptor d = { sizeof(FuncIter<T, F>), 0, nullptr, 0, nullptr,
+        static const TypeDescriptor d = { sizeof(FuncIter<T, F>), 0, nullptr, 0, nullptr, 0, nullptr,
             [](GcObject* obj) { static_cast<FuncIter<T, F>*>(obj)->fn_.~F(); } };
         return d;
     }
@@ -374,7 +374,7 @@ struct FuncFnIter : GcObject {
     static const TypeDescriptor& desc() {
         static const size_t offsets[] = { offsetof(Self, fn_) };
         static const TypeDescriptor d = {
-            sizeof(FuncFnIter<T>), 1, offsets, 0, nullptr, nullptr };
+            sizeof(FuncFnIter<T>), 1, offsets, 0, nullptr, 0, nullptr, nullptr };
         return d;
     }
     static Optional<T>* nextFn(GcObject* self) {

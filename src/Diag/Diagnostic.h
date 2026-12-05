@@ -45,7 +45,7 @@ enum class DiagCode {
     E019_ImplMismatch,       // impl 接口不匹配
 };
 
-inline const char* diagCodeStr(DiagCode code) {
+inline const char* diagCodeStr(const DiagCode code) {
     switch (code) {
         case DiagCode::E001_ExpectedToken:      return "E001";
         case DiagCode::E002_UnexpectedToken:    return "E002";

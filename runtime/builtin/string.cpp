@@ -8,6 +8,7 @@
 #include "string.h"
 #include "error.h"   // make_value_error（错误转换工厂）
 #include "../gc.h"
+#include <atomic>
 #include <cctype>
 #include <cerrno>
 #include <climits>
@@ -573,7 +574,7 @@ const TypeDescriptor GcRopeNode::_desc = {
     sizeof(GcRopeNode),   // 64 字节
     4,                      // ptrFieldCount = 4
     kGcRopeNodePtrOffsets,
-    0, nullptr, nullptr
+    0, nullptr, 0, nullptr, nullptr
 };
 
 // ============================================================
@@ -680,18 +681,35 @@ namespace {
     // ============================================================
     // intern_string L1 线程局部缓存（64 槽 LRU）
     //
-    // 热点字符串字面量无锁命中，消除 1000 万次循环的锁竞争
-    // key 指向 Aura 源码字符串字面量（编译期常量，永久存活），不会失效
+    // 热点字面量无锁命中，消除 1000 万次循环的锁竞争
+    // [FIX-B112] key 是本缓存**自持的字节副本**（内联 char[]），
+    //   不依赖调用方指针存活。原实现存的是调用方指针 s，调用方复用同一缓冲区
+    //   装入等长不同内容时，memcmp 会「自己和自己比」⇒ 命中旧条目 ⇒ 静默返回旧字符串。
+    //   长度 > kInternL1MaxKey 的字符串**不进 L1**（直接走 L2 g_internPool，仍然正确）。
     // 线程间缓存不一致不影响正确性：L1 未命中走全局锁 double-check
     // ============================================================
-    struct InternCacheEntry { const char* key; size_t keyLen; GcString* val; };
+    static constexpr size_t kInternL1MaxKey = 32;   // 超过则不缓存（直接走 L2 全局池）
+    struct InternCacheEntry {
+        char      key[kInternL1MaxKey];   // 内容字节副本（零堆分配），不持有调用方指针
+        uint32_t  keyLen;
+        GcString* val;
+    };
+    // [FIX-B86-2] GC compaction 代次：任何线程完成 compact 后自增。
+    //   线程局部 L1 缓存里的 val 是【裸指针】，compact 搬运 intern 对象后必须作废；
+    //   原实现只在 GC initiator 自己的线程调用 clear_intern_cache()，
+    //   其他线程的缓存不会被清 -> 命中悬垂指针 -> concat_multi SIGSEGV（bug-86 形态②）。
+    //   改为全局代次：查找时比对，代次不符即整表作废（惰性、无需跨线程遍历）。
+    [[gnu::init_priority(105)]] std::atomic<uint64_t> g_internCacheGen{0};
     static thread_local struct {
         InternCacheEntry entries[64];
         size_t count;
+        uint64_t gen;   // 本缓存填充/校验时所见的 g_internCacheGen
     } tl_internCache;
 
     // L1 缓存插入（LRU 淘汰：新条目放头部，满则淘汰末尾）
     static void internCacheInsert(const char* s, size_t len, GcString* val) {
+        // [FIX-B112] key 容量固定：超长字符串不进 L1（L2 全局池已经保证正确去重）
+        if (len > kInternL1MaxKey) return;
         auto& cache = tl_internCache;
         // 先查重：若已存在则提前到头部（提升命中率）
         for (size_t i = 0; i < cache.count; ++i) {
@@ -706,19 +724,24 @@ namespace {
                 return;
             }
         }
+        // [FIX-B112] 新条目持有**字节副本**，不再存调用方指针 s
+        InternCacheEntry fresh{};
+        if (len > 0) std::memcpy(fresh.key, s, len);
+        fresh.keyLen = static_cast<uint32_t>(len);
+        fresh.val    = val;
         // 不存在：插入头部
         if (cache.count < 64) {
             if (cache.count > 0) {
                 std::memmove(&cache.entries[1], &cache.entries[0],
                              cache.count * sizeof(InternCacheEntry));
             }
-            cache.entries[0] = {s, len, val};
+            cache.entries[0] = fresh;
             ++cache.count;
         } else {
             // 满：淘汰末尾，新条目放头部
             std::memmove(&cache.entries[1], &cache.entries[0],
                          63 * sizeof(InternCacheEntry));
-            cache.entries[0] = {s, len, val};
+            cache.entries[0] = fresh;
         }
     }
 }
@@ -727,8 +750,15 @@ GcString* intern_string(const char* s, size_t len) {
     // 0. L1 线程局部缓存查找（无锁，热点字面量快速命中）
     {
         auto& cache = tl_internCache;
+        // [FIX-B86-2] 代次校验：任何线程 compact 后全局代次自增，本线程旧缓存整表作废
+        const uint64_t curGen = g_internCacheGen.load(std::memory_order_acquire);
+        if (cache.gen != curGen) {
+            cache.count = 0;      // 缓存作废：裸指针可能已被 compact 搬运
+            cache.gen   = curGen;
+        }
         for (size_t i = 0; i < cache.count; ++i) {
             auto& e = cache.entries[i];
+            // [FIX-B112] 两侧都是稳定字节：e.key 是自持副本，s 只在本次调用内读取
             if (e.keyLen == len && std::memcmp(e.key, s, len) == 0) {
                 return e.val;  // 命中
             }
@@ -783,7 +813,10 @@ GcString* intern_string(const char* s) {
 // 下次 intern_string 未命中后从全局池获取正确指针并重新填充。
 // ============================================================
 void clear_intern_cache() {
+    // [FIX-B86-2] 本地清空 + 全局代次自增（使所有线程的 L1 缓存在下次查找时作废）。
+    // 原实现只清本线程 tl_internCache，跨线程 compact 时其他线程仍命中悬垂裸指针。
     tl_internCache.count = 0;
+    g_internCacheGen.fetch_add(1, std::memory_order_acq_rel);
 }
 
 // ============================================================

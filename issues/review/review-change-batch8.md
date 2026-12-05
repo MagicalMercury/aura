@@ -22,7 +22,7 @@ tags:
   - implementation_review
 ---
 
-# 【审查】[ ] **Plan 审查报告：change.md（批次 8：#55 / #29 / #30 / #54 / #32）**
+# 【审查】[ ] **Plan 审查报告：change.md（批次 8：#55 / #29 / #30 / #54 / \#32）**
 
 > **一句话摘要**：执行顺序拓扑、公共辅助提取、#29/#30 修改点行号与生成代码、#32 方向 1 全链路结构、#54 per-instantiation 先例（optional.h desc() 同构）**全部核实成立**；但存在**三个硬伤**——#54 的延迟字段检测条件 `dynamic_cast<GenericTypeRef*>` 对 `val: T` **恒 false**（裸 T 解析为 NamedType，仅 `<T>` 语法产 GenericTypeRef——修复按此实施完全无效）；#55 只修 let 声明侧**未修 genListExpr 的 elemType int32_t 默认兜底**（T=string 实例化 IIFE 内部仍坏 C++，§7 预期不可达）；嵌套 `[[T]]` 列表在 #55 判定与 elemType 两层均不覆盖（repro29_list_nested_T 在复现集内却无法被修复）；另有 §7 文件名与实际 batch8 文件夹大面积错位（repro54_\* 4 个不存在），裁决需修改。
 
@@ -93,7 +93,7 @@ tags:
 ## 5. 最终裁决（Final Verdict）
 
 - [ ] 通过（Approve）
-- [x] **需修改（Changes Requested）** — 拓扑与 #29/#30/#32 主体成立，但 #54 检测条件致命失效、#55/#29 elemType 双缺口使两个复现预期不可达、§7 名录错位使验证方案不可执行。具体修改点：
+- [x] **需修改（Changes Requested）** — 拓扑与 \#29/\#30/#32 主体成立，但 #54 检测条件致命失效、#55/#29 elemType 双缺口使两个复现预期不可达、§7 名录错位使验证方案不可执行。具体修改点：
   1. **#54 检测条件修正（硬性）**：§5.1 的 `dynamic_cast<const GenericTypeRef*>` 改为「`dynamic_cast<const NamedType*>` 且 `typeArgs.empty()` 且 `nt->name ∈ tparams`（cppType 裸名 ∈ tparams 双重确认）」——否则修复完全无效（val: T 恒 NamedType，TypeParser 实证）。
   2. **补 elemType 修复（硬性，#55/#29 联动）**：genListExpr L294-308 补「semElemType=="auto" 且元素 inferredType 未绑定泛型 → elemType = 泛型名」；否则 control29_list_string（§7 预期「编译运行」）在 IIFE 内部仍坏 C++。
   3. **补嵌套列表覆盖（硬性）**：#55 判定改递归「元素链含未绑定泛型」+ elemType 补内层泛型列表形态（"Array\<T\>\*"）——repro29_list_nested_T 在复现集内必须被覆盖。

@@ -18,6 +18,14 @@ static bool canCarryRecordLiteral(const SemType& t) {
         || dynamic_cast<const UnionSemType*>(&t)
         || dynamic_cast<const GenericSemType*>(&t);
 }
+
+// feature-21 Phase 7（S4）：返回边界挂接——把声明侧的 `where` 约束挂到返回的闭包类型上。
+// 只在结果是 FuncSemType 时挂（ErrorSemType / record / 接口等 dynamic_cast 自然跳过）；
+// 列表/元组内部的闭包不递归（与 change.md §2.5.3 的边界一致）。
+static void attachWhere(std::unique_ptr<SemType>& ret, const WhereClause* where) {
+    if (!where || !ret) return;
+    if (auto* f = dynamic_cast<FuncSemType*>(ret.get())) f->where = where;
+}
 } // namespace
 
 std::unique_ptr<SemType> SemAnalyzer::inferCall(const CallExpr& e,
@@ -91,6 +99,57 @@ std::unique_ptr<SemType> SemAnalyzer::inferCall(const CallExpr& e,
             }
             // 与 inferMethodCall 对齐：推断参数类型（CodeGen GcRootHandle 依赖 inferredType）
             for (auto& arg : e.args) if (arg) (void)inferExpr(*arg, elemExpected);
+            // ============================================================
+            // bug-119（B2）：`str(x)` 实参白名单校验（否则静默输出 `true`）
+            // ------------------------------------------------------------
+            // 前提（实测，勿改）：
+            //   · `str` 在 `builtins/builtin.aurai:18-21` 声明为 **4 个重载**
+            //     （int/float/bool/string，均 `...` C++ 桥接）；同名 `define` 只保留第一个
+            //     ⇒ `symtab_.lookup("str")` **查不到**，调用点走本 BuiltinRegistry 分支，
+            //     `findFunction("str", 1)` 命中第一个重载 `str(x: int)`；
+            //   · 本分支**原本完全不做实参类型检查**（只推断实参 + 返回类型）⇒
+            //     `str([1,2,3])` / `str(record)` / `str(Optional<T>)` 全部零诊断通过，
+            //     CodeGen 生成 `aura_rt::string_of(ptr)`，g++ 经 `GcObject* → bool`
+            //     隐式转换命中 `string_of(bool)` ⇒ **静默得到 "true"**。
+            // 判据：可字符串化 = 标量（int/float/bool）/ `string` / **实现 `Stringer` 的
+            //   record**（CodeGen 已有 to_string 分派；实测 `str(P impl Stringer)` 输出
+            //   正确，不走 string_of）。ErrorSemType 放行（已有诊断不叠加）。
+            // 注意：不放行 enum / 接口视图 / Optional / 容器 / 函数值 / `Any` —— 它们
+            //   同样会落到 `string_of(bool)`。匿名 record（canonicalName 空）无法查 impl
+            //   ⇒ 拒绝（用户可先绑定到有 impl 的具体 record 变量）。
+            // ============================================================
+            if (fn->name == "str" && e.args.size() == 1 && e.args[0]
+                && e.args[0]->inferredType) {
+                const SemType* argT = e.args[0]->inferredType;
+                auto stringifiable = [this](const SemType* t) -> bool {
+                    if (!t) return true;                                   // 防御：无类型信息
+                    if (dynamic_cast<const ErrorSemType*>(t)) return true; // 已有诊断不叠加
+                    if (auto* p = dynamic_cast<const PrimSemType*>(t)) {
+                        switch (p->kind) {
+                            case PrimSemType::Int:
+                            case PrimSemType::Float:
+                            case PrimSemType::Bool:
+                            case PrimSemType::String: return true;
+                        }
+                        return false;
+                    }
+                    // 未绑定的泛型形参（泛型函数/方法体内的 `self.v` 类型 T）：实例化后
+                    // 才知具体类型 ⇒ 放行（宁漏勿误；实测 test_codegen_coro 的
+                    // `fun (self Box<T>) runGen(io: Io) { io.println(str(self.v)) }` 必须绿）。
+                    // 已物化泛型（resolvedName 非空，如 `Optional<int>`）不放行。
+                    if (auto* g = dynamic_cast<const GenericSemType*>(t))
+                        return g->resolvedName.empty();
+                    if (auto* r = dynamic_cast<const RecordSemType*>(t))
+                        return !r->canonicalName.empty()
+                            && hasIface(r->canonicalName, "Stringer");
+                    return false;
+                };
+                if (!stringifiable(argT)) {
+                    error(*e.args[0],
+                          "'str' expects a scalar, 'string', or a type implementing "
+                          "'Stringer' (got '" + argT->toString() + "')");
+                }
+            }
             // some(v)/none()：Optional 构造（T 从实参 / 未知，返回 Optional）
             if (fn->name == "some") {
                 auto ot = OptionalSemType::make(
@@ -141,7 +200,23 @@ std::unique_ptr<SemType> SemAnalyzer::inferCall(const CallExpr& e,
         for (auto& p : sym->params) formalTypes.push_back(p.type.get());
         size_t dc = 0;
         for (auto it = sym->params.rbegin(); it != sym->params.rend() && it->hasDefault; ++it) ++dc;
-        checkCallArgs(e, callee->name, "function", formalTypes, e.args, genericMap, dc);
+        // feature-21 Phase 3（L1）：调用位显式类型实参 `f<int>(...)` —— 先于 checkCallArgs
+        // 按 sym->typeParams 位置绑定 genericMap（与构造器分支同款：使形参含 T 时 phase 2
+        // 能用精确期望反推、返回类型能代换）。数量不符直接报错。
+        // 旧式无显式 `<...>` 调用：e.typeArgs 为空 ⇒ 走原有推断，零行为变化。
+        if (!e.typeArgs.empty()) {
+            if (e.typeArgs.size() != sym->typeParams.size()) {
+                error(*e.callee, "generic function '" + callee->name + "' expects "
+                      + std::to_string(sym->typeParams.size()) + " type argument(s), got "
+                      + std::to_string(e.typeArgs.size()));
+            } else {
+                for (size_t k = 0; k < e.typeArgs.size(); ++k) {
+                    if (!e.typeArgs[k]) continue;
+                    genericMap[sym->typeParams[k]] = resolveType(*e.typeArgs[k]);
+                }
+            }
+        }
+        checkCallArgs(e, callee->name, "function", formalTypes, e.args, genericMap, dc, sym->where);
         auto result = sym->type ? sym->type->clone() : ErrorSemType::make();
         auto applied = applyGenericMap(std::move(result), genericMap);
         // G4 修复 2：对列表实参的 inferredType 用 genericMap 代换（与返回类型同机制）。
@@ -186,6 +261,7 @@ std::unique_ptr<SemType> SemAnalyzer::inferCall(const CallExpr& e,
                       + "'; bind them via concrete arguments or explicit type arguments");
             }
         }
+        attachWhere(applied, sym ? sym->where : nullptr);   // S4：闭包带出声明侧约束
         return applied;
     }
     // TypeAlias 有显式构造函数（fun (self T) T(...)）→ 作为构造函数调用
@@ -205,7 +281,7 @@ std::unique_ptr<SemType> SemAnalyzer::inferCall(const CallExpr& e,
                 genericMap[sym->typeParams[k]] = resolveType(*e.typeArgs[k]);
             }
         }
-        checkCallArgs(e, callee->name, "constructor", formalTypes, e.args, genericMap, dc);
+        checkCallArgs(e, callee->name, "constructor", formalTypes, e.args, genericMap, dc, sym->where);
         // 泛型 record 构造调用点 receiver 泛型 T 无法从形参推导时的干净报错。
         // 泛型 record B<T> 的 ctor 形参若不含 T（如 B(f: Transform<int>)），
         // collectMethodTParams 仍按 receiverTypeArgs 模板化 B_ctor → C++ 函数模板
@@ -285,7 +361,9 @@ std::unique_ptr<SemType> SemAnalyzer::inferCall(const CallExpr& e,
         // → Sema 误报 cannot assign。非泛型 record 与形参不含 T 的泛型 ctor（genericMap
         // 空）不受影响。
         auto result = sym->type ? sym->type->clone() : ErrorSemType::make();
-        return applyGenericMap(std::move(result), genericMap);
+        auto applied = applyGenericMap(std::move(result), genericMap);
+        attachWhere(applied, sym ? sym->where : nullptr);   // S4：构造器闭包约束
+        return applied;
     }
     // Variable / Parameter 但类型是函数类型 → 可作为函数调用
     if (sym->kind == SymKind::Variable || sym->kind == SymKind::Parameter) {
@@ -308,7 +386,11 @@ std::unique_ptr<SemType> SemAnalyzer::inferCall(const CallExpr& e,
             checkThrowsContext(e, callee->name, fst->throws);
             std::vector<const SemType*> formalTypes;
             for (auto& pt : fst->paramTypes) formalTypes.push_back(pt.get());
-            checkCallArgs(e, callee->name, "function", formalTypes, e.args, genericMap);
+            // feature-21 Phase 7（S4 / R-S4-4）：B″ 的**真实消费端**在此——变量类型是带
+            // where 的 FuncSemType（`Callable` 标注形态会被 callableOriginsFromType 按
+            // 「含未绑定泛型」剔除，进不到 inferCallableCall）。
+            checkCallArgs(e, callee->name, "function", formalTypes, e.args, genericMap, 0,
+                          sym->where ? sym->where : fst->where);
             auto result = fst->returnType ? fst->returnType->clone() : NoneSemType::make();
             auto applied = applyGenericMap(std::move(result), genericMap);
             if (containsUnresolvedGeneric(applied.get())) {
@@ -343,8 +425,15 @@ std::unique_ptr<SemType> SemAnalyzer::inferCallableCall(
     // erased（无溯源）：期望回流（动态性封闭在单次调用内——运行时 adapt 校验兜底）
     if (cs.erased()) {
         if (!expected) {
-            error(e, "cannot infer result of erased 'Callable' call; "
-                     "annotate the variable or use a 'fun(A)->R' signature");
+            // feature-21 P8 收口（s6-fix3 T2/T3）：多态函数值存入 `Callable` 已在**声明点**
+            // 报编译期错误（rejectPolymorphicCallableInit）⇒ 该变量符号退化为 erased，
+            // 此处的「无法推断 erased 调用结果」只是级联噪音（实测 W15b 变 2 条错误，
+            // 破坏「恰好 1 条」契约）。沿用本仓全局惯例「已有诊断时不叠加」：
+            // 仅在没有前置错误时报本诊断（无前置错误时它是用户唯一提示，照旧报）。
+            if (!diag_.hasErrors()) {
+                error(e, "cannot infer result of erased 'Callable' call; "
+                         "annotate the variable or use a 'fun(A)->R' signature");
+            }
             return ErrorSemType::make();
         }
         // 实参类型推断（CodeGen GcRootHandle/CallArg 打包依赖 inferredType）
@@ -358,13 +447,27 @@ std::unique_ptr<SemType> SemAnalyzer::inferCallableCall(
         std::vector<const SemType*> formalTypes;
         for (auto& pt : sig.paramTypes) formalTypes.push_back(pt.get());
         std::map<std::string, std::unique_ptr<SemType>> genericMap;
-        checkCallArgs(e, calleeName, "callable", formalTypes, e.args, genericMap, 0);
-        return sig.returnType ? sig.returnType->clone() : NoneSemType::make();
+        // R-S4-1：该作用域没有 symWhere ⇒ checkCallArgs 保持传 nullptr，where 在下方
+        // 手动求值（避免 checkCallArgs 内部 + 此处各求一次导致重复报错）。
+        checkCallArgs(e, calleeName, "callable", formalTypes, e.args, genericMap, 0, nullptr);
+        // feature-21 Phase 7（S4）：闭包调用点的隐式约束。
+        // R-S4-1：checkCallArgs 保持传 nullptr（它内部已会 evaluateWhere，传 sig.where 会求值
+        //         两次 → 重复报错）；此处手动求值，genericMap 已由上面的调用填充。
+        // R-S4-2：checkCallArgs 报错时 genericMap 可能不完整 → 不再求值（避免级联误报，
+        //         与 checkCallArgs 内 `diag_.hasErrors()` 同口径）。
+        if (!diag_.hasErrors() && sig.where) evaluateWhere(*sig.where, genericMap, e);
+        // s6-fix2：返回类型必须用 genericMap 实例化（T/U → 实参推断出的具体类型）——
+        // 否则 `c(xs, f)` 的 `[U]` 原样泄漏到 CodeGen：mapSemType 对裸泛型产出
+        // `aura_rt::Array<auto>*` / `CallableObj<auto, ...>` ⇒ 坏 C++（实测 p_pos 探针）。
+        // 与 imported 函数调用点（`applyGenericMap(result, genericMap)`）同口径。
+        auto result = sig.returnType ? sig.returnType->clone() : NoneSemType::make();
+        return applyGenericMap(std::move(result), genericMap);
     }
     // union：实参须与某签名兼容（编译期），返回类型并集去重
     for (auto& arg : e.args) if (arg) (void)inferExpr(*arg);
     std::vector<std::unique_ptr<SemType>> rets;
     bool anyOk = false;
+    bool whereRejected = false;   // 曾有「实参兼容但 where 不满足」的候选（供报错文案区分）
     std::string cands;
     for (size_t k = 0; k < cs.origins.size(); ++k) {
         auto& os = cs.origins[k];
@@ -382,17 +485,44 @@ std::unique_ptr<SemType> SemAnalyzer::inferCallableCall(
             if (!isAssignable(*sig.paramTypes[i], *e.args[i]->inferredType)) ok = false;
         }
         if (!ok) continue;
+        // feature-21 P8 阶段 6 补批（B4/F27）：多签名候选必须逐个绑定 genericMap 并判定
+        // `sig.where`。`isAssignable` 对未绑定泛型形参是宽容的（具体类型 → T 放行），
+        // 只做实参检查会让约束**静默放行**。绑定口径直接复用 checkCallArgs 的
+        // collectGenericMapping（同一套，不另写）；`evaluateWhere(..., quiet=true)` 失败
+        // 只排除该候选、不产生诊断。
+        // s6-fix3（P8 收口，方案 B）保留本判定：对无 where 的签名是 no-op；
+        // **Callable 场景已无法构造带 where 的 origin**（`let c: Callable = make_mapper()`
+        // 被 rejectPolymorphicCallableInit 编译期拒绝）⇒ 此判定为将来「多态擦除」预留。
+        std::map<std::string, std::unique_ptr<SemType>> gmap;
+        bool conflict = false;
+        for (size_t i = 0; i < sig.paramTypes.size(); ++i) {
+            if (!sig.paramTypes[i] || !e.args[i] || !e.args[i]->inferredType) continue;
+            collectGenericMapping(*sig.paramTypes[i], *e.args[i]->inferredType, gmap, conflict);
+        }
+        if (conflict) continue;   // 同一泛型参数被绑定为不同类型 ⇒ 该候选不成立
+        if (sig.where && !evaluateWhere(*sig.where, gmap, e, /*quiet=*/true)) {
+            whereRejected = true;
+            continue;
+        }
         anyOk = true;
         if (sig.returnType) {
+            // s6-fix2：多签名候选的返回类型同样用该候选的 gmap 实例化（与单签名分支
+            // 同口径）——未实例化的 `[U]` 会让 CodeGen 生成 `aura_rt::Array<auto>*`。
+            auto inst = applyGenericMap(sig.returnType->clone(), gmap);
             bool dup = false;
             for (auto& r : rets)
-                if (r && r->equals(*sig.returnType)) { dup = true; break; }
-            if (!dup) rets.push_back(sig.returnType->clone());
+                if (r && r->equals(*inst)) { dup = true; break; }
+            if (!dup) rets.push_back(std::move(inst));
         }
     }
     if (!anyOk) {
-        error(e, "callable holds one of [" + cands
-                 + "]; no variant accepts the given arguments");
+        if (whereRejected) {
+            error(e, "callable holds one of [" + cands
+                     + "]; no variant satisfies its 'where' constraints for the given arguments");
+        } else {
+            error(e, "callable holds one of [" + cands
+                     + "]; no variant accepts the given arguments");
+        }
         return ErrorSemType::make();
     }
     if (rets.empty()) return NoneSemType::make();
@@ -414,7 +544,7 @@ std::unique_ptr<SemType> SemAnalyzer::inferFunctorCall(
     std::vector<const SemType*> formalTypes;
     for (auto& pt : m->paramTypes) formalTypes.push_back(pt.get());
     std::map<std::string, std::unique_ptr<SemType>> genericMap;
-    checkCallArgs(e, calleeName, "function", formalTypes, e.args, genericMap, 0);
+    checkCallArgs(e, calleeName, "function", formalTypes, e.args, genericMap, 0, m->where);
     auto result = m->returnType ? m->returnType->clone() : NoneSemType::make();
     // 泛型 record 实例（canonicalName 含 '<'）：返回类型中 receiver 泛型实参代换
     //（对齐 inferMethodCall record 分支 L595-599）
@@ -428,6 +558,7 @@ std::unique_ptr<SemType> SemAnalyzer::inferFunctorCall(
                     result = substitute(*result, recSym->typeParams[k], *recTypeArgs[k]);
         }
     }
+    attachWhere(result, m->where);   // S4：functor 调用点的隐式约束（R-S4-3）
     return result;
 }
 
@@ -449,9 +580,14 @@ std::unique_ptr<SemType> SemAnalyzer::inferMethodCall(const MethodCallExpr& e) {
                 std::map<std::string, std::unique_ptr<SemType>> genericMap;
                 size_t dc = 0;
                 for (auto it = imported->params.rbegin(); it != imported->params.rend() && it->hasDefault; ++it) ++dc;
-                checkCallArgs(e, e.method, "function", formalTypes, e.args, genericMap, dc);
+                checkCallArgs(e, e.method, "function", formalTypes, e.args, genericMap, dc,
+                              imported->where);
                 auto result = imported->type ? imported->type->clone() : NoneSemType::make();
-                return applyGenericMap(std::move(result), genericMap);
+                auto applied = applyGenericMap(std::move(result), genericMap);
+                // S4：跨模块函数返回闭包时带出 FuncExport.where（importFuncSymbol 已搬到
+                // Symbol::where，此处只需挂到返回的 FuncSemType 上）
+                attachWhere(applied, imported->where);
+                return applied;
             }
             error(e, "module '" + id->name + "' has no exported symbol '" + e.method + "'");
             return ErrorSemType::make();
@@ -461,7 +597,18 @@ std::unique_ptr<SemType> SemAnalyzer::inferMethodCall(const MethodCallExpr& e) {
     // 内置模块函数调用（如 path.new(...), path.join(...)）
     // 这些函数的对象是内置模块名，不在符号表中，直接查 BuiltinRegistry。
     if (auto* id = dynamic_cast<const Identifier*>(e.object.get())) {
-        std::string fqName = id->name + "." + e.method;
+        // feature-13 C0-5 (2026-09-17): builtin import alias support.
+        // `import path as p` records "p" -> "path"; translate the receiver
+        // before the BuiltinRegistry lookup so `p.new(...)` hits "path.new".
+        // Empty lookup (no aliased builtin import) keeps the raw name.
+        std::string moduleName = id->name;
+        bool isAliasedBuiltin = false;
+        if (auto aliasIt = builtinModuleAliases_.find(id->name);
+            aliasIt != builtinModuleAliases_.end()) {
+            moduleName = aliasIt->second;
+            isAliasedBuiltin = true;
+        }
+        std::string fqName = moduleName + "." + e.method;
         if (auto* fn = BuiltinRegistry::get().findFunction(fqName, (int)e.args.size())) {
             checkThrowsContext(e, e.method, fn->throws);
             // 对参数进行类型推断，设置 args 的 inferredType
@@ -470,6 +617,16 @@ std::unique_ptr<SemType> SemAnalyzer::inferMethodCall(const MethodCallExpr& e) {
                 if (arg) (void)inferExpr(*arg);
             }
             return semTypeFromBuiltinReturn(fn->returns);
+        }
+        // feature-13 C0-5 (2026-09-17): the receiver was a recognised builtin
+        // import alias but the module exposes no such symbol. Report it against
+        // the module rather than falling through to the generic
+        // "undefined identifier '<alias>'" - an unaliased call never produces
+        // that error either, since the module name is not a symbol.
+        if (isAliasedBuiltin) {
+            error(e, "module '" + moduleName + "' has no exported symbol '"
+                     + e.method + "'");
+            return ErrorSemType::make();
         }
     }
 
@@ -637,10 +794,67 @@ std::unique_ptr<SemType> SemAnalyzer::inferMethodCall(const MethodCallExpr& e) {
                                                  *iface->typeArgs[k]);
                 }
             }
+            attachWhere(retType, m.where);   // S4：接口方法返回闭包带出约束
             return retType;
             }
         }
         error(e, "interface '" + iface->name + "' has no method '" + e.method + "'");
+        return ErrorSemType::make();
+    }
+
+    // enum 接收者方法调用（Color.to_hex() / ErrorCode.code_of()）：键通路与 record 相同
+    // （键由 recordTypeKey 提供，见 §4.4-④ 改动 5）。enum 无字段 ⇒ 无需字段回退。
+    // ⚠️ 本分支【独立复制】call 校验逻辑，不改动下面 record 分支（后者耦合字段回退 + E013 文案）
+    if (auto* en = dynamic_cast<const EnumSemType*>(objType.get())) {
+        auto findMethods = [&](const std::string& key)
+            -> const std::vector<InterfaceSemType::MethodSig>* {
+            auto it = typeMethods_.find(key);
+            if (it != typeMethods_.end()) return &it->second;
+            auto it2 = importedMethods_.find(key);
+            if (it2 != importedMethods_.end()) return &it2->second;
+            return nullptr;
+        };
+        // 🔴 批 6（B2）跨模块（导入）enum 的方法表键 = **模块限定名 + canonicalName**
+        //   （change.md §4.9.4-L18）。实读依据：
+        //     · 建键侧 `importExports`：`qkey = alias + "::" + key`（SemAnalyzer.cpp:267-277）
+        //       ⇒ 导入模块的方法表键是 `a::Color`；
+        //     · F-1 有意让 enum 的 `canonicalName` **不带**模块前缀（`qualifyRecordTypes`
+        //       只写 `declModule`，SemAnalyzer.cpp:61-67）⇒ 只查 `canonicalName`（= `Color`）
+        //       对导入 enum **恒不命中** ⇒ 误报 E013「enum type 'Color' has no method 'hex'」。
+        //   限定名真源 = `declModule`（F-1 的类型身份字段），与 record 侧靠
+        //   `canonicalName` 自带前缀（`qualifyRecordTypes` 写 record 的 canonicalName）
+        //   **等价**；本单元声明的 enum `declModule` 为空 ⇒ 走原路径，行为逐字不变。
+        const auto* methods = findMethods(en->canonicalName);
+        if (!methods && !en->declModule.empty())
+            methods = findMethods(en->declModule + "::" + en->canonicalName);
+        if (methods) {
+            for (auto& m : *methods) {
+                if (m.name != e.method) continue;
+                checkThrowsContext(e, e.method, m.throws);
+                std::vector<const SemType*> formalTypes;
+                for (auto& pt : m.paramTypes) formalTypes.push_back(pt.get());
+                std::map<std::string, std::unique_ptr<SemType>> genericMap;
+                checkCallArgs(e, e.method, "method", formalTypes, e.args, genericMap, m.defaultCount,
+                              m.where);
+                auto result = m.returnType ? m.returnType->clone() : NoneSemType::make();
+                auto applied = applyGenericMap(std::move(result), genericMap);
+                attachWhere(applied, m.where);   // S4：enum 方法返回闭包带出约束
+                return applied;
+            }
+        }
+        std::string hint;
+        if (methods && !methods->empty()) {
+            hint = "valid methods: ";
+            for (size_t i = 0; i < methods->size(); ++i) {
+                if (i > 0) hint += ", ";
+                hint += (*methods)[i].name;
+            }
+            hint += "; or declare 'fun (self " + en->name + ") " + e.method + "(...)'";
+        } else {
+            hint = "declare 'fun (self " + en->name + ") " + e.method + "(...)'";
+        }
+        error(e, DiagCode::E013_MethodNotFound,
+              "enum type '" + en->name + "' has no method '" + e.method + "'", hint);
         return ErrorSemType::make();
     }
 
@@ -700,9 +914,11 @@ std::unique_ptr<SemType> SemAnalyzer::inferMethodCall(const MethodCallExpr& e) {
                         }
                     }
                     std::map<std::string, std::unique_ptr<SemType>> genericMap;
-                    checkCallArgs(e, e.method, "method", formalTypes, e.args, genericMap, m.defaultCount);
+                    checkCallArgs(e, e.method, "method", formalTypes, e.args, genericMap, m.defaultCount,
+                                  m.where);
                     auto result = m.returnType ? m.returnType->clone() : NoneSemType::make();
                     result = applyGenericMap(std::move(result), genericMap);
+                    attachWhere(result, m.where);   // S4：record 方法返回闭包带出约束
                     // 泛型 record：返回类型可引用 receiver 类型参数 T（如
                     // getTransforms() -> [Transform<T>]）。genericMap 只含实参推导的
                     // 绑定，不含 receiver 泛型实参（Runner<int> 的 int）；canonicalName
@@ -732,7 +948,8 @@ std::unique_ptr<SemType> SemAnalyzer::inferMethodCall(const MethodCallExpr& e) {
                 std::vector<const SemType*> formalTypes;
                 for (auto& pt : ft->paramTypes) formalTypes.push_back(pt.get());
                 std::map<std::string, std::unique_ptr<SemType>> genericMap;
-                checkCallArgs(e, e.method, "method", formalTypes, e.args, genericMap, 0);
+                // 字段闭包的 FuncSemType 无 where 字段（S4 才有）⇒ S2 传 nullptr
+                checkCallArgs(e, e.method, "method", formalTypes, e.args, genericMap, 0, nullptr);
                 auto result = ft->returnType ? ft->returnType->clone() : NoneSemType::make();
                 return applyGenericMap(std::move(result), genericMap);
             }
@@ -858,6 +1075,18 @@ std::unique_ptr<SemType> SemAnalyzer::inferMethodCall(const MethodCallExpr& e) {
         // Io / Path 等内置非基础类型（Phase 4）
         if (BuiltinRegistry::get().findType(g->name))
             typeKey = g->name;
+    } else if (dynamic_cast<const AnySemType*>(objType.get())) {
+        // ============================================================
+        // feature-21 P8 阶段 2 补批 2（T3，缺口 C）：`Any` 接收者的方法解析。
+        // 缺口实测：`fun take(x: Any) -> int { return x.as_int(); }` 报
+        //   `cannot infer return value type`。根因：builtins/reflect.aurai:26-33
+        //   已把 `fun (self Any) as_int() -> int ...` 等按 receiverType=="Any"
+        //   登记进 BuiltinRegistry（doLoadAurai，BuiltinRegistry.h:225-237），
+        //   但本函数的 typeKey 判定链只认 Prim/List/Optional/Generic ⇒ Any 落
+        //   末尾「不在表中 → 放行」返回 ErrorSemType，返回语句因此推断失败。
+        // 键 = .aurai 的 receiverType 原文 "Any"（与登记侧同源，不另造名字）。
+        // ============================================================
+        typeKey = "Any";
     }
 
     if (!typeKey.empty()) {
@@ -890,7 +1119,14 @@ std::unique_ptr<SemType> SemAnalyzer::inferMethodCall(const MethodCallExpr& e) {
             auto& ret = entry->returns;
             // 返回形状依赖元素类型的调用（Optional<T> / Generic("channel")）：
             // 元素类型不可知 → 报错引导显式类型标注（不改返回 fallback，仅诊断）
-            bool needsElem = (ret.kind == ReturnTypeInfo::Kind::Optional)
+            // feature-21 P8 阶段 3（VariantSpec::value）：`Optional(<具体名>)`（如 `Optional<Any>`）
+            //   **不需要**从 objType 提取元素 —— semTypeFromBuiltinReturn 的 Optional 分支
+            //   在 `ret.typeName != "T"` 时直接按名解析（SemTypeUtils.cpp:527-531）。
+            //   旧式无条件 needsElem 会把 `VariantSpec` 当容器 ⇒ 误报
+            //   `cannot infer element type of 'VariantSpec'`（实测：`v.value()` / `variants()[0].value()`）。
+            //   占位 "T"（sync.Channel<T>.receive）与空名仍走 objType 提取。
+            bool needsElem = (ret.kind == ReturnTypeInfo::Kind::Optional
+                              && (ret.typeName.empty() || ret.typeName == "T"))
                 || (ret.kind == ReturnTypeInfo::Kind::Generic
                     && ret.typeName != "[T]" && ret.typeName != "string");
             // A4：无标注 channel（元素不可知）的 send 也与 receive 对齐报错——
@@ -945,7 +1181,7 @@ std::unique_ptr<SemType> SemAnalyzer::inferMethodCallOnVariant(
                 return m.returnType ? m.returnType->clone() : NoneSemType::make();
         return nullptr;
     }
-    // 内置类型变体（string / [T] / 内置泛型）
+    // 内置类型变体（string / [T] / 内置泛型 / Any）
     std::string typeKey;
     if (auto* p = dynamic_cast<const PrimSemType*>(&variantType)) {
         if (p->kind == PrimSemType::String) typeKey = "string";
@@ -953,6 +1189,10 @@ std::unique_ptr<SemType> SemAnalyzer::inferMethodCallOnVariant(
         typeKey = "[T]";
     } else if (auto* g = dynamic_cast<const GenericSemType*>(&variantType)) {
         if (BuiltinRegistry::get().findType(g->name)) typeKey = g->name;
+    } else if (dynamic_cast<const AnySemType*>(&variantType)) {
+        // T3 同源：联合变体里的 Any 也要能查到读取面方法（与 inferMethodCall 的
+        // typeKey=="Any" 分支逐字同键）
+        typeKey = "Any";
     }
     if (!typeKey.empty()) {
         if (auto* entry = BuiltinRegistry::get().findMethod(typeKey, e.method, (int)e.args.size()))

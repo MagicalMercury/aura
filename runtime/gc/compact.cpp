@@ -9,7 +9,10 @@
 
 #include "gc.h"
 #include "../builtin/string.h"
+#include "../builtin/reflect.h"   // feature-21 P8（D13）：Any 槽的 kind-aware 重写
 #include <algorithm>
+#include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <map>
 #include <set>
@@ -60,7 +63,63 @@ bool GcHeap::shouldCompact(CompactScope scope) {
     }
 }
 
+// ============================================================
+// bug-111：compact() 入口不变量自检的实现
+//
+// 真正的不变量（bug-111 归因订正后的表述）：
+//   **所有线程**的 TLAB 都已 flush。判据取 Tlab 的两个字段
+//   （curPage != nullptr || !localYoung.empty()），不是代理指标。
+// 必须遍历 tlabList_：只查本线程 tlab_ 会漏掉其它 mutator 线程
+// （E7 真实情形之一）。GC 自己的 mark worker 不注册 TLAB ⇒ 不会误报；
+// 但**空闲的池 worker 也会持有脏 TLAB**（上次分配后没人替它 flush），
+// 那确实是不安全状态 ⇒ 命中即报错是正确的，不是误报。
+//
+// 并发说明：tlabList_ 的增删在 tlabList_m_ 内（ensureTlab/releaseTlab），故指针
+// 不会因并发注销而悬垂；但 Tlab 的 curPage/localYoung 由**拥有者线程**无锁修改
+// （alloc 快路径 / flushTlab 内持 allocM_）。此处只做「指针是否为空」「begin==end」
+// 这类**比较、不解引用**，最坏是漏报/误报，不会 UB——作为契约自检（诊断）足够。
+// 刻意不去抢 allocM_：flushTlab 持 allocM_，再加 tlabList_m_ 会与
+// ensureTlab 的 tlabList_m_ 形成锁序纠缠。
+// ============================================================
+bool GcHeap::hasDirtyTlabs() {
+    std::lock_guard<std::mutex> lk(tlabList_m_);
+    for (const Tlab* t : tlabList_) {
+        if (!t) continue;
+        // curPage 先查（短路径）：仍在分配中的 TLAB 一定有 curPage，
+        // 此时不必触碰 localYoung（它由拥有者线程无锁 push，见下方说明）。
+        if (t->curPage != nullptr || !t->localYoung.empty()) return true;
+    }
+    return false;
+}
+
+// ============================================================
+// compact() — 紧凑化（小页滑动 + 全局引用重定位）
+//
+// **前置契约（[FIX-BUG111] 改正；原表述「必须在标记/清扫之后调用」是错误的）**：
+//   · 要求：**所有线程**的 TLAB 已 flush（safepoint.cpp:127 的 flushTlab() 即此保证；
+//     forceGc() 首行同样 flush）；
+//   · **不要求**先跑过 mark/sweep —— compact 不依赖 marked 标志，可独立执行；
+//     safepoint.cpp:177-186 的 needCompactOnly 路径就是**合法**的 compact-only 调用。
+//
+// 违反「已 flush」的后果（bug-111 实测链条）：TLAB 快路径对象只进 tlab->localYoung
+// （alloc.cpp:96-97），未 flush ⇒ 不在 youngObjects_ ⇒ 不进 compactEntries_
+// ⇒ setForwardingPtr 从未调用 ⇒ 不被搬运；而 rebuildPageList(All)（:238-262）
+// **无条件**释放整条页链 ⇒ 这些对象所在页被 VirtualFree 解除映射 ⇒ 指向它们的
+// 根槽/字段/oomError_ 立刻悬垂 ⇒ 下一轮 GC 解引用即 AV（帧随堆布局漂移：
+// 实测 mark_sweep.cpp:131 与 :486 两种）。故入口自检、命中即**明确报错终止**。
+//
+// 注：**不**在此自动 flushTlab()（只覆盖调用线程，多线程仍不安全，属于把危险面
+// 缩小而非消除），**不**自动 markPhase()（会引入「mark 了没 sweep」的新中间态）。
+// ============================================================
 void GcHeap::compact(CompactScope scope) {
+    // [FIX-BUG111] 契约自检：所有 TLAB 必须已 flush。命中 ⇒ 立即报错终止，
+    // 而不是让下一轮 GC 在漂移的帧上神秘崩溃。
+    if (hasDirtyTlabs()) {
+        std::fprintf(stderr,
+            "[GC] *** COMPACT CONTRACT VIOLATION ***: "
+            "compact requires all TLABs flushed (call flushTlab() before compact).\n");
+        std::abort();
+    }
     computeForwardingAddresses(scope);
     if (compactEntries_.empty()) return;
 
@@ -69,7 +128,14 @@ void GcHeap::compact(CompactScope scope) {
     relocateGlobalRootPtrs();           // 重定位堆内 globalRoots rootPtr + 对象内 ptr_ref_ 槽位（方案 P）
     savedDescs_.clear();
     compactEntries_.clear();
-    rebuildPageList(scope);
+    rebuildPageList(scope);             // 释放旧页
+    // [FIX-B86-2] compact 完成之后再次作废 L1 intern 缓存。
+    // 根因：safepoint() 入口的 clear_intern_cache()（L128）在 compact **之前**执行，
+    // 线程若在该次 bump 之后、compact 之前填充过缓存，其 cache.gen 就等于当时的全局代次，
+    // 于是 compact 搬走对象 + rebuildPageList() MEM_RELEASE 卸载旧页之后，该缓存
+    // 仍"代次相符"而逃过作废 → 命中已卸载页 → concat_multi SIGSEGV（bug-86 形态②）。
+    // 在 compact 真正完成之后补一次全局代次自增，使所有线程的缓存在下次查找时作废。
+    clear_intern_cache();
 }
 
 void GcHeap::computeForwardingAddresses(CompactScope scope) {
@@ -346,7 +412,10 @@ void GcHeap::updateAllReferences(CompactScope scope) {
         for (auto* rootPtr : globalRoots_) {
             GcObject* obj;
             std::memcpy(&obj, rootPtr, sizeof(GcObject*));
-            if (obj && obj->forwarded()) {
+            // [FIX-BUG89] 与步骤 1（:341，bug-79 L2）对称加固：globalRoots_ 槽值
+            // 可能因任何悬垂来源成为脏值（0x1 等），此时 obj->forwarded() 读任意
+            // 地址即未定义行为。isGCAddress 只做页区间比较、不解引用 ⇒ 对任意值安全。
+            if (obj && isGCAddress(obj) && obj->forwarded()) {
                 GcObject* newPtr = obj->forwardingPtr();
                 std::memcpy(rootPtr, &newPtr, sizeof(GcObject*));
             }
@@ -389,6 +458,16 @@ void GcHeap::updateAllReferences(CompactScope scope) {
         GcObject* tmp = static_cast<GcObject*>(oomError_.message);
         updatePtr(tmp);
         oomError_.message = static_cast<GcString*>(tmp);
+    }
+    if (oomError_.file) {
+        GcObject* tmp = static_cast<GcObject*>(oomError_.file);
+        updatePtr(tmp);
+        oomError_.file = static_cast<GcString*>(tmp);
+    }
+    if (oomError_.stack) {
+        GcObject* tmp = reinterpret_cast<GcObject*>(oomError_.stack);
+        updatePtr(tmp);
+        oomError_.stack = reinterpret_cast<Array<uint64_t>*>(tmp);
     }
 
     // 8. 重建 rememberedSet_（All 模式 old 对象可能移动）
@@ -502,13 +581,20 @@ void GcHeap::updateObjectFields(GcObject* obj) {
     // P2b：动态 desc 钩子应用在 desc 恢复之后（dynamicDesc 依赖运行时字段如 index_）
     if (desc && desc->dynamicDesc) desc = desc->dynamicDesc(obj);
 
-    if (!desc || desc->ptrFieldCount == 0) return;
+    if (!desc || (desc->ptrFieldCount == 0 && desc->anySlotCount == 0)) return;
 
     char* base = reinterpret_cast<char*>(obj);
     for (size_t i = 0; i < desc->ptrFieldCount; ++i) {
         GcObject** fieldPtr = reinterpret_cast<GcObject**>(base + desc->ptrFieldOffsets[i]);
         if (*fieldPtr && (*fieldPtr)->forwarded()) {
             *fieldPtr = (*fieldPtr)->forwardingPtr();
+        }
+    }
+    // feature-21 P8（D13）：Any 槽 —— kind==Ptr 且 v.p 已转发才重写；I64/F64 原样保留
+    for (size_t i = 0; i < desc->anySlotCount; ++i) {
+        auto* a = reinterpret_cast<reflect::Any*>(base + desc->anySlotOffsets[i]);
+        if (a->kind == reflect::Any::Kind::Ptr && a->v.p && a->v.p->forwarded()) {
+            a->v.p = a->v.p->forwardingPtr();
         }
     }
 }
@@ -530,11 +616,21 @@ void GcHeap::updateInlineArrayElements(GcObject* obj) {
     char* base = reinterpret_cast<char*>(obj);
     for (size_t i = 0; i < desc->inlineArrayFieldCount; ++i) {
         const InlineArrayField& iaf = desc->inlineArrayFields[i];
-        // #7：无 GC 引用的值数组（isPtrArray=false 且无 self 子偏移）跳过
-        if (!iaf.isPtrArray && iaf.elemGCOffset < 0) continue;
+        // #7：无 GC 引用的值数组跳过；D13：Any 元素数组走第三分支
+        if (!iaf.isPtrArray && iaf.elemGCOffset < 0 && iaf.elemAnyKindOffset < 0) continue;
 
         int32_t count = *reinterpret_cast<int32_t*>(base + iaf.lengthOffset);
-        if (iaf.isPtrArray) {
+        if (iaf.elemAnyKindOffset >= 0) {
+            // feature-21 P8（D13）：Array<Any> —— kind==Ptr 才按 forwarded 重写 v.p
+            char* elemBase = base + iaf.offset;
+            for (int32_t j = 0; j < count; ++j) {
+                auto* a = reinterpret_cast<reflect::Any*>(
+                    elemBase + static_cast<size_t>(j) * iaf.elemStride);
+                if (a->kind == reflect::Any::Kind::Ptr && a->v.p && a->v.p->forwarded()) {
+                    a->v.p = a->v.p->forwardingPtr();
+                }
+            }
+        } else if (iaf.isPtrArray) {
             GcObject** elems = reinterpret_cast<GcObject**>(base + iaf.offset);
             for (int32_t j = 0; j < count; ++j) {
                 if (elems[j] && elems[j]->forwarded()) {
@@ -581,14 +677,31 @@ void GcHeap::updateObjectAllFields(GcObject* obj) {
             *fieldPtr = (*fieldPtr)->forwardingPtr();
         }
     }
+    // feature-21 P8（D13）：Any 槽（与 updateObjectFields 同口径）
+    for (size_t i = 0; i < desc->anySlotCount; ++i) {
+        auto* a = reinterpret_cast<reflect::Any*>(base + desc->anySlotOffsets[i]);
+        if (a->kind == reflect::Any::Kind::Ptr && a->v.p && a->v.p->forwarded()) {
+            a->v.p = a->v.p->forwardingPtr();
+        }
+    }
     // 内联数组元素
     if (desc->inlineArrayFieldCount && desc->inlineArrayFields) {
         for (size_t i = 0; i < desc->inlineArrayFieldCount; ++i) {
             const InlineArrayField& iaf = desc->inlineArrayFields[i];
-            // #7：无 GC 引用的值数组（isPtrArray=false 且无 self 子偏移）跳过
-            if (!iaf.isPtrArray && iaf.elemGCOffset < 0) continue;
+            // #7：无 GC 引用的值数组跳过；D13：Any 元素数组走第三分支
+            if (!iaf.isPtrArray && iaf.elemGCOffset < 0 && iaf.elemAnyKindOffset < 0) continue;
             int32_t count = *reinterpret_cast<int32_t*>(base + iaf.lengthOffset);
-            if (iaf.isPtrArray) {
+            if (iaf.elemAnyKindOffset >= 0) {
+                // feature-21 P8（D13）：Array<Any> —— kind==Ptr 才重写 v.p
+                char* elemBase = base + iaf.offset;
+                for (int32_t j = 0; j < count; ++j) {
+                    auto* a = reinterpret_cast<reflect::Any*>(
+                        elemBase + static_cast<size_t>(j) * iaf.elemStride);
+                    if (a->kind == reflect::Any::Kind::Ptr && a->v.p && a->v.p->forwarded()) {
+                        a->v.p = a->v.p->forwardingPtr();
+                    }
+                }
+            } else if (iaf.isPtrArray) {
                 GcObject** elems = reinterpret_cast<GcObject**>(base + iaf.offset);
                 for (int32_t j = 0; j < count; ++j) {
                     if (elems[j] && elems[j]->forwarded()) {
@@ -813,7 +926,10 @@ void GcHeap::updateMediumPageReferences() {
         for (auto* rootPtr : globalRoots_) {
             GcObject* obj;
             std::memcpy(&obj, rootPtr, sizeof(GcObject*));
-            if (obj && obj->forwarded()) {
+            // [FIX-BUG110] 与 bug-89 在 :359（小页路径·步骤 3）的加固同源同判据：
+            //   中页路径这一份是 bug-89 未覆盖的同族副本，脏/悬垂槽值直接
+            //   obj->forwarded() 即 UB。isGCAddress 只做区间比较、不解引用。
+            if (obj && isGCAddress(obj) && obj->forwarded()) {
                 GcObject* newPtr = obj->forwardingPtr();
                 std::memcpy(rootPtr, &newPtr, sizeof(GcObject*));
             }
@@ -851,6 +967,16 @@ void GcHeap::updateMediumPageReferences() {
         GcObject* tmp = static_cast<GcObject*>(oomError_.message);
         updatePtr(tmp);
         oomError_.message = static_cast<GcString*>(tmp);
+    }
+    if (oomError_.file) {
+        GcObject* tmp = static_cast<GcObject*>(oomError_.file);
+        updatePtr(tmp);
+        oomError_.file = static_cast<GcString*>(tmp);
+    }
+    if (oomError_.stack) {
+        GcObject* tmp = reinterpret_cast<GcObject*>(oomError_.stack);
+        updatePtr(tmp);
+        oomError_.stack = reinterpret_cast<Array<uint64_t>*>(tmp);
     }
 
     // 更新 rememberedSet_

@@ -1,11 +1,15 @@
-﻿#pragma once
+#pragma once
 
 #include "../AST/ASTNode.h"
 #include "../AST/Expr.h"
 #include "../AST/Stmt.h"
 #include "../AST/Type.h"
-#include "../ASTWalker.h"
+#include "../AST/AstWalk.h"
 #include "../Diag/DiagnosticEngine.h"
+// 🔵 feature-21 P5-6（change.md §10）：`CodeGenConfig::annotations` 持 `std::vector<AnnotSerialized>`
+//   ⇒ 需完整类型（vector 的析构/拷贝要求元素完整）⇒ 直接包含本头（它只前向声明 AST 类型，无循环）。
+#include "MetaCollect.h"
+#include <cstdint>   // feature-18 P3：throwSiteLocalSeq_ / kSlotsPerModule / throwSiteModuleIdx_
 #include <map>
 #include <memory>
 #include <ostream>
@@ -18,12 +22,17 @@ namespace Aura {
 
 class SemAnalyzer;
 
+// feature-18 P3：元数据收集器（per-module 本地实例；完整定义见 MetaCollect.h）
+class MetaCollector;
+
 // P4/P3b：SemType 层级前向声明（genUnionDispatch / genMatchStmt 用）
 struct SemType;
 struct UnionSemType;
 struct OptionalSemType;
 struct InterfaceSemType;
 struct ListSemType;
+// feature-20（enum）批 3：enum 类型真源类型（成员表 enumTypes_ / enumTypeOf）
+struct EnumSemType;
 
 // ============================================================
 // PendingMethod — 暂存方法签名，供 genRecordStruct 嵌入 struct
@@ -31,6 +40,11 @@ struct ListSemType;
 struct PendingMethod {
     std::string receiverType;
     std::string methodName;
+    // 批 5（T3）：方法声明源位置（`fun` 关键字处，Parser::parseMethodDecl 的 setNodePos）
+    //   —— 供生成期诊断（壳保留名冲突）打出行列，替代此前的 `--> …:0:0`。
+    //   0 = 未知（保守：调用方回退到宿主 TypeDecl 的行列）。
+    int declLine = 0;
+    int declCol  = 0;
     std::string returnTypeStr;
     std::vector<std::string> paramTypes;
     std::vector<std::string> paramNames;
@@ -55,6 +69,8 @@ struct CompileUnit {
     std::string nsName;        // C++ 命名空间（如 aura_mod_math_utils，空 = 无命名空间包裹）
     std::string header;        // 头文件内容（类型定义、接口类、函数声明）
     std::string impl;          // 实现文件内容（函数体、_desc 实例）
+    std::string metaImpl;      // feature-18 P3：符号元数据表定义段（**单文件 Inline 模式**下非空）
+                               // 由 main.cpp 拼在 impl **之前**（表必须早于使用点）
     std::string footer;        // 主入口 int main(...)
     bool        hasMain = false;
 };
@@ -64,6 +80,19 @@ struct CompileUnit {
 // ============================================================
 struct CodeGenConfig {
     bool ioSync = false;  // #io.sync = true → 同步模式
+
+    // feature-18 P3：元数据表落地形态
+    enum class MetaMode { Inline, External };
+    MetaMode metaMode = MetaMode::Inline;   // 单文件 = Inline（内嵌 metaImpl）；多文件 = External（aura.meta.h/.cpp）
+
+    // ---- 🔵 feature-21 Phase 5（P5-6，change.md §8.3 / §8.4 / §10）：注解通道 + 运行期表 gate ----
+    // `annotations`：由 `main` 用 `serializeMounts(mounts, modulePath)` 产出的**本模块**挂载，
+    //   经 `CodeGenerator` 在 A 遍收集之后、`finalize()` 之前交给 `MetaCollector::collectAnnotations`
+    //   （M14）。多文件按模块路径裁剪（`serializeMounts` 内过滤），故这里只持本模块的条目。
+    // `reflectUsed`：**零成本 gate** —— 无 `import reflect` 时为 false ⇒ 不发射任何注解数组/表，
+    //   产物逐字节不变（B6'）。多文件 = 任一模块 import reflect（§10）。
+    std::vector<AnnotSerialized> annotations;
+    bool reflectUsed = false;
 
     // 从 SemAnalyzer 中提取所有 #config 配置项（对外唯一入口）
     void setConfig(const SemAnalyzer& sema);
@@ -78,6 +107,10 @@ struct CodeGenImport {
     std::string modName;    // 模块名（用作命名空间别名键，如 "math_utils"）
     bool        isBuiltin;  // 内置模块
     std::string nsName;     // 目标命名空间
+    // ---- bug-94：依赖模块的【产物身份键】----
+    //   多文件撞车工程下 = 相对路径 slug；空串 ⇒ 回落裸 stem
+    //   （单文件 / 测试路径 / 非撞车工程 ⇒ 行为逐字节不变）
+    std::string artifactKey;
 };
 
 // ============================================================
@@ -105,7 +138,44 @@ struct TypeMapEntry {
 };
 
 // ============================================================
-// CodeGenerator — Aura → C++20 翻译器
+// MetadataSink —— `generate()` 的元数据收集目标
+//
+// 🔴 **为什么不用裸 `MetaCollector*`**（2026-10-02，主人裁定 + §11.11 的教训）：
+//    feature-18 P3 把收集器作为**末位裸指针**加入时，调用点写作 `nullptr` 或干脆省略
+//    —— **9 个调用点里 4 个静默漏传**，两种写法**看起来完全一样**：读代码分不出
+//    "我是故意不收集" 还是 "我忘了传" ⇒ 配上当时的硬报错 ⇒ **416 个单测转红**。
+//    ⇒ 改为**具名、强类型**的表达：**不收集就显式写 `NullMetadata`** ⇒
+//      ① **`nullptr` 不再编译**（强制在这一点上表态）；
+//      ② 调用点自解释，评审时一眼可辨。
+// ============================================================
+struct MetadataSink {
+    MetaCollector* collector = nullptr;
+
+    /// 「收集到指定 collector」（**非空**引用）
+    static MetadataSink collect(MetaCollector& c) noexcept { return MetadataSink{&c}; }
+
+    /// 从**可空**指针构造：`nullptr` ⇒ 等价 `NullMetadata`（不收集）。
+    /// ⚠️ 存在的理由（实测教训）：测试里 `collectors[modPath].get()` / `out.meta.get()`
+    ///     **可能是 nullptr**（"本模块没有 collector"是合法状态）。若直接写 `*ptr` 会
+    ///     **在空的 unique_ptr 上解引用** ⇒ `unique_ptr::operator*` 断言崩溃。
+    static MetadataSink of(MetaCollector* c) noexcept { return MetadataSink{c}; }
+
+    /// 语义：本趟**要**收集元数据（发射元数据表）
+    explicit operator bool() const noexcept { return collector != nullptr; }
+    MetaCollector* operator->() const noexcept { return collector; }
+    MetaCollector& operator*()  const noexcept { return *collector; }
+};
+
+/// 🔴 **显式「本趟不收集元数据」哨兵** —— `generate()` 末位参数的合法取值之一。
+///
+/// 语义：**不发射元数据表 ⇒ 不注入帧/行号**（§11.11 的门控），产物等价于 feature-17。
+/// 适用：不关心 `Error.stack` 的调用方（如测试框架 `compileSource`、纯前端分析）。
+///
+/// ⚠️ 传 `nullptr` **不编译** —— 必须写 `NullMetadata`（表态）或 `MetadataSink::collect(c)`。
+inline constexpr MetadataSink NullMetadata{};
+
+// ============================================================
+// CodeGenerator —— Aura → C++20 翻译器
 // ============================================================
 class CodeGenerator {
 public:
@@ -129,24 +199,79 @@ public:
     // crossDefaults: 跨模块函数默认参数表（C5.4，多文件模式由 main.cpp 构造）
     // crossParamSemTypes: 跨模块函数形参 SemType 表（bug-06，main.cpp 与 crossDefaults
     //   同源构造，供 isNs 分支回调包装/默认参数闭包物化）
+    //
+    // 🔴 **`metaCollector` 的门控契约**（2026-10-02 主 Agent 裁定，附实测）：
+    //    背景：feature-18 P3 把它作为**末位带默认值的参数**加入（`= nullptr`），结果
+    //    **9 个调用点里 4 个静默漏传** ⇒ 配上 `emitEntryFrame` 的硬报错 ⇒ **416 个单测转红**
+    //    （完整复盘见 `change.md §11.11`）。
+    //
+    //    **为什么保留默认值**（实测而非臆断）：C++ **不允许**「前面参数有默认值、后面参数没有」
+    //      —— `int f(int a, int b = 1, int c);` 是 ill-formed（g++：`default argument missing
+    //      for parameter 3`）。⇒ 要让本参数必填，就必须**删掉前面 8 个默认值** ⇒ 9 个位置参数
+    //      遍布 9 个调用点，可读性代价不可接受。⇒ **保留默认值，用契约 + 显式化 + 测试兜住。**
+    //
+    //    **取值（`MetadataSink`，见上方定义）**：
+    //      ① **`NullMetadata`** = 「我这一趟**不收集**元数据」—— **合法模式**，不是错误：
+    //         不发射元数据表 ⇒ **不注入帧/行号**（§11.11 的门控），产物与 feature-17 逐字一致。
+    //         ⚠️ **不能写 `nullptr`** —— `MetadataSink` 是强类型，裸 `nullptr` **不编译**
+    //            （主人 2026-10-02 裁定：让"不收集"具名可读，而不是一个像"漏传"的 `nullptr`）。
+    //      ② **`MetadataSink::collect(c)`** = 收集（`main.cpp` 两条产品路径 + 元数据用例）。
+    //      ③ **框架咽喉点显式化**：`test/framework/test_helpers.h` 的 `compileSource` 显式写
+    //         `NullMetadata` —— 411/416 个红的入口就是它。
+    //      ④ **禁止**再给本函数新增带默认值的参数：新增参数若参与**门控**，其默认值就是
+    //         下一个「静默漏传」；应改为参数对象 `GenerateOptions`。
+    //      ⑤ 本门控由**测试**兜底：`CodeGenFrame.NoCollector*` 用例显式断言「`NullMetadata`
+    //         不报错 且 产物零注入」。
     [[nodiscard]] CompileUnit generate(const Program& program,
                                         const std::string& moduleName = "main",
                                         const std::vector<CodeGenImport>& imports = {},
                                         const std::string& nsName = "",
                                         const CodeGenConfig& config = {},
                                         const CrossModuleDefaults& crossDefaults = {},
-                                        const CrossModuleParamSemTypes& crossParamSemTypes = {});
+                                        const CrossModuleParamSemTypes& crossParamSemTypes = {},
+                                        const std::string& sourcePath = "",
+                                        MetadataSink metaCollector = NullMetadata);  // ← feature-18 P3 新增（末位，§3.4(d)）
 
     // -- 协程判定入口 --
-    [[nodiscard]] CoroDecision decideCoro(const FunDecl& decl);
-    [[nodiscard]] CoroDecision decideCoro(const MethodDecl& decl);
+    [[nodiscard]] CoroDecision decideCoro(const FunDecl& decl) const;
+    [[nodiscard]] CoroDecision decideCoro(const MethodDecl& decl) const;
+    // feature-12 批次 3 · 5.1b：接口默认方法体协程判定（体内含 sync/spawn → 须协程化）
+    [[nodiscard]] bool decideCoro(const BlockStmt& body) const;
+    // feature-12 批次 3 · 5.1b：按方法名反查接口名（纯虚/默认方法）。
+    // 用于调用点判定「接口视图接收者的方法是否为协程」（inferredType 缺失时的
+    // 同源兜底；键格式 = "接口名.方法名"，与 coroutineFunctions_ 登记键一致）。
+    [[nodiscard]] std::string ifaceNameForMethod(const std::string& methodName) const;
     // bug-78：闭包体挂起点扫描入口——复用 CoroScanner（io.async / channel send|receive /
     // 协程函数与协程闭包调用 / 嵌套闭包穿透），替代原 IoDetector 的「仅 io.xxx 语句」
     // 启发式，消除「调用其它协程闭包」「纯挂起表达式（无 io.xxx）」两类漏判。
-    [[nodiscard]] bool closureBodyIsCoro(const BlockStmt& body);
+    [[nodiscard]] bool closureBodyIsCoro(const BlockStmt& body) const;
 
     // -- 错误 --
     const std::vector<std::string>& errors() const { return diag_.errorMessages(); }
+
+    // feature-18 P2：把 ExprGen.cpp 原 file-static 的转义函数提升为成员（先例：isHeapSemType）。
+    // 用途：sourceFile_ 是真实文件路径（Windows 含 `\`），必须转义后才能拼进生成的 C++
+    //       字符串字面量，否则 GCC unknown escape sequence 丢弃反斜杠 ⇒ Error.file 失真。
+    // 🔴 feature-18 P3（O40-(a) 裁定，2026-10-01）：本声明由 `private:` 段（本文件原 `:428`）
+    //   **移入 `public:` 段** —— 依据：`MetaEmit` 的 4 个自由函数**无 friend 关系**、也不是
+    //   成员，原本**够不着**它；而 `kSymbolTable[].file` 的渲染必须与 `sourceFile_` 用**同一份**
+    //   转义规则（E1 的血泪教训：转义规则只能有一份）。**只移动声明（含注释），签名与函数体不动。**
+    static std::string escapeStringLiteral(const std::string& s);
+
+    // feature-21 P8（B1）：标识符转义（safeName）必须与 record 字段/方法声明**同源**——
+    //   `kFieldTable` 的 `offsetof(<record>, <member>)` 成员名由 `MetaEmit` 拼出，
+    //   必须与 `DeclGen.cpp:97` 的 `safeName(f.name)` 逐字一致（禁止手写拼名）。
+    //   ⚠️ 实测修正（change.md 1.9 注称「public 段声明」：实际原在 `private:` 段，MetaEmit 够不着）
+    //   ⇒ **只移动声明到 public**（签名与函数体不动；先例 escapeStringLiteral，见上）。
+    static std::string safeName(const std::string& name);
+
+    // feature-18 P3 §3.9：throwSite 的**模块序号**（多文件 = `orderedModules` 下标；单文件 = 0）。
+    // ⚠️ 实测差异（见回报 §6）：change.md §3.9 要求 `moduleIdx` 在 `genThrowStmt` 内可用，并说
+    //   「作为 `generate()` 的入参（或随 collector 的构造参数组一起传入）」 —— 但 §3.4(d) 把
+    //   `generate()` 签名锁死为「末尾只追加 `MetaCollector*`」、§3.4(c) 又声明 `moduleIdx_`
+    //   成员**已删**，且简报 T4 把 collector 的构造锁死为**两参** ⇒ **该值没有任何载体**。
+    //   本批取**最小侵入**：新增一个显式 setter（既有签名/collector 构造均不变）。
+    void setThrowSiteModuleIdx(uint32_t idx) { throwSiteModuleIdx_ = idx; }
 
 public:
     // ============================================================
@@ -161,43 +286,43 @@ public:
         bool collectStmt(const Stmt& stmt)  { return StmtWalker<IdRefCollector>::walk(stmt, *this); }
         bool collectExpr(const ASTNode& e)  { return ExprWalker<IdRefCollector>::walk(e, *this); }
         // --- Stmt visit ---
-        bool visit(const BlockStmt& n, IdRefCollector& self) { for (auto& s : n.stmts) if (s) self.collectStmt(*s); return false; }
-        bool visit(const ReturnStmt& n, IdRefCollector& self) { if (n.expr) self.collectExpr(*n.expr); return false; }
-        bool visit(const ThrowStmt& n, IdRefCollector& self)  { if (n.expr) self.collectExpr(*n.expr); return false; }
-        bool visit(const IfStmt& n, IdRefCollector& self) { if (n.condition) self.collectExpr(*n.condition); if (n.thenBranch) self.collectStmt(*n.thenBranch); for (auto& ei : n.elseIfs) { if (ei.condition) self.collectExpr(*ei.condition); if (ei.body) self.collectStmt(*ei.body); } if (n.elseBranch) self.collectStmt(*n.elseBranch); return false; }
-        bool visit(const WhileStmt& n, IdRefCollector& self) { if (n.condition) self.collectExpr(*n.condition); if (n.body) self.collectStmt(*n.body); return false; }
-        bool visit(const ForStmt& n, IdRefCollector& self)   { if (n.iterable) self.collectExpr(*n.iterable); if (n.body) self.collectStmt(*n.body); return false; }
-        bool visit(const LoopStmt& n, IdRefCollector& self)   { if (n.body) self.collectStmt(*n.body); return false; }
-        bool visit(const TryCatchStmt& n, IdRefCollector& self) { if (n.tryBody) self.collectStmt(*n.tryBody); if (n.catchBody) self.collectStmt(*n.catchBody); return false; }
-        bool visit(const SyncStmt& n, IdRefCollector& self)   { if (n.body) self.collectStmt(*n.body); return false; }
-        bool visit(const SyncForStmt& n, IdRefCollector& self) { if (n.iterable) self.collectExpr(*n.iterable); if (n.body) self.collectStmt(*n.body); return false; }
-        bool visit(const SpawnStmt& n, IdRefCollector& self)  { if (n.callExpr) return self.collectExpr(*n.callExpr); for (auto& sb : n.body) if (sb) self.collectStmt(*sb); return false; }
-        bool visit(const MatchStmt& n, IdRefCollector& self) { if (n.expr) self.collectExpr(*n.expr); for (auto& c : n.cases) { if (c.body) { if (auto* cb = dynamic_cast<const BlockStmt*>(c.body.get())) self.collectStmt(*cb); else self.collectExpr(*c.body); } } return false; }
-        bool visit(const ExprStmt& n, IdRefCollector& self)   { if (n.expr) self.collectExpr(*n.expr); return false; }
-        bool visit(const LetDecl& n, IdRefCollector& self)    { if (n.initializer) self.collectExpr(*n.initializer); return false; }
-        bool visit(const ConstDecl& n, IdRefCollector& self)  { if (n.initializer) self.collectExpr(*n.initializer); return false; }
-        bool visit(const BreakStmt&, IdRefCollector&)    { return false; }
-        bool visit(const ContinueStmt&, IdRefCollector&) { return false; }
+        static bool visit(const BlockStmt& n, IdRefCollector& self) { for (auto& s : n.stmts) if (s) self.collectStmt(*s); return false; }
+        static bool visit(const ReturnStmt& n, IdRefCollector& self) { if (n.expr) self.collectExpr(*n.expr); return false; }
+        static bool visit(const ThrowStmt& n, IdRefCollector& self)  { if (n.expr) self.collectExpr(*n.expr); return false; }
+        static bool visit(const IfStmt& n, IdRefCollector& self) { if (n.condition) self.collectExpr(*n.condition); if (n.thenBranch) self.collectStmt(*n.thenBranch); for (auto& ei : n.elseIfs) { if (ei.condition) self.collectExpr(*ei.condition); if (ei.body) self.collectStmt(*ei.body); } if (n.elseBranch) self.collectStmt(*n.elseBranch); return false; }
+        static bool visit(const WhileStmt& n, IdRefCollector& self) { if (n.condition) self.collectExpr(*n.condition); if (n.body) self.collectStmt(*n.body); return false; }
+        static bool visit(const ForStmt& n, IdRefCollector& self)   { if (n.iterable) self.collectExpr(*n.iterable); if (n.body) self.collectStmt(*n.body); return false; }
+        static bool visit(const LoopStmt& n, IdRefCollector& self)   { if (n.body) self.collectStmt(*n.body); return false; }
+        static bool visit(const TryCatchStmt& n, IdRefCollector& self) { if (n.tryBody) self.collectStmt(*n.tryBody); if (n.catchBody) self.collectStmt(*n.catchBody); return false; }
+        static bool visit(const SyncStmt& n, IdRefCollector& self)   { if (n.body) self.collectStmt(*n.body); return false; }
+        static bool visit(const SyncForStmt& n, IdRefCollector& self) { if (n.iterable) self.collectExpr(*n.iterable); if (n.body) self.collectStmt(*n.body); return false; }
+        static bool visit(const SpawnStmt& n, IdRefCollector& self)  { if (n.callExpr) return self.collectExpr(*n.callExpr); for (auto& sb : n.body) if (sb) self.collectStmt(*sb); return false; }
+        static bool visit(const MatchStmt& n, IdRefCollector& self) { if (n.expr) self.collectExpr(*n.expr); for (auto& c : n.cases) { if (c.body) { if (auto* cb = dynamic_cast<const BlockStmt*>(c.body.get())) self.collectStmt(*cb); else self.collectExpr(*c.body); } } return false; }
+        static bool visit(const ExprStmt& n, IdRefCollector& self)   { if (n.expr) self.collectExpr(*n.expr); return false; }
+        static bool visit(const LetDecl& n, IdRefCollector& self)    { if (n.initializer) self.collectExpr(*n.initializer); return false; }
+        static bool visit(const ConstDecl& n, IdRefCollector& self)  { if (n.initializer) self.collectExpr(*n.initializer); return false; }
+        static bool visit(const BreakStmt&, IdRefCollector&)    { return false; }
+        static bool visit(const ContinueStmt&, IdRefCollector&) { return false; }
         // --- Expr visit ---
-        bool visit(const Identifier& n, IdRefCollector&) { out_.insert(n.name); return false; }
-        bool visit(const BinaryExpr& n, IdRefCollector& self) { self.collectExpr(*n.left); self.collectExpr(*n.right); return false; }
-        bool visit(const UnaryExpr& n, IdRefCollector& self) { self.collectExpr(*n.operand); return false; }
-        bool visit(const CallExpr& n, IdRefCollector& self) { self.collectExpr(*n.callee); for (auto& a : n.args) self.collectExpr(*a); return false; }
-        bool visit(const MethodCallExpr& n, IdRefCollector& self) { self.collectExpr(*n.object); for (auto& a : n.args) self.collectExpr(*a); return false; }
-        bool visit(const MemberAccessExpr& n, IdRefCollector& self) { self.collectExpr(*n.object); return false; }
-        bool visit(const IndexExpr& n, IdRefCollector& self) { self.collectExpr(*n.object); self.collectExpr(*n.index); return false; }
-        bool visit(const AssignExpr& n, IdRefCollector& self) { self.collectExpr(*n.target); self.collectExpr(*n.value); return false; }
-        bool visit(const ErrorPropagationExpr& n, IdRefCollector& self) { self.collectExpr(*n.expr); return false; }
-        bool visit(const PipeExpr& n, IdRefCollector& self) { self.collectExpr(*n.left); self.collectExpr(*n.right); return false; }
-        bool visit(const ConditionalExpr& n, IdRefCollector& self) { if (n.cond) self.collectExpr(*n.cond); if (n.thenBranch) self.collectExpr(*n.thenBranch); if (n.elseBranch) self.collectExpr(*n.elseBranch); return false; }
-        bool visit(const RecordExpr& n, IdRefCollector& self) { for (auto& f : n.fields) if (f.value) self.collectExpr(*f.value); return false; }
-        bool visit(const ListExpr& n, IdRefCollector& self) { for (auto& e : n.elements) if (e) self.collectExpr(*e); return false; }
-        bool visit(const IntLiteral&, IdRefCollector&)    { return false; }
-        bool visit(const FloatLiteral&, IdRefCollector&)   { return false; }
-        bool visit(const StringLiteral&, IdRefCollector&)  { return false; }
-        bool visit(const BoolLiteral&, IdRefCollector&)    { return false; }
-        bool visit(const NoneLiteral&, IdRefCollector&)    { return false; }
-        bool visit(const FunExpr& n, IdRefCollector& self) { if (n.body) for (auto& s : n.body->stmts) if (s) self.collectStmt(*s); return false; }
+        bool visit(const Identifier& n, IdRefCollector&) const { out_.insert(n.name); return false; }
+        static bool visit(const BinaryExpr& n, IdRefCollector& self) { self.collectExpr(*n.left); self.collectExpr(*n.right); return false; }
+        static bool visit(const UnaryExpr& n, IdRefCollector& self) { self.collectExpr(*n.operand); return false; }
+        static bool visit(const CallExpr& n, IdRefCollector& self) { self.collectExpr(*n.callee); for (auto& a : n.args) self.collectExpr(*a); return false; }
+        static bool visit(const MethodCallExpr& n, IdRefCollector& self) { self.collectExpr(*n.object); for (auto& a : n.args) self.collectExpr(*a); return false; }
+        static bool visit(const MemberAccessExpr& n, IdRefCollector& self) { self.collectExpr(*n.object); return false; }
+        static bool visit(const IndexExpr& n, IdRefCollector& self) { self.collectExpr(*n.object); self.collectExpr(*n.index); return false; }
+        static bool visit(const AssignExpr& n, IdRefCollector& self) { self.collectExpr(*n.target); self.collectExpr(*n.value); return false; }
+        static bool visit(const ErrorPropagationExpr& n, IdRefCollector& self) { self.collectExpr(*n.expr); return false; }
+        static bool visit(const PipeExpr& n, IdRefCollector& self) { self.collectExpr(*n.left); self.collectExpr(*n.right); return false; }
+        static bool visit(const ConditionalExpr& n, IdRefCollector& self) { if (n.cond) self.collectExpr(*n.cond); if (n.thenBranch) self.collectExpr(*n.thenBranch); if (n.elseBranch) self.collectExpr(*n.elseBranch); return false; }
+        static bool visit(const RecordExpr& n, IdRefCollector& self) { for (auto& f : n.fields) if (f.value) self.collectExpr(*f.value); return false; }
+        static bool visit(const ListExpr& n, IdRefCollector& self) { for (auto& e : n.elements) if (e) self.collectExpr(*e); return false; }
+        static bool visit(const IntLiteral&, IdRefCollector&)    { return false; }
+        static bool visit(const FloatLiteral&, IdRefCollector&)   { return false; }
+        static bool visit(const StringLiteral&, IdRefCollector&)  { return false; }
+        static bool visit(const BoolLiteral&, IdRefCollector&)    { return false; }
+        static bool visit(const NoneLiteral&, IdRefCollector&)    { return false; }
+        static bool visit(const FunExpr& n, IdRefCollector& self) { if (n.body) for (auto& s : n.body->stmts) if (s) self.collectStmt(*s); return false; }
     private:
         std::set<std::string>& out_;
     };
@@ -214,53 +339,53 @@ public:
         bool collectStmt(const Stmt& stmt) { return StmtWalker<DeclaredCollector>::walk(stmt, *this); }
         bool collectExpr(const ASTNode& expr) { return ExprWalker<DeclaredCollector>::walk(expr, *this); }
         // --- Stmt visit ---
-        bool visit(const LetDecl& n, DeclaredCollector& self)     { out_.insert(n.name); if (n.initializer) self.collectExpr(*n.initializer); return false; }
-        bool visit(const ConstDecl& n, DeclaredCollector& self)   { out_.insert(n.name); if (n.initializer) self.collectExpr(*n.initializer); return false; }
-        bool visit(const ForStmt& n, DeclaredCollector& self)     { out_.insert(n.itemName); if (n.iterable) self.collectExpr(*n.iterable); if (n.body) for (auto& s : n.body->stmts) if (s) self.collectStmt(*s); return false; }
-        bool visit(const SyncForStmt& n, DeclaredCollector& self) { out_.insert(n.itemName); if (n.iterable) self.collectExpr(*n.iterable); if (n.body) for (auto& sb : n.body->stmts) if (sb) self.collectStmt(*sb); return false; }
-        bool visit(const TryCatchStmt& n, DeclaredCollector& self){ out_.insert(n.catchVar); if (n.tryBody) for (auto& s : n.tryBody->stmts) if (s) self.collectStmt(*s); if (n.catchBody) for (auto& s : n.catchBody->stmts) if (s) self.collectStmt(*s); return false; }
-        bool visit(const MatchStmt& n, DeclaredCollector& self)   { for (auto& c : n.cases) if (auto* tp = dynamic_cast<const TypePattern*>(c.pattern.get())) if (!tp->varName.empty()) out_.insert(tp->varName); if (n.expr) self.collectExpr(*n.expr); for (auto& c : n.cases) { if (c.body) { if (auto* cb = dynamic_cast<const BlockStmt*>(c.body.get())) self.collectStmt(*cb); else self.collectExpr(*c.body); } } return false; }
-        bool visit(const BlockStmt& n, DeclaredCollector& self)   { for (auto& s : n.stmts) if (s) self.collectStmt(*s); return false; }
-        bool visit(const SyncStmt& n, DeclaredCollector& self)    { if (n.body) for (auto& sb : n.body->stmts) if (sb) self.collectStmt(*sb); return false; }
-        bool visit(const SpawnStmt& n, DeclaredCollector& self)   { if (n.callExpr) return self.collectExpr(*n.callExpr); for (auto& sb : n.body) if (sb) self.collectStmt(*sb); return false; }
-        bool visit(const ReturnStmt& n, DeclaredCollector& self)  { if (n.expr) self.collectExpr(*n.expr); return false; }
-        bool visit(const ThrowStmt& n, DeclaredCollector& self)   { if (n.expr) self.collectExpr(*n.expr); return false; }
-        bool visit(const ExprStmt& n, DeclaredCollector& self)    { if (n.expr) self.collectExpr(*n.expr); return false; }
-        bool visit(const IfStmt& n, DeclaredCollector& self) {
+        bool visit(const LetDecl& n, DeclaredCollector& self) const { out_.insert(n.name); if (n.initializer) self.collectExpr(*n.initializer); return false; }
+        bool visit(const ConstDecl& n, DeclaredCollector& self) const { out_.insert(n.name); if (n.initializer) self.collectExpr(*n.initializer); return false; }
+        bool visit(const ForStmt& n, DeclaredCollector& self) const { out_.insert(n.itemName); if (n.iterable) self.collectExpr(*n.iterable); if (n.body) for (auto& s : n.body->stmts) if (s) self.collectStmt(*s); return false; }
+        bool visit(const SyncForStmt& n, DeclaredCollector& self) const { out_.insert(n.itemName); if (n.iterable) self.collectExpr(*n.iterable); if (n.body) for (auto& sb : n.body->stmts) if (sb) self.collectStmt(*sb); return false; }
+        bool visit(const TryCatchStmt& n, DeclaredCollector& self) const { out_.insert(n.catchVar); if (n.tryBody) for (auto& s : n.tryBody->stmts) if (s) self.collectStmt(*s); if (n.catchBody) for (auto& s : n.catchBody->stmts) if (s) self.collectStmt(*s); return false; }
+        bool visit(const MatchStmt& n, DeclaredCollector& self) const { for (auto& c : n.cases) if (auto* tp = dynamic_cast<const TypePattern*>(c.pattern.get())) if (!tp->varName.empty()) out_.insert(tp->varName); if (n.expr) self.collectExpr(*n.expr); for (auto& c : n.cases) { if (c.body) { if (auto* cb = dynamic_cast<const BlockStmt*>(c.body.get())) self.collectStmt(*cb); else self.collectExpr(*c.body); } } return false; }
+        static bool visit(const BlockStmt& n, DeclaredCollector& self)   { for (auto& s : n.stmts) if (s) self.collectStmt(*s); return false; }
+        static bool visit(const SyncStmt& n, DeclaredCollector& self)    { if (n.body) for (auto& sb : n.body->stmts) if (sb) self.collectStmt(*sb); return false; }
+        static bool visit(const SpawnStmt& n, DeclaredCollector& self)   { if (n.callExpr) return self.collectExpr(*n.callExpr); for (auto& sb : n.body) if (sb) self.collectStmt(*sb); return false; }
+        static bool visit(const ReturnStmt& n, DeclaredCollector& self)  { if (n.expr) self.collectExpr(*n.expr); return false; }
+        static bool visit(const ThrowStmt& n, DeclaredCollector& self)   { if (n.expr) self.collectExpr(*n.expr); return false; }
+        static bool visit(const ExprStmt& n, DeclaredCollector& self)    { if (n.expr) self.collectExpr(*n.expr); return false; }
+        static bool visit(const IfStmt& n, DeclaredCollector& self) {
             if (n.condition) self.collectExpr(*n.condition);
             if (n.thenBranch) self.collectStmt(*n.thenBranch);
-            for (auto& ei : n.elseIfs) { if (ei.condition) self.collectExpr(*ei.condition); if (ei.body) self.collectStmt(*ei.body); }
+            for (const auto& [condition, body] : n.elseIfs) { if (condition) self.collectExpr(*condition); if (body) self.collectStmt(*body); }
             if (n.elseBranch) self.collectStmt(*n.elseBranch);
             return false;
         }
-        bool visit(const WhileStmt& n, DeclaredCollector& self) { if (n.condition) self.collectExpr(*n.condition); if (n.body) self.collectStmt(*n.body); return false; }
-        bool visit(const LoopStmt& n, DeclaredCollector& self)   { if (n.body) self.collectStmt(*n.body); return false; }
-        bool visit(const BreakStmt&,    DeclaredCollector&) { return false; }
-        bool visit(const ContinueStmt&, DeclaredCollector&) { return false; }
+        static bool visit(const WhileStmt& n, DeclaredCollector& self) { if (n.condition) self.collectExpr(*n.condition); if (n.body) self.collectStmt(*n.body); return false; }
+        static bool visit(const LoopStmt& n, DeclaredCollector& self)   { if (n.body) self.collectStmt(*n.body); return false; }
+        static bool visit(const BreakStmt&,    DeclaredCollector&) { return false; }
+        static bool visit(const ContinueStmt&, DeclaredCollector&) { return false; }
         // --- Expr visit ---
-        bool visit(const FunExpr& n, DeclaredCollector& self) {
+        bool visit(const FunExpr& n, DeclaredCollector& self) const {
             for (auto& p : n.params) out_.insert(p.name);          // 内层闭包参数名
             if (n.body) for (auto& s : n.body->stmts) if (s) self.collectStmt(*s);  // 体内声明
             return false;
         }
-        bool visit(const BinaryExpr& n, DeclaredCollector& self) { if (n.left) self.collectExpr(*n.left); if (n.right) self.collectExpr(*n.right); return false; }
-        bool visit(const UnaryExpr& n, DeclaredCollector& self) { if (n.operand) self.collectExpr(*n.operand); return false; }
-        bool visit(const CallExpr& n, DeclaredCollector& self) { if (n.callee) self.collectExpr(*n.callee); for (auto& a : n.args) if (a) self.collectExpr(*a); return false; }
-        bool visit(const MethodCallExpr& n, DeclaredCollector& self) { if (n.object) self.collectExpr(*n.object); for (auto& a : n.args) if (a) self.collectExpr(*a); return false; }
-        bool visit(const MemberAccessExpr& n, DeclaredCollector& self) { if (n.object) self.collectExpr(*n.object); return false; }
-        bool visit(const IndexExpr& n, DeclaredCollector& self) { if (n.object) self.collectExpr(*n.object); if (n.index) self.collectExpr(*n.index); return false; }
-        bool visit(const AssignExpr& n, DeclaredCollector& self) { if (n.target) self.collectExpr(*n.target); if (n.value) self.collectExpr(*n.value); return false; }
-        bool visit(const ErrorPropagationExpr& n, DeclaredCollector& self) { if (n.expr) self.collectExpr(*n.expr); return false; }
-        bool visit(const PipeExpr& n, DeclaredCollector& self) { if (n.left) self.collectExpr(*n.left); if (n.right) self.collectExpr(*n.right); return false; }
-        bool visit(const ConditionalExpr& n, DeclaredCollector& self) { if (n.cond) self.collectExpr(*n.cond); if (n.thenBranch) self.collectExpr(*n.thenBranch); if (n.elseBranch) self.collectExpr(*n.elseBranch); return false; }
-        bool visit(const ListExpr& n, DeclaredCollector& self) { for (auto& e : n.elements) if (e) self.collectExpr(*e); return false; }
-        bool visit(const RecordExpr& n, DeclaredCollector& self) { for (auto& f : n.fields) if (f.value) self.collectExpr(*f.value); return false; }
-        bool visit(const Identifier&,     DeclaredCollector&) { return false; }
-        bool visit(const IntLiteral&,     DeclaredCollector&) { return false; }
-        bool visit(const FloatLiteral&,   DeclaredCollector&) { return false; }
-        bool visit(const StringLiteral&,  DeclaredCollector&) { return false; }
-        bool visit(const BoolLiteral&,    DeclaredCollector&) { return false; }
-        bool visit(const NoneLiteral&,    DeclaredCollector&) { return false; }
+        static bool visit(const BinaryExpr& n, DeclaredCollector& self) { if (n.left) self.collectExpr(*n.left); if (n.right) self.collectExpr(*n.right); return false; }
+        static bool visit(const UnaryExpr& n, DeclaredCollector& self) { if (n.operand) self.collectExpr(*n.operand); return false; }
+        static bool visit(const CallExpr& n, DeclaredCollector& self) { if (n.callee) self.collectExpr(*n.callee); for (auto& a : n.args) if (a) self.collectExpr(*a); return false; }
+        static bool visit(const MethodCallExpr& n, DeclaredCollector& self) { if (n.object) self.collectExpr(*n.object); for (auto& a : n.args) if (a) self.collectExpr(*a); return false; }
+        static bool visit(const MemberAccessExpr& n, DeclaredCollector& self) { if (n.object) self.collectExpr(*n.object); return false; }
+        static bool visit(const IndexExpr& n, DeclaredCollector& self) { if (n.object) self.collectExpr(*n.object); if (n.index) self.collectExpr(*n.index); return false; }
+        static bool visit(const AssignExpr& n, DeclaredCollector& self) { if (n.target) self.collectExpr(*n.target); if (n.value) self.collectExpr(*n.value); return false; }
+        static bool visit(const ErrorPropagationExpr& n, DeclaredCollector& self) { if (n.expr) self.collectExpr(*n.expr); return false; }
+        static bool visit(const PipeExpr& n, DeclaredCollector& self) { if (n.left) self.collectExpr(*n.left); if (n.right) self.collectExpr(*n.right); return false; }
+        static bool visit(const ConditionalExpr& n, DeclaredCollector& self) { if (n.cond) self.collectExpr(*n.cond); if (n.thenBranch) self.collectExpr(*n.thenBranch); if (n.elseBranch) self.collectExpr(*n.elseBranch); return false; }
+        static bool visit(const ListExpr& n, DeclaredCollector& self) { for (auto& e : n.elements) if (e) self.collectExpr(*e); return false; }
+        static bool visit(const RecordExpr& n, DeclaredCollector& self) { for (auto& f : n.fields) if (f.value) self.collectExpr(*f.value); return false; }
+        static bool visit(const Identifier&,     DeclaredCollector&) { return false; }
+        static bool visit(const IntLiteral&,     DeclaredCollector&) { return false; }
+        static bool visit(const FloatLiteral&,   DeclaredCollector&) { return false; }
+        static bool visit(const StringLiteral&,  DeclaredCollector&) { return false; }
+        static bool visit(const BoolLiteral&,    DeclaredCollector&) { return false; }
+        static bool visit(const NoneLiteral&,    DeclaredCollector&) { return false; }
     private:
         std::set<std::string>& out_;
     };
@@ -276,6 +401,11 @@ private:
 
     // 递归扫描类型表达式，收集所有泛型引用名（GenericTypeRef + NamedType.typeArgs）
     void collectTParams(const TypeExpr& type, std::set<std::string>& out) const;
+
+    // feature-12 bug-82: 仅收集「形参类型本身是 FunctionType 时其内部 <> 引入的函数级泛型名」
+    // （区别于 collectTParams 会递归进 FunctionType 内部）。
+    void collectFnTypeNestedGenerics(const TypeExpr& type, std::set<std::string>& out) const;
+
     // M3：调用点补默认参数闭包物化——从「函数形参类型表达式 + 调用点实参 SemType」
     // 推导函数模板泛型绑定（泛型名 → 具体 C++ 类型），供 genFunExpr 生成普通 lambda。
     // 如 useT(inc:<T>, v:T) 调用 useT(5,10) → T → "int32_t"。currentTParams_ 中的外层
@@ -328,8 +458,43 @@ private:
     [[nodiscard]] std::string mapGenericRef(const GenericTypeRef& g);
     // 参数类型映射 — 接口类型自动加 const&
     [[nodiscard]] std::string mapParamType(const TypeExpr& type);
+    // feature-21 P8（B1）：TypeExpr → Aura 类型名（供 kParamTable/kFieldTable 的 TypeInfo 取址）。
+    //   ⚠️ 与 mapType 不同：mapType 产出 **C++ 名**（"int32_t" / "aura_rt::GcString*"），
+    //   而 typeIndexOf_ 的键是 **Aura 名**（"int" / "string" / "Point"）。返回 "" = void/未知。
+    //   ⚠️ 文档原写「文件级 static」，但 `DeclGen.cpp` 的 `genRecordStruct` 是**另一个 TU**
+    //   ⇒ 落成 `CodeGenerator` 的静态成员（单一定义、两处可用），语义不变。
+    [[nodiscard]] static std::string auraTypeNameOf(const TypeExpr& t);
     // SemType → C++ 类型（从 ASTNode::inferredType 读取，替代文本启发式）
     [[nodiscard]] std::string mapSemType(const SemType& semType);
+
+    // ============================================================
+    // feature-21 P8（2.8 A2）：Any 的装箱面
+    // ============================================================
+    // SemType → Aura 类型名（typeInfoOf 的键；与 kContainerTypeTable 的去重键同源）
+    //   递归规则：标量裸名 / record·enum 的 Aura 名 / Array<T> / Optional<T> / union 的 toString()。
+    //   ⚠️ 泛型实例（RecordSemType 的 canonicalName 是 C++ 名 "Pair<int32_t, GcString*>"）
+    //   必须还原成 Aura 名 "Pair<int, string>"：T15b 的断言与 kContainerTypeTable 的 name 同源。
+    static std::string anyTypeNameOf(const SemType& t);
+    // 把 <exprValue> 装箱成 Any（按 inner 的 C++ 类别选 Kind）；**首行登记装箱点**（P0-8）
+    std::string genAnyBoxing(const SemType& inner, const std::string& exprValue);
+
+    // ============================================================
+    // feature-21 P8 阶段 2 补批（s2-fix1，change.md §2.8「调用点」①的执行版）
+    // ============================================================
+    // 实参位装箱（标量 Any 形参）：paramCpp == "aura_rt::reflect::Any" 时按实参静态类型
+    // 选通道；返回 "" = 本形参不是标量 Any / 实参类型缺失 / 已是运行期 Any 值（透传）。
+    //   · AnySemType 且 inner 空（动态 Any 值）⇒ ""（原样透传，防双层装箱）
+    //   · AnySemType 且 inner 非空（A1 已在声明点替换成具体 C++ 类型）⇒ genAnyBoxing(*inner)
+    //   · 其余非空类型（int/float/bool/string/record/enum/列表/Variant…）⇒ genAnyBoxing(*argTy)
+    // ⚠️ 必须复用 genAnyBoxing（P0-8 唯一登记点 + typeInfoOf 正确通道），不得另写装箱。
+    std::string genAnyParamBoxing(const std::string& paramCpp, const ASTNode& arg,
+                                  const std::string& argCpp);
+    // 实参位装箱（`[Any]` 形参）：paramCpp == "aura_rt::Array<aura_rt::reflect::Any>*"
+    // 时把列表**字面量**逐元素装箱成 Array<Any>（A3 的元素联合推断只给出元素的具体类型，
+    // 由本函数补元素位装箱）。返回 "" = 空列表/元素类型缺失（调用方保留 genListExpr 产物）。
+    std::string genAnyElemListExpr(const ListExpr& e, bool isCoroutine);
+    // 类型是否含 AnySemType（递归；StmtLet/DeclFun/StmtControl 的「真出现 Any」判定）
+    static bool containsAnySemType(const SemType* t);
     // bug-06：mapSemType 的「保留裸泛型名」变体——未解析的 GenericSemType 输出其泛型名
     // （gs->name，如 "T"）而非 "auto"，用于跨模块函数形参 FuncSemType 在泛型作用域内
     // 调用时的「保持含 T 原串」回退包装（std::function<T(T)>，与 mapGenericRef 返回模板
@@ -365,11 +530,38 @@ private:
     // 判断 SemType 是否对应 GC 堆对象指针（用于 GcRootHandle 包装决策）
     [[nodiscard]] bool isHeapSemType(const SemType* type) const;
 
+    // ============================================================
+    // feature-20 批 8（bug-108）：SemType 是否为 **enum（值语义壳）**。
+    //
+    // 🔴 判据同源（**不得**在别处另造第三套判据——本 feature 已因判据分叉吃过两次亏：
+    //    方法物化 thunk（批 3 报红 B3-2）、类型映射面（TypeMap 的 enum 防御分支））：
+    //      · 与批 3 落地的值语义链同一 hop —— `enumTypes_` 装填的对象就是本函数认的
+    //        `EnumSemType*`（CodeGen.cpp 第一遍 `enumTypes_[t->name] = enumTypeOf(*t)`）；
+    //      · 语义结论与 `isHeapSemType`（ExprGen.cpp）的 **显式 enum 分支**（`EnumSemType ⇒
+    //        return false`，即"非堆/值类型"）逐字一致；
+    //      · 词法与既有 8 处 `dynamic_cast<const EnumSemType*>` **完全同款**（enumTypeOf /
+    //        enumReceiverOf / StmtMatch / StmtLet / CoroDecide / DeclTParams /
+    //        registerImportedEnumAnnotation / mapSemType 防御分支）—— 本函数只是给这条
+    //        既有判据起一个名字，**零新增语义**。
+    //
+    // ⚠️ 窄守卫（**只认 enum**）：与 DeclFun.cpp（值接收者）/ DeclGen.cpp / CodeGen.cpp
+    //    （方法物化 thunk 跳过）三处的既有纪律一致 ——「**不得**放宽成 `isValueType`」
+    //    （`isValueType` 对函数名/其它非堆登记项也返回 true，是歧义判据）。
+    //    `isHeapSemType` **不能**直接拿来当本判据：它对 Iterator 值视图返回 false（值视图
+    //    非堆）——若据此把 Iterator 也归入"值语义标量"，erased 边界会产出坏 C++。
+    // ============================================================
+    [[nodiscard]] static bool isEnumValueSemType(const SemType* type);
+
     // P1：视图类型判定（值视图 { 函数指针, self }，非 GC 堆对象）
     //   - 内置 Iterator<T>（GenericSemType "Iterator"）
     //   - 接口视图（InterfaceSemType：Stringer/Comparable/用户接口）
     // 视图不能被 GcRootHandle<View> 包裹（视图非指针，模板参数不成立）
-    [[nodiscard]] bool isIfaceView(const SemType* t) const;
+    [[nodiscard]] static bool isIfaceView(const SemType* t) ;
+
+    // feature-12 批次 3（5.1）：当前 receiver 映射是否产出【视图值】（接口默认方法
+    // 的栈上视图副本，成员访问用 `.`）而非 GC 指针（record 方法，用 `->`）。
+    // 与 genIdentifier 的 receiver 分支同源：闭包句柄形态恒为指针。
+    [[nodiscard]] bool receiverMapsToViewValue() const;
     // 联合变体堆封装判定：堆类型 或 视图类型
     // （视图含 self GC 指针，放 std::variant 内部 GC 不可见 → 必须 aura_rt::Variant<T...>* 封装，
     //   descForI 按 self 子偏移扫描；与 isHeapSemType 的"传参包装"语义不同，勿混用）
@@ -397,7 +589,7 @@ private:
     static std::unique_ptr<InterfaceSemType> makeIfaceViewMarker(const std::string& ifaceName);
 
     // 判断 C++ 类型字符串是否为 GC 指针类型（如 GcString*, User*, Array<T>*）
-    [[nodiscard]] bool isGcPointerType(const std::string& cppType) const;
+    [[nodiscard]] static bool isGcPointerType(const std::string& cppType);
 
     // 判定 C++ 类型名是否为接口视图类型（aura_rt::Iterator<T> / 用户接口名[<...>] / 内置接口名[<...>]）
     [[nodiscard]] bool isIfaceViewTypeName(const std::string& cppType) const;
@@ -429,12 +621,77 @@ private:
                          const std::string& name, const RecordType& body,
                          const std::vector<std::string>& templateParams = {});
 
+    // --- enum 声明（change.md §4.4-⑨⑩；实现于 DeclEnum.cpp）---
+    //  形态 1（int 支撑）与形态 2（绑定类型）共用同一生成器 = 「enum class 外套壳」：
+    //    struct X { enum class _Tag : uintN { … }; _Tag _tag; static const X <Variant>;
+    //               [形态 2：static const <T> _val_<Variant>();] bool operator==/!=; … };
+    void genEnumDecl(std::ostream& h, std::ostream& cpp,
+                     const TypeDecl& decl, const EnumTypeExpr& body);
+    [[nodiscard]] static std::string enumUnderlyingType(const EnumSemType& en) ;   // uint8_t/…/uint64_t
+    // 批 5（T1）：变体单例的 **C++ 成员名** —— Aura 侧 `enum type Foo = { Foo }` 合法
+    //（§4.6.1 裁定 A），但 C++ 禁止静态数据成员与所在类同名（成员名与注入类名冲突）
+    //   ⇒ 撞名时固定追加后缀 `_v`。**唯一改名真源**：三处（壳内声明 / 类外定义 /
+    //   变体访问产点）必须同源调用本函数，漏一处 = 坏 C++。Aura 侧写法 `Foo.Foo` 不变。
+    //   先例：DeclFun.cpp:669–673（方法名撞字段名追加 `_fun`）。
+    [[nodiscard]] static std::string enumVariantCppName(const std::string& enumRawName,
+                                                 const std::string& variantName) ;
+    // 形态 2 批 A（§4.4-⑩）：标量/字符串关联值访问器 —— 形式 A = **每次直调 intern_string**，
+    //   不留静态裸缓存（B-1/C-1/G-1：compact 后裸副本悬垂 + magic-static guard 阻塞分配）。
+    void emitBoundValueAccessors(std::ostream& h, std::ostream& cpp,
+                                 const TypeDecl& decl, const EnumSemType& en);
+    // feature-21 P8（阶段 3 / D3，change.md §3.4）：enum 变体的**收集记录**填充（形态 2 的
+    //   取值口径五行表：int/bool→kind1、float→kind2 位模式、string/record→kind3+getter、
+    //   其余值语义（另一 enum 壳 / None）→kind1+`_Tag` 整数）。
+    //   ⚠️ 落点 = `generate()` 末尾的 `registeredTypes_` 循环（只遍历本模块类型，F34/D6）。
+    void fillVariantPayload(EnumVariantRec& r, const EnumVariantSem& v, uint32_t variantIndex);
+    // 壳保留成员名冲突检查（改动 5-④；R-2 的 6 类清单）⇒ 生成期 error（不产坏 C++）
+    void checkShellMemberNameConflicts(const TypeDecl& decl, const EnumSemType& en) const;
+    // 壳内 / record 内的方法声明内嵌（从 DeclGen.cpp 原样抽出，两处共用 ⇒ 不分叉）
+    //  🔴 唯一新增 = enum 壳接收者（`enumTypes_` 命中）类内声明末尾追加 ` const`（硬约束 (d)）。
+    void emitPendingMethodDecls(std::ostream& h, const std::string& recvName,
+                                const std::set<std::string>& fieldNames);
+    // receiver 是否为 enum（形态 1/2 均是值对象）⇒ 硬约束 (c) 的 access 窄守卫判据。
+    //  真源 = Sema 推断的 `e.object->inferredType`（EnumSemType），**不是名字集合**（E-1）。
+    [[nodiscard]] const EnumSemType* enumReceiverOf(const MethodCallExpr& e) const;
+    // feature-21 P8 阶段 3（3.7/3.8）：接收者是否**值语义**（C++ 侧用 `.` 而非 `->`）。
+    //   判据单一来源：AnySemType / EnumSemType / 非 string 的 Prim / 内置非堆 GenericSemType
+    //   （registry `isHeap=false` 且 cppType 不以 `*` 结尾，如 Type/Field/Method/Entry/
+    //    VariantSpec/Config/Path）。**只**判「值」——record/列表/Optional/string/接口视图
+    //   一律 false（保持既有 `->` 分支零回归）。
+    //   ⚠️ 由 `isValueSemReceiver`（ExprMethodCall.cpp 原 file-static）提升为成员：StmtControl
+    //      的 for-in 元素登记需要同一判据（禁止第二份复刻 ⇒ 两处必然分叉）。
+    [[nodiscard]] static bool isValueSemType(const SemType* t);
+    // TypeDecl 的 enum SemType 真源（§4.4-⑨「SemType 获取约定」）——非 enum 声明返回 nullptr
+    [[nodiscard]] static const EnumSemType* enumTypeOf(const TypeDecl& decl) ;
+
+    // ------------------------------------------------------------
+    // 🔴 批 6（B2）：跨模块（导入）enum 的装填（change.md §4.9.4-L18）
+    //   `enumTypes_` / `declaredEnumNames_` 的既有来源是**本单元 AST 的 TypeDecl**
+    //   （CodeGen.cpp 第一遍）——而导入 enum 的 TypeDecl **不在**本单元的 `program.decls` 里
+    //   （`importExports` 只注入符号：SemAnalyzer.cpp:249-257）⇒ 本单元对它一无所知 ⇒
+    //   ① 类型标注按「未知类型 = 堆类型」映射（TypeMap.cpp:144-146 补 `*`）⇒ 值类型被当指针；
+    //   ② 形参标注被 `collectTParams` 当**泛型形参**（DeclTParams.cpp:57）⇒ 虚假 `template<typename X>`。
+    //   装填真源 = Sema 回填在**类型标注节点**上的 `EnumSemType`
+    //   （TypeResolver.cpp `resolveType` 的 enum 回填，与 `TypeDecl::inferredType` 同款一跳）。
+    //   键 = **源码限定名**（`namespacePrefix` 以 `.` 连接 + 名，如 `a.Color`）——即本单元
+    //   C++ 里写作 `a::Color` 的那个 Aura 侧写法的逐字形态（本地 enum 无前缀 ⇒ 不进本集）。
+    std::set<std::string> importedEnumNames_;
+    // 单个标注 → 装填（幂等；不覆盖既有键）
+    void registerImportedEnumAnnotation(const NamedType& n, const EnumSemType& en);
+    // 递归（NamedType/ListType/RecordType/Tuple/Union/FunctionType）扫一个类型标注
+    void registerImportedEnumAnnotations(const TypeExpr* t);
+    // 标注是不是「已知的跨模块 enum 值类型」（键 = 源码限定名）
+    [[nodiscard]] bool isImportedEnumTypeName(const NamedType& n) const;
+
     // --- TypeDescriptor 生成 (§4.2, §4.10) ---
-    void genTypeDescriptor(std::ostream& cpp,
-                           const std::string& structName,
-                           const std::vector<std::string>& templateParams,
-                           const std::vector<std::string>& ptrFieldNames,
-                           const std::vector<std::string>& deferredPtrFieldNames = {});
+    // feature-21 P8（D13）：anyFieldNames = record 中 `Any` 字段名（**字段起始**偏移），
+    //   渲染为 desc.anySlotOffsets（kind-aware）；这些字段**不进** ptrFieldNames。
+    static void genTypeDescriptor(std::ostream& cpp,
+                                  const std::string& structName,
+                                  const std::vector<std::string>& templateParams,
+                                  const std::vector<std::string>& ptrFieldNames,
+                                  const std::vector<std::string>& deferredPtrFieldNames = {},
+                                  const std::vector<std::string>& anyFieldNames = {});
     // #54（审查后修正，问题 C）：递归生成「第 k 个有效延迟字段偏移」的嵌套条件
     // 表达式（k 1-based；有效 = is_convertible_v<裸名, GcObject*>）。用于延迟候选
     // 数组项：使有效字段稳定排前（消费协议「前 cnt 项」恰好是有效偏移），
@@ -443,18 +700,18 @@ private:
     // feature-07 Step 2：第 4 参数 viewSlots = 视图槽名集合（字符串层面登记，供诊断/
     // 契约用；偏移分支判据恒由类型层面 traits 驱动——须与 _cnt 逐字同源，G1 崩溃级
     // 风险，不引入第二判据）。默认空集 → 既有 record 模板 desc 调用点零改动。
-    [[nodiscard]] std::string genDeferredSelectExpr(
+    [[nodiscard]] static std::string genDeferredSelectExpr(
         const std::string& fullName,
         const std::vector<std::string>& deferredPtrFieldNames,
         size_t idx, size_t k,
-        const std::set<std::string>& viewSlots = {}) const;
+        const std::set<std::string>& viewSlots = {});
 
     // feature-07 Step 2（G1）：延迟槽「有效」判据串的**唯一生成点**——_ptrs（偏移序列）
     // 与 _cnt（有效槽计数）两处消费必须逐字同源（任一错位 = GC 三处消费端读越界偏移
     // 或漏标视图 self，崩溃/内存错误级）。形态（P1 traits + G2 类型可转换性双判据）：
     //   std::is_convertible_v<T, aura_rt::GcObject*>
     //     || (!std::is_convertible_v<T, aura_rt::GcObject*> && aura_rt::GcViewSlot<T>::value)
-    [[nodiscard]] std::string viewSlotCoreCond(const std::string& cppType) const;
+    [[nodiscard]] static std::string viewSlotCoreCond(const std::string& cppType);
 
     // --- 接口声明 (§4.5) ---
     void genInterfaceDecl(std::ostream& h, const InterfaceDecl& decl);
@@ -490,11 +747,18 @@ private:
     // --- 函数签名 ---
     [[nodiscard]] std::string funSignature(const FunDecl& decl,
                                               const std::vector<std::string>& tparams = {});
+    // feature-12 批次 1（缺陷 B）：扫描函数体是否存在「return <FunExpr>」——用于
+    // 区分「签名降 auto 的函数」是否真的产出 F 产物（泛型闭包字面量）。
+    // 递归进入 BlockStmt/IfStmt/TryCatchStmt/MatchStmt 等语句容器，
+    // 遇到 ReturnStmt 检查其 expr 的动态类型；**不进入嵌套 FunExpr**（内层闭包的
+    // return 属于内层函数，与本函数的返回形态无关）。
+    [[nodiscard]] static bool bodyReturnsFunExpr(const Stmt* s);
     [[nodiscard]] std::string constructorSignature(const MethodDecl& decl,
                                                        const std::vector<std::string>& tparams = {});
 
     // --- 函数体 ---
-    void genBlock(std::ostream& cpp, const BlockStmt& block, bool isCoroutine);
+    void genBlock(std::ostream& cpp, const BlockStmt& block, bool isCoroutine,
+                  bool opensScope = false);
     void genFunctionPrologue(std::ostream& cpp, const FunDecl& decl);
     void genFunctionEpilogue(std::ostream& cpp, const FunDecl& decl);
 
@@ -521,10 +785,6 @@ private:
     void genSyncThreadStmt(std::ostream& cpp, const SyncStmt& stmt);  // sync thread 多线程
     void genSyncForStmt(std::ostream& cpp, const SyncForStmt& stmt, bool isCoroutine);
 
-    // 原始 try/catch（非协程模式回退，被 genTryCatchStmt 复用）
-    void genTryCatchRaw(std::ostream& cpp, const TryCatchStmt& stmt, bool isCoroutine);
-    // v1.2：协程模式下无 setupLet 的 try/catch 用 IIFE + variant<monostate, Error>
-    void genTryCatchNoSetupIIFE(std::ostream& cpp, const TryCatchStmt& stmt, bool isCoroutine);
     void genSpawnStmt(std::ostream& cpp, const SpawnStmt& stmt, bool isCoroutine);
     void genSpawnAsThread(std::ostream& cpp, const SpawnStmt& stmt);  // sync thread 内的 spawn
     void genSpawnCallAsCoro(std::ostream& cpp, const SpawnStmt& stmt);   // 调用形态（协程版）：spawn func(args)
@@ -542,11 +802,11 @@ private:
     // ============================================================
 
     [[nodiscard]] std::string genExpr(const ASTNode& expr, bool isCoroutine);
-    [[nodiscard]] std::string genIntLiteral(const IntLiteral& e);
-    [[nodiscard]] std::string genFloatLiteral(const FloatLiteral& e);
-    [[nodiscard]] std::string genStringLiteral(const StringLiteral& e);
-    [[nodiscard]] std::string genBoolLiteral(const BoolLiteral& e);
-    [[nodiscard]] std::string genNoneLiteral();
+    [[nodiscard]] static std::string genIntLiteral(const IntLiteral& e);
+    [[nodiscard]] static std::string genFloatLiteral(const FloatLiteral& e);
+    [[nodiscard]] static std::string genStringLiteral(const StringLiteral& e);
+    [[nodiscard]] static std::string genBoolLiteral(const BoolLiteral& e);
+    [[nodiscard]] static std::string genNoneLiteral();
     [[nodiscard]] std::string genIdentifier(const Identifier& e);
     // #56 缺口 3：spawn/sync 手拼 lambda 与语言闭包的 receiver init-capture 源表达式。
     // 上下文分支（按 receiver 句柄可见性）：
@@ -583,9 +843,9 @@ private:
                                                  bool isCoroutine);
     // record → 接口视图适配器 view() 预转换 IIFE（提取自 genLetStmt §3.10，供其与 genUnionBoxingImpl 共用）
     // expr: 已生成的 record 指针表达式字符串；recName: record canonicalName；viewCppType: 视图 C++ 类型
-    [[nodiscard]] std::string genRecordToViewIIFE(const std::string& expr,
-                                                  const std::string& recName,
-                                                  const std::string& viewCppType);
+    [[nodiscard]] static std::string genRecordToViewIIFE(const std::string& expr,
+                                                         const std::string& recName,
+                                                         const std::string& viewCppType);
 
     // G1：Optional/Union 形参实参装箱（genCallExpr / genMethodCall 共用）。paramCpp 为
     // 形参 C++ 类型名（mapType 产物）：aura_rt::Optional<X>* → genOptionalTargetInit；
@@ -665,6 +925,10 @@ private:
     [[nodiscard]] std::string genGcRootedArgs(
         const std::vector<std::pair<std::string, const SemType*>>& args,
         const std::string& callExpr, bool isCoroutine);
+
+    // feature-21 Phase 7（S2b）：操作数是否为「本模板内未绑定的泛型参数」。
+    // 原为 ExprBinary.cpp `+` 分支的局部 lambda（:132-139），提为成员供 genMethodCall 共用。
+    bool isUnboundGenericInScope(const SemType* type) const;
     [[nodiscard]] std::string genMemberAccess(const MemberAccessExpr& e);
     [[nodiscard]] std::string genIndexExpr(const IndexExpr& e, bool isCoroutine);
     [[nodiscard]] std::string genAssignExpr(const AssignExpr& e, bool isCoroutine);
@@ -717,15 +981,35 @@ private:
     // 复刻原 === 2 段 + 外层模板参数剔除（currentTParams_ / defaultArgMaterializedTypes_）。
     [[nodiscard]] ClosureGenericInfo analyzeClosureGenerics(const FunExpr& e);
 
-    // 「=== 4. 生成 C++ lambda」段——旧路径 lambda 生成主体（逻辑一字未改）。
-    // 输入为前几段算出的捕获/泛型/mutable 等结果；closureIsCoro 为上方 closureBodyIsCoro
-    // 判定的协程形态。返回值即旧 genFunExpr 的后半输出。
-    [[nodiscard]] std::string genOldPathLambda(const FunExpr& e,
-                                               const ClosureCaptureInfo& cap,
-                                               const ClosureGenericInfo& gen,
-                                               bool needsMutable,
-                                               const std::set<std::string>& calledCaptures,
-                                               bool closureIsCoro);
+    // feature-12 批次 3 · 5.2（Q3 单点判据合并，2026-09-16）
+    // **闭包是否属 F 域（genGcUClosure）**——原本分流判据（ExprClosure.cpp 的
+    // isGenericDomain）与 genGcUClosure 入口守卫（ExprClosureOldPath.cpp:450）是同一套
+    // 判据的【两处拷贝】，改动需双改（实测漏改一处，被守卫拦下）。
+    // 现合并为单点，两处共调本函数。
+    //
+    // F 域判据：
+    //   ① 闭包自身泛型非空（gen.genericParams / gen.returnOnlyGenerics）；或
+    //   ② 【形参含未绑定泛型】（方案 D 扩展，2026-09-16）：callableParamIndices 中
+    //      任一形参自身含未绑定泛型 → 该签名无法由 CallableObj 静态承载，须走 F
+    //      （F 用成员函数模板表达，配合「借用参数」处理外层模板参数，见 genGcUClosure）。
+    [[nodiscard]] bool isFClosureDomain(const ClosureGenericInfo& gen,
+                                        const FuncSemType* inferFst) const;
+
+    // 「=== 4. 生成 C++ 宿主对象」段——feature-12 批次 1：模板 lambda → 具名旧模板 struct。
+    // 语义不变（多态值保留）：类模板参数 = 捕获槽类型（恒具体），闭包自身泛型由
+    // genericParams 驱动的成员函数模板 operator() 承载。
+    // 输入为前几段算出的捕获/泛型/mutable（calledCaptures）等结果；closureIsCoro 为
+    // 上方 closureBodyIsCoro 判定的协程形态。返回值即 genFunExpr 的后半输出。
+    [[nodiscard]] std::string genGcUClosure(const FunExpr& e,
+                                           const ClosureCaptureInfo& cap,
+                                           const ClosureGenericInfo& gen,
+                                           bool needsMutable,
+                                           const std::set<std::string>& calledCaptures,
+                                           bool closureIsCoro);
+    // feature-12 批次 3 · 5.2 收口（2026-09-16）：旧路径 `genOldPathLambda` 已**正式删除**
+    // （415 行）。三类排除形态（接口 receiver / callableParamIndices /
+    // funcTypeHasOwnUnboundGeneric）经批次 2/3 逐域迁出，最后一个形态由方案 D
+    // 「借用参数」迁入 F。删除验证：全量回归零触发 + 产物逐字比对 94/94 一致。
     // feature-06：识别 FuncSemType 是否含"非外层模板提供的未绑定泛型"（闭包自身
     // 泛型形态——旧 lambda 路径值，非 GC 堆 CallableObj）。供 isHeapSemType /
     // useCallableObj 分流判定共用（与 semTypeIsConcrete 互补：本函数只判"残留
@@ -754,15 +1038,12 @@ private:
     // 输出辅助
     // ============================================================
 
-    void newline(std::ostream& os);
-    void indent(std::ostream& os);
-    void dedent(std::ostream& os);
+    static void newline(std::ostream& os);
+    void indent(std::ostream& os) const;
+    static void dedent(std::ostream& os);
     void writeLine(std::ostream& os, const std::string& line);
 
     [[nodiscard]] std::string indentStr() const;
-
-    // 将 C++ 关键字/保留字做转义（如变量名和关键字冲突时加后缀）
-    [[nodiscard]] std::string safeName(const std::string& name) const;
 
     // bug-72：跨线程（spawn / sync thread / sync for）捕获发射处的 GC 根捕获形态。
     // ThreadLocal 句柄副本「提交线程注册、worker 线程析构」→ 摘错 thread-local 根链表 →
@@ -775,7 +1056,43 @@ private:
     [[nodiscard]] std::string crossThreadGlobalArg(const std::string& rawName) const;
 
     // 错误记录
-    void error(const ASTNode& node, const std::string& msg);
+    void error(const ASTNode& node, const std::string& msg) const;
+
+    // ---- 🔴 feature-18 P4a 批 2（A7，change.md §3.2 / §3.1.3）：函数/方法体入口帧注入 ----
+    // 生成（逐字形态，见 change.md §3.1.4 的 N12 改正 + 命名空间订正）：
+    //   `  aura_rt::FrameGuard _lsg_<defLine>(aura_rt::meta::symbolIndexAt(
+    //        <moduleIdx>u, <seq>u), <defLine>u);`
+    // RAII：构造 pushFrame、析构 popFrame（异常路径亦配平 —— runtime/logical_stack.h:78-85）。
+    // ⚠️ `symbolIndexAt` 定义在 **aura_rt::meta**（runtime/meta.h:19/:99）⇒ 命名空间必须写全。
+    // symKey = `MetaSymbolRec::name`（函数 = 裸名；方法 = `ReceiverType.method`）——
+    //   必须与 A 遍收集钩子（CodeGen.cpp:737/:761）写入 `frameSeqOf_` 的键**同源**。
+    // 🔴 R5（简报 §2）：`frameSeqOf_` 查不到键 ⇒ 记诊断错误（编译失败），**禁止静默跳过**。
+    void emitEntryFrame(std::ostream& out, const std::string& symKey,
+                        uint32_t defLine, const ASTNode& node);
+
+    // ---- 🔵 feature-18 P4b-1 B5（change.md 裁定④/⑧、§3.1.2 缺口 C、§8.2 B0b）----
+    //   **协程上下文 lambda 的匿名帧注入**（注入点 = 该可调用体的 `{` 之后）。
+    //
+    //   四处落点（本批实际实施）：
+    //     ① `StmtSpawn.cpp` 块形态   `spawn { … }`
+    //     ② `StmtSpawn.cpp` 调用形态 `spawn(callExpr)`
+    //     ③ `StmtSync.cpp`  sync-for 的 addTask lambda
+    //     ④ `ExprClosure{CallableObj,OldPath}.cpp` 闭包可调用体（`closureIsCoro` 门控）
+    //
+    //   编号（裁定⑧「两级帧区」）：匿名 lambda **不在符号收集面**（无 `seqInModule`）
+    //     ⇒ 走**匿名帧区** `[kSymbolCount, kFrameCount)`：
+    //     `aura_rt::FrameGuard _lsga_<line>_<seq>(aura_rt::meta::anonFrameIndexAt(
+    //          <moduleIdx>u, <seq>u), <line>u);`
+    //   ⚠️ **不是** `symbolIndexAt`（走它 ⇒ 命中平行区的别的符号 ⇒ 静默错 trace）。
+    //   ⚠️ 变量名用 `_lsga_`（**不是** `_lsg_`）—— 与 P4a 的函数帧守卫**不同族**，
+    //      且既有断言族按 `aura_rt::FrameGuard _lsg_` / `_lsg_` 前缀计数，互不干扰。
+    //   🔴 **门控（R7 / change.md §0.2 判据②）**：`metaCollector_` 为空（`NullMetadata`）
+    //      ⇒ **零注入**（既不登记匿名帧、也不发守卫）—— 与 `emitEntryFrame` 同源。
+    //   ⚠️ **命名差异（如实登记，见回报 §6）**：本函数**不自带**「查不到就报错」的硬闸门
+    //      （P4a 的 `emitEntryFrame` 有）—— 匿名帧的编号由本函数**当场分配**
+    //      （`collectAnonFrame` 的返回值），不存在「查不到」的形态 ⇒ 无对应断言。
+    void emitAnonFrame(std::ostream& out, const std::string& kindName,
+                       uint32_t defLine, const ASTNode& node);
 
     // ============================================================
     // 状态
@@ -790,8 +1107,46 @@ private:
     // 已注册的类型名 → 是否为堆对象
     std::unordered_map<std::string, bool> registeredTypes_;
 
+    // ---- feature-21 P8（B1）：record 声明体 / 字段投影（Aura 类型名 → AST/字段）----
+    //   用途：generate() 末尾的类型收集循环只有名字（registeredTypes_ 键），需要声明体才能
+    //   收集 fields（name/typeName/isGcPointer）。在 genRecordStruct 内登记。
+    //   AST 常驻、只读 ⇒ 指针稳定。
+    std::unordered_map<std::string, const RecordType*> recordBodyOf_;
+    std::unordered_map<std::string, std::vector<FieldRec>> recordFieldsOf_;
+
+    // ============================================================
+    // feature-20（enum）批 3（change.md §4.4-⑨⑩⑪）
+    // ============================================================
+    // enum 类型的 SemType 真源（name → EnumSemType）：由第一遍从 **Sema 结果** 装填，
+    //   必须在 `genMethodDecl` / `emitPendingMethodDecls` / `genEnumDecl` 之前装满
+    //   （§4.8 Step 0 准入 gate）。用途：
+    //     (a) `genEnumDecl` 取 variant 表 / 底层宽度（形态 1 的 intValue、形态 2 的关联值）；
+    //     (b) **值接收者判定**：`DeclFun::genMethodDecl` 与 `emitPendingMethodDecls`
+    //         用它认出「该方法的接收者是 enum 壳」⇒ 跳过 `_this` GC 句柄 +
+    //         `self` 入口按值拷贝 + 追加 ` const`（§4.4-⑪ 改动 4 的三项落点）。
+    //   🔴 这是 **SemType 真源**，不是纯名字集合：它不能用来判定 `EnumName.VariantName`
+    //      访问（那由 AST 标记 `enumVariantAccess` 承担，E-1），且其键来自 Sema，
+    //      与「用户变量/影子变量」不会混淆。
+    //   🔴 值接收者判定**不得**放宽成 `isValueType(decl.receiverType)`：那个 API 对
+    //      「接口默认方法 receiver（值视图，靠 `_self_root` 句柄）」等值视图接收者也返回 true
+    //      ⇒ 会连带改掉既有语义。窄守卫 = **enum 专用**（本映射）。
+    //   ⚠️ 批 3 实施口径：`TypeDecl::inferredType` 由 **Sema 回填**（declareEnumDecl）⇒
+    //      本映射装填的真源 = 同一 `EnumSemType` 对象（等价于 `Symbol::type`）；
+    //      CodeGen 侧无 `SemAnalyzer` / `symtab` 通路（`generate()` 形参被 feature-18 锁定）。
+    std::map<std::string, const EnumSemType*> enumTypes_;
+    // 🔴 R-1：**已声明的 enum 名**（AST 侧真源；第一遍扫 `TypeDecl` 的 `EnumTypeExpr` 收集）。
+    //   **唯一用途** = `genMethodDecl` 的生成期硬失败判据（「已声明的 enum 却查不到 `enumTypes_`」
+    //   ⇒ 装填时序错 ⇒ error）。它**不参与任何生成决策**，与 E-1 删除的 `enumTypeNames_`
+    //   （表达式级变体访问判定）用途正交：本条只看**声明级类型名**。
+    std::set<std::string> declaredEnumNames_;
+
     // 当前作用域内值类型变量名（用于决定 . vs -> 访问）
     std::set<std::string> valueTypeVarNames_;
+    // feature-21 P8 阶段 3：for-in 的**值语义元素**变量名（块作用域，StmtControl 数组遍历
+    //   分支登记/恢复）。用途 = genMethodCall 的「接收者不包 GC 根」判定（for 变量在 AST 上
+    //   没有 inferredType ⇒ 不能靠 SemType 判）。与 valueTypeVarNames_ 分开：后者被既有
+    //   句柄视图（Type 等）共用，混用会改阶段 2 锁定的产物（T27 的 `.get().name()`）。
+    std::set<std::string> forElemValueVars_;
 
     // 已声明的接口名（用于方法签名映射）
     std::set<std::string> interfaceNames_;
@@ -813,6 +1168,33 @@ private:
 
     // 当前编译单元中已知的需要协程的函数名
     std::set<std::string> coroutineFunctions_;
+
+    // ============================================================
+    // feature-18 收窄批 A1（2026-10-02）：可抛性索引（名字 → 是否可抛）
+    // ------------------------------------------------------------
+    // 用途：把批 3 的「全调用点注入」收窄为「只对**可抛调用**注入」
+    //   （`StmtGen.cpp` 的 `FirstCallLineScanner` 查本表决定「跳过 but 继续递归」）。
+    // 范式：照 `coroutineFunctions_`（同为「名字 → 属性」索引），键格式**严格同源**
+    //   （否则查不到 ⇒ 白付性能）：
+    //     · 函数 = 裸名（`FunDecl::name`）
+    //     · 方法 = `"ReceiverType.method"`（`MethodDecl::receiverType + "." + name`）
+    //       —— 与 coroutineFunctions_ / frameSeqOf_ 同键；构造器不入（与 genDecl 收集面一致）。
+    // 来源：同模块 AST 上**现成**的 `bool throws`（`src/AST/Stmt.h:344` FunDecl / `:428` MethodDecl）。
+    // 填充点：`CodeGen.cpp` 的 `generate()`（协程判定固定点迭代之后、第三遍生成之前）。
+    //
+    // 🔴 **查询语义（保守原则，简报 §3-A1 / change.md §11.13.3 红线）**：
+    //      **不在表中 ⇒ 视为可抛（注入）**。失效方向必须是「多注入」（白付性能），
+    //      **绝不能**是「漏注入」（traceback 静默少一行）。
+    //      不在表中的典型来源：内建函数（`str` / `int` / `float` / `some` …）、
+    //      函数值调用（Callable 变量）、**跨模块调用**（本批不做跨模块可抛性传递，
+    //      尽管 `ModuleExports::funcs[].throws` 已存在 ⇒ 需新增跨模块表 + setter，
+    //      见收窄批回报 §2「跨模块如何处置」）。
+    // ⚠️ 同名多载：**任一可抛即视为可抛**（填充时取或，见 CodeGen.cpp）—— 保守取并集。
+    std::map<std::string, bool> fnThrows_;
+    // feature-12 批次 3 · 5.1b：用户接口 + 内置接口的全集（第二遍协程判定/调用点
+    // 反查共用）。原为 genProgram 局部变量，提升为成员供
+    // ifaceNameForMethod 使用（含 interfaces.aurai 的 Stringer/Comparable/Iterator）。
+    std::vector<const InterfaceDecl*> allIfaces_;
     std::set<std::string> coroClosureNames_;  // let 绑定的协程闭包名
     bool lastClosureIsCoro_ = false;           // genFunExpr → genLetStmt 传递
     // feature-07 Step 4（B1/B2）：CallableObj 新路径协程闭包信号——与 lastClosureIsCoro_
@@ -821,6 +1203,58 @@ private:
     //   lastClosureCppBase_  ：新路径闭包基类 C++ 类型（协程 = CallableObj<task<T>, A...>）
     //   closureTaskVars_     ：task 形态闭包变量名（needAwait 信号源，ExprCall L467-471）
     bool lastClosureIsCoroTask_ = false;
+    // feature-12 批次 1（方案 F）：GcUClosure（具名模板 struct）闭包信号。
+    // ⚠️ 2026-09-14（GLM5.3 C′ 方案）：**杀掉顺序依赖机制**——原
+    // `gcUFnRetBases_`（函数名→类型，登记在函数体输出后）+ `gcULetBaseVarName_`
+    // + `lastClosureGcUBase_` 定型用途全部删除，改为 **Sema 判据**
+    //（`funcTypeHasOwnUnboundGeneric(decl.inferredType)` 命中 → F 家族闭包）。
+    // 理由：Sema 先于 CodeGen 全量完成 → 顺序无关 by construction；且该判据为真
+    // ⟺ 值是多态函数值 ⟹ 必然是 F 产物（现状下含自有未绑定泛型的闭包都落泛型域）。
+    // 原机制在跨函数时（`let g = makeU2()` 而 makeU2 尚未生成完）编号错位/查不到。
+    //
+    //   lastClosureIsGcU_   ：genGcUClosure 生成点回填是否为 F 形态（仅字面量路径用）
+    //   lastClosureGcUBase_ ：F 闭包「实例化后」C++ 类型（字面量路径定型用）
+    //   uClosureVars_       ：F 形态闭包变量名（StmtLet 登记；ExprCall genCallExpr
+    //                         据此发射 f.get()->operator()(args)——F 对象无 invoke 槽，
+    //                         绝不可落 isFunValueCall 的 f.get()->invoke(...) 形态）
+    bool lastClosureIsGcU_ = false;
+    std::string lastClosureGcUBase_;
+    std::set<std::string> uClosureVars_;
+    // feature-12 批次 1（方案 F，C′）：F 家族闭包 let 变量名集合（Sema 判据登记）——
+    // 供 genLetStmt 类型推导「第 6 路」识别（与 uClosureVars_ 同源、同一判据登记；
+    // 保留独立集合是为了让类型推导分支与调用形态分支的判据演进解耦）。
+    std::set<std::string> gcULetVarNames_;
+    // feature-12 批次 1（方案 F，C′）：本次 genLetStmt 中需要「decltype 定型根化」的
+    // F 闭包变量名（用 auto <name>_raw = init; GcRootHandle<decltype(<name>_raw)>
+    // 生成——**不依赖任何跨函数类型串**，彻底消除顺序依赖）。
+    std::set<std::string> gcULetDecltypeVars_;
+    // ============================================================
+    // feature-12 批次 1（缺陷 B 修复，2026-09-14 主 Agent 实测裁定）：
+    // 「返回泛型闭包形态」的函数分类表（替代 GLM5.3 的别名展开方案 C″）。
+    //
+    // ⚠️ C″ 已被实测证伪：`decl.inferredType` 在别名形态下**仍是 FuncSemType**
+    //（Sema 已解析别名、泛型已按实参物化，如 retry → `(int) -> int`），
+    // 故「别名展开」无的放矢；真正失明的是 C′ 第二环 funcTypeHasOwnUnboundGeneric
+    //（它判「签名是否还留未绑定泛型」，而 F 产物的标志是「函数体 return 泛型闭包
+    //  字面量」——实现细节，与调用点签名是否具体化无关）。
+    //
+    // 登记时机：funSignature（第三遍 A，**全部声明**阶段，早于 B 遍所有函数体生成）
+    // → 查询点在 StmtLet（B 遍）必命中 → **零生成顺序依赖**（GLM 的核心诉求）。
+    //
+    //   gcUClosureReturningFns_：签名降 auto（isGenClosureRet）**且函数体内有
+    //     「return <FunExpr>」** 的函数名集合 —— 这些函数调用点返回 F 产物
+    //     （__GcUClosure_N<...>*），let 须走 F 登记 + decltype 根化。
+    //   aliasRetTransparentFns_：签名降 auto 但**体内无 FunExpr 返回**（形参透传，
+    //     如 `fun pick(f: Transform<T>) -> Transform<T> { return f }`）——这些函数
+    //     调用点返回的是**形参承载的 CallableObj**（非 F 产物），let 须按
+    //     CallableObj 静态类型根化（mapSemType），不可按 F 处理。
+    //     ⚠️ 实测依据：`pick` 产物为裸 `return f;`（auto），非 __GcUClosure。
+    std::set<std::string> gcUClosureReturningFns_;
+    std::set<std::string> aliasRetTransparentFns_;
+    // F 对象的捕获槽名 → 实例化 C++ 类型。F 闭包体生成期由 genGcUClosure 填充，
+    // 供嵌套调用点判定「捕获的函数值是否为 F 对象」而发射
+    // __c_h.get()->cap_x->operator()(args)（而非 invoke）。
+    std::map<std::string, std::string> currentClosureSlotTypes_;
     // 协程基类型门控：仅协程闭包需绕过 mapSemType（内层签名）
     // 改用 task 签名基类；非协程（含泛型）保持原路径（auto/mapSemType）
     bool lastClosureCppBaseIsCoro_ = false;
@@ -852,6 +1286,8 @@ private:
     std::map<std::string, std::string> currentClosureCaptures_;
     // feature-06（阶段 B）：CallableObj 派生闭包类全局递增编号（__closure_N 命名）
     int closureCounter_ = 0;
+    // feature-12 批次 1（方案 F）：__GcUClosure_N 全局递增编号（确定性：按生成顺序）
+    int gcUClosureCounter_ = 0;
 
     // ============================================================
     // feature-06（阶段 C）：裸 Callable（CallableErased）值包装与调用
@@ -888,15 +1324,40 @@ private:
     // 无标注 let/const 绑定"函数形态引用"（函数名/方法值/构造器名）→ CallableObj
     // 值包装（第 2 层目标）；非引用形态返回空串。
     [[nodiscard]] std::string genFnRefCallableObjValue(const ASTNode& init);
+    // bug-128（B3）：初始化器是否为「返回 CallableObj 值」的调用（具名函数 / 方法）。
+    // 判定成立 ⇒ let/const 按 mapSemType(fst) 静态定型并根化，值调用走 `->invoke`。
+    // 实现见 StmtLet.cpp（let / const 两处共用，禁止各写一份）。
+    [[nodiscard]] bool isCallableObjReturningCall(const ASTNode& init) const;
     // 从 FuncSemType 映射 "aura_rt::CallableObj<R, A...>*"（sigId 签名串与 target
     // 静态类型共用；与 mapSemType 同源）
     [[nodiscard]] std::string callableObjCppOf(const FuncSemType& sig);
+    // feature-12 批次 2（__MonoWrap 桥，2026-09-15）：F 闭包产物（__GcUClosure_N*）
+    // 无法满足 CallableObj<U,T>* 形参（洞 B）→ 生成桥实例化文本。
+    //   closureExpr：F 闭包产物表达式（指针值；如 "g.get()" 或 IIFE 文本）
+    //   retCpp / paramCpp：期望签名的 C++ 类型串（U / T）
+    // 返回 "aura_rt::make_mono_wrap<std::remove_pointer_t<decltype(EXPR)>, U, T>(EXPR)"。
+    // FCls 用 decltype 表达 → 无需文本解析 F 闭包类型、无需跨函数查表（顺序无关）。
+    [[nodiscard]] std::string genMonoWrap(const std::string& closureExpr,
+                                          const std::string& retCpp,
+                                          const std::string& paramCpp);
+    // feature-12 批次 2：从迭代器/接收者的具体 C++ 类型串剥出模板实参
+    //（"aura_rt::Iterator<int32_t>" → "int32_t"，经 finalizeCppElem 补齐内嵌 record 的 *）。
+    // 取不到（非具体形态/含裸泛型）时返回空串。
+    [[nodiscard]] std::string iteratorElemCppOf(const SemType* iteratorType);
     // erased/union 调用（c(1)）：calleeText 为 Erased 值表达式（句柄内保护）、
-    // args 为 (实参文本, 实参 C++ 类型) 对（Ptr 参数额外句柄栈保护）、retTy 为
-    // Sema 推断的返回类型（拆箱期望；None→void）。产出 IIFE 表达式。
+    // args 为实参载荷（文本 + C++ 类型 + Sema 推断 SemType；Ptr 参数额外句柄栈保护）、
+    // retTy 为 Sema 推断的返回类型（拆箱期望；None→void）。产出 IIFE 表达式。
+    // 🔴 feature-20 批 8（bug-108）：载荷携带 `sem`（可空）——装/拆箱的「值 / 指针」判据
+    //    必须走 `isEnumValueSemType(sem)`（与批 3 enum 值语义同源），不得只看 C++ 名
+    //    （enum 壳名无 `*`，旧字符串判据把它当堆指针 ⇒ `static_cast<GcObject*>(Color::Red)`）。
+    struct ErasedCallArg {
+        std::string text;               // 实参 C++ 表达式
+        std::string cppType;            // 实参 C++ 类型（mapSemType 产物；空 = 不可得）
+        const SemType* sem = nullptr;   // Sema 推断的实参类型（判据同源输入；可空）
+    };
     [[nodiscard]] std::string genErasedInvoke(
         const std::string& calleeText,
-        const std::vector<std::pair<std::string, std::string>>& args,
+        const std::vector<ErasedCallArg>& args,
         const SemType* retTy);
     // 判断 callee Identifier 是否为 CallableErased 值变量（根化类型表查 C++ 类型）
     [[nodiscard]] bool calleeVarIsErased(const std::string& calleeName) const;
@@ -919,6 +1380,13 @@ private:
     //（旧路径值，保持 auto）。
     std::map<std::string, std::string> declaredFunRetTypes_;
 
+    // bug-128（B3）：方法声明侧的 C++ 返回类型（键 = "ReceiverType.methodName"，
+    // 与 methodParamCppTypes_ 同键；genMethodDecl 计算完 retType 后登记）。
+    // 用途：`let f = h.make(1)` —— 方法调用返回 `aura_rt::CallableObj<...>*` 时，
+    // genLetStmt 需要与「具名函数调用返回 CallableObj」同判定（否则按 auto 声明
+    // ⇒ 调用点 `f()` 生成直呼 ⇒ g++ 'f' cannot be used as a function）。
+    std::map<std::string, std::string> declaredMethodRetTypes_;
+
     // #56：当前方法体的 this 入口句柄名（非空 = 方法体入口已生成 GcRootHandle，
     // 如 "_this"）。genIdentifier 命中 currentReceiverName_ 且不在闭包句柄上下文时
     // 返回 "<此名>.get()" 取最新地址（消除方法体内 GC 后 this 悬垂）。仅 genMethodDecl
@@ -927,9 +1395,167 @@ private:
 
     // 当前是否在 spawn 块内生成代码（避免嵌套协程 co_await）
     bool insideSpawn_ = false;
+    // bug-104（B7）：抑制「非协程上下文中的协程调用自动包 run_to_completion_value」。
+    //   `genSpawnCallAsThread` 的调用形态自己包 `run_to_completion`（bug-73 产物形态，
+    //   语句位置丢弃值）⇒ 生成 callText 期间置位，避免双层包装。
+    bool suppressSyncDriveCoroCall_ = false;
 
     // 当前是否在 sync thread 块内（控制 spawn 生成分派到 genSpawnAsThread）
     bool inSyncThreadBlock_ = false;
+
+    // feature-14 P2：当前是否在「sync 系块」内（sync { } / sync(max=N) / sync for）。
+    //
+    // 用途（change.md §3.5 隐式 future 的块内/块外分界）：
+    //   块内 + 调用协程函数 → 不立即 co_await（登记 futureVars_，交给消费点）
+    //   块外              → 保持现状（调用点立即 co_await）
+    //
+    // ⚠️ 与既有两标记的区别（P2 Phase 0 实测，CodeGen.h 无第三个等价成员）：
+    //   insideSpawn_       = 「在 spawn lambda 体内」，不是「在 sync 块内」
+    //   inSyncThreadBlock_ = 只覆盖 sync thread 形态（且其块体 isCoroutine=false）
+    //   insideSyncBlock_   = 真·「在 sync 系块内」，只覆盖 sync { }/sync(max=N)/sync for
+    //
+    // ⛔ 不在 genSyncThreadStmt 置位（sync thread 块体 isCoroutine=false，隐式 future
+    //    的「让出等待」这一支没有宿主 —— change.md §0 P2 范围切割）。
+    // ⛔ spawn lambda 体不继承（StmtSpawn.cpp 置 insideSpawn_ 处显式清 false）。
+    bool insideSyncBlock_ = false;
+
+    // feature-14 P2（§3.5 隐式 future）：sync 块内「绑定协程调用返回值」的 let 变量名。
+    //
+    // 登记点 = genLetStmt（不是 ExprCall —— 表达式生成期不知道自己在不在 let
+    // 初始化位置，change.md §3.3 落点修正）。命中后的两个效果：
+    //   1. 变量的 C++ 类型取 task<...>*（承载 lazy task，而不是 co_await 后的完成值）；
+    //   2. 变量本身走 GcRootHandle 根化（task 帧是 GC 堆，compact 会搬运）。
+    // 消费点（genExpr 入口）据此插 co_await 并就地兑现成裸值。
+    //
+    // ⚠️ 键 = safeName(decl.name)。块外不登记 → 块外协程调用保持「调用点立即
+    //    co_await」现状（change.md §8.3 约束 1：f14 与 feature-17 的分界线）。
+    std::set<std::string> futureVars_;
+    // 别名链：let t2 = t（t 是 future）→ t2 也是 future（change.md §3.5-2）。
+    // 存「别名 → 源头 future 变量名」，消费点沿链解析到源头再取 co_await 目标。
+    std::map<std::string, std::string> futureAliasOf_;
+    // 登记（值形态 future）与注销（新值覆盖同名变量）的统一入口，见 CodeGen.cpp。
+    void registerFutureVar(const std::string& name);
+    void clearFutureVar(const std::string& name);
+    // 沿别名链解析到「真正承载 task 的那个变量名」；不在 future 集内返回空串。
+    std::string resolveFutureVar(const std::string& name) const;
+    // ============================================================
+    // feature-14 U5（change.md §3.5「U5 驱动语句生成」）：块作用域栈
+    //
+    // 语义：`sync { let a = worker(io) }` 中 a 是 lazy task；块内若从未消费它，
+    // 它会在块尾被 ~task() 直接 destroy —— 协程从未运行即被销毁。
+    // U5 在「声明了 future 的那个 C++ 块的块尾」补驱动语句 `co_await a;`，
+    // 保证块退出前协程跑完（推论 A 的第二个等待条件）。
+    //
+    // ⚠️ 与 futureVars_ 的分工（change.md §3.5 有原文）：
+    //    futureVars_    = 「此刻活跃的 future」（消费点即 clear）→ 供消费点插 co_await
+    //    futureBlock... = 「本块声明过的全部 future」（不管是否已消费）→ 供块尾驱动
+    //    驱动幂等（task::operator co_await 的 await_ready() 已判 done()），
+    //    故「声明过但已消费」的名字重复驱动无害。
+    //
+    // 每层帧 = {本块声明过的 future 名, 本块是否真的开了 C++ `{}`}。
+    // 只有 opensScope=true 的帧才在块尾生成驱动；否则名字**并入外层帧**
+    // （裸块在 genStmt 里直接展开、不生成 `{}`，其声明提升到外层作用域，
+    //   驱动必须压到外层块尾 —— 见 change.md §3.5 铁律 2）。
+    // ============================================================
+    struct FutureBlockFrame {
+        std::vector<std::string> names;
+        bool opensScope = false;
+    };
+    std::vector<FutureBlockFrame> futureBlockStack_;
+    // 当前 sync 块的 (乙1) 异常收集变量命名后缀（空 = 无 future 驱动的 sync 块）。
+    // 嵌套 sync 用唯一后缀防变量遮蔽（change.md §3.5 铁律 3）。
+    std::string u5ErrSuffix_;
+    int u5ErrCounter_ = 0;
+    // feature-18 P2：当前编译单元的**真实源文件路径**，供 `Error.file` 使用。
+    // 由 generate() 的 sourcePath 参数赋值（**不是** moduleName 派生 —— 见 §0.3-4 / GLM M1）；
+    // genThrowStmt 以 intern_string 落地（同一字面量 intern 命中 ⇒ 零分配；intern 串注册为
+    // 全局根 ⇒ 无需二次根化）。
+    std::string sourceFile_;
+    // ---- feature-18 P3：符号元数据（§3.4c）----
+    // 本模块的元数据收集器（**per-module 本地实例**，由 main 在构造时代入；
+    //   🔴 O1：不再有「共享 collector + setCurrentModule」形态 —— 线程私有，收集期零共享）
+    MetadataSink metaCollector_ = NullMetadata;   // per-module 本地收集目标（线程私有）
+
+    // ---- 🔴 feature-18 P4a 批 1（A3，change.md §3.1.3）：A 遍收集到的「符号名 → 本模块 seqInModule」----
+    // 用途：B 遍注入点（批 2 的 `DeclFun.cpp`）需要**编译期常量** `seqInModule`，而全局 index 在
+    //   `finalize()` 才分配（晚于注入点）⇒ 用本表在 B 遍查回 A 遍分配的本模块序号，注入
+    //   `aura_rt::symbolIndexAt(<throwSiteModuleIdx_>, <seq>)`。
+    // 键 = `rec.name`（函数 = 裸名；方法 = `ReceiverType.method`）—— 与 `MetaSymbolRec::name` 同源。
+    // ⚠️ 收集钩子与 B 遍生成在**同一个 `CodeGenerator` 实例**上 ⇒ 同对象两遍可见，无需跨对象传值。
+    // ⚠️ change.md §9-V13：若 Aura 支持同名重载，本键会冲突（后写覆盖先写）；本批**按现状实现**，
+    //   与 `MetaMerger::symbolIndexOf_`（同样以 `rec.name` 为键）保持一致的语义 —— 见批 1 回报 §5。
+    std::unordered_map<std::string, uint32_t> frameSeqOf_;
+
+    // 🔵 feature-18 P4b-1 B5：**本模块匿名帧序号**（per-CodeGenerator = per-module，线程私有）。
+    //   只增不回退；注入侧每次 `emitAnonFrame` 自增一次，并把**自增前的值**同时送进
+    //   `MetaCollector::collectAnonFrame`（登记）与注入文本（`anonFrameIndexAt` 的实参）
+    //   ⇒ 「登记的匿名帧表序」与「注入的编号」**同源**，不可能错位。
+    uint32_t anonFrameSeq_ = 0;
+
+    // 🔴 O5 修订：`config` 是**逐字段拷贝**的（`CodeGen.cpp:140 ioSync_ = config.ioSync;`），
+    //   CodeGenerator **不保存** CodeGenConfig 整体 ⇒ `config_.metaMode` 这样的写法**编不过**。
+    //   必须像 ioSync_ 一样落成单值成员：
+    CodeGenConfig::MetaMode metaMode_ = CodeGenConfig::MetaMode::Inline;
+
+    // 🔵 feature-21 Phase 5（P5-6，change.md §10 / M13）：**运行期注解表 gate**（显式成员）
+    //   —— 传递链 = `main` → `CodeGenConfig::reflectUsed` → 本成员（`generate()` 入口逐字段拷贝，
+    //   与 `ioSync_`/`metaMode_` 同款；CodeGenerator **不保存 Config 整体**，`CodeGen.h:1398`）→
+    //   `MetaEmit::renderTables(merger, reflectUsed_)`。
+    //   用途：① 门控 `#type` 合成记录（§8.5，仅 reflectUsed 时收集）；
+    //        ② 门控注解表发射（§8.4，零成本：false ⇒ 产物无 `kAnnotTable`）。
+    bool reflectUsed_ = false;
+    // 🔴 O5 顺带：`nsName_`（B12/V2：nsName 只是 generate() 的入参、不进生成器体内 ⇒ 需缓存一份）
+    std::string nsName_;      // generate() 入口赋值，与 sourceFile_ 同处
+
+    // ---- feature-21 P8（2.9 / P0-8）：Any 装箱点 → kContainerTypeTable 的生产链 ----
+    // 所有「被装箱进 Any」的 inner 类型（去重键 = anyTypeNameOf）。
+    // 🔴 所有权（P2-1）：只允许登记「由 AST / AnySemType::inner 长期持有」的 SemType；
+    //   若某装箱点的 inner 只存在于临时对象（resolveType/applyGenericMap 的 unique_ptr），
+    //   必须先 push 到 anyPackingOwned_ 保活，再存裸指针。当前实现只登记这两类长期对象。
+    std::vector<const SemType*> anyPackingSites_;
+    std::vector<std::unique_ptr<SemType>> anyPackingOwned_;
+    // 递归登记 inner 及其元素（List/Optional/Union/Func/泛型实例）
+    void registerAnyPackingSite(const SemType& t);
+    // generate() 末尾调用：把 anyPackingSites_ 转成 MetaTypeRec 交给 collector
+    void collectContainerTypes_();
+    // 容器行的 kind 位（Array/Optional/Union/Fun/Record(匿名)/GenericInst）
+    static uint32_t containerKindOf(const SemType& t);
+    // 容器行的 Aura 限定名（与 typeIndex 的 auraQualifiedName 同口径：<stem>.<name>）
+    std::string qualAuraNameOf(const std::string& name) const;
+    // 类型实参的 Aura 名（泛型实例从 canonicalName 的 <...> 还原；List/Optional/Union/Func 递归）
+    static void collectTypeParamNames(const SemType& t, std::vector<std::string>& out);
+    // 泛型实例的字段投影（field 名 + 已代换的 Aura 类型名）
+    void fillInstanceFields(const SemType& t, MetaTypeRec& rec);
+
+    // ---- feature-18 P3 §3.9：throwSite 接线（裁定 ⑤ / 裁定 ⑧）----
+    // 本模块内 throw 点自增序号（每 CG 一份 ⇒ 并行安全；**单调、不 restore**）
+    uint32_t throwSiteLocalSeq_ = 0;
+    // 裁定⑧：每模块 256 个槽位（支持 16 模块 × 256 点）；见 §9-V12
+    static constexpr uint32_t kSlotsPerModule = 256;
+    // 本模块在 `orderedModules` 中的下标（单文件 = 0）；由 main 经 setThrowSiteModuleIdx 注入。
+    // ⚠️ 见 CodeGen.h 的 setThrowSiteModuleIdx 注释：change.md 未给该值的载体，本批补 setter。
+    uint32_t throwSiteModuleIdx_ = 0;
+    // 进入本 sync 块前的外层后缀（块尾重抛后恢复，供嵌套块尾驱动正确寻址）。
+    std::string savedU5Suffix_;
+    // 登记本块声明过的 future（供块尾驱动；与 registerFutureVar 并行调用）。
+    void registerFutureForDrive(const std::string& name);
+    // 块尾：生成本帧收集到的 future 的驱动语句（含 (乙1) try/catch 包裹）。
+    void genFutureDrive(std::ostream& cpp, const FutureBlockFrame& frame);
+    // sync 块首：生成本块的 (乙1) 异常收集变量（GC 根化形态，见 change.md §3.5）。
+    // 返回本块的后缀（空串 = 本块无 future 驱动，无需收集/重抛）。
+    // ⚠️ 延迟生成：先占后缀，块尾若真有驱动才补声明 → 「无 future 的 sync 块
+    //    不产生空声明」（change.md §3.5「只在有 future 驱动时才生成」）。
+    std::string genU5ErrDecls(std::ostream& cpp);
+    // 块首写出收集器声明（`_ctx`/`_sync` 之后）——嵌套块尾驱动与块尾重抛都引用它们。
+    void emitU5ErrDecls(std::ostream& cpp, const std::string& sfx);
+    // 并在 sync 块尾、wait_all + 全部驱动之后生成重抛。
+    void genU5ErrRethrow(std::ostream& cpp, const std::string& suffix);
+    // 生成一个 sync 块的「块体」到临时流，返回产物。用于两段式：
+    //   先跑一遍拿「本块是否真有驱动」，再决定块首是否写收集器声明。
+    std::string genSyncBodyBuffered(const BlockStmt& body, bool isCoroutine, bool& hasDrive);
+    // sync 块内 + 调用目标是协程 → 该调用应「不立即 co_await」（判据单一来源，
+    // ExprCall / ExprMethodCall / genLetStmt 三处共用，防双源漂移）。
+    bool isDeferredCoroutineCall() const { return insideSyncBlock_; }
 
     // 列表表达式计数器 — 生成唯一的临时变量名
     int listCounter_ = 0;
@@ -940,6 +1566,12 @@ private:
     // 分离，避免扰动既有生成编号（既有单测断言的 _hN_/_aN_ 序号保持稳定）。
     int calleeGuardCounter_ = 0;
     int unionBoxingCounter_ = 0;  // P3b 隐式装箱临时变量名计数器
+    // feature-21 P8 s2-fix2（T2）：`Any` 字段赋值的临时变量名计数器
+    //（`_anyv_N` 新值 / `_anyf_N` 字段引用）——与既有计数器分离，避免扰动既有
+    // 生成编号（既有单测断言锁死 `_hN_`/`_aN_`/`_fv_N_` 序号）。
+    int anyAssignCounter_ = 0;
+    // bug-77：方法调用接收者延后物化（联合分派路径）——GcRootHandle 临时变量名计数器
+    int unionDispatchCounter_ = 0;
 
     // 当前正在生成的函数的协程状态
     bool currentFunctionIsCoroutine_ = false;
@@ -949,8 +1581,34 @@ private:
     //（单表达式），多语句前缀在此缓冲；writeLine 与语句边界输出点先 flush 再写语句，
     // 使 outer 变量声明先于其引用（消除 let/return 拼多语句进表达式的坏 C++）。
     std::string hoistPrefixPending_;
+    // feature-14 P2（§3.5 隐式 future）：消费点 co_await 提升后的临时变量编号
+    //（`_awN_<var>`）——与 argHandleCounter_ 等既有计数器分离，避免扰动既有
+    // 生成编号（既有单测断言的 _hN_/_aN_ 序号保持稳定）。
+    int awaitHoistCounter_ = 0;
     // 将缓冲中的 outer 前缀语句写入输出流并清空
     void flushHoistPrefix(std::ostream& os);
+
+    // ============================================================
+    // feature-12 批次 1（方案 F）：__GcUClosure_N 的【文件作用域】定义缓冲
+    //
+    // 为什么需要它（三层约束，探针 9/10 实证）：
+    //   ① 局部类禁止成员函数模板 → F 的 struct 不能像 CallableObj 那样放 IIFE 内；
+    //   ② struct 的 operator() 函数体 = 闭包体，只有生成「使用它的那个函数」时才产出；
+    //   ③ gcConstruct<T>() 需要完整类型（sizeof + T::desc()）。
+    //
+    // 解法（GLM5.3 提案，header 通道）：
+    //   B 遍生成宿主函数体时，闭包 struct 定义写入本缓冲（per-closure 局部 oss 收集）；
+    //   组装阶段（unit.header = header.str() 之前）按「子先父后」拼接进 header——
+    //   impl 使用点在 header 完整定义之后，直接 gcConstruct<T>(...) 即可，无需工厂函数。
+    //
+    // 与既有 hoistPrefixPending_ 的区别：后者是「函数体内语句前」的语句级提升；
+    //   本缓冲是「文件作用域、函数定义之前」的类型级落盘。
+    // ============================================================
+    std::string closureHeaderStream_;
+    // 当前闭包嵌套深度（用于 per-closure 局部收集与「子先父后」拼接）
+    std::vector<std::string> closureHeaderStack_;
+    // 将闭包 struct 定义写入 header 的类型区之后（组装阶段调用一次）
+    void flushClosureHeader(std::ostream& header);
 
     // #46：当前生成的 C++ 函数/闭包/spawn lambda 作用域是否有名为 io 的变量
     //（io 形参由 CodeGen 按形参名生成，函数/方法入口置位、退出复位；闭包体/spawn
@@ -1009,6 +1667,13 @@ private:
     // 当前函数内已注册为 GcRootHandle 的变量名集合
     // genIdentifier 遇到这些变量名时生成 .get()
     std::set<std::string> gcRootVarNames_;
+
+    // feature-21 P8（D13）：当前函数内「C++ 类型 = aura_rt::reflect::Any」的变量名集合
+    //（Any 形参 / Any 局部 let；由 DeclFun 三处形参根、StmtLet 的 Any 根登记）。
+    // 用途：闭包捕获这些变量时槽是 Any 值 ⇒ desc 走 anySlotOffsets（kind-aware），
+    // 不进 ptrFieldOffsets（否则 I64/F64 的 v.p 位模式被当指针解引用 ⇒ 0xC0000005）。
+    // ⚠️ 仅作**生成期选择**；生成代码内仍以 std::is_same_v<槽类型, Any> 精确复核。
+    std::set<std::string> anyValueVarNames_;
 
     // P1：栈上视图变量名集合（接口视图 / 迭代器视图，经 ViewRoot 包裹）
     // 视图含 GC 指针 self，compact 不重写栈上裸指针（GC 只重写 GcRootHandle），

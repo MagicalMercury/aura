@@ -5,7 +5,10 @@
 #include "thread_pool.h"
 #include "gc.h"
 #include "gc/gc_interrupt.h"  // gc_interruptible_sleep（P2 可中断 sleep）
+#include "builtin/string.h"   // feature-18 G-8：intern_string / make_string（值化构造）
 #include <chrono>
+#include <cstdio>    // bug-103(A)：stderr（formatError 的 out 参数）
+#include <cstdlib>   // bug-103(A)：std::exit
 
 namespace aura_rt {
 
@@ -113,7 +116,8 @@ void ThreadPool::waitGroup(uint64_t groupId) {
     if (statePtr) {
         std::lock_guard<std::mutex> elk(statePtr->excsM);
         if (!statePtr->excs.empty()) {
-            std::rethrow_exception(statePtr->excs.front());
+            // feature-18：抛 Error 值（原 rethrow_exception）；⚠️ 先 take() 同步句柄当前值
+            throw statePtr->excs.front()->take();
         }
     }
 }
@@ -160,17 +164,29 @@ void ThreadPool::workerLoop(size_t /*idx*/) {
 
         try {
             task.second();
-        } catch (...) {
-            // 捕获异常，存入 group 的异常列表
+        } catch (const aura_rt::Error& e) {
+            // feature-18：值化收集 + **根化槽**（原 std::current_exception()；G-2 修法）
             if (task.first != 0) {
                 std::lock_guard<std::mutex> lk(groupM_);
                 auto it = groups_.find(task.first);
                 if (it != groups_.end()) {
                     std::lock_guard<std::mutex> elk(it->second->excsM);
-                    it->second->excs.push_back(std::current_exception());
+                    it->second->excs.push_back(std::make_unique<GroupErrorSlot>(e));
                 }
             }
-            // 无 group 的异常被吞掉（不应发生在 sync thread 场景）
+        } catch (...) {
+            if (task.first != 0) {
+                std::lock_guard<std::mutex> lk(groupM_);
+                auto it = groups_.find(task.first);
+                if (it != groups_.end()) {
+                    std::lock_guard<std::mutex> elk(it->second->excsM);
+                    // G-8：同 §3.4 —— 用 kThrowSiteNoStack 显式构造（make_runtime_error 会采栈 ⇒ 双分配窗口）
+                    it->second->excs.push_back(std::make_unique<GroupErrorSlot>(
+                        aura_rt::Error{aura_rt::intern_string("RuntimeError"),
+                                       aura_rt::make_string("unknown C++ exception"),
+                                       nullptr, nullptr, 0, aura_rt::kThrowSiteNoStack}));
+                }
+            }
         }
 
         // 通知 group 完成
@@ -216,8 +232,27 @@ sync_thread_context::sync_thread_context(int maxConcurrency)
       sem_(maxConcurrency > 0 ? maxConcurrency
                                 : static_cast<ptrdiff_t>(ThreadPool::defaultMaxTasks())) {}
 
+void sync_thread_context::waitAndRethrow() {
+    // bug-103(B)：真正修好传播语义 —— 在**有 try 上下文处**（CodeGen 在 sync thread 块尾
+    //   显式调用）重抛 Error。本函数**非** noexcept ⇒ 抛出合法，可被 Aura try/catch 捕获。
+    if (waited_) return;
+    waited_ = true;
+    ThreadPool::instance().waitGroup(groupId_);   // 有异常则在此抛出（Error 值）
+}
+
 sync_thread_context::~sync_thread_context() {
-    ThreadPool::instance().waitGroup(groupId_);
+    // bug-103(A+B)：析构隐式 noexcept ⇒ 不得让 Error 逃出。
+    //   · 若 CodeGen 已在块尾调用 waitAndRethrow()（B）⇒ waited_ 已 true ⇒ 本处只兜底清理。
+    //   · 若块经 return/break/异常提前退出（未走到块尾 waitAndRethrow）⇒ 本处兜底等待，
+    //     并把错误就地转成可读诊断 + 退出（A；绝不 terminate）。
+    if (waited_) return;
+    waited_ = true;
+    try {
+        ThreadPool::instance().waitGroup(groupId_);
+    } catch (const aura_rt::Error& e) {
+        aura_rt::formatError(e, stderr);
+        std::exit(1);
+    }
 }
 
 void sync_thread_context::submit(std::function<void()> task) {

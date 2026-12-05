@@ -51,8 +51,8 @@ struct Variant : GcObject {
     // GC 扫描 markFields/updateObjectFields 先过钩子得到 per-变体 desc。
     static const TypeDescriptor& desc() {
         static const TypeDescriptor kContainerDesc = {
-            sizeof(Variant<Ts...>), 0, nullptr, 0, nullptr, nullptr,
-            &Variant<Ts...>::dynamicDesc    // 第 7 字段（P2a 布局）
+            sizeof(Variant<Ts...>), 0, nullptr, 0, nullptr, 0, nullptr, nullptr,
+            &Variant<Ts...>::dynamicDesc    // 末字段（D13 插入 any 两字段后）
         };
         return kContainerDesc;
     }
@@ -65,16 +65,16 @@ struct Variant : GcObject {
         using T = std::tuple_element_t<I, std::tuple<Ts...>>;
         if constexpr (std::is_pointer_v<T>) {
             static const size_t offs[] = { kStorageOffset };
-            static const TypeDescriptor d = { sizeof(Variant<Ts...>), 1, offs, 0, nullptr, nullptr };
+            static const TypeDescriptor d = { sizeof(Variant<Ts...>), 1, offs, 0, nullptr, 0, nullptr, nullptr };
             return d;
         } else if constexpr (is_iface_view_v<T>) {
             // 接口视图变体：storage_ 起始 + 视图内 self 子偏移 = GC 指针
             // （与 genRecordStruct 的 "field+ViewType" 复合偏移同型）
             static const size_t offs[] = { kStorageOffset + offsetof(T, self) };
-            static const TypeDescriptor d = { sizeof(Variant<Ts...>), 1, offs, 0, nullptr, nullptr };
+            static const TypeDescriptor d = { sizeof(Variant<Ts...>), 1, offs, 0, nullptr, 0, nullptr, nullptr };
             return d;
         } else {
-            static const TypeDescriptor d = { sizeof(Variant<Ts...>), 0, nullptr, 0, nullptr, nullptr };
+            static const TypeDescriptor d = { sizeof(Variant<Ts...>), 0, nullptr, 0, nullptr, 0, nullptr, nullptr };
             return d;
         }
     }

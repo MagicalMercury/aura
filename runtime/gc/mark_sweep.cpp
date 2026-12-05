@@ -9,6 +9,7 @@
 
 #include "gc.h"
 #include "../builtin/string.h"
+#include "../builtin/reflect.h"   // feature-21 P8（D13）：Any 槽的 kind-aware 扫描
 #include <map>
 #include <unordered_map>
 
@@ -127,7 +128,12 @@ void GcHeap::scanRootsOnly(bool youngOnly) {
     {
         std::lock_guard<std::mutex> lk(globalRoots_m_);
         for (auto* rootPtr : globalRoots_) {
-            if (rootPtr && *rootPtr) {
+            // [FIX-BUG110] 全局根槽值可能是脏值/悬垂值（上游缺陷的下游表现：
+            //   bug-111 的未 flush compact 会把槽值留在已 VirtualFree 的页上）。
+            //   markRootEnqueue() 第一件事是 obj->forwarded()（读 obj+13）⇒ 脏值即 UB。
+            //   isGCAddress 只做页区间比较 + los_.contains、**不解引用** ⇒ 对任意值安全。
+            //   与步骤 1（:93，bug-79 L2）及 compact 侧（compact.cpp:359，bug-89）对称。
+            if (rootPtr && *rootPtr && isGCAddress(*rootPtr)) {
                 markRootEnqueue(*rootPtr);
             }
         }
@@ -154,8 +160,18 @@ void GcHeap::scanRootsOnly(bool youngOnly) {
     }
 
     // 5. 始终标记 OOM 错误缓存字符串（确保可随时抛出）
-    if (oomError_.kind) markRootEnqueue(oomError_.kind);
-    if (oomError_.message) markRootEnqueue(oomError_.message);
+    // [FIX-BUG110] 同族缺口：这四个指针来自 runtime 缓存（`Error oomError_`，gc.h:621），
+    //   上游一旦留下悬垂值（bug-111 实测：compact 后 message = 0x180000，页已释放），
+    //   markRootEnqueue() 直接读 obj+13 ⇒ UB。isGCAddress 只做区间比较、不解引用。
+    // 关于 `stack`：本仓**不存在** `struct OomError`；类型是 `Error`（types.h:257），
+    //   `stack` 的静态类型是 `Array<uint64_t>*`（types.h:265），而 `template Array : GcObject`
+    //   （builtin/array.h:97）⇒ 它**就是**真正的 GC 对象指针（逻辑栈快照），
+    //   由 captureLogicalStack() 经 GC 分配。故与 kind/message/file 同等对待：
+    //   加守卫不改变标记语义（合法值恒落在 GC 页区间内），只把「脏值 ⇒ 任意地址读」降级为安全跳过。
+    if (oomError_.kind    && isGCAddress(oomError_.kind))    markRootEnqueue(oomError_.kind);
+    if (oomError_.message && isGCAddress(oomError_.message)) markRootEnqueue(oomError_.message);
+    if (oomError_.file    && isGCAddress(oomError_.file))    markRootEnqueue(oomError_.file);    // feature-18（防御）
+    if (oomError_.stack   && isGCAddress(oomError_.stack))   markRootEnqueue(reinterpret_cast<GcObject*>(oomError_.stack));  // 防御
 }
 
 // P0-B：单个栈候选指针的保守扫描（从 scanRootsOnly 提取）。
@@ -219,16 +235,24 @@ void GcHeap::markObject(GcObject* obj) {
 void GcHeap::markFields(GcObject* obj) {
     const TypeDescriptor* desc = obj->desc;
     if (desc && desc->dynamicDesc) desc = desc->dynamicDesc(obj);  // P2b
-    if (!desc || desc->ptrFieldCount == 0) return;
+    if (!desc) return;
 
-    const size_t* offsets = desc->ptrFieldOffsets;
     char* base = reinterpret_cast<char*>(obj);
 
+    const size_t* offsets = desc->ptrFieldOffsets;
     for (size_t i = 0; i < desc->ptrFieldCount; ++i) {
         void** fieldPtr = reinterpret_cast<void**>(base + offsets[i]);
         GcObject* child = static_cast<GcObject*>(*fieldPtr);
         if (child) {
             markObject(child);
+        }
+    }
+    // feature-21 P8（D13）：Any 槽 —— 只有 kind==Ptr 才解引用 v.p。
+    // I64/F64/Nonev 时 v.p 那 8 字节是位模式（42 / 2.5 的 double 位），绝不当作指针。
+    for (size_t i = 0; i < desc->anySlotCount; ++i) {
+        auto* a = reinterpret_cast<reflect::Any*>(base + desc->anySlotOffsets[i]);
+        if (a->kind == reflect::Any::Kind::Ptr && a->v.p) {
+            markObject(a->v.p);
         }
     }
 }
@@ -242,14 +266,25 @@ void GcHeap::markInlineArrayFields(GcObject* obj) {
 
     for (size_t i = 0; i < desc->inlineArrayFieldCount; ++i) {
         const InlineArrayField& iaf = desc->inlineArrayFields[i];
-        // #7：无 GC 引用的值数组（isPtrArray=false 且无 self 子偏移，如 int）跳过
-        if (!iaf.isPtrArray && iaf.elemGCOffset < 0) continue;
+        // #7：无 GC 引用的值数组（isPtrArray=false 且无 self 子偏移）跳过；
+        // feature-21 P8（D13）：Any 元素数组（elemAnyKindOffset >= 0）走第三条路径。
+        if (!iaf.isPtrArray && iaf.elemGCOffset < 0 && iaf.elemAnyKindOffset < 0) continue;
 
         // 读取长度字段（如 ArrayChunk::used）
         int32_t* lenField = reinterpret_cast<int32_t*>(base + iaf.lengthOffset);
         int32_t  count = *lenField;
 
-        if (iaf.isPtrArray) {
+        if (iaf.elemAnyKindOffset >= 0) {
+            // feature-21 P8（D13）：`Array<Any>` —— 元素起始即 Any 起始；按 kind 判定。
+            char* elemBase = base + iaf.offset;
+            for (int32_t j = 0; j < count; ++j) {
+                auto* a = reinterpret_cast<reflect::Any*>(
+                    elemBase + static_cast<size_t>(j) * iaf.elemStride);
+                if (a->kind == reflect::Any::Kind::Ptr && a->v.p) {
+                    markObject(a->v.p);
+                }
+            }
+        } else if (iaf.isPtrArray) {
             // 快路径：扫描内联数据区中的 GC 指针（元素本身就是指针）
             GcObject** elems = reinterpret_cast<GcObject**>(base + iaf.offset);
             for (int32_t j = 0; j < count; ++j) {
@@ -367,14 +402,36 @@ void GcHeap::promoteToOld(GcObject* obj) {
             }
         }
     }
+    // feature-21 P8（D13）：Any 槽 —— kind==Ptr 才读 v.p（I64/F64 绝不 generation() 解引用）
+    if (!hasYoungRef && desc->anySlotCount > 0 && desc->anySlotOffsets) {
+        for (size_t i = 0; i < desc->anySlotCount; ++i) {
+            auto* a = reinterpret_cast<reflect::Any*>(base + desc->anySlotOffsets[i]);
+            if (a->kind == reflect::Any::Kind::Ptr && a->v.p && a->v.p->generation() == 0) {
+                hasYoungRef = true;
+                break;
+            }
+        }
+    }
     // 扫描内联数组字段
     if (!hasYoungRef && desc->inlineArrayFieldCount > 0 && desc->inlineArrayFields) {
         for (size_t i = 0; i < desc->inlineArrayFieldCount; ++i) {
             const InlineArrayField& iaf = desc->inlineArrayFields[i];
-            // #7：无 GC 引用的值数组（isPtrArray=false 且无 self 子偏移）跳过
-            if (!iaf.isPtrArray && iaf.elemGCOffset < 0) continue;
+            // #7：无 GC 引用的值数组跳过；D13：Any 元素数组走第三分支
+            if (!iaf.isPtrArray && iaf.elemGCOffset < 0 && iaf.elemAnyKindOffset < 0) continue;
             int32_t count = *reinterpret_cast<int32_t*>(base + iaf.lengthOffset);
-            if (iaf.isPtrArray) {
+            if (iaf.elemAnyKindOffset >= 0) {
+                // D13：Array<Any> —— kind==Ptr 才检查 v.p 的代际
+                char* elemBase = base + iaf.offset;
+                for (int32_t j = 0; j < count; ++j) {
+                    auto* a = reinterpret_cast<reflect::Any*>(
+                        elemBase + static_cast<size_t>(j) * iaf.elemStride);
+                    if (a->kind == reflect::Any::Kind::Ptr && a->v.p
+                        && a->v.p->generation() == 0) {
+                        hasYoungRef = true;
+                        break;
+                    }
+                }
+            } else if (iaf.isPtrArray) {
                 GcObject** elems = reinterpret_cast<GcObject**>(base + iaf.offset);
                 for (int32_t j = 0; j < count; ++j) {
                     if (elems[j] && elems[j]->generation() == 0) {

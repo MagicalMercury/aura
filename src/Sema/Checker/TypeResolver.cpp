@@ -3,6 +3,23 @@
 namespace Aura {
 
 // ============================================================
+// bug-129（B2）：**真泛型**内置容器的白名单（带类型实参合法）
+// ------------------------------------------------------------
+// 背景：`semTypeFromAuraName` 对 `Callable`/`Any` 特判（CallableSemType / AnySemType），
+//   对其余内置类型（含 `Type/Field/Method/Entry/Config/VariantSpec`）**一律**返回
+//   `GenericSemType{name}`（`SemTypeUtils.cpp:114-118`）——而真泛型容器（Optional /
+//   Iterator / channel / sync.Channel）也是同一表示 ⇒ **不能**用「result 是否
+//   GenericSemType」当放行判据（那会把 `Type<int>` 一起放行）。
+// 事实来源（BuiltinRegistry types_ 表 + 全仓 Aura 源码扫描）：Aura 侧用 `<...>` 实参的
+//   内置容器只有这四个；数组是 `[T]` 语法、不入表。
+// ============================================================
+namespace {
+const std::set<std::string> kGenericBuiltinTypes = {
+    "Optional", "Iterator", "channel", "sync.Channel",
+};
+} // namespace
+
+// ============================================================
 // AST 类型 → 语义类型
 // ============================================================
 
@@ -27,6 +44,16 @@ std::unique_ptr<SemType> SemAnalyzer::resolveType(const TypeExpr& astType) {
         // 若有名称类型且有泛型实参（如 Tree<int>），用 substitute 将泛型形参替换为实参
         if (!n->typeArgs.empty()) {
             auto* sym = symtab_.lookup(fullName);
+            // feature-21 Phase 7：interface 实例化的 where 检查（`Box<Point>` 且 Point 未实现界）
+            if (sym && sym->kind == SymKind::Interface && sym->where && !n->typeArgs.empty()) {
+                std::map<std::string, std::unique_ptr<SemType>> map;
+                for (size_t k = 0; k < sym->typeParams.size() && k < n->typeArgs.size(); ++k) {
+                    if (!n->typeArgs[k]) continue;
+                    if (dynamic_cast<const GenericTypeRef*>(n->typeArgs[k].get())) continue;
+                    map[sym->typeParams[k]] = resolveType(*n->typeArgs[k]);
+                }
+                if (!map.empty()) evaluateWhere(*sym->where, map, *n);   // NamedType : TypeExpr : ASTNode ✓
+            }
             if (sym && sym->kind == SymKind::TypeAlias && !sym->typeParams.empty()) {
                 // 泛型实参数必须与声明一致（缺省/多余均报错，D4）
                 if (n->typeArgs.size() != sym->typeParams.size()) {
@@ -44,10 +71,57 @@ std::unique_ptr<SemType> SemAnalyzer::resolveType(const TypeExpr& astType) {
                 // 实参数与接口 typeParams 一致性由 DeclChecker 接口声明阶段检查。
                 for (auto& a : n->typeArgs)
                     is->typeArgs.push_back(a ? resolveType(*a) : ErrorSemType::make());
-            } else {
-                // 内置泛型（如 sync.Channel<int> / channel<int>）：result 为 GenericSemType
-                // 无 typeParams 可替换，仅设置 resolvedName 供 CodeGen / for-in 提取元素类型
+            } else if (kGenericBuiltinTypes.contains(fullName)) {
+                // 内置泛型（如 sync.Channel<int> / channel<int> / Optional<T> / Iterator<T>）：
+                // result 为 GenericSemType 无 typeParams 可替换，仅设置 resolvedName 供
+                // CodeGen / for-in 提取元素类型
                 materializeCanonicalName(result, *n);
+            } else if (BuiltinRegistry::get().findType(fullName)
+                       || BuiltinRegistry::get().findType(n->name)) {
+                // ============================================================
+                // bug-129（B2）：内置**非泛型**类型带类型实参 ⇒ 编译期报错。
+                // ------------------------------------------------------------
+                // 修前：`Callable<int>` 的 `<int>` 被 `semTypeFromAuraName` 静默丢弃
+                //   （`SemTypeUtils.cpp:98-101` 对名字 "Callable" 无条件返回 CallableSemType），
+                //   `Type<int>`/`Field<int>` 等则走 materializeCanonicalName 拼出
+                //   `aura_rt::reflect::Type<int>` —— 二者都产出**坏 C++ 或错语义**且零诊断
+                //   （s6-fix3 实测：`Callable<int>` 产物 `CallableErased<int32_t>*` ⇒ g++
+                //   `error: 'aura_rt::CallableErased' is not a template`）。
+                // 判据：命中 BuiltinRegistry 且**不在** kGenericBuiltinTypes 白名单 ⇒
+                //   该内置类型不接受类型实参。真泛型容器走上一分支（白名单），
+                //   用户泛型 record/别名与泛型接口走上方 TypeAlias / InterfaceSemType 分支。
+                // 位置指向类型标注节点（用户写法），文案给出实参个数。
+                // 去重：同一 NamedType 节点在声明期会被 resolveType 多次
+                //（占位符号 / 初始化器推断 / 声明类型解析）⇒ 只报一次
+                //（与 p0ReportedVariants_ 同款；否则实测同位置 2 条）
+                // ============================================================
+                if (reportedBuiltinTypeArgs_.insert(static_cast<const TypeExpr*>(n)).second) {
+                    error(*n, "'" + n->name + "' expects 0 type arguments (got "
+                          + std::to_string(n->typeArgs.size()) + ")");
+                }
+            } else {
+                // 其余（未命中 registry 的自定义类型/未解析类型）：保持既有兜底行为
+                // （ErrorSemType / 其它形态在 materializeCanonicalName 内自然跳过）
+                materializeCanonicalName(result, *n);
+            }
+        }
+        // 🔴 批 6（B2）跨模块（导入）enum 的 SemType **传递**（change.md §4.9.4-L18）：
+        //   把 enum 的 `EnumSemType`（**符号表持有的对象**，与 `Symbol::type` 同一身份）
+        //   回填到**类型标注节点**上 —— 与 `TypeDecl::inferredType`（`declareEnumDecl`，
+        //   DeclChecker.cpp:517-529）完全同款的一跳，供 CodeGen 认出「该标注是 enum ⇒ 值类型」。
+        //   为什么必须回填（实读依据）：导入 enum 的 `TypeDecl` **不在**本单元的 AST 里
+        //   （`importExports` 只注入符号：SemAnalyzer.cpp:249-257 `symtab_.defineGlobal`，
+        //    `program.decls` 无依赖模块声明）⇒ CodeGen 第一遍扫 `TypeDecl` **看不到**它；
+        //   本单元里唯一承载「该 enum」身份的 AST 位置就是这些类型标注节点。
+        //   ⚠️ 窄守卫：**只**回填 enum（其它类型零行为变化；已有读取点
+        //      `DeclFun.cpp:154` 读形参标注的 `inferredType`）。
+        //   ⚠️ 只写符号表持有的指针（`sym->type.get()`）：`result` 是 caller 拥有的克隆，
+        //      写它会在 CodeGen 期悬垂（`TypeDecl::inferredType` 的先例同理，写 `existing->type`）。
+        if (dynamic_cast<const EnumSemType*>(result.get())) {
+            auto* esym = symtab_.lookup(fullName);
+            if (esym && esym->type) {
+                if (auto* src = dynamic_cast<const EnumSemType*>(esym->type.get()))
+                    const_cast<NamedType*>(n)->inferredType = src;
             }
         }
         return result;
@@ -93,7 +167,21 @@ std::unique_ptr<SemType> SemAnalyzer::resolveType(const TypeExpr& astType) {
                 const auto& other = aIsNone ? u->types[1] : u->types[0];
                 if (other) {
                     auto ot = resolveType(*other);
-                    if (ot && unionVariantGcUnsafe(*ot)) {  // 另一变体为堆类型才折叠
+                    // 🔴 I-1：enum 不得与 None 组成联合 —— 会被折叠成 Optional（语义漂移：
+                    //    形态 1 是整数 tag，Optional 是堆指针装箱），且现状**无任何诊断**。
+                    //    拦截并报错，且不折叠（落到下方通用 UnionSemType 构造路径）。
+                    if (ot && dynamic_cast<const EnumSemType*>(ot.get())) {
+                        // 🔴 feature-20 批 3（C13 / D-B2-3 主 Agent 裁定）：**接同一去重表** ——
+                        //    该类型标注在 Sema 里会被解析两次（占位符号 + 显式标注）⇒ 不接去重时
+                        //    同一错误报两条（批 2 实测 `Compilation failed with 2 error(s)`，
+                        //    两条消息完全相同）。去重机制 = P0 路径既有的 `p0ReportedVariants_`
+                        //    （AST 节点集，见本文件下方 P0 分支）⇒ 保持既有「一错一条」纪律。
+                        if (p0ReportedVariants_.insert(other.get()).second)
+                            error(*other, "enum type '" + ot->toString() +
+                                  "' cannot form a union with 'None' (it would be silently "
+                                  "collapsed to Optional); use an explicit enum variant for "
+                                  "the empty case instead");
+                    } else if (ot && unionVariantGcUnsafe(*ot)) {
                         return OptionalSemType::make(std::move(ot));
                     }
                 }
@@ -350,6 +438,8 @@ void SemAnalyzer::declareInterface(const InterfaceDecl& i) {
     sym.name = i.name;
     sym.isPublic = i.isPublic;  // Phase B
     sym.typeParams = i.typeParams;  // 泛型参数名（checkMethodBody substitute 用）
+    // feature-21 Phase 7：interface 的泛型约束
+    sym.where = i.where.get();
     // 先注册接口符号（空方法集）：使方法签名可引用接口自身（接口自引用，如
     // interface Node { next() -> Node }）——否则 resolveNamedType 在符号注册前
     // 查不到自身名 → 误报 undefined type。同名前向占位符（本接口方法签名引用后置
@@ -430,6 +520,7 @@ void SemAnalyzer::resolveInterfaceMethods(const InterfaceDecl& i, bool allowForw
         sig.throws = m.throws;
         sig.hasDefault = m.defaultBody != nullptr;   // Aura 默认方法豁免结构匹配
         sig.hasCppImpl = m.bodyKind == InterfaceMethodSig::BodyKind::CppBridge;
+        sig.where = nullptr;   // feature-21 Phase 7：接口方法的 where 范围外（约束在接口上）
         sym->interfaceMethods.push_back(std::move(sig));
     }
     // 第二/三遍：按索引就地覆写 paramTypes/returnType（禁止每轮 clear 后重新 push——

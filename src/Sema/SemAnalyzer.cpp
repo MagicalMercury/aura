@@ -1,5 +1,9 @@
 #include "SemAnalyzer.h"
 #include "BuiltinRegistry.h"
+// feature-21 Phase 7（S3）：`~SemAnalyzer()` / make_unique<ct::Evaluator> / `by #f` 需要
+// Evaluator 与 TypeIndex 的完整定义（SemAnalyzer.h 只做前置声明，避免循环依赖）。
+#include "CompileTime/Evaluator.h"
+#include "CompileTime/TypeIndex.h"
 #include <algorithm>
 
 namespace Aura {
@@ -10,9 +14,38 @@ namespace Aura {
 
 SemAnalyzer::SemAnalyzer(DiagnosticEngine& diag) : diag_(diag) {}
 
+// feature-21 Phase 7（S3）：`unique_ptr<ct::Evaluator>` 的不完整类型析构必须定义在
+// Evaluator 完整类型可见的翻译单元（本文件已 include CompileTime/Evaluator.h）。
+SemAnalyzer::~SemAnalyzer() = default;
+
+// feature-21 Phase 7（S3）：`by #f` 的编译期依赖注入（索引 + modulePath_ + Evaluator）。
+void SemAnalyzer::setComptimeDeps(const ct::DeclIndex* idx, const ct::TypeIndex* ti,
+                                  std::string modulePath) {
+    ctIndex_   = idx;
+    typeIndex_ = ti;
+    modulePath_ = std::move(modulePath);              // modulePath_ 是既有成员
+    if (idx) {
+        // 审查 1.16：Evaluator 必须在这里**创建并注入**，否则 S3 的 evaluator_-> 是空指针
+        evaluator_ = std::make_unique<ct::Evaluator>(diag_, *idx, modulePath_, ct::EvalLimits{});
+        if (ti) evaluator_->setTypeIndex(ti);
+    }
+}
+
 bool SemAnalyzer::analyze(const Program& program) {
+    registerBuiltinImportAliases(program);
     declareTopLevel(program);
+    // feature-21 Phase 4a §5.1：挂载字段校验——declare 全遍之后（所有类型名已登记）、
+    // check 全遍之前。
+    if (metaMounts_) checkMetaMounts();
+    // feature-21 Phase 7 §2.1.6：`where` 结构校验（declare 全遍之后 ⇒ typeParams /
+    // recordImplIfaces_ 均已就绪；check 全遍之前）。
+    for (auto& d : program.decls) if (d) checkGenericWhere(*d);
+    checkComptimeWhere(program);      // 2.1.7
     checkProgram(program);
+    // 第 3 遍：feature-14 P3 —— 调用图 + spawn 函数级可达性判定
+    // （必须在 checkProgram 之后：判定依赖第 2 遍跑完的 inferredType / 符号表；
+    //  同时 checkSpawnStmt 的 E018 词法判定已退役，改由本遍统一报错）
+    applySpawnReachability(program);
     return !diag_.hasErrors();
 }
 
@@ -22,6 +55,10 @@ bool SemAnalyzer::analyze(const Program& program) {
 
 void SemAnalyzer::error(const ASTNode& node, const std::string& msg) {
     diag_.error(node, msg);
+}
+
+void SemAnalyzer::error(const ASTNode& node, const std::string& msg, const std::string& hint) {
+    diag_.error(node, msg, hint);
 }
 
 void SemAnalyzer::error(const ASTNode& node, DiagCode code, const std::string& msg, const std::string& hint) {
@@ -49,6 +86,13 @@ void qualifyRecordTypes(std::unique_ptr<SemType>& t, const std::string& alias) {
         }
         for (auto& f : rec->fields)
             if (f.type) qualifyRecordTypes(f.type, alias);
+    } else if (auto* en = dynamic_cast<EnumSemType*>(t.get())) {
+        // enum（F-1）：限定名只落 declModule，**不动 canonicalName**
+        //（canonicalName 是 CodeGen 的 C++ 类型名与方法表键，加前缀会污染生成名）
+        if (en->declModule.empty()) en->declModule = alias;
+        // 关联值类型（形态 2）里若含 record，仍需按既有规则递归限定
+        for (auto& v : en->variants)
+            if (v.valueType) qualifyRecordTypes(v.valueType, alias);
     } else if (auto* l = dynamic_cast<ListSemType*>(t.get())) {
         qualifyRecordTypes(l->elementType, alias);
     } else if (auto* u = dynamic_cast<UnionSemType*>(t.get())) {
@@ -75,6 +119,7 @@ InterfaceSemType::MethodSig cloneMethodSig(const InterfaceSemType::MethodSig& s)
     n.hasDefault = s.hasDefault;
     n.hasCppImpl = s.hasCppImpl;
     n.defaultCount = s.defaultCount;
+    n.where = s.where;   // feature-21 Phase 7：跨模块 where 必须随深拷贝带走
     return n;
 }
 } // namespace
@@ -90,12 +135,17 @@ void SemAnalyzer::checkProgram(const Program& program) {
 }
 
 void SemAnalyzer::checkDecl(const Decl& decl) {
-    if (auto* cfg = dynamic_cast<const ConfigDecl*>(&decl)) {
-        if (cfg->ns == "io" && cfg->key == "sync") {
-            ioSync_ = (cfg->value == "true");
+    // 普通函数里出现 `#T` 参数 ⇒ 报错（否则 CodeGen 会产出非法 C++ 标识符）
+    if (auto* nf = dynamic_cast<const FunDecl*>(&decl); nf && !nf->isComptime) {
+        for (auto& p : nf->params) {
+            if (!p.name.empty() && p.name.front() == '#') {
+                error(decl, "type parameters are only allowed in compile-time functions");
+                return;
+            }
         }
-        return;
     }
+    // feature-21：编译期声明不进运行期 Sema（守卫必须在早退之前）
+    if (isComptimeDecl(decl)) return;
     // 模块级 let/const：解析器允许但 Sema/CodeGen 未实现全局变量，
     // 静默丢弃会让用户代码无声失效 → 报干净错误而不是被忽略
     if (dynamic_cast<const LetDecl*>(&decl)) {
@@ -149,6 +199,12 @@ void SemAnalyzer::checkDecl(const Decl& decl) {
 }
 
 void SemAnalyzer::checkStmt(const Stmt& stmt) {
+    // feature-21 Phase 6（§2.15）：`CodeSpliceStmt` 由 ExpandConst 产出、AnnotatePass
+    // 求值后原地铺开；走到 Sema 说明未被解析 ⇒ 兜底报内部错误，避免静默通过。
+    if (dynamic_cast<const CodeSpliceStmt*>(&stmt)) {
+        error(stmt, "internal error: unresolved code splice");
+        return;
+    }
     if (auto* b = dynamic_cast<const BlockStmt*>(&stmt))        { checkBlock(*b);       return; }
     if (auto* l = dynamic_cast<const LetDecl*>(&stmt))          { checkLetDecl(*l);     return; }
     if (auto* c = dynamic_cast<const ConstDecl*>(&stmt))        { checkConstDecl(*c);   return; }
@@ -188,6 +244,29 @@ void SemAnalyzer::checkStmt(const Stmt& stmt) {
 // ============================================================
 
 // 导入一个导出函数/构造函数为 Function 符号（importExports 辅助）
+// feature-13 C0-5 (2026-09-17): `import <builtin> as <alias>` support.
+//
+// Builtin modules (`import path` / `import math`) are not registered in the
+// symbol table: `inferMethodCall` resolves `<module>.<fn>` straight from
+// BuiltinRegistry, keyed by the literal declaration name in `builtins/*.aurai`
+// (e.g. "path.new", "math.sqrt"). An alias therefore produced
+// `undefined identifier 'p'` because nothing translated `p` back to `path`.
+//
+// This collects the translation table. Only aliases whose target is a real
+// builtin module (per BuiltinRegistry::hasModulePrefix) are recorded;
+// `import foo as f` for an unknown module is left alone so the downstream
+// diagnostics stay unchanged.
+void SemAnalyzer::registerBuiltinImportAliases(const Program& program) {
+    for (auto& d : program.decls) {
+        if (!d) continue;
+        auto* imp = dynamic_cast<const ImportDecl*>(d.get());
+        if (!imp) continue;
+        if (!imp->isBuiltin || imp->alias.empty()) continue;
+        if (!BuiltinRegistry::get().hasModulePrefix(imp->path)) continue;
+        builtinModuleAliases_[imp->alias] = imp->path;
+    }
+}
+
 void SemAnalyzer::importFuncSymbol(const std::string& name, const FuncExport& f,
                                     const std::string& alias) {
     Symbol sym;
@@ -204,6 +283,8 @@ void SemAnalyzer::importFuncSymbol(const std::string& name, const FuncExport& f,
     sym.type   = f.returnType ? f.returnType->clone() : nullptr;
     if (sym.type) qualifyRecordTypes(sym.type, alias);
     sym.throws = f.throws;
+    // 跨模块：带出依赖模块的泛型约束（指针指向其 AST，Sema 前已全部加载）
+    sym.where = f.where;
     symtab_.defineGlobal(std::move(sym));
 }
 
@@ -214,7 +295,20 @@ void SemAnalyzer::importExports(const std::string& alias, const ModuleExports& e
         sym.name = alias.empty() ? name : (alias + "." + name);
         sym.type = type->clone();
         if (sym.type) qualifyRecordTypes(sym.type, alias);
+        // feature-21 P8（P1-8）：跨模块泛型 type 的 where 随类型一起导入
+        if (auto it = exports.typeWhere.find(name); it != exports.typeWhere.end())
+            sym.where = it->second;
+        // P8（T50b 必要项）：泛型形参表 —— 否则 applyTypeArgs 不执行、where 静默跳过
+        if (auto it = exports.typeParams.find(name); it != exports.typeParams.end())
+            sym.typeParams = it->second;
         symtab_.defineGlobal(std::move(sym));
+    }
+    // feature-21 P8（P1-8）：显式 impl 合并进本模块 map（键 = alias + "::" + recordKey，
+    // 与 importedMethods_ 的 :310 同款）。容器类型不同（map vs unordered_map）⇒ 逐条拷贝。
+    for (const auto& [key, recs] : exports.impls) {
+        const std::string qkey = alias.empty() ? key : (alias + "::" + key);
+        auto& dst = recordImplIfaces_[qkey];
+        dst.insert(dst.end(), recs.begin(), recs.end());
     }
     auto qualified = [&](const std::string& name) {
         return alias.empty() ? name : (alias + "." + name);
@@ -274,15 +368,19 @@ ModuleExports SemAnalyzer::extractExports() const {
             switch (sym.kind) {
                 case SymKind::TypeAlias:
                     e.types[name] = sym.type ? sym.type->clone() : ErrorSemType::make();
+                    e.typeWhere[name] = sym.where;             // feature-21 P8（P1-8）：类型侧 where
+                    e.typeParams[name] = sym.typeParams;       // P8：跨模块泛型实参替换/where 检查所需
                     // ctorDeclared：无参构造函数 ctorParams 为空，不能用 !empty() 判断
                     if (sym.ctorDeclared) {
                         const SemType* ctorRet = sym.ctorReturnType ? sym.ctorReturnType.get()
                                                  : sym.type.get();
                         e.ctors[name] = buildFuncExport(sym.ctorParams, ctorRet, sym.throws);
+                        e.ctors[name].where = sym.where;   // feature-21 Phase 7（S4）：跨模块约束
                     }
                     break;
                 case SymKind::Function:
                     e.funcs[name] = buildFuncExport(sym.params, sym.type.get(), sym.throws);
+                    e.funcs[name].where = sym.where;       // feature-21 Phase 7（S4）：跨模块约束
                     break;
                 default: break;
             }
@@ -293,16 +391,305 @@ ModuleExports SemAnalyzer::extractExports() const {
     // 取出方法签名（key 用本地未限定 canonicalName；导入侧 importExports 再限定）。
     // 注意须先 cloneMethodSig 深拷贝——typeMethods_ 与导出表生命周期不同。
     for (auto& [name, type] : e.types) {
-        auto* rec = dynamic_cast<const RecordSemType*>(type.get());
-        if (!rec || rec->canonicalName.empty()) continue;
-        auto it = typeMethods_.find(rec->canonicalName);
+        std::string key;
+        if (auto* rec = dynamic_cast<const RecordSemType*>(type.get())) {
+            if (rec->canonicalName.empty()) continue;
+            key = rec->canonicalName;
+        } else if (auto* en = dynamic_cast<const EnumSemType*>(type.get())) {
+            if (en->canonicalName.empty()) continue;
+            key = en->canonicalName;
+        } else {
+            continue;   // 联合/函数/list 等无名类型
+        }
+        auto it = typeMethods_.find(key);
         if (it == typeMethods_.end()) continue;
         std::vector<InterfaceSemType::MethodSig> sigs;
         sigs.reserve(it->second.size());
         for (auto& s : it->second) sigs.push_back(cloneMethodSig(s));
-        e.methods[rec->canonicalName] = std::move(sigs);
+        e.methods[key] = std::move(sigs);
     }
+    // feature-21 P8（P1-8/P0-4）：显式 impl 随模块导出（跨模块 `where { T impl I }` 判定用）。
+    // 容器类型不同（std::map vs std::unordered_map）⇒ **不能整体赋值**，逐条拷。
+    for (const auto& [recKey, recs] : recordImplIfaces_) e.impls.emplace(recKey, recs);
     return e;
+}
+
+// ============================================================
+// feature-21 Phase 7：`where` 的结构校验（change.md §2.1.6 / §2.1.7）
+// ============================================================
+
+// feature-21 Phase 7：`where` 的结构校验（不依赖 Evaluator/DeclIndex）。
+// 注意：目标集合读 **Parser 之后** 的 decl.typeParams —— bug-126 会把返回类型里的
+//      自由单大写字母（T/U…）自动追加进来，只看显式 `<>` 会误杀 make_mapper。
+// ---- 辅助：收集类型表达式里的 GenericTypeRef 名（MethodDecl 无 typeParams 字段）----
+static void collectGenericRefsFromType(const TypeExpr* t, std::set<std::string>& out) {
+    if (!t) return;
+    if (auto* g = dynamic_cast<const GenericTypeRef*>(t)) { out.insert(g->name); return; }
+    if (auto* n = dynamic_cast<const NamedType*>(t)) {
+        for (const auto& a : n->typeArgs) collectGenericRefsFromType(a.get(), out);
+        return;
+    }
+    if (auto* l = dynamic_cast<const ListType*>(t))  { collectGenericRefsFromType(l->elementType.get(), out); return; }
+    if (auto* u = dynamic_cast<const UnionType*>(t)) { for (const auto& v : u->types) collectGenericRefsFromType(v.get(), out); return; }
+    if (auto* f = dynamic_cast<const FunctionType*>(t)) {
+        for (const auto& p : f->paramTypes) collectGenericRefsFromType(p.get(), out);
+        collectGenericRefsFromType(f->returnType.get(), out);
+        return;
+    }
+}
+
+// ---- 辅助：某声明「已引入的类型参数」集合（Parser 之后的最终状态）----
+// 终审 P0-1：旧式 `<T>` **不写入 decl->typeParams**（TypeParser.cpp:42-50 直接产 GenericTypeRef）
+// ⇒ 必须扫 params/return；MethodDecl 无 typeParams 字段 ⇒ 只能靠 receiverTypeArgs + 类型扫描。
+// 终审 P2-11 建议：优先复用既有的 `forEachGenericRef`（SemAnalyzer.h:213 / DeclChecker.cpp:59-90），
+// 它已覆盖 RecordType/TupleTypeExpr 全部分支；本函数保留仅作对外壳。
+void SemAnalyzer::collectDeclTypeParams(const Decl& decl, std::set<std::string>& out) const {
+    if (auto* f = dynamic_cast<const FunDecl*>(&decl)) {
+        out.insert(f->typeParams.begin(), f->typeParams.end());
+        for (const auto& p : f->params) collectGenericRefsFromType(p.type.get(), out);   // 旧式 <T>
+        collectGenericRefsFromType(f->returnType.get(), out);
+        return;
+    }
+    if (auto* t = dynamic_cast<const TypeDecl*>(&decl)) {
+        out.insert(t->typeParams.begin(), t->typeParams.end()); return;
+    }
+    if (auto* i = dynamic_cast<const InterfaceDecl*>(&decl)) {
+        out.insert(i->typeParams.begin(), i->typeParams.end()); return;
+    }
+    if (auto* mt = dynamic_cast<const MetaTypeDecl*>(&decl)) {
+        out.insert(mt->typeParams.begin(), mt->typeParams.end()); return;
+    }
+    if (auto* m = dynamic_cast<const MethodDecl*>(&decl)) {
+        out.insert(m->receiverTypeArgs.begin(), m->receiverTypeArgs.end());      // Stack<T> 的 T
+        for (const auto& p : m->params) collectGenericRefsFromType(p.type.get(), out);
+        collectGenericRefsFromType(m->returnType.get(), out);
+    }
+}
+
+// ---- 辅助：接口名存在性（符号表查询；接口经 declareInterface 注册为 SymKind::Interface）----
+bool SemAnalyzer::isInterfaceName(const std::string& name) const {
+    const Symbol* s = symtab_.lookupGlobal(name);      // ⚠️ lookupGlobal 的实际名字以 SymbolTable 为准
+    return s && s->kind == SymKind::Interface;
+}
+
+// ---- 前三条校验（结构）；allowSelf=false 用于 `#fun`/`#type` ----
+void SemAnalyzer::checkWhereTargets(const Decl& decl, bool allowSelf) {
+    if (!decl.where) return;
+    std::set<std::string> declared;
+    collectDeclTypeParams(decl, declared);
+
+    std::function<void(const Bound&)> checkBoundNames = [&](const Bound& b) {
+        if (b.kind == Bound::Kind::Impl && !isInterfaceName(b.name))
+            error(decl, "unknown interface '" + b.name + "' in 'where'");
+        if (b.kind == Bound::Kind::Pack)
+            for (const auto& sub : b.pack) checkBoundNames(sub);
+    };
+
+    for (const auto& item : decl.where->items) {
+        if (item.target == "Self") {
+            if (!allowSelf) error(decl, "'Self' is only allowed in method 'where' clauses");
+            continue;                                   // Self 的约束检查在 checkGenericWhere 第 4 条
+        }
+        if (!declared.count(item.target)) {
+            error(decl, "'" + item.target + "' is not a type parameter of this declaration");
+            continue;
+        }
+        if (item.hasBound) checkBoundNames(item.bound);  // ← bound 是**值**（Stmt.h:382-386）
+    }
+}
+
+// ---- `where` 完整校验：结构 + `Self` 声明期约束 ----
+void SemAnalyzer::checkGenericWhere(const Decl& decl) {
+    if (isComptimeDecl(decl)) return;      // P1-2.1：`#fun`/`#type` 交 checkComptimeWhere，避免重复报错
+    if (!decl.where) return;
+
+    const bool isMethod = dynamic_cast<const MethodDecl*>(&decl) != nullptr;
+    checkWhereTargets(decl, isMethod);
+    if (!isMethod) return;
+
+    // 第 4 条：`Self` 的声明期约束（仅方法、仅 impl 界）
+    const std::string selfTarget = resolveSelfTarget(decl);
+    for (const auto& item : decl.where->items) {
+        if (item.target != "Self") continue;
+        if (selfTarget.empty()) {
+            error(decl, "generic receiver is not supported in 'where { Self ... }' (Phase 7)");
+            break;
+        }
+        std::function<void(const Bound&)> checkImpl = [&](const Bound& b) {
+            if (b.kind == Bound::Kind::Impl && isInterfaceName(b.name) && !implHas(selfTarget, b.name))
+                error(decl, "'" + selfTarget + "' does not implement '" + b.name + "'");
+            if (b.kind == Bound::Kind::Pack)
+                for (const auto& sub : b.pack) checkImpl(sub);
+        };
+        if (item.hasBound) checkImpl(item.bound);
+    }
+}
+
+// Self → 方法所属类型（非泛型 receiver 才返回名字）
+std::string SemAnalyzer::resolveSelfTarget(const Decl& decl) const {
+    const auto* m = dynamic_cast<const MethodDecl*>(&decl);
+    if (!m) return {};
+    if (!m->receiverTypeArgs.empty()) return {};     // 泛型 receiver 不支持（Q2）
+    return m->receiverType;                          // 跨模块带限定名时与 recordTypeKey 的一致性见 §5-11
+}
+
+// ============================================================
+// feature-21 Phase 7：泛型约束的实例化检查（where 求值）
+// ============================================================
+
+// 对一个 where 子句求值（genericMap = 类型参数 → 实际 SemType）。
+// 返回 false = 不满足（quiet=false 时已报错）。Pack 内部 AND。
+// feature-21 P8 阶段 6 补批（B4/F27）：quiet=true 时**不产生诊断**（`inferCallableCall`
+//   多签名分支用「满足 / 不满足」筛选候选，失败只排除候选、不报错）。
+bool SemAnalyzer::evaluateWhere(const WhereClause& where,
+                                const std::map<std::string, std::unique_ptr<SemType>>& genericMap,
+                                const ASTNode& at, bool quiet) {
+    bool ok = true;
+    for (const auto& item : where.items) {
+        auto it = genericMap.find(item.target);
+        // 审查 P1-2.3：目标未推断出（未使用的类型参数 / 默认参数）时**跳过**，
+        // 这类情况由既有的 cannot infer 诊断兜底，where 不重复报
+        if (it == genericMap.end() || !it->second) continue;
+        // 泛型上下文（如 `Grid<T>` 出现在泛型声明里）：实参是**未物化**的泛型变量，
+        // 本阶段无法判定 → 跳过（宁漏勿误报）。判据与 collectGenericMapping 同源
+        // （GenericSubstitution.cpp:324）：真泛型变量的 resolvedName 恒为空；
+        // resolvedName 非空 = 已物化的内置泛型（`Iterator<string>` 等），照常检查。
+        if (auto* g = dynamic_cast<const GenericSemType*>(it->second.get());
+            g && g->resolvedName.empty()) continue;
+        if (!item.hasBound) continue;                           // 审查 1.1：hasBound 是标志，bound 是值
+        ok = evaluateBound(item.bound, *it->second, item.target, at, &genericMap, quiet) && ok;
+    }
+    return ok;
+}
+
+// 从 DeclIndex 查 `#fun` 声明（签名以 src/CompileTime/DeclIndex.h 实测为准）
+const FunDecl* SemAnalyzer::lookupComptimeFun(const std::string& name) const {
+    if (!ctIndex_) return nullptr;
+    bool amb = false;
+    const ct::FunInfo* fi = ctIndex_->fun(name, modulePath_, &amb);
+    if (amb || !fi || !fi->isComptime) return nullptr;
+    return fi->decl;
+}
+
+// feature-21 Phase 7：调用 `by #f` 谓词（收 #reflect.Type，返 bool）。
+// `callMountPredicate` 的 bool 校验失败以 `ct::EvalFailure` 抛出（Evaluator.h:224），
+// 这里就地转成 Sema 诊断（否则异常会逃出 analyze）。谓词返回 false 不是异常，由调用方报错。
+bool SemAnalyzer::callTypePredicate(const FunDecl& pred, const SemType& concrete, const ASTNode& at,
+                                    bool quiet) {
+    if (!evaluator_) return true;                       // 未注入 ⇒ 保守放行（S3 前）
+    const std::string name = semTypeDisplayName(concrete);   // 审查 1.2：typeNameOf 不存在
+    const std::string kind = semTypeKind(concrete);          // 同上
+    // 审查 1.14：TypeIndex::find 返回 const TypeEntry*，不是整数
+    const ct::TypeEntry* e = typeIndex_ ? typeIndex_->find(name, modulePath_) : nullptr;
+    const std::uint32_t id = e ? e->id : 0;
+    ct::Value view = evaluator_->makeReflectTypeView(name, kind, id);   // 审查 1.15：Aura 内要 ct::
+    try {
+        return evaluator_->callMountPredicate(pred, {}, view, at);
+    } catch (const ct::EvalFailure& f) {
+        // 唯一 bool 校验点：`'by #f' predicate must return bool`（原样转诊断）
+        // feature-21 P8 阶段 6 补批（B4/F27）：quiet ⇒ 只判「不满足」，不转诊断
+        if (!quiet) error(at, f.message);
+        return false;
+    }
+}
+
+bool SemAnalyzer::evaluateBound(const Bound& b, const SemType& concrete,
+                                const std::string& target, const ASTNode& at,
+                                const std::map<std::string, std::unique_ptr<SemType>>* genericMap,
+                                bool quiet) {
+    switch (b.kind) {
+        case Bound::Kind::Impl: {
+            // 约束侧的实参先 resolveType 成 SemType（生命周期：resolved 容器保证存活）
+            std::vector<std::unique_ptr<SemType>> resolved;
+            std::vector<const SemType*> argPtrs;
+            for (const auto& te : b.implArgs) {
+                if (!te) continue;
+                // feature-21 P8（T50b）：约束实参里的泛型形参（`Comparable<T>` 的 T）先按
+                //   genericMap 代入。跨模块时该 T 是依赖模块的 GenericParam，本模块符号表
+                //   没有它 ⇒ 直接 resolveType 会误报 undefined type 'T'。
+                if (genericMap) {
+                    const std::string* pname = nullptr;
+                    if (auto* nt = dynamic_cast<const NamedType*>(te.get());
+                        nt && nt->namespacePrefix.empty() && nt->typeArgs.empty())
+                        pname = &nt->name;
+                    else if (auto* gt = dynamic_cast<const GenericTypeRef*>(te.get()))
+                        pname = &gt->name;
+                    if (pname) {
+                        auto mit = genericMap->find(*pname);
+                        if (mit != genericMap->end() && mit->second) {
+                            resolved.push_back(mit->second->clone());
+                            argPtrs.push_back(resolved.back().get());
+                            continue;
+                        }
+                    }
+                }
+                resolved.push_back(resolveType(*te));          // 存容器保证存活
+                argPtrs.push_back(resolved.back().get());
+            }
+            if (!implHas(concrete, b.name, argPtrs)) {
+                // feature-21 P8 阶段 6 补批（B4/F27）：quiet ⇒ 只判「不满足」不报诊断
+                if (!quiet)
+                    error(at, "'" + semTypeDisplayName(concrete) + "' does not implement '" + b.name + "'"
+                              + " (required by 'where { " + target + " ... }')");
+                return false;
+            }
+            return true;
+        }
+        case Bound::Kind::Pack: {
+            bool ok = true;
+            for (const auto& sub : b.pack)
+                ok = evaluateBound(sub, concrete, target, at, genericMap, quiet) && ok;
+            return ok;
+        }
+        case Bound::Kind::By: {
+            // 审查 1.16：DeclIndex 的查询 API 以实测为准（plan 的 `index_.fun(name, modulePath_)` 未核实）
+            const FunDecl* f = lookupComptimeFun(b.name);
+            if (!f) {
+                if (!quiet) error(at, "unknown compile-time function '#" + b.name + "'");
+                return false;
+            }
+            const int before = diag_.errorCount();
+            if (!callTypePredicate(*f, concrete, at, quiet)) {
+                // 谓词抛 EvalFailure（如返回非 bool）时 callTypePredicate 已转诊断 ⇒ 不重复报
+                if (!quiet && diag_.errorCount() == before) {
+                    error(at, "constraint 'by #" + b.name + "' returned false for '"
+                              + semTypeDisplayName(concrete) + "'");
+                }
+                return false;
+            }
+            return true;
+        }
+        case Bound::Kind::Throws:   // `#where` 的 throws 界（本阶段不在实例化点求值）
+            return true;
+    }
+    return true;
+}
+
+// 显示名（诊断文案）：record/enum 取 canonicalName，泛型变量取 name，其余走 toString
+std::string SemAnalyzer::semTypeDisplayName(const SemType& t) const {
+    if (auto* r = dynamic_cast<const RecordSemType*>(&t))  return r->canonicalName;
+    if (auto* e = dynamic_cast<const EnumSemType*>(&t))    return e->canonicalName;
+    if (auto* g = dynamic_cast<const GenericSemType*>(&t)) return g->name;
+    return t.toString();   // 内置标量（R-S2-3：实际输出需实测；测试不断言具体类型名）
+}
+
+// 供 `#reflect.Type` 视图的 kind 字段：record/prim/array/optional/interface/generic
+std::string SemAnalyzer::semTypeKind(const SemType& t) const {
+    if (dynamic_cast<const RecordSemType*>(&t))      return "record";
+    if (dynamic_cast<const EnumSemType*>(&t))        return "enum";
+    if (dynamic_cast<const ListSemType*>(&t))        return "array";
+    if (dynamic_cast<const OptionalSemType*>(&t))    return "optional";
+    if (dynamic_cast<const InterfaceSemType*>(&t))   return "interface";
+    if (dynamic_cast<const GenericSemType*>(&t))     return "generic";
+    return "prim";                                   // int/float/bool/string
+}
+
+// `#fun` / `#type` 是 isComptimeDecl，不走 declareTopLevel ⇒ 单独遍历，只做前三条校验。
+void SemAnalyzer::checkComptimeWhere(const Program& program) {
+    for (auto& d : program.decls) {
+        if (!d || !isComptimeDecl(*d)) continue;
+        checkWhereTargets(*d, /*allowSelf=*/false);
+    }
 }
 
 } // namespace Aura

@@ -359,36 +359,12 @@ TEST(ParserDecl, ImportWithAlias) {
 // ============================================================
 // #config 指令
 // ============================================================
-TEST(ParserDecl, ConfigBool) {
+TEST(ParserDecl, ConfigDirectiveRemoved) {
     DiagnosticEngine diag;
     auto prog = parseSource("#io.sync = true", diag);
-    ASSERT_TRUE(prog != nullptr);
-    EXPECT_FALSE(diag.hasErrors());
-    auto* cd = as<ConfigDecl>(declAt(*prog, 0));
-    ASSERT_TRUE(cd != nullptr);
-    EXPECT_EQ(cd->ns, "io");
-    EXPECT_EQ(cd->key, "sync");
-    EXPECT_EQ(cd->value, "true");
-}
-
-TEST(ParserDecl, ConfigStringValue) {
-    DiagnosticEngine diag;
-    auto prog = parseSource("#app.name = \"demo\"", diag);
-    ASSERT_TRUE(prog != nullptr);
-    EXPECT_FALSE(diag.hasErrors());
-    auto* cd = as<ConfigDecl>(declAt(*prog, 0));
-    ASSERT_TRUE(cd != nullptr);
-    EXPECT_EQ(cd->ns, "app");
-    EXPECT_EQ(cd->key, "name");
-    EXPECT_EQ(cd->value, "demo");
-}
-
-TEST(ParserDecl, ConfigMissingDot) {
-    DiagnosticEngine diag;
-    auto prog = parseSource("#io sync = true", diag);
-    ASSERT_TRUE(prog != nullptr);
     EXPECT_TRUE(diag.hasErrors());
-    EXPECT_TRUE(hasErrorContaining(diag, "expected '.'"));
+    EXPECT_TRUE(hasErrorContaining(diag, "config directives were removed"));
+    EXPECT_TRUE(hasErrorContaining(diag, "use '#io{"));
 }
 
 // ============================================================
@@ -483,4 +459,75 @@ TEST(ParserDecl, MultipleDecls) {
     EXPECT_TRUE(as<FunDecl>(declAt(*prog, 1)) != nullptr);
     EXPECT_TRUE(as<LetDecl>(declAt(*prog, 2)) != nullptr);
     EXPECT_TRUE(as<ConstDecl>(declAt(*prog, 3)) != nullptr);
+}
+
+// ============================================================
+// bug-126：返回类型里隐式引入的类型参数（规范 §5.6 / §5.7）
+// ============================================================
+TEST(ParserDecl, ImplicitTParamFromReturnType) {
+    // `fun make_mapper() -> Mapper<T, U> where { T impl Comparable }`（括号不声明 T/U）
+    // ⇒ T/U 由返回类型隐式引入，按出现顺序进 typeParams。
+    DiagnosticEngine diag;
+    auto prog = parseSource(
+        "type Mapper<A, B> = fun([A], fun(A) -> B) -> [B]\n"
+        "fun make_mapper() -> Mapper<T, U> where { T impl Comparable } { return []; }",
+        diag);
+    ASSERT_TRUE(prog != nullptr);
+    EXPECT_FALSE(diag.hasErrors());
+    auto* fn = as<FunDecl>(declAt(*prog, 1));
+    ASSERT_TRUE(fn != nullptr);
+    EXPECT_EQ(fn->typeParams.size(), (size_t)2);
+    if (fn->typeParams.size() == 2) {
+        EXPECT_EQ(fn->typeParams[0], "T");
+        EXPECT_EQ(fn->typeParams[1], "U");
+    }
+    // 命中名必须与显式 <T> 同一种 AST 表示（GenericTypeRef）——Sema body 检查的
+    // 第二遍只从 GenericTypeRef 收集泛型名，只填 typeParams 不够。
+    auto* outer = as<NamedType>(fn->returnType.get());
+    ASSERT_TRUE(outer != nullptr);
+    EXPECT_EQ(outer->typeArgs.size(), (size_t)2);
+    if (outer->typeArgs.size() == 2) {
+        EXPECT_TRUE(as<GenericTypeRef>(outer->typeArgs[0].get()) != nullptr);
+        EXPECT_TRUE(as<GenericTypeRef>(outer->typeArgs[1].get()) != nullptr);
+    }
+}
+
+TEST(ParserDecl, NoImplicitTParamWithoutWhere) {
+    // C2：无 where 子句 ⇒ 不引入（`-> Ponit` 的拼写错误不得被静默放行）。
+    DiagnosticEngine diag;
+    auto prog = parseSource("fun h() -> Mapper<T, U> { return []; }", diag);
+    ASSERT_TRUE(prog != nullptr);
+    auto* fn = as<FunDecl>(declAt(*prog, 0));
+    ASSERT_TRUE(fn != nullptr);
+    EXPECT_EQ(fn->typeParams.size(), (size_t)0);
+    auto* outer = as<NamedType>(fn->returnType.get());
+    ASSERT_TRUE(outer != nullptr);
+    EXPECT_EQ(outer->typeArgs.size(), (size_t)2);
+    if (outer->typeArgs.size() == 2) {
+        EXPECT_TRUE(as<GenericTypeRef>(outer->typeArgs[0].get()) == nullptr);
+        EXPECT_TRUE(as<GenericTypeRef>(outer->typeArgs[1].get()) == nullptr);
+    }
+}
+
+TEST(ParserDecl, NoImplicitTParamForMisspelledType) {
+    // C3：Ponit 既非单大写字母、也不在 where 目标里 ⇒ 不是隐式类型参数。
+    DiagnosticEngine diag;
+    auto prog = parseSource("fun g() -> Ponit where { T impl Comparable } { }", diag);
+    ASSERT_TRUE(prog != nullptr);
+    auto* fn = as<FunDecl>(declAt(*prog, 0));
+    ASSERT_TRUE(fn != nullptr);
+    EXPECT_EQ(fn->typeParams.size(), (size_t)0);
+}
+
+TEST(ParserDecl, ImplicitTParamOnWhereTarget) {
+    // C3 后半：多字母名出现在 where 目标里 ⇒ 允许隐式引入。
+    DiagnosticEngine diag;
+    auto prog = parseSource(
+        "fun k() -> Widget where { Widget impl Comparable } { }", diag);
+    ASSERT_TRUE(prog != nullptr);
+    auto* fn = as<FunDecl>(declAt(*prog, 0));
+    ASSERT_TRUE(fn != nullptr);
+    EXPECT_EQ(fn->typeParams.size(), (size_t)1);
+    if (fn->typeParams.size() == 1)
+        EXPECT_EQ(fn->typeParams[0], "Widget");
 }

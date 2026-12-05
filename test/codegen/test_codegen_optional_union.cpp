@@ -258,7 +258,7 @@ TEST(CodeGen, OptionalViewArgRecordToViewBoxing) {
         diag);
     EXPECT_FALSE(diag.hasErrors());
     EXPECT_CONTAINS(unit.impl, "aura_rt::gcConstruct<UserStringer>");
-    EXPECT_CONTAINS(unit.impl, "aura_rt::make_optional<Stringer>");
+    EXPECT_CONTAINS(unit.impl, "aura_rt::make_optional<aura_rt::Stringer>");
     // bug-61 补修：Stringer（内置接口）不再被 collectMaterializedFromType 误判为待绑
     // 泛型形参名 → 形参 Optional<Stringer> 不得被裸词替换成 Optional<User*>（修复前坏 C++）
     EXPECT_NOT_CONTAINS(unit.impl, "Optional<User*>");
@@ -823,8 +823,10 @@ TEST(CodeGen, DoubleBoxNestedOptionalView) {
         " let o: Optional<Optional<Stringer>> = some(r)"
         " io.println(str(o.unwrap().unwrap().to_string())) }", diag);
     EXPECT_FALSE(diag.hasErrors());
-    EXPECT_CONTAINS(unit.impl, "aura_rt::make_optional<aura_rt::Optional<Stringer>*>(_ohx");
-    EXPECT_CONTAINS(unit.impl, "aura_rt::make_optional<Stringer>");
+    EXPECT_CONTAINS(unit.impl, "aura_rt::make_optional<aura_rt::Optional<aura_rt::Stringer>*>(_ohx");
+    // bug-85（方案 B3，2026-09-18）：内层视图类型名随 B3 迁入 runtime 公共头，
+    // 由裸名 "Stringer" 变为 "aura_rt::Stringer"（与上一行同源，此前漏改此行）。
+    EXPECT_CONTAINS(unit.impl, "aura_rt::make_optional<aura_rt::Stringer>");
 }
 
 TEST(CodeGen, DoubleBoxNoRegressionSingleLayer) {
@@ -1193,4 +1195,36 @@ TEST(CodeGen, NonUnionFieldAccessUnchanged) {
     EXPECT_FALSE(diag.hasErrors());
     EXPECT_CONTAINS(unit.impl, "->y");
     EXPECT_NOT_CONTAINS(unit.impl, "_fa_v");
+}
+
+// ============================================================
+// bug-77（2026-09-13）：Union 方法调用接收者求值窗口加固
+// ============================================================
+
+TEST(CodeGen, UnionMethodCallReceiverEvalWindowHardened) {
+    // bug-77：`recv.method(<触发 GC 的实参>)` 旧形态先绑定裸接收者再求值实参
+    // （C++17 [expr.call]/8：后缀表达式先于实参求值）→ 实参触发 GC/compact 后
+    // 接收者悬垂。加固同 G6：实参经 `auto&&... _as` 包在调用点先求值，接收者
+    // 在 lambda 体内绑定并经 GcRootHandle 根化，全部访问走 `.get()` 重取。
+    Aura::DiagnosticEngine diag;
+    auto unit = compileSource(
+        "interface Greetable { greet(other: string) -> string }\n"
+        " type Person = { name: string }\n"
+        " fun (self Person impl Greetable) greet(other: string) -> string"
+        " { return self.name + other }\n"
+        " fun mkstr(s: string) -> string { return s + \"!\" }\n"
+        " fun main(io: Io) throws { let p: Greetable | None = Person { name = \"A\" }"
+        " io.println(p.greet(mkstr(\"x\"))) }\n",
+        diag);
+    EXPECT_FALSE(diag.hasErrors());
+    // 加固形态：参数包 + 接收者在体内绑定并根化
+    EXPECT_CONTAINS(unit.impl, "[&](auto&&... _as) -> ");
+    EXPECT_CONTAINS(unit.impl,
+        "aura_rt::GcRootHandle<std::remove_reference_t<decltype(_dsp_v0)>>"
+        " _dsp_h0(_dsp_v0, aura_rt::GcRootScope::ThreadLocal);");
+    EXPECT_CONTAINS(unit.impl, "_dsp_h0.get()->index() != 0");
+    EXPECT_CONTAINS(unit.impl,
+        "_dsp_h0.get()->get<0>().greet(static_cast<decltype(_as)>(_as)...)");
+    // negative：接收者不再是无根裸引用（旧形态 `auto&& _dsp_v = (obj);` 后直接调方法）
+    EXPECT_NOT_CONTAINS(unit.impl, "_dsp_v->get<0>().greet(");
 }

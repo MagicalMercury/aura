@@ -2,8 +2,38 @@
 #include "Sema/BuiltinRegistry.h"
 
 #include <algorithm>
+#include <set>
 
 namespace Aura {
+
+// feature-21 P8（A3）：`[Any]` 字面量的元素类型联合推断 —— `[2, "d"]` ⇒ int | string。
+// 合并规则：相同类型去重；任一侧已是 Union 则并入其变体（保序、按 equals 去重）。
+// 这不是「一个 Any 混两种类型」：每个元素位独立，联合是元素位的静态类型（design §1.3）。
+static std::unique_ptr<SemType> mergeAnyListElem(std::unique_ptr<SemType> cur,
+                                                 const SemType& add) {
+    if (!cur) return add.clone();
+    if (cur->equals(add)) return cur;
+    std::vector<std::unique_ptr<SemType>> variants;
+    auto addAll = [&](const SemType& t) {
+        if (auto* u = dynamic_cast<const UnionSemType*>(&t)) {
+            for (auto& v : u->variants) if (v) variants.push_back(v->clone());
+        } else {
+            variants.push_back(t.clone());
+        }
+    };
+    addAll(*cur);
+    addAll(add);
+    std::vector<std::unique_ptr<SemType>> uniq;
+    for (auto& v : variants) {
+        bool dup = false;
+        for (auto& w : uniq) if (w->equals(*v)) { dup = true; break; }
+        if (!dup) uniq.push_back(std::move(v));
+    }
+    if (uniq.size() == 1) return std::move(uniq[0]);
+    auto u = std::make_unique<UnionSemType>();
+    u->variants = std::move(uniq);
+    return u;
+}
 
 // ============================================================
 // 表达式类型推断
@@ -31,6 +61,16 @@ std::unique_ptr<SemType> SemAnalyzer::inferExpr(const ASTNode& expr,
     else if (auto* e = dynamic_cast<const PipeExpr*>(&expr))            result = inferPipe(*e);
     else if (auto* e = dynamic_cast<const ConditionalExpr*>(&expr))     result = inferConditional(*e, expected);
     else if (auto* e = dynamic_cast<const FunExpr*>(&expr))             result = inferFunExpr(*e, expected);
+    else if (dynamic_cast<const MetaConstructExpr*>(&expr)
+          || dynamic_cast<const EvalExpr*>(&expr)
+          || dynamic_cast<const EvalBlockExpr*>(&expr)
+          || dynamic_cast<const MetaValueRefExpr*>(&expr)
+          || dynamic_cast<const MetaCallExpr*>(&expr)
+          || dynamic_cast<const MetaMemberExpr*>(&expr)
+          || dynamic_cast<const QuoteExpr*>(&expr)) {
+        error(expr, "compile-time expression cannot be used in runtime code");
+        return ErrorSemType::make();
+    }
     else {
         error(expr, "internal error: unknown expression node in type inference");
         return ErrorSemType::make();
@@ -200,7 +240,12 @@ std::unique_ptr<SemType> SemAnalyzer::inferListExpr(const ListExpr& e,
                 declaredElem = stored->elementType.get();
         }
     }
-    const SemType* firstExpected = declaredElem;
+    const bool declaredElemIsDynamicAny =
+        declaredElem && dynamic_cast<const AnySemType*>(declaredElem)
+        && !static_cast<const AnySemType*>(declaredElem)->inner;
+    // A3：`[Any]` 的元素位是**联合推断**——元素不传 Any 期望（否则字面量被推断成
+    // `Any<int|string>`，装箱点定位不到具体变体）；元素按自身推断出具体类型，再合并。
+    const SemType* firstExpected = declaredElemIsDynamicAny ? nullptr : declaredElem;
     auto firstInferred = e.elements[0] ? inferExpr(*e.elements[0], firstExpected) : ErrorSemType::make();
     auto elemType = firstInferred->clone();
     // #4：期望 ListSemType[R] 时用声明元素类型 R 做元素基准（而非首元素推断类型）——
@@ -212,7 +257,7 @@ std::unique_ptr<SemType> SemAnalyzer::inferListExpr(const ListExpr& e,
     // 类型（compose([fun(x:int)->int..]) 元素具体化为 int），使 collectGenericMapping
     // 能从闭包元素绑定 T（与 compose2 第二实参绑定路径一致）。#4 覆盖机制只针对
     // record 混合列表，不适用于泛型元素。
-    if (declaredElem && !containsUnboundGenericParam(declaredElem)) {
+    if (declaredElem && !declaredElemIsDynamicAny && !containsUnboundGenericParam(declaredElem)) {
         elemType = declaredElem->clone();
         // ⑩ 缺口：覆盖前首元素推断结果与声明元素类型从未 isAssignable——#4 把
         // elemType 换成声明元素类型后，下方校验循环从 i=1 起，首元素（i=0）漏检，
@@ -229,7 +274,12 @@ std::unique_ptr<SemType> SemAnalyzer::inferListExpr(const ListExpr& e,
         // 依赖 error 元素静默放行）；泛型元素（未覆盖 declaredElem）时后续元素仍按
         // declaredElem 期望推断（闭包参数有标注可自行推断出具体类型，再由下方
         // isAssignable 对首元素具体类型做一致性校验）。
-        auto ti = inferExpr(*e.elements[i], declaredElem);
+        auto ti = inferExpr(*e.elements[i], declaredElemIsDynamicAny ? nullptr : declaredElem);
+        // feature-21 P8（A3）：`[Any]` 元素位 ⇒ 联合推断，不报元素 mismatch
+        if (declaredElemIsDynamicAny) {
+            elemType = mergeAnyListElem(std::move(elemType), *ti);
+            continue;
+        }
         // bug-58/bug-67：elemType 含未绑定泛型形参（泛型方法体内的 T，如顶层混合
         // [self.val, "str-elem"] 的 T 或嵌套混合 [[self.val], [self.s]] 的 [T]）时，
         // isAssignable 递归到未绑定泛型 target 恒 true（设计"实例化时再检查"但 Aura
@@ -263,6 +313,13 @@ std::unique_ptr<SemType> SemAnalyzer::inferListExpr(const ListExpr& e,
             joinOrigins(eff->origins, os);
         }
         elemType = std::move(eff);
+    }
+    // feature-21 P8（A3）：元素位是 Any ⇒ 把联合/首元素类型落进 AnySemType::inner
+    //（A1 的声明点替换与 [Any] 的 C++ 形态都依赖它；Error 元素保留原样让提交点报错）
+    if (declaredElemIsDynamicAny && !dynamic_cast<const ErrorSemType*>(elemType.get())) {
+        auto anyElem = std::make_unique<AnySemType>();
+        anyElem->inner = std::move(elemType);
+        elemType = std::move(anyElem);
     }
     auto t = std::make_unique<ListSemType>();
     t->elementType = std::move(elemType);
@@ -496,6 +553,15 @@ std::unique_ptr<SemType> SemAnalyzer::inferBinaryExpr(const BinaryExpr& e) {
     auto rt = inferExpr(*e.right);
     const std::string& op = e.op;
 
+    // bug-121：`===` 是**编译期专用**运算符（`#{}` / `#(...)` 内由 EvalPass 求值回写，
+    // 不会到达 Sema）。运行期代码出现 `===` 一律干净报错，返回 bool 防止级联误报。
+    // 位置：在下方 `==` / `!=` 判等块（以及 enum/record 判等分支）之前，保证任何
+    // 操作数类型（int / list / record / enum…）都只报这一条文案。
+    if (op == "===") {
+        error(e, "'===' is compile-time only");
+        return boolType();
+    }
+
     // 字符串拼接：string + 任意类型 → string（runtime 端有 operator+ 重载 / concat）
     auto* ltPrim = dynamic_cast<PrimSemType*>(lt.get());
     auto* rtPrim = dynamic_cast<PrimSemType*>(rt.get());
@@ -529,6 +595,23 @@ std::unique_ptr<SemType> SemAnalyzer::inferBinaryExpr(const BinaryExpr& e) {
         }
         return lt->clone();   // 非数值基元（如 string 参与 -/* 等）：保持现有行为
     }
+    // enum 身份判等（§4.4-⑦）：自动生成 `==` / `!=`，判据 = 同一 variant 的单例身份
+    // ⇒ Sema 层只需保证「同 enum 类型才允许比较」；`<`/`>` 等有序比较 v1 不支持
+    if (auto* ltE = dynamic_cast<const EnumSemType*>(lt.get())) {
+        auto* rtE = dynamic_cast<const EnumSemType*>(rt.get());
+        // F-1：判等必须走 EnumSemType::equals（**模块限定名 + 名字**）而非比 canonicalName，
+        //      否则 `Color.Red == math.Color.Red`（同名不同模块的两个 enum）静默通过。
+        if (!rtE || !ltE->equals(*rt)) {
+            error(e, "cannot compare enum value of type '" + ltE->toString() + "' with '"
+                  + rt->toString() + "'; enum values compare only with the same enum type");
+            return boolType();
+        }
+        if (op != "==" && op != "!=") {
+            error(e, "enum values support only '==' and '!=' in v1");
+            return boolType();
+        }
+        return boolType();     // CodeGen 落裸运算符（形态 1: C++ enum class；形态 2: tag 比较）
+    }
     // C5b: 比较符号 → Comparable 校验（左右均为 record 时）
     // 同类型 record：要求显式 impl Comparable（recordImplIfaces_ 判定）
     // 不同类型 record：显式报错（避免 C++ 指针比较静默通过）
@@ -542,9 +625,7 @@ std::unique_ptr<SemType> SemAnalyzer::inferBinaryExpr(const BinaryExpr& e) {
             // 行为改善（修复潜在的不一致比较误判）；依赖「不等」的既有测试已由
             // used 全量回归确认。
             if (ltRec->canonicalName == rtRec->canonicalName) {
-                auto it = recordImplIfaces_.find(ltRec->canonicalName);
-                bool hasCmp = it != recordImplIfaces_.end()
-                           && it->second.count("Comparable") > 0;
+                const bool hasCmp = hasIface(ltRec->canonicalName, "Comparable");
                 if (!hasCmp) {
                     error(e, "type '" + ltRec->canonicalName + "' does not implement Comparable, "
                           "cannot use operator '" + op + "' (declare impl Comparable<" + ltRec->canonicalName + "> and implement cmp())");
@@ -554,6 +635,24 @@ std::unique_ptr<SemType> SemAnalyzer::inferBinaryExpr(const BinaryExpr& e) {
                       + rtRec->canonicalName + "' (different types)");
             }
             return boolType();
+        }
+    }
+    // feature-21 P8（B8，F27 的 union 消费面）：union 操作数的判等逐变体检查 Comparable（T48）。
+    //   既有实现只在「左右两侧都是 record」时检查 ⇒ `v == v`（v 为 A | B）静默通过、
+    //   CodeGen 落变体比较。这里按变体展开：record 变体必须显式 impl Comparable；
+    //   非 record 变体（标量/Optional/None…）沿用既有放行语义。
+    if (op == "==" || op == "!=") {
+        const SemType* uop = dynamic_cast<const UnionSemType*>(lt.get()) ? lt.get()
+                           : (dynamic_cast<const UnionSemType*>(rt.get()) ? rt.get() : nullptr);
+        if (auto* u = dynamic_cast<const UnionSemType*>(uop)) {
+            for (auto& v : u->variants) {
+                auto* rec = dynamic_cast<const RecordSemType*>(v.get());
+                if (!rec || rec->canonicalName.empty()) continue;
+                if (!hasIface(rec->canonicalName, "Comparable")) {
+                    error(e, "type '" + rec->canonicalName + "' does not implement Comparable, "
+                          "cannot use operator '" + op + "' on union variant");
+                }
+            }
         }
     }
     // 比较：返回 bool
@@ -611,6 +710,17 @@ bool SemAnalyzer::containsUnresolvedGeneric(const SemType* t) const {
         for (auto& layer : fnGenericStack_)
             if (std::find(layer.begin(), layer.end(), g->name) != layer.end())
                 return false;
+        // feature-21 P8 s2-fix3（缺陷 2）：内置**非泛型**类型（reflect.aurai 的句柄视图 /
+        // 运行期值类型）在 Sema 里同样是 `GenericSemType{name, resolvedName=""}` ——
+        // 它们不是「未绑定泛型参数」。旧逻辑只看 fnGenericStack_ ⇒
+        // `fun takeT(x: Any) -> Type { return x.type(); }` 的返回类型 Type 被判未绑定
+        // ⇒ 调用 `takeT(5)` 误报 "cannot infer type parameter(s)"。
+        // 判据：无 resolvedName + 名字 ∈ reflect.aurai 声明的非泛型类型集合 ⇒ 已解析。
+        // （放在 fnGenericStack_ 之后：用户显式泛型参数同名时仍按「可引用」处理。）
+        static const std::set<std::string> kBuiltinNonGenericTypes = {
+            "Type", "Field", "Method", "Entry", "Any", "Config",
+        };
+        if (kBuiltinNonGenericTypes.contains(g->name)) return false;
         return true;
     }
     if (auto* l = dynamic_cast<const ListSemType*>(t))
@@ -645,6 +755,9 @@ bool SemAnalyzer::containsUnresolvedGeneric(const SemType* t) const {
 // 含需用首元素具体类型替代的泛型变量（compose([fun(int)->int..]) 的 [Transform<T>]）。
 bool SemAnalyzer::containsUnboundGenericParam(const SemType* t) const {
     if (!t) return false;
+    // feature-21 P8：Any 的 inner 递归（空 inner = 动态 Any，不是未绑定泛型）
+    if (auto* a = dynamic_cast<const AnySemType*>(t))
+        return containsUnboundGenericParam(a->inner.get());
     if (auto* g = dynamic_cast<const GenericSemType*>(t))
         return g->resolvedName.empty();   // 裸泛型变量（无 resolvedName）→ 未绑定
     if (auto* l = dynamic_cast<const ListSemType*>(t))

@@ -99,6 +99,10 @@ std::unique_ptr<SemType> SemAnalyzer::semTypeFromAuraName(const std::string& nam
     // 擦除，origins 由赋值/传播点维护）。先于 BuiltinRegistry 通用 GenericSemType
     // 占位路径（registry 条目仍用于 CodeGen mapNamedType 输出 C++ 名 CallableErased*）。
     if (name == "Callable") return std::make_unique<CallableSemType>();
+    // feature-21 P8（A1/A2）：`Any` 标注 → AnySemType（inner 由标注点按初始化器/实参回填；
+    // 此处只造动态形态）。BuiltinRegistry 的 "Any" 条目仍用于 CodeGen 的 C++ 名映射
+    // （aura_rt::reflect::Any），两者分工同 "Callable"（:290-295）。
+    if (name == "Any") return std::make_unique<AnySemType>();
     // 先查 BuiltinRegistry：基础类型 → Prim；其他内置类型 → GenericSemType 占位
     if (auto* ti = BuiltinRegistry::get().findType(name)) {
         switch (ti->primKind) {
@@ -183,6 +187,51 @@ std::unique_ptr<SemType> SemAnalyzer::semTypeFromCppName(const std::string& cppN
     std::string bare = cppName;
     if (!bare.empty() && bare.back() == '*') bare.pop_back();
     if (!bare.empty()) {
+        // 6a) 内置接口 C++ 名反解（bug-85 B3 配套，2026-09-18）：
+        //     B3 将 Stringer/Comparable 的 C++ 形态从产物裸名迁入 runtime
+        //     公共头（带 aura_rt:: 命名空间）。反解方向若不同步，elemTypeOf 会将
+        //     "aura_rt::Stringer" 误判为「未知 record 占位」GenericSemType →
+        //     Assignability 的 tIsIface 为 false → 「匿名 record → Optional<视图>」
+        //     本应报 type mismatch 的形态被放行（SemaOptional.*AnonRecord
+        //     ToOptionalViewCleanError 群）。Comparable<T> 带实参：基名拿到 Interface
+        //     SemType 后再递归反解 <...> 内实参（与 CodeGen mapSemType 的
+        //     InterfaceSemType 分支同源）。内置 Iterator 走上方方案 2
+        //     （GenericSemType{name=="Iterator"}），不在此列。
+        {
+            static const char* kBuiltinIfaces[] = { "Stringer", "Comparable" };
+            for (const char* ifn : kBuiltinIfaces) {
+                std::string pfx = std::string("aura_rt::") + ifn;
+                if (bare.rfind(pfx, 0) != 0) continue;
+                if (bare.size() != pfx.size() && bare[pfx.size()] != '<') continue;
+                auto* isym = symtab_.lookup(ifn);
+                if (!isym || isym->kind != SymKind::Interface) continue;
+                auto t = std::make_unique<InterfaceSemType>();
+                t->name = ifn;
+                // ⚠️ bug-85 修复（2026-09-18）：必须填 methods（同本文件 L421-430
+                // 的接口分支）。只设 name 会让 InterfaceSemType::methods 为空 →
+                // 接口方法查找失败 → 误报 "interface 'Stringer' has no method
+                // 'to_string'"（实测：DoubleBoxNestedOptionalView /
+                // NoAnnotLetOptionalValueElemsStillOk 两例编译报错）。
+                for (auto& m : isym->interfaceMethods) {
+                    InterfaceSemType::MethodSig ms;
+                    ms.name = m.name;
+                    for (auto& pt : m.paramTypes)
+                        ms.paramTypes.push_back(pt ? pt->clone() : nullptr);
+                    ms.returnType = m.returnType ? m.returnType->clone() : nullptr;
+                    ms.throws = m.throws;
+                    ms.hasDefault = m.hasDefault;
+                    ms.hasCppImpl = m.hasCppImpl;
+                    ms.where = m.where;   // feature-21 Phase 7：约束随视图克隆带走
+                    t->methods.push_back(std::move(ms));
+                }
+                auto lt = bare.find('<');
+                auto rt = bare.rfind('>');
+                if (lt != std::string::npos && rt != std::string::npos && rt > lt)
+                    for (auto& a : splitTopLevelArgs(bare.substr(lt + 1, rt - lt - 1)))
+                        t->typeArgs.push_back(semTypeFromCppName(a));
+                return t;
+            }
+        }
         auto named = resolveNamedType(bare);
         if (!dynamic_cast<const ErrorSemType*>(named.get()))
             return named;
@@ -250,6 +299,15 @@ std::string SemAnalyzer::semTypeToCppName(const SemType& t) const {
         }
     }
     if (dynamic_cast<const NoneSemType*>(&t)) return "aura_rt::NoneType";
+    // bug-127（B4）：`Any` 作为**泛型实参**（`Box<Any>` / `Pair<int, Any>`）时，
+    // resolveType 给的是 AnySemType（TypeResolver 的 semTypeFromAuraName "Any" 特判），
+    // 而本函数缺 AnySemType 分支 ⇒ 落到尾部 `return "auto";`
+    // ⇒ materializeCanonicalName 拼出 canonicalName = `Box<auto>`
+    // ⇒ 容器行名 / `__builtin_offsetof(Box<auto>, a)` / 局部变量类型全坏（g++ 编不过）。
+    // 口径与 CodeGen `mapSemType(AnySemType)`（`TypeMap.cpp`）及 BuiltinRegistry 的
+    // "Any" 条目（`BuiltinRegistry.h:302`，cppType = aura_rt::reflect::Any）一致：
+    // Any 是**值类型**（无尾 `*`）。
+    if (dynamic_cast<const AnySemType*>(&t)) return "aura_rt::reflect::Any";
     // feature-06（阶段 C）：CallableSemType → aura_rt::CallableErased*（与 CodeGen
     // mapSemType 分支一致；供嵌套容器 C++ 名拼接（如 [Callable] 列表元素/实参名））
     if (dynamic_cast<const CallableSemType*>(&t))
@@ -277,8 +335,17 @@ std::string SemAnalyzer::semTypeToCppName(const SemType& t) const {
     // bug-17 引入 semTypeToCppName 作为 materializeCanonicalName 的实参拼接函数后，
     // 接口实参（Optional<Stringer> 的 Stringer）必须返回视图名而非兜底 "auto"。
     if (auto* is = dynamic_cast<const InterfaceSemType*>(&t)) {
-        if (is->typeArgs.empty()) return is->name;
-        std::string result = is->name + "<";
+        // bug-85（方案 B3）：内置接口 Stringer/Comparable 的 C++ 形态移入
+        // runtime 公共头（builtin/interfaces.h）→ 带 aura_rt:: 命名空间，与
+        // CodeGen mapNamedType / mapSemType 的映射保持一致（不一致会让适配器
+        // 模板实参与视图类型名失配）。
+        // 注：Iterator 不在本处特判（其 C++ 名由调用方直接拼 "aura_rt::Iterator<...>"，
+        // 见 CallInfer.cpp；本函数对 Iterator 维持原裸名行为，避免波及既有路径）。
+        std::string baseName = is->name;
+        if (baseName == "Stringer" || baseName == "Comparable")
+            baseName = "aura_rt::" + baseName;
+        if (is->typeArgs.empty()) return baseName;
+        std::string result = baseName + "<";
         for (size_t i = 0; i < is->typeArgs.size(); ++i) {
             if (i > 0) result += ", ";
             result += is->typeArgs[i] ? semTypeToCppName(*is->typeArgs[i]) : "void";
@@ -390,6 +457,7 @@ std::unique_ptr<SemType> SemAnalyzer::resolveNamedType(const std::string& name) 
             ms.throws = m.throws;
             ms.hasDefault = m.hasDefault;
             ms.hasCppImpl = m.hasCppImpl;
+            ms.where = m.where;   // feature-21 Phase 7：约束随视图克隆带走
             t->methods.push_back(std::move(ms));
         }
         return t;
@@ -462,6 +530,14 @@ std::unique_ptr<SemType> SemAnalyzer::semTypeFromBuiltinReturn(
         case ReturnTypeInfo::Kind::Optional: {
             // Optional<T>: 从 objType 提取元素类型构造 OptionalSemType
             // sync.Channel<T>.receive() 时 objType 应携带元素类型信息（resolvedName）
+            // feature-21 Phase 5（P5-7）：aurai 的 `Optional<X>`（X 为具体类型名，如
+            //   `reflect.type -> Optional<Type>`）在 extractReturnType 里已把元素名放进
+            //   ret.typeName ⇒ 直接按名解析；"T"（泛型占位）仍走 objType 提取。
+            if (!ret.typeName.empty() && ret.typeName != "T") {
+                auto named = semTypeFromAuraName(ret.typeName);
+                if (!dynamic_cast<const ErrorSemType*>(named.get()))
+                    return OptionalSemType::make(std::move(named));
+            }
             if (!objType) return ErrorSemType::make();
             auto elem = elemTypeOf(objType);
             if (dynamic_cast<const ErrorSemType*>(elem.get()))
@@ -526,8 +602,15 @@ void SemAnalyzer::joinOrigins(
     for (auto& o : src) {
         if (!o) continue;
         bool dup = false;
-        for (auto& d : dst)
-            if (d && d->equals(*o)) { dup = true; break; }
+        for (auto it = dst.begin(); it != dst.end(); ++it) {
+            if (!*it || !(*it)->equals(*o)) continue;
+            dup = true;
+            // feature-21 Phase 7（S4）：签名相等 ⇒ 保留一份，但若现有那份没带 `where`
+            // 而新来的带 ⇒ 整体替换（元素是 shared_ptr<const FuncSemType>，不能对
+            // get() 去 const 后改字段）。否则闭包传播途中约束会丢。
+            if (!(*it)->where && o->where) *it = o;
+            break;
+        }
         if (!dup) dst.push_back(o);
     }
 }
@@ -562,9 +645,10 @@ const InterfaceSemType::MethodSig* SemAnalyzer::findRecordMethod(
 
 std::vector<std::shared_ptr<const FuncSemType>>
 SemAnalyzer::callableOriginsFromType(const SemType& initTy) const {
-    // 函数签名值 → 单签名（未绑定泛型无法静态生成 C++ 包装 → 剔除落 erased）
-    if (auto* f = dynamic_cast<const FuncSemType*>(&initTy)) {
-        if (containsUnboundGenericParam(f)) return {};
+    // 函数签名值 → 单签名
+    if (dynamic_cast<const FuncSemType*>(&initTy)) {
+        // feature-21 P8（F27）：含未绑定泛型的签名**保留** origins（调用点据此做约束检查）；
+        //   擦除只发生在「生成 C++ 包装」侧（ExprClosure），不在 Sema 的 origins 面。
         return originsOf(initTy);
     }
     // Callable 值拷贝 → 沿用其 origins（erased 保持 erased）

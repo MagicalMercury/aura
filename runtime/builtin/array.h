@@ -22,6 +22,7 @@
 
 #include "../types.h"
 #include "../gc.h"
+#include "../gc/ptr_layout.h"   // feature-21 P8：GcPtrLayout<T>（array.tcc 在 namespace 内展开）
 #include "string.h"
 #include <cassert>
 #include <cstdint>

@@ -5,6 +5,7 @@
 #include "../AST/Stmt.h"
 #include "../AST/Type.h"
 #include "../Module/ModuleManager.h"
+#include "ImplRec.h"      // feature-21 P8（P0-3）：显式 impl 记录（ModuleExports 共用）
 #include "SemType.h"
 #include "SymbolTable.h"
 #include "BuiltinRegistry.h"
@@ -13,10 +14,23 @@
 #include <map>
 #include <set>
 #include <string>
+#include <string_view>
 #include <unordered_set>
 #include <vector>
 
 namespace Aura {
+
+// feature-21 Phase 4a §5.1：元数据登记表 / 挂载表（定义在 Aura::ct）。
+namespace ct {
+class MetaRegistry;
+class MountTable;
+struct MountRecord;   // feature-21 Phase 5c（5c-4）：`#where` 消费（定义在 CompileTime/MountTable.h）
+struct ByResult;      // 同上：`by #f` 谓词求值结果（findByResult 返回值）
+// feature-21 Phase 7（终审 P0-4）：`by #f`（S3）注入的编译期依赖。
+class DeclIndex;
+class TypeIndex;
+class Evaluator;
+} // namespace ct
 
 // ============================================================
 // SemAnalyzer — 语义分析器（类型检查 + 符号解析）
@@ -29,16 +43,39 @@ namespace Aura {
 class SemAnalyzer {
 public:
     SemAnalyzer(DiagnosticEngine& diag);
+    // feature-21 Phase 7（S3）：`unique_ptr<ct::Evaluator>` 是不完整类型 ⇒ 析构必须
+    // 显式声明、定义放 .cpp（那里 Evaluator.h 已可见）。
+    ~SemAnalyzer();
 
     // 主入口：分析整个程序，返回是否有错误
     [[nodiscard]] bool analyze(const Program& program);
 
+    // feature-21 Phase 1：`#io.sync = true` 指令已废弃（A-02=c）；
+    // 该开关当前恒为 false，待 `#io{ sync = true }` 元数据（Phase 5+）重新接线。
     // #io.sync 配置
     [[nodiscard]] bool getIoSync() const { return ioSync_; }
+
+    // feature-21 Phase 4a §5.1：元数据上下文注入（main / 测试 driver 在 EvalPass 之后调用）。
+    // `checkMetaMounts` 只消费本模块的挂载记录（多文件下每模块一个 SemAnalyzer）。
+    void setMetaContext(const ct::MetaRegistry* reg, const ct::MountTable* mounts,
+                        std::string modulePath);
+
+    // feature-21 Phase 7（S3）：`by #f` 的编译期依赖注入（main / 测试 driver 在 EvalPass 之后调用）。
+    // 索引只读共享；`Evaluator` 每模块一个（Sema 并行安全）。`modulePath` 同时赋给
+    // `modulePath_`（`typeIndex_->find(name, modulePath_)` 与 `ctIndex_->fun` 的查询键）。
+    void setComptimeDeps(const ct::DeclIndex* idx, const ct::TypeIndex* ti,
+                         std::string modulePath);
 
     // ============ 跨模块导入/导出（Phase A）============
     void importExports(const std::string& alias, const ModuleExports& exports);
     [[nodiscard]] ModuleExports extractExports() const;
+
+    // feature-13 C0-5 (2026-09-17): register `import <builtin> as <alias>`
+    // mappings so that alias-qualified calls (`p.new(...)`, `m.sqrt(...)`)
+    // resolve to the real builtin module. Builtin modules are not registered
+    // in the symbol table (see inferMethodCall's BuiltinRegistry branch), so
+    // the alias must be translated to the real module name at that query.
+    void registerBuiltinImportAliases(const Program& program);
 
     // importExports 辅助：将一个导出函数/构造函数导入为 Function 符号
     void importFuncSymbol(const std::string& name, const FuncExport& f,
@@ -50,6 +87,9 @@ public:
 private:
     // ============ 错误记录 ============
     void error(const ASTNode& node, const std::string& msg);
+    // 兼容 DiagnosticEngine 的同名带 hint 形态（无错误码 + 修复提示；
+    // 用于联合类型收窄等"信息完整但缺指引"的诊断，输出附 "= help: ..." 行）
+    void error(const ASTNode& node, const std::string& msg, const std::string& hint);
     void error(const ASTNode& node, DiagCode code, const std::string& msg, const std::string& hint = "");
     void error(int line, int col, const std::string& msg);
     void error(int line, int col, DiagCode code, const std::string& msg, const std::string& hint = "");
@@ -170,7 +210,36 @@ private:
         const std::vector<const SemType*>& formalTypes,  // 形参类型（nullptr = 无标注，跳过）
         const std::vector<std::unique_ptr<ASTNode>>& args,
         std::map<std::string, std::unique_ptr<SemType>>& genericMap,
-        size_t defaultCount = 0);                        // 尾部默认参数个数（C3.1 保证连续）
+        size_t defaultCount = 0,                         // 尾部默认参数个数（C3.1 保证连续）
+        const WhereClause* where = nullptr);             // feature-21 Phase 7：调用点实例化检查
+
+    // ============ feature-21 Phase 7：泛型约束的实例化检查 ============
+    // 对一个 where 子句求值（genericMap = 类型参数 → 实际 SemType）。
+    // 返回 false = 不满足（quiet=false 时已报错）。Pack 内部 AND。目标未推断出时跳过
+    // （由 cannot infer 兜底）。
+    // feature-21 P8 阶段 6 补批（B4/F27）：`quiet == true` 时**不产生任何诊断**，只让
+    //   返回值反映「满足 / 不满足」——供 `inferCallableCall` 多签名分支把候选逐个排除。
+    bool evaluateWhere(const WhereClause& where,
+                       const std::map<std::string, std::unique_ptr<SemType>>& genericMap,
+                       const ASTNode& at, bool quiet = false);
+    // 单个界求值（Impl / Pack 递归；By 见 `callTypePredicate`；Throws 属其它阶段，直接放行）
+    // feature-21 P8：第 5 参把 genericMap 带进 Impl 实参解析（跨模块 `Comparable<T>` 的 T
+    //   在约束侧 AST 里，本模块符号表无该 GenericParam ⇒ 不代入会误报 undefined type 'T'）。
+    // 第 6 参 quiet 同 evaluateWhere（默认 false 保既有调用零改动）。
+    bool evaluateBound(const Bound& b, const SemType& concrete,
+                       const std::string& target, const ASTNode& at,
+                       const std::map<std::string, std::unique_ptr<SemType>>* genericMap = nullptr,
+                       bool quiet = false);
+    // feature-21 Phase 7（S3）：`by #f` —— 从 DeclIndex 查 `#fun`，再以 `#reflect.Type`
+    // 视图调用谓词。返回 false = 不满足（quiet=false 时已报错：未知谓词 / 非 bool 返回 /
+    // 谓词返回 false）。
+    [[nodiscard]] const FunDecl* lookupComptimeFun(const std::string& name) const;
+    bool callTypePredicate(const FunDecl& pred, const SemType& concrete, const ASTNode& at,
+                           bool quiet = false);
+    // 显示名（诊断文案用）：record/enum 取 canonicalName、generic 取 name、其余走 toString
+    [[nodiscard]] std::string semTypeDisplayName(const SemType& t) const;
+    // `#reflect.Type` 视图的 kind 字段：enum/record/prim/array/optional/interface/generic
+    [[nodiscard]] std::string semTypeKind(const SemType& t) const;
 
     // 默认参数声明规则：尾部连续、类型可赋值、泛型参数拒绝（C3.1）
     void checkDefaultArgRules(const ASTNode& declNode,
@@ -201,6 +270,16 @@ private:
     // ============ 声明注册（第 1 遍） ============
     void declareTopLevel(const Program& program);
     void declareDecl(const Decl& decl);
+    // enum 声明的注册与校验（§4.4-④ 改动 4）：形态 1/2 走独立路径；形态 3（`<T>` 绑定）
+    // 在此明确报错（v1 不支持，不留半实现）
+    void declareEnumDecl(const TypeDecl& t);
+    // enum variant 约束校验（§4.4-⑤）：重名 / 壳保留名（`_Tag`/`_tag`）/ 显式值合法性与
+    // 唯一性 / 形态 2 漏值与绑定类型匹配 / 编译期常量判定
+    void checkEnumVariants(const TypeDecl& t, const EnumTypeExpr& et, EnumSemType& es);
+    // 「编译期常量」白名单判定（§4.4-⑤）：v1 全仓无常量求值器 ⇒ 只认字面量 / enum 变体 /
+    // record·元组字面量；false 时 why 写入可读原因
+    [[nodiscard]] bool isCompileTimeConstant(const ASTNode& e, const EnumSemType& curEnum,
+                                             std::string& why) const;
     // 接口符号注册（用户接口与内置 .aurai 接口共用）
     void declareInterface(const InterfaceDecl& i);
     // 解析接口方法签名并填充到已注册的接口符号（allowForward=true 为声明时；
@@ -237,6 +316,38 @@ private:
     void checkSyncStmt(const SyncStmt& stmt);
     void checkSyncForStmt(const SyncForStmt& stmt);
     void checkSpawnStmt(const SpawnStmt& stmt);
+    // ============ feature-14 P3：spawn 约束改「函数级可达性」 ============
+    //
+    // 语义变更：spawn 的合法性判定从「词法必须在 sync 块内」（insideSync_，
+    // 第 2 遍 checkSpawnStmt 内）改为「所在函数可被某个 sync 块（直接或经调用链）
+    // 可达」。判定延后到第 3 遍 applySpawnReachability（analyze() 内
+    // checkProgram 之后）——此时第 2 遍已跑完，符号表全、AST 全在手。
+    //
+    // 三条设计要点（见 scripts/f14_p3_survey_report.md Q4/Q5/Q6）：
+    //   ① 自身根：函数体词法含 SyncStmt → 直接入根集（否则
+    //      `fun f() { sync { spawn ... } }` 会被误杀 E018）；
+    //   ② 保守放行：任何「静态不可判」调用（函数指针 / Callable / functor /
+    //      闭包变量 / 接口动态分派 / 跨模块 / 未登记键）不产生边，且使所在
+    //      函数整体豁免 E018（宁漏勿误，最高危风险是误报阻塞合法代码）；
+    //   ③ 边界：只放宽 E018。CodeGen 的 `ioInScope_` 闸门是另一条独立约束
+    //      （spawn 需要 io 才能做异步 I/O），P3 不触碰。
+    void applySpawnReachability(const Program& program);
+    // 键格式与 CodeGen 同源：函数/方法用裸名（coroutineFunctions_ 口径），
+    // 跨模块导入符号用 qualified(alias::name)（与 sync 根集两侧一致）。
+    void buildCallGraph(const Program& program);
+
+    // 调用图：调用者键 → 被调者键集合（仅收录「静态可判定」的边）
+    std::map<std::string, std::set<std::string>> callGraph_;
+    // 函数体内（穿透闭包体 / spawn 体）词法含 spawn 的函数键
+    std::set<std::string> spawnContainingFns_;
+    // 函数体内「首个」spawn 语句指针 —— 报错定位用（与现状指向 spawn 语句一致）
+    std::map<std::string, const SpawnStmt*> spawnStmtOf_;
+    // 函数体内出现过「静态不可判调用」的函数键（Rule 2 豁免集）
+    std::set<std::string> hasIndirectCall_;
+    // sync 根集：其函数体词法含 sync 块，或经调用链被 sync 可达
+    std::set<std::string> syncRoots_;
+    // 固定点传播结果（含自身根）
+    std::set<std::string> reachable_;
     void checkLockStmt(const LockStmt& stmt);   // lock (m) { } 块语句
     void checkExprStmt(const ExprStmt& stmt);
 
@@ -256,6 +367,22 @@ private:
     // sync 系 max 表达式类型检查（"sync" / "sync thread" / "sync for"）
     void checkSyncMax(const ASTNode& maxExpr, const std::string& kindName);
 
+    // ============ feature-14 U1：spawn 闭包自由变量捕获校验 ============
+    //
+    // 「body 引用了未被捕获的外层变量」此前静默通过 Sema，生成产物里该名字是裸标识符
+    // -> 到 g++ 才报 "'k' was not declared"（用户拿到坏 C++ 才知道）。
+    // 本组设施在 Sema 层做与 CodeGen 同口径的自由变量分析，提前干净报错。
+    //
+    // ⚠️ 口径必须与 CodeGen 一致，否则「Sema 放行、CodeGen 也不捕获」的静默坏码
+    //    仍会漏网；反之「Sema 拦下 CodeGen 本会按需追加的名字」会造成误报。
+    //    两边共同的判定骨架：idRefs - declared - params - 类型名 - 内置函数名 - io。
+    //
+    // 自由变量收集器重用 src/AST/AstWalk.h 的 StmtWalker/ExprWalker
+    // 框架（与 CodeGen.h 的 IdRefCollector 同底层），避免自造重复的
+    // dynamic_cast 分发链。
+
+    // spawn 闭包形态的自由变量校验（U1 主体，定义在 Checker/StmtSync.cpp）
+    void checkSpawnClosureCaptures(const SpawnStmt& stmt);
     // ============ 表达式类型推断 ============
     // expected: 期望类型（借用指针，仅同步透传不存储；nullptr = 纯自底向上）
     [[nodiscard]] std::unique_ptr<SemType> inferExpr(const ASTNode& expr,
@@ -289,6 +416,10 @@ private:
     [[nodiscard]] std::unique_ptr<SemType> inferMemberAccess(const MemberAccessExpr& e);
     [[nodiscard]] std::unique_ptr<SemType> inferIndexExpr(const IndexExpr& e);
     [[nodiscard]] std::unique_ptr<SemType> inferAssign(const AssignExpr& e);
+    // enum 深只读（§4.4-⑥）：target / 初始值表达式的【根 Identifier】（沿
+    // MemberAccessExpr / IndexExpr 链回溯）+ 该根来源是否为 enum 变体值（含 readOnly 别名传播）
+    [[nodiscard]] const Identifier* rootIdentifierOf(const ASTNode& e) const;
+    [[nodiscard]] bool enumValueRootOf(const ASTNode* e) const;
     [[nodiscard]] std::unique_ptr<SemType> inferErrorPropagation(const ErrorPropagationExpr& e);
     [[nodiscard]] std::unique_ptr<SemType> inferPipe(const PipeExpr& e);
     [[nodiscard]] std::unique_ptr<SemType> inferConditional(const ConditionalExpr& e,
@@ -301,13 +432,25 @@ private:
     // ============ match 穷尽性检查 ============
     bool isMatchExhaustive(const SemType& matchedType,
                            const std::vector<MatchCase>& cases);
+    // enum match 定向解析辅助（§4.4-⑧）：
+    //   ① `Color.Red`（ConstantPattern{MemberAccessExpr}）→ 变体名（不匹配当前 enum ⇒ ""）
+    //   ② 名是否是当前 enum 的变体
+    //   ③ 名是否是已声明的类型名（符号表命中 TypeAlias/Interface/Builtin）——用于「裸名是
+    //      变体还是类型模式」的定向判定（不调用 resolveNamedType，避免 clone 与自引用占位）
+    [[nodiscard]] std::string enumVariantNameOfAccess(const ASTNode* e,
+                                                      const EnumSemType& en) const;
+    [[nodiscard]] bool isEnumVariant(const EnumSemType& en, const std::string& name) const;
+    [[nodiscard]] bool isDeclaredTypeName(const std::string& name) const;
 
     // ============ 当前上下文 ============
     // 当前正在检查的函数的返回类型（用于 return 检查）
     std::unique_ptr<SemType> currentReturnType_;
     bool currentFunctionThrows_ = false;
     int  loopDepth_ = 0;      // 循环嵌套深度（替代 insideLoop_ 的 bool，配合同步块边界栈判定 break/continue 跨出）
-    bool insideSync_ = false; // spawn 仅在 sync 块内合法
+    // feature-14 P3：**已不再用于 spawn 合法性判定**（改由第 3 遍函数级可达性
+    // 判定，见 applySpawnReachability）。变量保留：仍是 sync/sync thread/sync for
+    // 系块上下文标记，4 处 ScopedValue 设置点（StmtSync.cpp）照旧维护。
+    bool insideSync_ = false;
     bool inSyncThreadBlock_ = false;  // sync thread 块内（禁止嵌套 / 无参 spawn）
     bool inLockBlock_ = false;        // lock 块内（禁止 return/break/continue 跨出）
     int  insideTry_  = 0;    // try 块嵌套深度（>0 时 ! 不报 non-throwing）
@@ -394,6 +537,22 @@ private:
     // 类型别名泛型参数全局注册使 lookup 恒命中（掩盖因素），此处仅按字面判定，
     // 供 inferListExpr 判定声明元素类型是否含需用首元素具体类型替代的泛型变量
     [[nodiscard]] bool containsUnboundGenericParam(const SemType* t) const;
+    // ============================================================
+    // feature-21 P8 收口（s6-fix3，方案 B，T2）：多态函数值 → `Callable` 的编译期拒绝
+    // ------------------------------------------------------------
+    // 语义：`Callable` 是**类型擦除的单一签名容器**（C++ 侧 `CallableErased*`）；rank-2
+    //   多态函数值（签名含自由泛型 T/U，如 `fun([T], fun(T)->U) -> [U]`）的参数/返回
+    //   类型在 C++ 侧是 `auto` ⇒ 无法生成 `CallableObj<...>` 包装（旧产物
+    //   `CallableObj<Array<auto>*, ...>` 坏 C++），运行时也无法凭单签名契约重新实例化。
+    //   ⇒ 必须**编译期**拒绝（主人裁定 2026-12-04 方案 B）；不接受「运行时抛
+    //   runtime_error」的占位（静默降级，s6-fix2 的实现已在本批撤掉）。
+    // 判据（三连）：target 是裸 Callable（CallableSemType）+ init 是 FuncSemType +
+    //   init 含自由泛型（containsUnresolvedGeneric：当前 fnGenericStack_ 的模板参数
+    //   视为可绑定、内置 Type/Field/… 视为已解析）。具体签名 / Callable 值拷贝 /
+    //   functor record 均不命中（不误伤）。
+    // 返回 true = 已报错（调用点据此走「已报错」分支，不再叠加其它诊断）。
+    bool rejectPolymorphicCallableInit(const SemType& target, const SemType& init,
+                                       const ASTNode& at);
     // bug-67：收紧判定辅助——target（列表字面量 elemType）含未绑定泛型形参时，
     // source 须与 target「结构同形 + 未绑定泛型位置同名」（isAssignable 递归到未绑定
     // 泛型 target 恒 true 的放行洞，Assignability L20-29）；target 此子树不含未绑定
@@ -444,6 +603,11 @@ private:
     // 同一 UnionType 变体 AST 节点会被 resolveType 多次解析（如 checkLetDecl 的
     // 占位符号 + 显式类型），P0 错误只对每个变体节点报一次
     std::unordered_set<const TypeExpr*> p0ReportedVariants_;
+    // ============ bug-129（B2）内置类型实参校验去重 ============
+    // 同一 `NamedType`（如 `Callable<int>`）在声明期会被 resolveType 多次
+    // （占位符号 / 初始化器推断 / 声明类型解析）⇒ `expects 0 type arguments` 只报一次，
+    // 与 p0ReportedVariants_ 同款去重（否则实测报 2 条相同位置的错误）。
+    std::unordered_set<const TypeExpr*> reportedBuiltinTypeArgs_;
 
     // ============ #config 配置 ============
     bool ioSync_ = false;       // #io.sync = true → 同步模式
@@ -464,6 +628,32 @@ private:
     SymbolTable symtab_;
     DiagnosticEngine& diag_;
 
+    // ============ feature-21 Phase 4a：元数据挂载校验 ============
+    // 只读消费 EvalPass B 阶段产出的全局挂载表；`modulePath_` 用于过滤本模块记录
+    // （多文件：每个模块的 SemAnalyzer 拿到同一张表，不过滤会重复报错）。
+    void checkMetaMounts();
+    // ============ feature-21 Phase 7：`where` 结构校验 ============
+    // feature-21 Phase 7：`where` 结构校验 + `Self` 的声明期约束检查
+    void checkGenericWhere(const Decl& decl);
+    // `#fun` / `#type` 独立遍历（不走 declareTopLevel，只做前三条校验）
+    void checkComptimeWhere(const Program& program);
+    // 前三条校验（目标存在性 / 接口名存在性 / Self 位置）
+    void checkWhereTargets(const Decl& decl, bool allowSelf);
+    // 声明的「已引入类型参数」集合（Parser 之后的最终状态）
+    void collectDeclTypeParams(const Decl& decl, std::set<std::string>& out) const;
+    // 接口名存在性（符号表查询）
+    bool isInterfaceName(const std::string& name) const;
+    // `Self` → 方法所属类型（非泛型 receiver；泛型 receiver 返回空并在调用处报错）
+    std::string resolveSelfTarget(const Decl& decl) const;
+    const ct::MetaRegistry* metaRegistry_ = nullptr;
+    const ct::MountTable* metaMounts_ = nullptr;
+    std::string modulePath_;
+    // ============ feature-21 Phase 7（S3）：`by #f` 的编译期依赖 ============
+    // 索引只读（DeclIndex 同模块优先 / TypeIndex 按名查 id）；Evaluator 每模块一个。
+    const ct::DeclIndex* ctIndex_ = nullptr;
+    const ct::TypeIndex* typeIndex_ = nullptr;
+    std::unique_ptr<ct::Evaluator> evaluator_;
+
     // ============ 接口显式 impl（Interface 改造）============
     // receiverType 规范名 → 该 record 类型拥有的方法签名（buildTypeMethods 构建）
     std::map<std::string, std::vector<InterfaceSemType::MethodSig>> typeMethods_;
@@ -472,16 +662,62 @@ private:
     // 本模块声明），而 importedMethods_ 由 importExports 注入且须在 analyze 全程存活，
     // 否则跨模块 record 方法调用被 bug-01 E013 误伤。
     std::map<std::string, std::vector<InterfaceSemType::MethodSig>> importedMethods_;
+
+    // feature-13 C0-5 (2026-09-17): builtin import alias -> real module name
+    // (e.g. "p" -> "path"), filled by registerBuiltinImportAliases from
+    // `import path as p` declarations. Empty when no aliased builtin import.
+    std::map<std::string, std::string> builtinModuleAliases_;
     // 第 1 遍末尾统一构建（resolveType 安全时刻）
     void buildTypeMethods(const Program& program);
     // receiverType 规范名（查符号表 RecordSemType.canonicalName）
     [[nodiscard]] std::string recordTypeKey(const std::string& receiverType) const;
-    // receiverType 规范名 → 显式 impl 的接口名集合（declareDecl 收集；结构匹配已移除，
-    // 接口实现必须显式声明 impl。isAssignable / Comparable 校验据此判定）
-    std::map<std::string, std::set<std::string>> recordImplIfaces_;
+    // receiverType 规范名 → 显式 impl 记录（declareDecl 收集；结构匹配已移除，
+    // 接口实现必须显式声明 impl。isAssignable / Comparable / `where` 校验据此判定）
+    // feature-21 P8（B8，v6 纠正）：**不得**存 `const SemType*`（resolveType 返回
+    //   unique_ptr，implTypeArgs->inferredType 全仓无写回 ⇒ 裸指针必悬垂）。
+    //   存 AST 指针（全编译期常驻），需要比较时现场 resolveType。
+    std::map<std::string, std::vector<ImplRec>> recordImplIfaces_;
+    // 只读访问器：set → vector 的改动收敛到一处（消费者统一走这两个入口）
+    bool hasIface(const std::string& recKey, std::string_view iface) const {
+        auto it = recordImplIfaces_.find(recKey);
+        if (it == recordImplIfaces_.end()) return false;
+        for (const ImplRec& r : it->second) if (r.iface == iface) return true;
+        return false;
+    }
+    const std::vector<ImplRec>* implsOf(const std::string& recKey) const {
+        auto it = recordImplIfaces_.find(recKey);
+        return it == recordImplIfaces_.end() ? nullptr : &it->second;
+    }
     // 显式 impl 完整性验证：record 声明 impl 接口 → 接口所有非默认方法必须已实现
     // （第 1 遍末尾调用；报错定位用带 impl 的方法声明节点）
     void verifyImplCompleteness(const Program& program);
+
+    // ============ feature-21 Phase 5：`#where` 五界校验 ============
+    // 定义在 Checker/MetaMountChecker.cpp（change.md §4.2）。
+    // checkWhere：`#where` 顶层 OR；checkBound：单个界；implHas：查 recordImplIfaces_
+    // （键统一经 recordTypeKey 规范化，禁止在别处复制一份规则）
+    // feature-21 P5c（5c-4）：`#where` 校验需要挂载记录（消费 EvalPass 写回的 `byResults`），
+    // 故 checkBound/checkWhere 显式接收 `rec`/`itemIndex`/`packPath`；失败原因写入
+    // `lastMountFail_`（F7：各失败分支**覆盖写**，保留最后一个失败项），由
+    // `checkMetaMounts` 拼进**唯一**一条诊断（B2）。
+    bool checkBound(const ct::MountRecord& rec, const Decl& decl, const Bound& b,
+                    const std::string& target, std::size_t itemIndex,
+                    std::vector<std::size_t>& packPath);
+    bool checkWhere(const ct::MountRecord& rec, const Decl& decl, const WhereClause& where);
+    const ct::ByResult* findByResult(const ct::MountRecord& rec, std::size_t itemIndex,
+                                     const std::vector<std::size_t>& packPath,
+                                     const std::string& funName) const;
+    std::string lastMountFail_;          // F7：最后一个失败项的原因
+    // feature-21 P8（B8）：**精确比较**接口泛型实参。
+    //   · 两版都**去 const**（函数体内要调非 const 的 resolveType，见 SemAnalyzer.h:97；
+    //     调用点全在非 const 上下文：checkGenericWhere / evaluateBound / checkBound）。
+    //   · string 版第 3 参默认值**只写在声明**（定义处重复写 = C++ 编译错误）。
+    //   · `implArgs == nullptr` 或 `empty()` 都视为「调用方未约束实参」。
+    bool implHas(const std::string& typeName, const std::string& iface,
+                 const std::vector<const SemType*>* implArgs = nullptr);
+    // feature-21 Phase 7：SemType 版本（evaluateBound 用）。
+    bool implHas(const SemType& concrete, const std::string& iface,
+                 const std::vector<const SemType*>& implArgs);
 };
 
 } // namespace Aura

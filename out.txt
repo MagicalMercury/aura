@@ -1,79 +1,234 @@
-# Plan 审查报告：P2_signal_driven_safepoint_plan.md
+# feature-18 进展记录：协程异常语义统一（Error 值化）+ Error 诊断增强（完整函数级调用栈）
 
-## Search Agent 检索摘要
+> **裁定契约**：见 `out.md`（2026-09-27，主人四意见 + 五开放问题**逐条裁定**；GLM-5.3 代笔整理）
+> **实施 plan**：`plan/feature-18-coroutine-error-semantics-and-metadata.md`（2026-09-27 产出 → 2026-09-28 按 P0 探针结论**全部回写**）
+> **断点锚点**：`feature-18-progress.md`（唯一权威：断点续传协议 + 环境状态 + 红线）
+> **本文件用途**：进展记录（每阶段完成后更新）。历史内容（bug-86 定位报告）已按主人指示清理。
 
-- **检索文件**：`runtime/gc/safepoint.cpp`（584 行）、`runtime/gc/gc.h`、`runtime/gc/gc.cpp`、`runtime/gc/tlab.cpp`、`runtime/gc/roots.cpp`、`runtime/gc/alloc.cpp`、`runtime/thread_pool.cpp`、`runtime/builtin/mutex.h`、`runtime/builtin/thread_channel.h`
-- **关键发现（决定性）**：当前磁盘代码**已落地 cv 化方案**——safepoint.cpp 全部等待点已是 `cv_.wait_for(50ms)`（[L66](file:///d:/you/Aura/runtime/gc/safepoint.cpp#L66)、[L153](file:///d:/you/Aura/runtime/gc/safepoint.cpp#L153)、[L575](file:///d:/you/Aura/runtime/gc/safepoint.cpp#L575)），`notifyIdleWakeups()` 已存在（gc.cpp L41-44），空闲 worker 由 `gcWakeupGen_` 代次 + `cv.notify_all` 广播唤醒（thread_pool.cpp L32-35）。**`broadcastInterrupt` / `ThreadHandle` / `threadHandles_` 全库不存在**。
+---
 
-## 源码映射审查
+## 0. 裁定摘要
 
-| plan 引用 | 实际源码 | 比对结果 | 备注 |
-| ---- | ---- | ---- | ---- |
-| §2.1 Finalize 分支 L66 sleep 轮询 | safepoint.cpp L51-69 已 `cv.wait_for(50ms)` | ❌ 过时 | L66 恰好是 wait_for 行，歪打正着 |
-| §2.1 initiator L153 sleep(10ms) | safepoint.cpp L149-164 已 `cv.wait_for(50ms)` | ❌ 过时 | L153 恰为 wait_for 行 |
-| §2.1 waitForRootThreadsStopped L564 | 实际 L547-582，已 cv 化 + 二次确认 | ❌ 行号错 | plan 行号超旧版范围 |
-| §2.1 空闲 worker cv.wait_for(50ms) + gcWakeupGen 谓词 | thread_pool.cpp L135 一致 | ✅ | 谓词含 gcWakeupGen |
-| §8.2 workerLoop 50ms→5ms | thread_pool.cpp L135 `wait_for(50ms)` | ✅ 修改目标成立 | — |
-| §8.3 waitGroup sleep_for(1ms) | thread_pool.cpp L97 一致 | ✅ | — |
-| §8.4 submit try_acquire_for(1ms) | thread_pool.cpp L225 一致 | ✅ | — |
-| §8.5 mutex.h 4 处 L81/L187/L245/L324 | 逐行一致 | ✅ | — |
-| §8.6 thread_channel.h L57/L76 | 一致 | ✅ | — |
-| §8.7 alloc.cpp L148 | 一致 | ✅ | — |
-| §8.8 safepoint 3 处 50ms→5ms | 3 处 wait_for(50ms) 存在 | ⚠️ 行号错（L564），修改目标成立 | abort 计数需同步改（当前 `40×50ms=2s`，plan 写 400×5ms ✅ 正确） |
-| §9 STW DEADLOCK L154 | 实际 L156-159 | ⚠️ 行号偏移 | — |
-| ROOT STOP TIMEOUT L530 | 实际 L576 附近 | ❌ 行号错 | — |
-| notifyIdleWakeups 链路 | gc.cpp L41-44 已存在（gc.h L299 声明） | ⚠️ plan 未指出其已落地 | — |
+### 0.1 主人裁定（`out.md`，2026-09-27）
 
-**结论**：plan 基于 cv 化前的旧版代码编写。§8 的 sleep_for 替换点（mutex/channel/alloc/waitGroup/submit）仍准确有效，但 §8.8 行号、§2 现状描述已过时，需按当前版本重写。
+| 项 | 裁定 | 影响 |
+|---|---|---|
+| **意见 1（栈解构局限）** | ❌ 不接受「协程级栈」——**普通函数调用报错也要返回完整调用栈** | continuation 链**降为辅助**；主方案 = **逻辑栈指针机制**（机制级新增）|
+| **意见 2（await_resume 形态）** | ✅ **方案二：`await_resume` 抛 `Error` 值**（非 rethrow exception_ptr）| f14 (乙1) 的 `try { co_await } catch (const Error&)` **零改动继续成立**（**探针 5 实测背书**）|
+| **意见 3（Error 扩展 GC 面）** | ✅ `_errorPtrFields` 同步 + `Array` 内联元素 desc 探针 | `types.cpp:25-36` 随结构扩展（**探针 4 已验**：内联元素会被追踪）|
+| **意见 4（非 Aura 异常兜底）** | ✅ 统一映射 Aura `Error`（RuntimeError 降级）| `unhandled_exception` 的 `catch(...)` → Error 值，**绝不保留 exception_ptr** |
+| **开放问题 1-4** | ✅ 全部按 GLM 倾向 | ①抛 Error ②栈**构造时**解构 ③lazy 协程记**创建点** ④RuntimeError 映射 |
+| **开放问题 5（`try{sync{}}`）** | ✅ **并入本 feature** | `StmtTry.cpp` 重构范围含 sync 块（bug-87）|
 
-## Go 语言使用 APC 的对比（核心问题）
+### 0.2 plan §12 设计裁定（2026-09-27）
 
-**答案是：是。Go 在 Windows 上正是用 `QueueUserAPC` 做线程异步抢占**，Unix 上用信号（`tgkill` + SIGURG）。但 Go 的用法与本 plan 有**四个本质差异**：
+| 项 | 裁定 |
+|---|---|
+| **D1** | ✅ **(a) 帧的行号 = 本帧当前执行行**（Python traceback 语义）|
+| **D2** | ✅ **单文件模式表直接内嵌进生成的 `.cpp`**（不生成 `.h`、不 include）；多文件模式仍 `aura.meta.h`+`.cpp` |
+| **D3** | ✅ `materialize` thunk 在**各模块 TU**（`aura.meta.cpp` 只放表数据）|
+| **D4–D7** | ✅ 按本鲸：内置类型进表（内置函数物化后置）｜全量注入函数帧｜`generate()` 加 `sourcePath` 参数｜档位名 `AURA_ERR_STACK` 默认 `on` |
 
-| 维度 | Go（1.14+ 异步抢占） | 本 plan |
-| ---- | ---- | ---- |
-| **Windows 中断** | `preemptM` → `QueueUserAPC(apc_preempt, mp.thread, 0)`，callback 执行**实际抢占** | `QueueUserAPC(空操作)` 仅打断 alertable wait |
-| **Unix 中断** | `signalM` → `tgkill(getpid(), tid, SIGURG)` | `pthread_kill(SIGUSR1)` |
-| **handler 行为** | `doSigPreempt`：检查安全点 → **改写信号上下文 PC/SP** → 重定向到 `asyncPreempt`（保存寄存器、进入调度器） | 空 handler，只靠 EINTR 打断阻塞 |
-| **能否中断 CPU 密集** | ✅ 能（`asyncPreempt` 由编译器在函数序言/回边注入，信号把执行流硬切到安全点） | ❌ 明确放弃（plan §1.4 承认需 P3+ 编译器支持） |
-| **信号选择** | SIGURG——**特意避开 SIGUSR1/SIGUSR2**（用户库常用，避免冲突） | SIGUSR1，未讨论与用户信号冲突 |
-| **信号风暴防护** | `atomic.Cas(&mp.signalPending, 0, 1)` 合并——同线程只发一次信号 | 每 20ms 无合并重发 |
+### 0.3 E 系列裁定（**2026-09-28，探针 3 数据驱动的三项修正**）
 
-**结论**：方向一致（用 OS 原语打断线程缩短 STW 等待），但 Go 的机制更完整——空操作 handler 只能打断"阻塞等待中的线程"，Go 能打断"运行中的 goroutine"。plan 的 P3+ 规划（编译器注入 poll 点）正是 Go 的 `asyncPreempt` 路线，两者可衔接。
+| 项 | 裁定 | 依据（实测）|
+|---|---|---|
+| **E1** | ✅ **`Error.stack` 改「紧凑帧」`Array<uint64_t>`**（`(symbolIdx<<32)\|line`），**打印时**查 `FrameDesc[]` 格式化 | 字符串形态每帧 1 次分配 ⇒ 8 帧 **+1015 ns/throw**、32 帧 **+3528**；紧凑帧 = 1 次分配 + `memcpy` **3.3 ns**；且数组**不含 GC 指针** |
+| **E2** | ✅ **`setFrameLine` 只注「可能抛出的调用点」**（`throws` 标记 + runtime 固有可抛操作 + 协程调用）| 全调用点 = **+1.5 ns/call**（空函数体 +99.3%；隔离对照 `B2−B2d=+1.815`）；收窄后 ≈ **+0.3 ns/call**，诊断语义不损 |
+| **E3** | ✅ **热路径降级阈值 默认 64 → 256** | B6 曲线在 threshold ∈ [1,4096] **平坦**（1.5–1.7 µs/throw）⇒ 纯扩诊断窗口 |
+| **E4** | ✅ **笔记更正（授权）** | 已改 `bug-87 §4b`（加「结论作废」更正块）+ `feature-18` 笔记 5 处（§1.1 症状表 / §3 代码地图 / §4.2 待确认 / §4.4 关键约束 / §5 优点 2）+ §7 开放问题状态。✅ 经核查 **`out.md` 未引用该结论 ⇒ 无需更正** |
+| **E5** | ✅ **隐患并入 P1 顺带修**（不另立缺陷）| `win_iocp.cpp:88`（排程后抛）、`io.cpp:77-82`、`channel.h:32-33/39`（缺 `done()` 守卫）、`task.cpp:29-33` 注释 ⇒ plan §9 S1 第 6 项 |
 
-## 全链路风险分析
+---
 
-- **构建系统**：需新增 2 个源文件 + 2 个平台文件进 CMakeLists（plan §13 Step 6 已给出，✅ 正确），无其他问题。
-- **Runtime 兼容性**：⚠️ 有细节问题，需修正后再合入：
-  1. **无谓词 wait_for 下信号收益被高估**（plan §4.3）：当前 `all_stopped_cv_.wait_for(lk, 50ms)` 是**无谓词版**——被 EINTR 打断后 glibc/libstdc++ 内部重试**继续等**，外层 while 才查 `stopped_threads_`。信号对 cv wait 实际无帮助（真正唤醒靠 notify_all）。plan 表格"✅ EINTR → 重检查谓词"不成立。
-  2. **SIGUSR1 冲突**：用户代码/库可能占用 SIGUSR1。建议改用 SIGURG（Go 同款选择）。
-  3. **alloc.cpp L148 Marking 期等待**：该处等待的是"Marking 结束"，非"STW 通知"——中断后立即重试仍 Marking，无意义，还增加忙轮询。建议排除在替换清单外。
-  4. **Windows 上收益主要来自 100μs 轮询而非 APC**（plan §11 自己承认）——需明确定位：APC 只解决 sleep 类阻塞，cv/sem 仍靠轮询。
-  5. **EventLoop 缺口未覆盖**：plan 未提 task.cpp 主线程 10ms IOCP 轮询不响应 STW（cv 化 plan 阶段 2.2 内容）。
-  6. 线程句柄生命周期（§6.3/§10.3）：ESRCH/无效句柄忽略处理 ✅ 正确。
-- **测试覆盖**：§15 覆盖功能/性能/安全三类，但测试路径为外部 Linux 环境（§13 Step 7），需改写为本仓库流程（compile.cmd + test.aura + verify_gc_log.ps1），并补充"中断风暴"（高频 broadcastInterrupt）与"信号与用户 SIGUSR1 共存"用例。
-- **异常与回退**：`AURA_INTERRUPT_SAFEPOINT` 编译宏回退 ✅ 合理，但建议改为运行时开关（编译宏需重编）。
+## 1. 核心机制（经 P0 探针修正后的定稿）
 
-## 已知限制评估
+### 1.1 逻辑栈指针机制 → ✅ **方案 X 实测成立**（探针 1）
 
-1. CPU 密集不可中断（P3+ 编译器 poll 点）→ **可接受**，但需明确该 plan 定位为"缩短阻塞线程停靠延迟"，性能预期（§12.1 表格"1 线程 CPU 密集 10ms → ~10ms"）已如实标注 ✅。
-2. Windows cv/sem 不可打断 → **可接受**，plan 如实标注 ✅。
+```
+每个 Aura 函数入口：push Frame{symbolIdx, line}（RAII FrameGuard，异常路径也 pop）
+调用点（仅「可抛点」）：setFrameLine(callLine) —— 更新栈顶帧行号（D1 语义）
+抛出点：setFrameLine(throwLine) —— 使栈顶行号 == Error.line（同一值）
+出错时：沿逻辑栈自顶向下取帧 → 紧凑帧数组 → 打印时查表格式化
+```
 
-## 最终裁决
+- 帧 = **8B**（`{uint32_t symbolIdx; uint32_t line;}`）；帧表 `FrameDesc[]` **全量**（name/file/defLine）；
+- **协程挂起/恢复是破坏点** ⇒ **方案 X**：协程帧内保存逻辑栈快照、恢复时还原（探针 1 已验证 6/6）；
+- ⚠️ **探针 1 修正的三条**（已回写 plan §4.3.1）：
+  1. **截断深度取「整条挂起链的根」**（`min(baseDepth)`），不是当前协程的 `baseDepth`——否则泄漏外层帧、且被挂起协程会被新任务误认作 caller；
+  2. **lazy 创建点必须整条栈快照且不截断**（只记一帧不够，跨协程帧全靠它）；
+  3. **建议 runtime 禁止裸 `resume()`**，统一 `resumeWithRestore(handle)`（S4 对照证明漏一个恢复入口 ⇒ 静默错 trace + 栈下溢）。
 
-- [ ] 通过（Approve）
-- [x] **需修改（Changes Requested）** — 具体修改点：
-  1. **以当前版本为基础重写 §2 现状**（cv 化已落地）：3 处 wait_for(50ms) 现状 + 行号修正（waitForRootThreadsStopped L547-582、DEADLOCK L156-159、TIMEOUT L576 附近）；`notifyIdleWakeups` 已存在需注明。
-  2. **修正 §4.3 对无谓词 wait_for 的 EINTR 分析**——信号对 cv wait 无实际收益，删除该行"✅ 重检查谓词"或改为有谓词版后重新评估。
-  3. **信号改用 SIGURG**（对齐 Go 选择，避免用户信号冲突）；如坚持 SIGUSR1，需补充冲突评估。
-  4. **alloc.cpp L148 移出替换清单**（Marking 等待语义不符）。
-  5. **补 EventLoop 停靠缺口**（task.cpp）。
-  6. **测试路径改写为本仓库流程** + 中断风暴用例。
-  7. 说明 Windows 端主要收益来自 100μs 轮询缩短（APC 为辅助），并给出二者解耦的回退方案。
+### 1.2 continuation 链与拼接 → ✅ 收敛（探针 2）
 
-Sources:
-- [Go async preemption (preempt.go)](https://go.dev/src/runtime/preempt.go)
-- [Go runtime os_windows.go (preemptM → QueueUserAPC)](https://github.com/golang/go/blob/master/src/runtime/os_windows.go)
-- [Go 语言实现——异步抢占调度](https://chanfung032.github.io/go/asynchronous-preemption.html)
-- [Go 是如何做抢占式调度的？](https://blog.csdn.net/Guzarish/article/details/157868118)
-- [Preemption in Go: an introduction](https://www.recentic.net/introduction-to-golang-preemption-mechanisms/)
+- **优先只输出逻辑栈**；**辅段（continuation 链）仅在逻辑栈为空/深度 0 时启用**（无脑拼接实测得到 7 帧且**顺序错乱**，❌ 不可用）；
+- 必须拼接时用「辅段末尾 vs 主段前缀**最长重合裁剪**」；连续同点**折叠保计数**；深度上限 32 ⇒ **保留最内 32 帧**。
+
+### 1.3 await_resume / await_suspend 契约（意见 2 + 探针 5/5b）
+
+```cpp
+task_promise_base:
+  error_ : aura_rt::Error（值，非 exception_ptr）
+  unhandled_exception(): catch (const aura_rt::Error& e) { error_ = e; }
+                         catch (...) { error_ = make_runtime_error("unknown C++ exception"); }
+  await_resume(): if (has_error_) throw error_;      // 抛 Error 值
+```
+
+- ✅ **探针 5**：`await_resume` 抛 Error **能被协程体 try/catch 捕获**（6/6，含真挂起+对称转移）；
+- ✅ **探针 5b**：`await_suspend` 抛异常**同样可捕获、可值化**（GCC + Clang、`-O0`/`-O2` 一致）⇒ 「协程内抛异常不可捕获」这一族既有结论**全部不成立**；
+- 🔴 **探针 5b 挖出的真约束（已写成 plan §4.7 C-1/C-2）**：
+  - **C-1**：`await_suspend` **已排程恢复者之后不得再抛**（A7 陈旧排程错位恢复；**A9 已 done 后 resume ⇒ segfault**）⇒ 首选「错误存起来、`await_resume` 抛」；
+  - **C-2**：`noexcept` 的 `await_suspend` 抛 ⇒ **`terminate`**（实测）⇒ ⚠️ `task.h:125/185` 现为 `noexcept`，P4 插快照必须 **nothrow**；
+  - **P1 必改点**：`win_iocp.cpp:88`（注册回调后抛）、`io.cpp:77-82`（`std::thread` 构造可抛且已 schedule）、`channel.h:32-33/39`（恢复点缺 `done()` 守卫）。
+
+### 1.4 Error 结构扩展（E1 后定稿）
+
+```cpp
+struct Error : GcObject {
+    GcString* kind, * message;  GcObject* extra;         // 既有
+    GcString* file;              // 抛出点文件（编译期字面量）
+    int32_t   line;              // 抛出点行号（非指针，不进 ptrFieldOffsets）
+    Array<uint64_t>* stack;      // 【E1】紧凑帧：(symbolIdx<<32)|line；nullptr = 无栈
+};
+```
+- `types.cpp:25-36` `_errorPtrFields` **3→5**（kind/message/extra/file/stack），`ptrFieldCount` 同步；
+- **OOM 路径必须不解构栈**（`alloc.cpp:498-508`、`mark_sweep.cpp:157-158`、`compact.cpp:389-399`）；
+- ⚠️ **既有坑**：`Error` 值所在存储**不在 GC 扫描面**（`registerStackRoots` 全仓仅 `task.cpp:61`）⇒ 生成侧必须显式 `GcRootHandle` 根化。
+
+### 1.5 热路径降级（新增机制，探针 3 验证有效）
+
+- `AURA_ERR_STACK`（默认 `on`）内部两级：**L0 冷**（site 抛出 < **256** 次 ⇒ 完整紧凑栈）/ **L1 热**（≥256 ⇒ **`stack=nullptr`，零分配**）；
+- 触发键 = **抛出点 `throwSite`**（逐 `throw` 语句分配编译期 id），**不是 kind**；**单向不回升**、每线程独立计数；
+- ✅ **实测**：边界精确（63 有 / 64 无，同形于 255/256）；**site 独立**；降级后与「从来不带栈」**配对等价**（1012.9 vs 992.7 ns/throw）；端到端 10 万次抛出 **507 ms → 140.5 ms（3.6×）**；**降级后 0 分配**。
+
+---
+
+## 2. 分期与状态
+
+| 阶段 | 内容 | 状态 |
+|---|---|---|
+| **F18-P0** | 探针 7 项（1 快照 / 2 拼接 / 3 性能+降级 / 4 desc / 5 await_resume / 5b await_suspend / 6 catch-await）| ✅ **7/7 完成**（三份报告见 §5）|
+| **F18-P1** | `Error` 扩展（desc 同步 + OOM 安全）+ task promise 值化 + 轻量档位 + 热路径降级 + RuntimeError 兜底 | ⏳ 待开工 |
+| **F18-P2** | `StmtTry.cpp` 重构（IIFE 退役 + 原地 try + catchBody 挪正常流程）——**bug-87/90 转正** | ⏳ |
+| **F18-P3** | **元数据表**（feature-10 初步）：`FrameDesc[]` + `SymbolInfo[]`/`TypeInfo[]`/`FieldInfo[]` + `materialize` thunk + `aura.meta` 产物 + 索引汇总分配 | ⏳ |
+| **F18-P4** | 逻辑栈机制（全注入 FrameGuard + 可抛点 setFrameLine + 协程快照 X + 禁止裸 resume）| ⏳ |
+| **F18-P5** | 诊断输出（`Error` 打印 = kind/message + 逻辑栈）| ⏳ |
+| **F18-P6** | 全量回归（1366 基线）+ ASAN + 文档 + **笔记更正** | ⏳ |
+
+---
+
+## 3. 进展日志
+
+### 2026-09-27（第一轮：裁定归档 + 契约定案）
+
+1. **裁定书归档**：主人对四意见 + 五开放问题的逐条裁定（`out.md`）⇒ §0.1；
+2. **性能微基准**（`scripts/_f18/bench_stack.cpp`）：纯调用 1.64 ns/call、+帧 push/pop 2.85（净增 1.21）；协程快照 3.54 ns/次；结论：I/O 密集无感、计算密集 +1~6%；
+3. **同源两表契约**（主人裁定）：feature-13 两遍扫描 → 全局符号表 → 帧表**全量** + 反射表**按需**；`SymbolInfo` 补 `file`/`defLine`；帧改**符号索引 8B**（原 24B）；
+4. **多文件产物契约**（主人命名）：`aura.meta.h` / `aura.meta.cpp` 集中元数据单元；⚠️ 红线：表不放头文件（MinGW inline ODR）、索引由汇总段统一分配。
+
+### 2026-09-27（第二轮：plan 产出 + 探针 5/6 复核）
+
+1. **plan 产出**：`plan/feature-18-coroutine-error-semantics-and-metadata.md`（13 节：现状核实 / 设计 / 接口契约 / 影响分析 / 边界表 / 测试方案 / P0–P6 步骤 / 风险 / 验收 / 裁定）；
+2. **4 路 SearchAgent 源码核实**（符号表 / CodeGen / runtime-GC / 构建测试）——关键新事实：
+   - ⚠️ `GlobalSymbolTable` 是 **v1 收敛形态**（仅 `units`，无符号索引，`globalTable()` 零调用）⇒ 两表需**自建收集通道**；
+   - ⚠️ `registerStackRoots` 全仓**仅 `task.cpp:61`**（main 帧）⇒ 协程帧与 Error 值不在扫描面；
+   - ⚠️ 回归面：生成码文本断言 **943 处**；
+3. 🔴 **翻案**：`bug-87 §4b`「GCC 静默吞掉 `co_await` 期间异常」**不成立**——原探针 `await_suspend` 空实现、无驱动者 ⇒ `await_resume` 从未执行（实跑 `probe2.exe` 为证）；**新探针 5/6**（`probe_await_resume.cpp`）6/6 通过；
+4. **plan §12 的 D1–D7 全部裁定**（见 §0.2）。
+
+### 2026-09-28（第三轮：**P0 探针 7/7 完成** + E 系列裁定）
+
+1. **三路并行探针**（简报 `scripts/f18_p0_probes_brief.md`）：
+   - **探针 1+2** ⇒ `P0_probe1_report.md`：**方案 X 成立**；挂钩点 3 条修正；拼接规则收敛；
+   - **探针 3** ⇒ `P0_probe3_report.md`（5 轮基准；报告由主 Agent 依原始数据整理，因子 Agent 被主动断开）：**降级机制完全有效**（边界/site 独立/配对等价/3.6× 提速/0 分配）；两处成本超预期（⇒ E1/E2）；阈值曲线平坦（⇒ E3）；
+   - **探针 5b** ⇒ `P0_probe5b_report.md`：`await_suspend` 抛异常可捕获可值化；🔴 挖出 **C-1/C-2** 约束与 4 处 P1 必改点；
+2. **E1/E2/E3 裁定**（主人 2026-09-28，按本鲸建议）⇒ §0.3；**plan 已全部回写**（§4.1 结构体 / §4.1.1 阈值 / §4.3 注入规则 / §4.3.2 成本表 / §4.7 新增约束节 / §12 裁定表）；
+3. **现场核查**：本轮**未改任何 `src/`、`runtime/`、`test/` 源码**；`example/test.aura` md5 `5f1760a5a360f4139d176434775abddd` 保持 ✅；无后台进程残留。
+
+---
+
+## 4. 下一步
+
+- [x] ✅ **P1 实施完成（2026-09-29）**：6 批串行（A 基础层 / B 协程线程 OOM / C 隐患顺修+测试 / D1 常规验证 / D1-fix 修 F-D1 / D2 ASAN）→ **全量单测 1383/1383/0** + **ASAN clean** + `used/1-6` 6/6 + `example/` 端到端 ✔ + md5 ✔
+  - **实施期发现 6 项**（F-A1/F-A2/F-A3/F-C1/F-C2/**F-D1**）已全部回写 change.md §9.3/§9.4；其中 **F-A1（`make+operator[]` 不可运行）** 与 **F-D1（降级边界 off-by-one）** 是 change.md 自身的两处真缺陷
+  - 基线数字校准：**1366 → 1383**（新增 17 用例）；⚠️ `AGENTS.md` 的基线数字（1190 → 1383）**未能更新**——该文件受保护，本鲸写入被拦，需主人自行修改或授权
+  - **v1.2 修订（GLM 复核 `out.md`）**：**G-8** 修——`unhandled_exception` 的 `catch(...)` 经 `make_runtime_error` ⇒「message 分配① → stack Array 分配②」**双分配窗口**（P1 栈恒空碰巧安全，P4 必开窗）⇒ 两处 `catch(...)` 改 `kThrowSiteNoStack`；**G-8b（本鲸扩展）**——该窗口是**通用形态**（任何 `Error{...,site}` 构造点都有），故修法**上移到 `Error` 构造函数**：采栈路径临时根化 `message`/`extra`/`file`（3 个 Ref 句柄、零分配）⇒ codegen 所有 throw 点一处覆盖
+  - GLM 复核结论：**Q1–Q5 全部确认**（Ref 跨线程前提成立 + 「注册线程不得先于帧销毁退出」补充；POD TLS 无 init function；205 B/帧接受；unwinding 零分配成立；Global 跨线程三重证据）+ detach 泄漏登记为已知限制（R12）
+  - **事实纠正 1 处（本鲸误报）**：`GcRootHandle::set(T v)` **存在**（`gc.h:123` / `handles.h:99-106`），本鲸首轮只读到 `gc.h:119` 即下结论；结论（用 ctor-init）不变，依据行已改
+- [ ] P1 落地要点（来自探针结论）：`Error.stack` = `Array<uint64_t>` 紧凑帧；OOM 路径不解构；`win_iocp.cpp:88` 排程与抛的先后顺序；`task.h:125/185` 的 `noexcept` 与快照 nothrow
+- [ ] 待补实验：**真实生成码端到端 wall-clock**（P4 落地后由独立测试方复跑，护栏：计算密集 ≤6% / I/O 密集 ≤1%）
+- [ ] 关联缺陷：bug-87（try+sync）、bug-90（try+协程调用）⇒ F18-P2 转正；bug-88 已修（`[FIX-B88]`）
+- [x] ✅ **笔记更正已完成**（2026-09-28，主人授权）：`bug-87 §4b`（加「结论作废」更正块）+ `feature-18` 笔记 5 处；⚠️ `out.md`（主人文件）意见 1 引据同源，**如需一并更正请主人示意**
+- [x] ✅ **探针挖出的既有隐患：并入 P1 顺带修**（主人 2026-09-28 裁定，不另立缺陷）⇒ `win_iocp.cpp:88`、`io.cpp:77-82`、`channel.h:32-33/39`、`task.cpp:29-33` 注释；已写入 plan §9 S1 第 6 项
+
+---
+
+## 5. 相关材料索引
+
+| 材料 | 位置 |
+|---|---|
+| 裁定书 | `out.md` |
+| **实施 plan** | `plan/feature-18-coroutine-error-semantics-and-metadata.md` |
+| **断点锚点** | `feature-18-progress.md` |
+| feature 笔记（§7.5/§7.6 契约）| `issues/features/feature-18-coroutine-error-semantics-and-diagnostics.md` |
+| feature-10（同源两表 + §9.4 开工范围）| `issues/features/feature-10-reflection-library.md` |
+| **探针报告（4 份）** | `scripts/_f18/P0_report_await_resume.md`（5/6）｜`P0_probe1_report.md`（1+2）｜`P0_probe3_report.md`（3）｜`P0_probe5b_report.md`（5b）|
+| 探针件 | `scripts/_f18/probe_await_resume.cpp`、`probe_catch_await.cpp`、`probe_logical_stack.cpp`、`bench_throw.cpp`、`probe_await_suspend.cpp`、`bench_stack.cpp` |
+| 探针简报 | `scripts/f18_p0_probes_brief.md` |
+| 缺陷 | `issues/bugs/bug-87-*.md`（§4b 待更正）、`bug-88-*.md`（§10.5）、`bug-89-*.md`、`bug-90-*.md` |
+| 端到端脚本 / 用户流程 | `scripts/_bug88/trycatch_test.sh`、`example/compile.cmd` |
+| 复现件 | `example/used/leakcheck/_repro/bug-88-coro-naked-throw/`、`bug-90-try-coro-call/` |
+
+---
+
+## 6. P2 完工报告（2026-09-30，feature-18 P2 实施完成）
+
+### 6.1 一句话
+
+`StmtTry.cpp` 三函数 / 两 IIFE **合并为原地路径**（**200 → 85 行**）+ `genThrowStmt` 填 `file`/`line`（预 intern 前置 + 空路径守卫 + 路径转义）+ sync 收集器 **`Error` 值化** ⇒ 消解 **bug-87**（`co_await` 落非协程 lambda）与 **bug-90**（`task<T>` 装不进 `variant`）的**同一根因**；两条缺陷同批转正。
+
+### 6.2 批次流水（全部 ✅）
+
+| 批 | 范围 | 结果 |
+|---|---|---|
+| **A** | 核心实现 6 文件（`StmtTry.cpp` 重写 / `StmtSync.cpp` 收集器值化 / `StmtControl.cpp` 填 `file`·`line` / `CodeGen.cpp`·`CodeGen.h` / `main.cpp` 传 `sourcePath`）| 编译 0 error |
+| **A-fix** | **E1** 转义（`escapeStringLiteral` 提升为 `CodeGenerator` 静态成员）+ **E2** 注释勘误 | 完成 |
+| **B** | 测试基建：`test/codegen/test_codegen_try.cpp`（6 例）+ `test/CMakeLists.txt` 登记 + bug-87 复现件 | 基线 **1383 → 1389** |
+| **B-fix** | **E3**：RecordExpr 路径补 `sourceFile_.empty()` 守卫 + 新增 1 例 | 基线 **1389 → 1390** |
+| **C** | 常规验证（报告 `scripts/f18_p2_verify_report_C.md`）| **全批无红**（见 6.3）|
+| **D** | ASAN 深度验证（报告 `scripts/f18_p2_D_asan_report.md`）| 有效用例 **D1–D4 全 clean**；离场 **7/7** |
+| **E** | 文档收尾：bug-87/90 转正 + 进度锚点 + `change.md` 定稿 + 本报告 | 完成 |
+
+### 6.3 实测数字（每项标出处）
+
+| 项 | 数字 | 出处 |
+|---|---|---|
+| 全量单测 | **1390 / 1390 / 0 failed** | 批 C 报告 §1（`…\Temp\p2c_full.txt` 尾部）+ 批 D 报告 §5 离场复跑 |
+| 基线自洽 | `1390 − CodeGenTry(7) = 1383`（P1 基线）| 批 C 报告 §1 |
+| `used/1-6` | **6/6**（compile rc=0 + run rc=0）| 批 C 报告 §2 |
+| §8.4 断言 | **31 条**（`std::variant` 7 + `co_await` 24）**转红 0 条** | 批 C 报告 §3 |
+| 生成码形态 | **5/5**（无 variant / 原地 try / handler 无 `co_await` / catchBody 位置 / 5 个 Ref 句柄）| 批 C 报告 §5 |
+| bug-87 复现件 | `compile rc=0` + `run rc=0` + 输出 `>>> CAUGHT (try-sync)` | 批 C 报告 §4.1 |
+| bug-90 | **T2 转绿**（`rc=1` → `rc=0` + `>>> CAUGHT (coro)`）；T1 保持 `CAUGHT (sync)`；T3 `run rc=1` 与 2026-09-27 留档**逐行相同**（**既有行为**，T3 源码本无 `try`）| 批 C 报告 §4.2 / §7 |
+| ASAN | 有效用例 **D1–D4 全 clean**，GC 事件 **4/4/4/5**（含 SATB concurrent + major）；4 个仓库原复现件 `gc=0`（对 GC 承重面**无效**，故另做同形态加压变体）| 批 D 报告 §2 / §4① |
+| ASAN 工具可信性 | 正对照（故意越界）**立即报** heap-buffer-overflow；ASAN exe 导入 `libclang_rt.asan_dynamic-x86_64.dll` | 批 D 报告 §4② |
+| 离场 | **7/7**（`ENABLE_ASAN` 全 OFF / 三目标 0 error / 1390·1390·0 / md5 一致 / `git status` 53 条不变 / `example/` 无残留 / 源树无本批新改）| 批 D 报告 §5 |
+| `example/test.aura` md5 | `5f1760a5a360f4139d176434775abddd` **未变** | 批 C 报告 §8 + 批 D 报告 §5 |
+| 未提交清单 | `src/` **7 个** + `test/` **2 个** + `issues/` 3 个（`git status` 实测）| 见 6.5 |
+
+### 6.4 实施期发现（4 项）
+
+| 编号 | 性质 | 发现批次 | 处置 |
+|---|---|---|---|
+| **E1** 🔴 | `sourceFile_` 未转义即拼进 C++ 字面量 ⇒ Windows `\` 被 GCC 丢弃 ⇒ `Error.file` 失真 | 批 A | ✅ **已修**（A-fix）|
+| **E2** | 6 处失效注释（描述旧 `_u5msg`/`_u5kind` 形态）| 批 A 上报 | ✅ **已修**（A-fix）|
+| **E3** 🟡 | RecordExpr 路径缺 `sourceFile_.empty()` 守卫（与表达式路径不对称）| 批 B | ✅ **已修**（B-fix）|
+| **bug-93** ⚠️ | **既有缺陷（非 P2 回归）**：`spawn` 闭包体内 `let r = <协程调用>` ⇒ 收集器把驱动 `co_await r` 生成到 lambda **之外** ⇒ 坏 C++（`'r' was not declared in this scope`）；对照实验证明触发条件唯一、与 `try` 无关；定性铁证 = P2 前后 `CodeGen.cpp` 的 4 行 `co_await frame.names[i]` 行号与文本**逐字相同**（`bug-93` §5.3）| 批 D | ⏳ **未修**，已登记 `issues/bugs/bug-93-spawn-closure-let-coro-call-drive-out-of-scope.md` |
+
+索引汇总另见 `change.md` **§10 实施期发现索引**。
+
+### 6.5 未提交清单与遗留项
+
+- **未提交（P2 在途）**：`src/` 7 个（`StmtTry.cpp` / `StmtSync.cpp` / `StmtControl.cpp` / `CodeGen.cpp` / `CodeGen.h` / `ExprGen.cpp` / `main.cpp`）、`test/` 2 个（`test/codegen/test_codegen_try.cpp` 新建 + `test/CMakeLists.txt` 登记）、`issues/` 3 个（`bug-87` 转正 / `bug-90` 转正 / `bug-93` 新登记）。⚠️ `src/CodeGen/DeclFun.cpp` 的 `[FIX-B88]` 与 `runtime/**` 是**更早批次**的在途改动，非 P2。
+- **遗留项**：① **bug-93**（新登记，high，未修）；② `change.md` §9-V11 / V12 两条既有技术债（异常对象飞行期无根化 / 立即调用协程 lambda 的引用捕获）⇒ 建议 **P4**；③ P1 热路径降级空转（`change.md` §9-V9）⇒ **P3** 接线；④ 批 C 口径待裁定：`test/build/CMakeCache.txt` 无 `ENABLE_ASAN` 条目（批 C 报告 §9-a）；⑤ `AGENTS.md` 测试基线（1190 → 1390）未更新（该文件受保护）；⑥ Windows ASAN 无 LeakSanitizer（泄漏不在覆盖范围）。
+- **下一步**：**P3**（符号元数据表 + `aura.meta` + `throwSite` 统一分配）→ **P4**（逻辑栈机制 + V11/V12 加固）→ **P5**（诊断打印）→ **P6**（全量回归 + ASAN + 笔记更正）。

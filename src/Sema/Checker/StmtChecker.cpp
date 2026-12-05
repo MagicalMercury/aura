@@ -2,6 +2,60 @@
 
 namespace Aura {
 
+// feature-21 P8（A1/A2/A3）：把初始化器的推断类型按**位置**回填进 `Any` 标注的 inner。
+//   · `let a: Any = 5`           ⇒ Any.inner = int（A1：CodeGen 直接替换成 int32_t）
+//   · `let a: [Any] = [2, "d"]`  ⇒ 元素 Any.inner = int | string（A3 允许的联合推断）
+//   · `fun f<T>(x: Any) { let a: Any = x }`（T 未绑定）⇒ inner 保持空（动态 Any，A2）
+// 只回填 inner，不做可赋值性判定（那是 checkLetDecl 的既有 isAssignable）。
+// `inferredHasUnbound` = 初始化器类型整体含未绑定泛型 ⇒ 任何位置的 Any 都置空（D1.1 铁律）。
+static void bindAnyInnerInto(SemType& declared, const SemType& inferred,
+                             bool inferredHasUnbound) {
+    if (auto* a = dynamic_cast<AnySemType*>(&declared)) {
+        if (a->inner) return;                                    // 已静态推导，不覆盖
+        if (inferredHasUnbound) return;                          // 动态 Any（首次定型）
+        if (dynamic_cast<const ErrorSemType*>(&inferred)) return; // 错误类型不落 inner
+        if (auto* ia = dynamic_cast<const AnySemType*>(&inferred)) {
+            if (ia->inner) a->inner = ia->inner->clone();
+            return;
+        }
+        a->inner = inferred.clone();
+        return;
+    }
+    if (auto* dl = dynamic_cast<ListSemType*>(&declared)) {
+        if (auto* il = dynamic_cast<const ListSemType*>(&inferred))
+            if (dl->elementType && il->elementType)
+                bindAnyInnerInto(*dl->elementType, *il->elementType, inferredHasUnbound);
+        return;
+    }
+    if (auto* dopt = dynamic_cast<OptionalSemType*>(&declared)) {
+        if (auto* iopt = dynamic_cast<const OptionalSemType*>(&inferred))
+            if (dopt->elementType && iopt->elementType)
+                bindAnyInnerInto(*dopt->elementType, *iopt->elementType, inferredHasUnbound);
+        return;
+    }
+    // 联合：仅当两侧变体数一致时逐位回填（顺序不同则宁可留空 = 动态 Any）
+    if (auto* du = dynamic_cast<UnionSemType*>(&declared)) {
+        if (auto* iu = dynamic_cast<const UnionSemType*>(&inferred))
+            if (du->variants.size() == iu->variants.size())
+                for (size_t i = 0; i < du->variants.size(); ++i)
+                    if (du->variants[i] && iu->variants[i])
+                        bindAnyInnerInto(*du->variants[i], *iu->variants[i], inferredHasUnbound);
+        return;
+    }
+}
+
+
+// bug-123：元素类型不可知的提交点提示。最外层是 Optional（`none()` 无上下文 /
+// `some(none())`）时给 Optional 专用文案；其余（空列表 []、嵌套列表等）保持列表文案。
+static std::string elementTypeHint(const SemType* t) {
+    if (auto* o = dynamic_cast<const OptionalSemType*>(t)) {
+        if (o->elementType && dynamic_cast<const ErrorSemType*>(o->elementType.get()))
+            return "cannot infer element type of 'Optional'; add explicit type annotation "
+                   "(e.g. let a: Optional<int> = none())";
+    }
+    return "cannot infer element type from initializer; add explicit type annotation "
+           "(e.g. let x: [int] = [])";
+}
 // 递归检测类型中是否含"不可解析"的 error 元素（空列表 [] / none() 无上下文 → 元素类型不可知）
 // 覆盖 List / Optional / Union / Record 的任意嵌套组合（[]、[[]]、[none()]、{ x = [] } 等）。
 // 仅在无期望类型上下文（未标注声明 / 无法从赋值目标反推）时这些 error 元素才会残留，
@@ -133,7 +187,23 @@ void SemAnalyzer::checkLetDecl(const LetDecl& decl) {
             && dynamic_cast<const NoneSemType*>(inferredType.get())) {
             error(decl, "cannot bind 'None' return value to a variable; use a union annotation like 'int | None'");
         } else if (!isAssignable(*declaredType, *inferredType)) {
-            error(decl, "type mismatch: cannot assign '" + inferredType->toString() + "' to '" + declaredType->toString() + "'");
+            // UX（bug-80 结案）：联合类型（如 h.w）不能隐式收窄为其中某一变体。
+            // 报错文本两侧常"看起来同名/同形"（'int | {..} | {..}' 收窄到 'int'），
+            // 易被误读为"编译器同类却不判等价"。目标非联合而来源是联合时，追加
+            // match 提取指引；普通不匹配（'string' to 'int'）保持原样不加提示，避免噪音。
+            // 注意：本分支只影响诊断文本，isAssignable 的判定语义零改动。
+            if (dynamic_cast<const UnionSemType*>(inferredType.get())) {
+                error(decl, "type mismatch: cannot assign '" + inferredType->toString() + "' to '" + declaredType->toString() + "'",
+                      "the value has a union type; extract the desired variant first with a 'match' expression");
+            } else {
+                error(decl, "type mismatch: cannot assign '" + inferredType->toString() + "' to '" + declaredType->toString() + "'");
+            }
+        } else if (!diag_.hasErrors() && decl.initializer
+                   && rejectPolymorphicCallableInit(*declaredType, *inferredType,
+                                                   *decl.initializer)) {
+            // feature-21 P8 收口（s6-fix3 T2，方案 B）：多态函数值（含自由泛型）不能
+            // 擦除进 `Callable` —— 编译期拒绝（文案/判据见 rejectPolymorphicCallableInit）。
+            // 本分支恒已报错，不再叠加下方其它诊断。
         } else if (!diag_.hasErrors()
                    && decl.initializer
                    && dynamic_cast<const CallExpr*>(decl.initializer.get())
@@ -142,7 +212,7 @@ void SemAnalyzer::checkLetDecl(const LetDecl& decl) {
             // none() 无上下文、标注无法反推其元素）→ 干净报错，避免 error_type 泄漏。
             // 仅拦截 CallExpr：record 字面量（RecordExpr）字段内空列表元素由字段类型
             // 决定，语义合法，不能误报（used/1.aura Tree<int> 用例）
-            error(decl, "cannot infer element type from initializer; add explicit type annotation (e.g. let x: [int] = [])");
+            error(decl, elementTypeHint(inferredType.get()));
         }
         // feature-06（阶段 C）传播点 1：标注 Callable → 符号携带溯源签名集。
         // init 为函数签名/函数值/方法值/ctor 引用 → origins={该签名}；Callable 值
@@ -154,13 +224,18 @@ void SemAnalyzer::checkLetDecl(const LetDecl& decl) {
             eff->origins = callableOriginsFromType(*inferredType);
             declaredType = std::move(eff);
         }
+        // feature-21 P8（A1/A2/A3）：Any 标注的 inner 回填（含 [Any]/Optional<Any> 等容器位置）。
+        // 时机 = 可赋值性检查之后（inner 的静态类型只影响 CodeGen 替换，不改变本处诊断）。
+        // D1.1：初始化器含未绑定泛型 ⇒ inner 必须置空（否则 anyTypeNameOf 得到 "T"）。
+        bindAnyInnerInto(*declaredType, *inferredType,
+                         containsUnboundGenericParam(inferredType.get()));
         inferredType = std::move(declaredType);
     } else if (!diag_.hasErrors() && containsErrorElement(inferredType.get())) {
         // 无标注且初始值元素类型不可解析（[] / none() 无上下文）→ 干净报错，
         // 避免 error_type 泄漏到 CodeGen 变成 C++ 模板错误
         // （!diag_.hasErrors() 守卫：初始值自身已报错（如 s.length 报无成员）时
         //   不再叠加本错误，compile 已被主流程 hasErrors 阻断，不会泄漏）
-        error(decl, "cannot infer element type from initializer; add explicit type annotation (e.g. let x: [int] = [])");
+        error(decl, elementTypeHint(inferredType.get()));
     } else if (!diag_.hasErrors()) {
         // A4：无标注 channel 构造（channel(10) / sync.Channel(10)）→ 元素类型不可知，
         // 与 receive/send/for-in 对齐报干净错误引导显式类型标注（避免裸 Channel* → C++ 模板错误）
@@ -192,6 +267,10 @@ void SemAnalyzer::checkLetDecl(const LetDecl& decl) {
         // 标注初始值表达式类型，传播 canonicalName 到嵌套记录
         if (decl.initializer) {
             propagateCanonicalName(*decl.initializer, sym->type.get());
+            // enum 深只读传播（§4.4-⑥）：初始值来源是 enum 变体值（含 `p.inventory` 这类
+            // 从 enum 值出发的取字段）⇒ 该绑定标记 readOnly。别名逃逸（let q = p.inventory）
+            // 通过在【根 Identifier】上判定而自动覆盖
+            if (enumValueRootOf(decl.initializer.get())) sym->readOnly = true;
         }
     }
 }    
@@ -242,13 +321,25 @@ void SemAnalyzer::checkConstDecl(const ConstDecl& decl) {
             && dynamic_cast<const NoneSemType*>(inferredType.get())) {
             error(decl, "cannot bind 'None' return value to a variable; use a union annotation like 'int | None'");
         } else if (!isAssignable(*declaredType, *inferredType)) {
-            error(decl, "type mismatch in const: expected '" + declaredType->toString() + "', got '" + inferredType->toString() + "'");
+            // UX（bug-80 结案）：同 checkLetDecl——联合类型不能隐式收窄为单变体，
+            // 追加 match 提取指引；非联合不匹配保持原样。仅改诊断文本，判定不动。
+            if (dynamic_cast<const UnionSemType*>(inferredType.get())) {
+                error(decl, "type mismatch in const: expected '" + declaredType->toString() + "', got '" + inferredType->toString() + "'",
+                      "the value has a union type; extract the desired variant first with a 'match' expression");
+            } else {
+                error(decl, "type mismatch in const: expected '" + declaredType->toString() + "', got '" + inferredType->toString() + "'");
+            }
+        } else if (!diag_.hasErrors() && decl.initializer
+                   && rejectPolymorphicCallableInit(*declaredType, *inferredType,
+                                                   *decl.initializer)) {
+            // 与 checkLetDecl 同（s6-fix3 T2）：const 标注裸 Callable + 多态函数值 →
+            // 编译期拒绝
         } else if (!diag_.hasErrors()
                    && decl.initializer
                    && dynamic_cast<const CallExpr*>(decl.initializer.get())
                    && containsErrorElement(inferredType.get())) {
             // 与 checkLetDecl 同：仅拦截 CallExpr 初始值（record 字面量字段空列表不误报）
-            error(decl, "cannot infer element type from initializer; add explicit type annotation (e.g. let x: [int] = [])");
+            error(decl, elementTypeHint(inferredType.get()));
         }
         // feature-06（阶段 C）传播点 1（const）：同 checkLetDecl——标注 Callable →
         // 符号携带溯源签名集（调用点静态检查与 CodeGen erased 包装依赖）
@@ -258,10 +349,15 @@ void SemAnalyzer::checkConstDecl(const ConstDecl& decl) {
             eff->origins = callableOriginsFromType(*inferredType);
             declaredType = std::move(eff);
         }
+        // feature-21 P8（A1/A2/A3）：Any 标注的 inner 回填（含 [Any]/Optional<Any> 等容器位置）。
+        // 时机 = 可赋值性检查之后（inner 的静态类型只影响 CodeGen 替换，不改变本处诊断）。
+        // D1.1：初始化器含未绑定泛型 ⇒ inner 必须置空（否则 anyTypeNameOf 得到 "T"）。
+        bindAnyInnerInto(*declaredType, *inferredType,
+                         containsUnboundGenericParam(inferredType.get()));
         inferredType = std::move(declaredType);
     } else if (!diag_.hasErrors() && containsErrorElement(inferredType.get())) {
         // 与 checkLetDecl 同：已有诊断时不再叠加（如 initializer 报无成员错误）
-        error(decl, "cannot infer element type from initializer; add explicit type annotation (e.g. let x: [int] = [])");
+        error(decl, elementTypeHint(inferredType.get()));
     } else if (!diag_.hasErrors()) {
         // A4：与 checkLetDecl 同——无标注 channel 构造（channel(10) / sync.Channel(10)）
         // 元素类型不可知 → 报干净错误引导显式类型标注
@@ -283,11 +379,55 @@ void SemAnalyzer::checkConstDecl(const ConstDecl& decl) {
     sym.isConst = true;
     sym.name = decl.name;
     sym.type = inferredType->clone();
+    if (decl.initializer && enumValueRootOf(decl.initializer.get())) sym.readOnly = true;
     symtab_.define(std::move(sym));
     auto* stored = symtab_.lookup(decl.name);
     if (stored) {
         const_cast<ConstDecl&>(decl).inferredType = stored->type.get();
     }
+}
+
+// ============================================================
+// feature-21 P8 收口（s6-fix3，T2，方案 B）：多态函数值（含自由泛型）→ `Callable`
+// 的**编译期**拒绝
+// ------------------------------------------------------------
+// 为什么必须编译期拒绝（而不是运行时兜底）：
+//   `Callable` 是**类型擦除的单一签名容器**——C++ 侧 `aura_rt::CallableErased*`，
+//   仅携带「调用适配器 + 参数包打包器」，没有 rank-2 多态的重新实例化能力。
+//   含**自由泛型**的函数值（如 `fun([T], fun(T)->U) -> [U]` 的 T/U 不属于任何模板
+//   上下文）无法擦除：参数/返回类型在 C++ 侧只能写 `auto`
+//   （`CallableObj<Array<auto>*, ...>`），g++ 直接拒绝；运行时亦无契约可依。
+//   ⇒ 主人裁定（2026-12-04）走「Sema 编译期报错」（方案 B）；「编译过、运行抛
+//   runtime_error」的占位属静默降级，已在 s6-fix3 T1 从 CodeGen 撤掉。
+//
+// 判据（三连，缺一不可——任一放宽都会误伤）：
+//   ① target 是**裸 Callable**（`CallableSemType`）。`Callable<int>` 等带参形态是
+//      `GenericSemType`，不在本判据内（沿用既有路径，零回归）。
+//   ② init 是 `FuncSemType`。具体签名（`let c: Callable = single`）、Callable 值拷贝
+//      （`let c2: Callable = c1`，源为 CallableSemType）、functor record
+//      （`let c: Callable = Adder(10)`，源为 RecordSemType）都**不命中**。
+//   ③ init 含**自由泛型** = `containsUnresolvedGeneric`：当前 `fnGenericStack_` 里的
+//      模板参数视为可绑定（泛型函数体内的 `T` 不是自由泛型），`Type/Field/Any/...`
+//      内置非泛型类型视为已解析（s2-fix3 修复同源）。不用字面版
+//      `containsUnboundGenericParam`——它会把泛型函数体内的同名模板参数误判为未绑定。
+//
+// 诊断：主文案逐字（fix3 简报 §二.3），位置指向**初始化器/右值表达式**（不是声明名）；
+//   hint 附该值的具体类型串（含未绑定泛型名），便于用户对照报错与声明。
+// 调用点：checkLetDecl / checkConstDecl（标注分支）+ inferAssign（Callable 变量重赋值）。
+// ============================================================
+bool SemAnalyzer::rejectPolymorphicCallableInit(const SemType& target,
+                                                const SemType& init,
+                                                const ASTNode& at) {
+    if (!dynamic_cast<const CallableSemType*>(&target)) return false;
+    if (!dynamic_cast<const FuncSemType*>(&init)) return false;
+    if (!containsUnresolvedGeneric(&init)) return false;
+    error(at,
+          "polymorphic function value (with unbound type parameters) cannot be stored in "
+          "'Callable'; use an unannotated 'let' instead (e.g. 'let m = make_mapper()')",
+          "the value's type is '" + init.toString()
+              + "'; unbound type parameter(s) cannot be erased into a single-signature "
+                "'Callable' value");
+    return true;
 }
 
 } // namespace Aura

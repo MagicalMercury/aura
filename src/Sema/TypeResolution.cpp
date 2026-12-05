@@ -277,6 +277,16 @@ std::unique_ptr<SemType> SemAnalyzer::applyTypeArgs(
         auto concrete = resolveType(*typeArgs[i]);
         result = substitute(*result, sym.typeParams[i], *concrete);
     }
+    // feature-21 Phase 7：泛型类型实例化的 where 检查（`Grid<Point>` 且 Point 未实现界）。
+    // 审查 1.9：applyTypeArgs 的签名没有 decl / at ⇒ 用 sym.typeParams 与实参 AST 定位。
+    if (sym.where && !typeArgs.empty()) {
+        std::map<std::string, std::unique_ptr<SemType>> map;
+        for (size_t k = 0; k < sym.typeParams.size() && k < typeArgs.size(); ++k) {
+            if (!typeArgs[k] || dynamic_cast<const GenericTypeRef*>(typeArgs[k].get())) continue;
+            map[sym.typeParams[k]] = resolveType(*typeArgs[k]);
+        }
+        if (!map.empty()) evaluateWhere(*sym.where, map, *typeArgs.front());
+    }
     return result;
 }
 

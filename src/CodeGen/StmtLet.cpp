@@ -12,11 +12,11 @@ static std::string callableObjToStdFunction(const std::string& cbTy) {
     static const std::string prefix = "aura_rt::CallableObj<";
     if (cbTy.rfind(prefix, 0) != 0 || cbTy.size() <= prefix.size() + 2)
         return cbTy;
-    std::string inner = cbTy.substr(prefix.size(), cbTy.size() - prefix.size() - 2);
+    const std::string inner = cbTy.substr(prefix.size(), cbTy.size() - prefix.size() - 2);
     std::vector<std::string> parts;
     std::string cur;
     int depth = 0;
-    for (char c : inner) {
+    for (const char c : inner) {
         if (c == '<') ++depth;
         else if (c == '>') --depth;
         else if (c == ',' && depth == 0) { parts.push_back(cur); cur.clear(); continue; }
@@ -25,17 +25,55 @@ static std::string callableObjToStdFunction(const std::string& cbTy) {
     if (!cur.empty()) parts.push_back(cur);
     if (parts.empty()) return cbTy;
     for (auto& p : parts) {
-        auto b = p.find_first_not_of(" \t");
-        auto en = p.find_last_not_of(" \t");
+        const auto b = p.find_first_not_of(" \t");
+        const auto en = p.find_last_not_of(" \t");
         p = (b == std::string::npos) ? "" : p.substr(b, en - b + 1);
     }
-    std::string ret = parts[0];
+    const std::string ret = parts[0];
     std::string ps;
     for (size_t i = 1; i < parts.size(); ++i) {
         if (i > 1) ps += ", ";
         ps += parts[i];
     }
     return "std::function<" + ret + "(" + ps + ")>";
+}
+
+// bug-128（B3）：初始化器是「返回 **CallableObj 值** 的调用」的判定（let/const 共用）。
+//   具名函数调用：声明侧返回类型（declaredFunRetTypes_）以 "aura_rt::CallableObj<" 开头，
+//     或该函数是「签名降 auto 的形参透传」函数（aliasRetTransparentFns_，产物实为形参
+//     承载的 CallableObj 指针，feature-12 批次 1 缺陷 B 补判）。
+//   方法调用（bug-128 本体）：`let f = h.make(1)` —— 声明侧返回类型由 genMethodDecl
+//     的 **A 遍**登记进 declaredMethodRetTypes_（键 = ReceiverType.methodName）。泛型
+//     接收者（`Box<int>`）在声明侧键是基名（`Box`）⇒ 原键未命中且 recvTypeKey 含 '<'
+//     时 fallback 截 '<' 前的基名（与 genMethodCall 查 methodParamCppTypes_ 同款归一化）。
+// ⚠️ 判据只认「C++ 值就是 CallableObj<...>*」的调用：返回 auto 的泛型闭包工厂、
+//    返回裸 Callable / 普通值的调用一律 false（保持 auto / 原类型，不得按 CallableObj
+//    静态类型绑定，否则坏 C++）。
+bool CodeGenerator::isCallableObjReturningCall(const ASTNode& init) const {
+    static const std::string kObjPfx = "aura_rt::CallableObj<";
+    if (auto* ce = dynamic_cast<const CallExpr*>(&init)) {
+        auto* cid = dynamic_cast<const Identifier*>(ce->callee.get());
+        if (!cid) return false;
+        if (auto rtIt = declaredFunRetTypes_.find(cid->name);
+            rtIt != declaredFunRetTypes_.end()
+            && rtIt->second.rfind(kObjPfx, 0) == 0)
+            return true;
+        return aliasRetTransparentFns_.contains(cid->name);
+    }
+    if (auto* mc = dynamic_cast<const MethodCallExpr*>(&init)) {
+        auto* ro = mc->object && mc->object->inferredType
+            ? dynamic_cast<const RecordSemType*>(mc->object->inferredType) : nullptr;
+        if (!ro || ro->canonicalName.empty()) return false;
+        const std::string recvKey = ro->canonicalName;
+        auto it = declaredMethodRetTypes_.find(recvKey + "." + mc->method);
+        if (it == declaredMethodRetTypes_.end() && recvKey.find('<') != std::string::npos) {
+            const std::string defKey = recvKey.substr(0, recvKey.find('<'));
+            it = declaredMethodRetTypes_.find(defKey + "." + mc->method);
+        }
+        if (it == declaredMethodRetTypes_.end()) return false;
+        return it->second.rfind(kObjPfx, 0) == 0;
+    }
+    return false;
 }
 
 void CodeGenerator::genLetStmt(std::ostream& cpp, const LetDecl& decl) {
@@ -80,6 +118,9 @@ void CodeGenerator::genLetStmt(std::ostream& cpp, const LetDecl& decl) {
     std::string viewRootType;
     std::string type;
     bool genericListDecl = false;   // #55：未绑定泛型元素列表声明（走 auto + decltype 包装）
+    // feature-14 P2（§3.5 隐式 future）：本 let 承载 lazy task → 走
+    // auto raw + GcRootHandle<decltype(raw)> 根化（同 #55 / F 家族的 decltype 路）。
+    bool taskLetDecltype = false;
     if (decl.type) {
         type = mapType(*decl.type);
     } else {
@@ -87,8 +128,7 @@ void CodeGenerator::genLetStmt(std::ostream& cpp, const LetDecl& decl) {
         type = "auto";
         if (auto* rs = dynamic_cast<const RecordSemType*>(decl.inferredType)) {
             std::string baseName = rs->canonicalName;
-            size_t anglePos = baseName.find('<');
-            if (anglePos != std::string::npos)
+            if (size_t anglePos = baseName.find('<'); anglePos != std::string::npos)
                 baseName = baseName.substr(0, anglePos);
             // #57：canonicalName 含 '<' = 已是可拼 C++ 类型串（bug-17 后合法）——
             // 具体实例化 "Tree<aura_rt::GcString*>"（main 内 let 主案）与泛型上下文
@@ -98,7 +138,7 @@ void CodeGenerator::genLetStmt(std::ostream& cpp, const LetDecl& decl) {
             // 坏 C++，历史防御保留）。
             if (!baseName.empty()
                 && (rs->canonicalName.find('<') != std::string::npos
-                    || !typeAliasTemplateParams_.count(baseName)))
+                    || !typeAliasTemplateParams_.contains(baseName)))
                 type = rs->canonicalName + "*";
         } else if (auto* gs = dynamic_cast<const GenericSemType*>(decl.inferredType)) {
             if (!gs->resolvedName.empty()) {
@@ -156,6 +196,25 @@ void CodeGenerator::genLetStmt(std::ostream& cpp, const LetDecl& decl) {
             // feature-06（阶段 C）：无标注 Callable 值拷贝（let g = f）→
             // aura_rt::CallableErased*（GC 堆包装——isGcPointerType 根化存储）
             type = "aura_rt::CallableErased*";
+        }
+    }
+    // ============================================================
+    // feature-21 P8（2.8 A1/A2/A3）：Any 标注的声明点替换
+    //   · Any{inner} ⇒ 直接用 inner 的 C++ 类型（A1，零成本）；同时登记装箱点（容器表生产者）
+    //   · Any{}      ⇒ 运行期 aura_rt::reflect::Any（A2，首次定型）
+    //   · [Any]/Optional<Any> 等容器 ⇒ mapSemType 展开（[2,"d"] ⇒ Array<Variant<int,string>*>*）
+    // ============================================================
+    if (decl.inferredType && containsAnySemType(decl.inferredType)) {
+        if (auto* anyT = dynamic_cast<const AnySemType*>(decl.inferredType)) {
+            if (anyT->inner) {
+                type = mapSemType(*anyT->inner);
+                registerAnyPackingSite(*anyT->inner);
+            } else {
+                type = "aura_rt::reflect::Any";
+            }
+        } else {
+            type = mapSemType(*decl.inferredType);
+            registerAnyPackingSite(*decl.inferredType);
         }
     }
     // 提取类型标注中的模板参数（如 math.Pair<float, bool>），供 genMethodCall 用于跨模块构造
@@ -378,6 +437,148 @@ void CodeGenerator::genLetStmt(std::ostream& cpp, const LetDecl& decl) {
             closureTaskVars_.insert(safeName(decl.name));
             lastClosureIsCoroTask_ = false;
         }
+        // feature-12 批次 1（方案 F，GLM5.3 C′ 方案 2026-09-14）：GcUClosure 闭包
+        // 变量登记——**判据改用 Sema 推断类型**（`funcTypeHasOwnUnboundGeneric`），
+        // 与顺序无关（Sema 先于 CodeGen 全量完成）。
+        //
+        // 为什么杀掉原机制（gcUFnRetBases_ 表 + lastClosureGcUBase_ 信号）：
+        //   表/信号都依赖「生成顺序」（登记在函数体输出之后、查表在 let 生成时），
+        //   跨函数时被调函数可能尚未登记 → 编号错位/查不到。
+        //   Sema 判据 by construction 无顺序依赖（feature-07 的 CallableObj 路径
+        //   就是这个形态：mapSemType(inferredType)）。
+        //
+        // 判据可靠性：funcTypeHasOwnUnboundGeneric(inferredType) 为真 ⟺ 值是多态
+        // 函数值 ⟹ 必然是 F 产物（现状下所有「inferredType 含自有未绑定泛型」的
+        // 闭包都落泛型域 → genGcUClosure）。
+        if (!decl.type && decl.inferredType && !init.empty()) {
+            if (auto* fst = dynamic_cast<const FuncSemType*>(decl.inferredType);
+                fst && funcTypeHasOwnUnboundGeneric(fst)) {
+                uClosureVars_.insert(safeName(decl.name));
+                gcULetVarNames_.insert(safeName(decl.name));
+            }
+            // feature-12 批次 1（缺陷 B 修复，2026-09-14）：签名降 auto 的泛型闭包
+            // 工厂调用（`let r = retry(...)` / `let w = wrap(...)`）——其 Sema
+            // inferredType 泛型**已物化**（如 retry → `(int) -> int`），
+            // funcTypeHasOwnUnboundGeneric 恒 false → 上方判据失明。
+            // 按「被调函数是否产出 F 产物」补登记（表由 funSignature 在第三遍 A
+            // 填充，零顺序依赖）。
+            if (auto* ce = dynamic_cast<const CallExpr*>(decl.initializer.get()))
+                if (auto* cid = dynamic_cast<const Identifier*>(ce->callee.get()))
+                    if (gcUClosureReturningFns_.contains(cid->name)) {
+                        uClosureVars_.insert(safeName(decl.name));
+                        gcULetVarNames_.insert(safeName(decl.name));
+                    }
+        }
+        // ============================================================
+        // feature-14 P2（§3.5 隐式 future）——**登记点**（change.md §3.3 落点修正：
+        // 登记必须在 let 赋值点，ExprCall 不知道自己在不在 let 初始化位置）。
+        //
+        // 命中条件（全部满足）：
+        //   ① 在 sync 系块内（insideSyncBlock_）——块外保持「调用点立即 co_await」；
+        //   ② 当前函数体是协程（currentFunctionIsCoroutine_）——否则没有 co_await；
+        //   ③ 初始化器是「调用型」CoroutineCall：具名协程函数 / 协程闭包值 / 协程方法；
+        //   ④ 该调用确实被延迟了（未生成 co_await 前缀）——防「判据命中但实际已经
+        //      立即等待」的双源漂移（如 Io 异步方法 / channel 这类内建挂起点）。
+        //
+        // 效果：变量类型改为 task<T>*（承载 lazy task），并登记 futureVars_，
+        //       使它后续作为值消费时由 genExpr 收口处 co_await 兑现。
+        // ============================================================
+        bool initIsCoroCall = false;
+        if (decl.initializer
+            && dynamic_cast<const CallExpr*>(decl.initializer.get())) {
+            auto* ce = dynamic_cast<const CallExpr*>(decl.initializer.get());
+            std::string cName;
+            if (auto* cid = dynamic_cast<const Identifier*>(ce->callee.get()))
+                cName = cid->name;
+            if (std::string cExpr = cName; !cName.empty()
+                && (coroutineFunctions_.contains(cExpr)
+                    || coroClosureNames_.contains(cExpr)
+                    || closureTaskVars_.contains(cName)))
+                initIsCoroCall = true;
+        } else if (decl.initializer
+                   && dynamic_cast<const MethodCallExpr*>(decl.initializer.get())) {
+            if (auto* mc = dynamic_cast<const MethodCallExpr*>(decl.initializer.get()); mc->object && mc->object->inferredType) {
+                std::string recvKey;
+                if (auto* r = dynamic_cast<const RecordSemType*>(mc->object->inferredType)) {
+                    recvKey = r->canonicalName;
+                    size_t lt = recvKey.find('<');
+                    if (lt != std::string::npos) recvKey = recvKey.substr(0, lt);
+                } else if (auto* is = dynamic_cast<const InterfaceSemType*>(
+                               mc->object->inferredType)) {
+                    recvKey = is->name;
+                }
+                // 🔴 feature-20 批 3（报红 B3-5 第三处）：enum 接收者同款 —— 键 = enum 类型名
+                //   （与声明侧 `coroutineFunctions_` 的 `receiverType.methodName` 同源）。
+                //   漏掉 ⇒ sync 块内 `let b = c.slow_is_red(io)` **不登记为 lazy future**
+                //   ⇒ 承载类型不换成 `task<T>`、块尾不驱动 ⇒ 产物 `bool b = <task<bool>>`
+                //   （坏 C++，只有 `g++` 能抓；§4.7.5 验收对象 ⑦）。
+                else if (auto* en = dynamic_cast<const EnumSemType*>(
+                             mc->object->inferredType)) {
+                    recvKey = en->name;
+                }
+                if (!recvKey.empty()
+                    && coroutineFunctions_.contains(recvKey + "." + mc->method))
+                    initIsCoroCall = true;
+            }
+        }
+        // ④ 防御：初始化器确实是本次延迟的协程调用 —— 用 init 里是否已经出现
+        //    co_await 前缀反证（延迟态生成的调用串不含 co_await）。
+        if (initIsCoroCall && insideSyncBlock_ && currentFunctionIsCoroutine_
+            && !init.empty()
+            && init.find("co_await ") == std::string::npos) {
+            std::string fvName = safeName(decl.name);
+            registerFutureVar(fvName);
+            // feature-14 U5：同时登记到「本块声明过的 future」（块尾驱动用，
+            // 与「此刻活跃」语义不同——见 CodeGen.h 的 futureBlockStack_）。
+            registerFutureForDrive(fvName);
+            // 别名链：let t2 = t（t 是 future）→ t2 也是 future（§3.5-2）
+            if (auto* aid = dynamic_cast<const Identifier*>(decl.initializer.get())) {
+                std::string src = resolveFutureVar(safeName(aid->name));
+                if (!src.empty() && src != fvName)
+                    futureAliasOf_[fvName] = src;
+            }
+            // 承载类型：lazy task 的 C++ 类型是 task<T>，变量持有它（指针形态走
+            // GcRootHandle 根化——task 帧在 GC 堆，compact 会搬运）。T 由 Sema
+            // inferredType 映射（与 genMethodCall 协商好的 co_await 结果类型同源）。
+            if (!decl.type && decl.inferredType) {
+                std::string inner;
+                if (auto* ps = dynamic_cast<const PrimSemType*>(decl.inferredType))
+                    inner = mapSemType(*ps);
+                else if (auto* rs = dynamic_cast<const RecordSemType*>(decl.inferredType))
+                    inner = rs->canonicalName.empty() ? "" : rs->canonicalName + "*";
+                else if (dynamic_cast<const CallableSemType*>(decl.inferredType))
+                    inner = "aura_rt::CallableErased*";
+                else if (auto* ls = dynamic_cast<const ListSemType*>(decl.inferredType))
+                    inner = mapSemType(*ls);
+                else if (auto* os = dynamic_cast<const OptionalSemType*>(decl.inferredType))
+                    inner = mapSemType(*os);
+                // ⚠️ **不带 '*'**：aura_rt::task<T> 是**值类型**（唯一成员是协程
+                //    句柄 handle_，task.h），不是 GC 堆指针——g++ 实测
+                //    `task<int32_t>* a_raw = <返回 task<int32_t> 的表达式>` 直接
+                //    "cannot convert 'task<int>' to 'task<int>*'"。
+                //    故承载形态 = 值绑定 + 下方新增的 taskLetDecltype 分支
+                //    （auto raw + GcRootHandle<decltype(raw)>）根化。
+                // ⚠️ **不做变量级根化**（与其它 GC 堆类型不同）：
+                //    ① task<T> 是 move-only（task.h:143 删除拷贝）→
+                //       GcRootHandle<task<T>> 的按值构造直接 "use of deleted
+                //       function task(const task&)"，实测编译失败；
+                //    ② 也不带 '*'（task<T> 是值不是 GC 指针，见上一段注释）；
+                //    ③ 不需要根化：协程帧内每个 GC 变量都有自己的 GcRootHandle
+                //       挂 threadRootLists_（gc.h:80-82 / mark_sweep.cpp:80-97），
+                //       变量级根化对「帧内引用」是冗余的（见 aura-language-dev 的
+                //       gc-root-protection-map）。
+                //    → 故走**普通值绑定**分支（type + " " + var + " = " + init）。
+                if (!inner.empty())
+                    type = "aura_rt::task<" + inner + ">";
+                taskLetDecltype = false;
+            }
+            // 已有类型标注形态（let a: int = worker(io)）：标注是「消费后的值类型」，
+            // 但变量现在承载 task → 不能直接用标注。此时不做类型改写（type 保持
+            // 标注映射），由下方分支按原类型生成；语义上等价于「标注形态不延迟」
+            // —— 见报告的未闭合项（标注形态 P2 未纳入隐式 future）。
+            if (decl.type)
+                clearFutureVar(safeName(decl.name));
+        }
         currentLetName_.clear();
     }
 
@@ -404,8 +605,8 @@ void CodeGenerator::genLetStmt(std::ostream& cpp, const LetDecl& decl) {
         std::string arrType = mapType(*decl.type);
         // arrType 形如 "aura_rt::Array<X>*"，取元素类型 X 并生成 make(0)
         if (arrType.find("aura_rt::Array<") == 0) {
-            size_t start = arrType.find("<") + 1;
-            size_t end = arrType.rfind(">");
+            size_t start = arrType.find('<') + 1;
+            size_t end = arrType.rfind('>');
             std::string elem = arrType.substr(start, end - start);
             init = "aura_rt::Array<" + elem + ">::make(0)";
         }
@@ -426,8 +627,14 @@ void CodeGenerator::genLetStmt(std::ostream& cpp, const LetDecl& decl) {
         if (auto* dct = dynamic_cast<const CallableSemType*>(decl.inferredType))
             if (dct->origins.size() == 1) sig = dct->origins[0].get();
         init = genErasedInitValue(*decl.initializer, sig);
-    } else if (!decl.type && decl.initializer && !init.empty()
+    } else if (decl.initializer && !init.empty()
                && dynamic_cast<const FuncSemType*>(decl.inferredType)) {
+        // bug-130 形态 4（B3）：**标注为具体函数类型**的 `let/const f: fun(int) -> string = single`
+        // 旧守卫是 `!decl.type`（只处理无标注绑定）⇒ 标注形态下具名函数名原样透传，
+        // 产物 `CallableObj<...>* f_raw = single;`（函数指针 → 对象指针）坏 C++。
+        // 去掉守卫后与无标注路径共用同一入口：genFnRefCallableObjValue 只对
+        // 「具名函数名 / 方法值 / 构造器引用」返回包装 IIFE（闭包字面量 / 函数值变量 /
+        // 普通调用返回空串 ⇒ 保持原值透传），不会再写第三份包装。
         std::string wrapped = genFnRefCallableObjValue(*decl.initializer);
         if (!wrapped.empty()) init = wrapped;
     }
@@ -443,10 +650,39 @@ void CodeGenerator::genLetStmt(std::ostream& cpp, const LetDecl& decl) {
     // 其余形态（auto 泛型工厂调用 compose()/retry()/make_mapper() 返回模板 lambda、
     // 旧路径 lambda 产物等）保持 auto——值非 CallableObj，不得按 CallableObj 类型
     // 绑定（否则模板 lambda 无法向 CallableObj<…>* 转换，坏 C++）。
+    // feature-12 批次 1（方案 F，C′ 2026-09-14）：泛型闭包（__GcUClosure_N）let
+    // 根化第 6 路——判据改用 **Sema**（`gcULetVarNames_`，由上方 Sema 判据登记），
+    // **不再依赖生成顺序**。
+    //
+    // ⚠️ 类型串从此不需要：F 的值类型由 C++ 自行推导——生成
+    //    auto g_raw = <init>;
+    //    GcRootHandle<decltype(g_raw)> g(g_raw, ThreadLocal);
+    // 而非显式写 `__GcUClosure_N<...>*`（后者需要跨函数传递类型串 = 顺序依赖之源）。
+    if (gcULetVarNames_.contains(safeName(decl.name))
+        && !decl.type && !init.empty()) {
+        // 标记为「按 decltype 定型」——由下方统一生成（见 funValueLetDecltype 之后的尾段）
+        gcULetDecltypeVars_.insert(safeName(decl.name));
+    } else if (lastClosureIsGcU_ && !lastClosureGcUBase_.empty() && !init.empty()
+               && decl.initializer
+               && dynamic_cast<const FunExpr*>(decl.initializer.get())) {
+        // 字面量闭包（同函数内直接写 fun(...) {...}）：实例化类型已知，直接定型
+        type = lastClosureGcUBase_ + "*";
+        // ⚠️ 不清信号：下方 CallableObj 路径（initIsNewClosure 分支）亦读该信号。
+        //
+        // feature-12 批次 2（2026-09-15，桥落地期暴露）：**必须加「init 是 FunExpr
+        // 字面量」守卫** —— `lastClosureIsGcU_` / `lastClosureGcUBase_` 是
+        // 「**最近一次**闭包生成」的信号（`genGcUClosure` 回填），只在**函数入口**清零
+        //（DeclFun.cpp:237），函数体内不清。若 let 的 init 是**内含闭包的调用**
+        //（如 `let r1 = b.useCb(5)`，方法默认参数闭包在 init 求值期生成并回填信号），
+        // 该信号会**残留**到外层 let → 误把 `r1`（实际返回 int）定型为
+        // `__GcUClosure_N*` → 生成 `__GcUClosure_1* r1_raw = ...(返回 int)` → 坏 C++。
+        // 收紧后：仅当 init **本身**就是闭包字面量时才用该信号定型。
+    }
+
     bool funValueLetDecltype = false;
     if (!decl.type && decl.inferredType && !init.empty()
         && dynamic_cast<const FuncSemType*>(decl.inferredType)) {
-        auto* fst = static_cast<const FuncSemType*>(decl.inferredType);
+        auto* fst = dynamic_cast<const FuncSemType*>(decl.inferredType);
         // 顶层 CallableObj 闭包 IIFE 前缀（严格前缀——内嵌闭包 IIFE 的
         // "-> aura_rt::CallableObj<" 子串不得误判，防 compose 等包装 IIFE）
         static const std::string kClosurePfx = "[&]() -> aura_rt::CallableObj<";
@@ -456,13 +692,14 @@ void CodeGenerator::genLetStmt(std::ostream& cpp, const LetDecl& decl) {
         // 具名函数调用返回 CallableObj（非 auto 泛型闭包工厂）→ 值即 CallableObj，
         // 按类型根化（与 make_multiplier()->fun(int)->int 形态；compose()/retry() 等
         // auto 工厂返回模板 lambda，不在 declaredFunRetTypes_ 或返回 auto → 保持 auto）
-        bool initIsCallableObjFnCall = false;
-        if (auto* ce = dynamic_cast<const CallExpr*>(decl.initializer.get()))
-            if (auto* cid = dynamic_cast<const Identifier*>(ce->callee.get())) {
-                auto rtIt = declaredFunRetTypes_.find(cid->name);
-                if (rtIt != declaredFunRetTypes_.end())
-                    initIsCallableObjFnCall = rtIt->second.find("aura_rt::CallableObj<") == 0;
-            }
+        // bug-128（B3）：具名函数 / **方法**调用返回 CallableObj（非 auto 泛型闭包工厂）
+        // → 值即 CallableObj，按类型根化（与 make_multiplier()->fun(int)->int 形态）；
+        // compose()/retry() 等 auto 工厂返回模板 lambda ⇒ 判据 false 保持 auto。
+        // 判定抽成共用入口 isCallableObjReturningCall（StmtLet.cpp 顶部；方法侧由
+        // declaredMethodRetTypes_ 的 A 遍登记支撑；feature-12 批次 1 的「签名降 auto 的
+        // 形参透传函数」aliasRetTransparentFns_ 补判已并入该入口）。
+        const bool initIsCallableObjFnCall =
+            decl.initializer && isCallableObjReturningCall(*decl.initializer);
         // record fun 字段读取（let back = box.f → box.get()->f）：值即字段槽内的
         // CallableObj 指针（record desc 追踪该槽，compact 会重写）——栈上副本须按
         // 静态类型根化（与显式标注 fun(int)->int 同语义），否则字段对象 compact
@@ -487,7 +724,7 @@ void CodeGenerator::genLetStmt(std::ostream& cpp, const LetDecl& decl) {
                 size_t lt = recKey.find('<');
                 if (lt != std::string::npos) recKey = recKey.substr(0, lt);
                 auto mIt = recordMethods_.find(recKey);
-                if (mIt == recordMethods_.end() || !mIt->second.count(ma->member))
+                if (mIt == recordMethods_.end() || !mIt->second.contains(ma->member))
                     initIsFunFieldRead = true;
             }
         }
@@ -498,7 +735,12 @@ void CodeGenerator::genLetStmt(std::ostream& cpp, const LetDecl& decl) {
             // 类型单源取 genFunExprCallableObj 回填的基类 C++ 类型（协程 =
             // CallableObj<task<T>, A...>，非协程 = 与 mapSemType 一致）——消除协程闭包
             // mapSemType(FuncSemType) 产出内层签名与对象基类不一致的双源漂移。
-            if (initIsNewClosure && lastClosureCppBaseIsCoro_ && !lastClosureCppBase_.empty()) {
+            if (lastClosureIsGcU_ && !lastClosureGcUBase_.empty()) {
+                // feature-12 批次 1（F）：具名模板 struct 产物的 C++ 类型为
+                // 「实例化后」的 __GcUClosure_N<槽型...>（非模板待推，同工具点回填）
+                // ——单源取 lastClosureGcUBase_，消除 mapSemType 与对象类型双源漂移。
+                type = lastClosureGcUBase_ + "*";
+            } else if (initIsNewClosure && lastClosureCppBaseIsCoro_ && !lastClosureCppBase_.empty()) {
                 type = lastClosureCppBase_ + "*";   // 协程形态：task 签名基类（唯一权威源）
             } else if (semTypeIsConcrete(fst)) {
                 type = mapSemType(*fst);   // 具体签名 → 静态类型 → isGcPointerType 根化
@@ -568,12 +810,15 @@ void CodeGenerator::genLetStmt(std::ostream& cpp, const LetDecl& decl) {
         std::string sf = callableObjToStdFunction(type);
         writeLine(cpp, sf + " " + varName + ";");
         writeLine(cpp, varName + " = " + init + ";");
-    } else if ((genericListDecl || funValueLetDecltype) && !init.empty()) {
+    } else if ((genericListDecl || funValueLetDecltype || taskLetDecltype
+                || gcULetDecltypeVars_.contains(varName)) && !init.empty()) {
         // #55：未绑定泛型元素列表 → auto 声明 + GcRootHandle<decltype> 包装。
         // decltype(arr_raw) 在 T 实例化后为 Array<X>*（继承 GcObject），模板实参合法、
         // 无假根；gcRootTypes_ 用 decltype 形态与 DeclFun.cpp:55 / StmtMatch.cpp:186 先例一致。
         // feature-06：泛型上下文函数值 let（CallableObj<U,U>* 模板参数形态）同款——
         // decltype(raw) 为 CallableObj<U,U>*（恒 GcObject 派生指针），无假根。
+        // feature-12（方案 F，C′）：F 家族多态闭包 let（__GcUClosure_N<...>*）同款——
+        // **defer 到 C++ 自行推导类型**，根化不依赖任何跨函数类型串（顺序无关）。
         writeLine(cpp, "auto " + varName + "_raw = " + init + ";");
         writeLine(cpp, "aura_rt::GcRootHandle<decltype(" + varName + "_raw)> " + varName
                   + "(" + varName + "_raw, aura_rt::GcRootScope::ThreadLocal);");
@@ -587,6 +832,18 @@ void CodeGenerator::genLetStmt(std::ostream& cpp, const LetDecl& decl) {
     } else {
         writeLine(cpp, type + " " + varName +
                   (init.empty() ? ";" : " = " + init + ";"));
+    }
+
+    // feature-21 P8（2.8 / P0-2 第三路径）：静态类型 Any 的局部变量 —— `v.p` 是 GC 指针，
+    //   声明后立刻发 Ref 模式根（gc.h:92 `GcRootHandle(T& ref)`；ptr_ref_ 指向 Any::v.p 的
+    //   地址 ⇒ 之后 `a = <新 Any>` 改同一地址，GC 读到新值）。
+    //   A1 已替换成具体类型的场景不产生 Any ⇒ 本处只在真出现 Any 时发。
+    // ⚠️ 落点 = 五分支链**之后**（不是分支内部）：Any 走的是上面的 else 值声明分支。
+    if (!init.empty() && type == "aura_rt::reflect::Any") {
+        writeLine(cpp, "aura_rt::GcRootHandle<aura_rt::GcObject*> _any_h_"
+                  + std::to_string(recordAllocCounter_++) + "(" + varName + ".v.p);");
+        // D13：登记 Any 变量名 —— 闭包捕获时 desc 走 anySlotOffsets（kind-aware）
+        anyValueVarNames_.insert(varName);
     }
 
     // 跟踪字符串变量（用于后续 string + T 拼接检测 / s = s + x → append 优化）
@@ -613,7 +870,7 @@ void CodeGenerator::genLetStmt(std::ostream& cpp, const LetDecl& decl) {
     // 跟踪值类型变量（如 Path，用 . 而非 ->）
     // 排除 GC 堆指针类型：content=io.read_file(...) 的 init 是 IIFE 包装，
     // 内部可能包含 path::new_(...)，但不能因此把 GcString* 类型的 content 误判为值类型
-    if (!gcRootVarNames_.count(varName) && !init.empty() && (
+    if (!gcRootVarNames_.contains(varName) && !init.empty() && (
         init.find("path::") != std::string::npos ||
         init.find("Path(") != std::string::npos)) {
         valueTypeVarNames_.insert(varName);
@@ -645,6 +902,15 @@ void CodeGenerator::genLetStmt(std::ostream& cpp, const LetDecl& decl) {
     if (!init.empty() && init.find("Channel<") != std::string::npos) {
         channelVarNames_.insert(varName);
     }
+
+    // feature-12 批次 1（方案 F）：GcUClosure 生成信号的【单点】清除。
+    // 该信号由 genGcUClosure 在生成点回填（lastClosureIsGcU_ /
+    // lastClosureGcUBase_），本函数内有两处消费者（uClosureVars_ 登记 +
+    // 根化类型推导）；若任一消费者提前清空，后续消费者恒假 → 变量既不登记
+    // 也不根化（T3/T4 缺口的根因）。故统一在此处收尾清除。
+    lastClosureIsGcU_ = false;
+    lastClosureGcUBase_.clear();
+    gcULetDecltypeVars_.clear();
 }
 
 void CodeGenerator::genConstStmt(std::ostream& cpp, const ConstDecl& decl) {
@@ -693,8 +959,14 @@ void CodeGenerator::genConstStmt(std::ostream& cpp, const ConstDecl& decl) {
         if (auto* dct = dynamic_cast<const CallableSemType*>(decl.inferredType))
             if (dct->origins.size() == 1) sig = dct->origins[0].get();
         init = genErasedInitValue(*decl.initializer, sig);
-    } else if (!decl.type && decl.initializer && !init.empty()
+    } else if (decl.initializer && !init.empty()
                && dynamic_cast<const FuncSemType*>(decl.inferredType)) {
+        // bug-130 形态 4（B3）：**标注为具体函数类型**的 `let/const f: fun(int) -> string = single`
+        // 旧守卫是 `!decl.type`（只处理无标注绑定）⇒ 标注形态下具名函数名原样透传，
+        // 产物 `CallableObj<...>* f_raw = single;`（函数指针 → 对象指针）坏 C++。
+        // 去掉守卫后与无标注路径共用同一入口：genFnRefCallableObjValue 只对
+        // 「具名函数名 / 方法值 / 构造器引用」返回包装 IIFE（闭包字面量 / 函数值变量 /
+        // 普通调用返回空串 ⇒ 保持原值透传），不会再写第三份包装。
         std::string wrapped = genFnRefCallableObjValue(*decl.initializer);
         if (!wrapped.empty()) init = wrapped;
     } else if (!decl.type && decl.initializer
@@ -709,17 +981,13 @@ void CodeGenerator::genConstStmt(std::ostream& cpp, const ConstDecl& decl) {
     // CallableObj 值按静态类型根化（与 genLetStmt 同机制；旧 lambda 产物保持 auto）。
     if (!decl.type && decl.inferredType && !init.empty()
         && dynamic_cast<const FuncSemType*>(decl.inferredType)) {
-        auto* fst = static_cast<const FuncSemType*>(decl.inferredType);
+        auto* fst = dynamic_cast<const FuncSemType*>(decl.inferredType);
         static const std::string kClosurePfx = "[&]() -> aura_rt::CallableObj<";
-        bool initIsNewClosure = init.rfind(kClosurePfx, 0) == 0;
-        bool initIsOldLambda = init[0] == '[' && !initIsNewClosure;
-        bool initIsCallableObjFnCall = false;
-        if (auto* ce = dynamic_cast<const CallExpr*>(decl.initializer.get()))
-            if (auto* cid = dynamic_cast<const Identifier*>(ce->callee.get())) {
-                auto rtIt = declaredFunRetTypes_.find(cid->name);
-                if (rtIt != declaredFunRetTypes_.end())
-                    initIsCallableObjFnCall = rtIt->second.find("aura_rt::CallableObj<") == 0;
-            }
+        const bool initIsNewClosure = init.rfind(kClosurePfx, 0) == 0;
+        const bool initIsOldLambda = init[0] == '[' && !initIsNewClosure;
+        // bug-128（B3）：与 genLetStmt 共用同一入口（具名函数 / 方法调用返回 CallableObj）。
+        const bool initIsCallableObjFnCall =
+            decl.initializer && isCallableObjReturningCall(*decl.initializer);
         // record fun 字段读取（const back = box.f）：与 genLetStmt 同——字段槽内
         // CallableObj 指针须按静态类型根化（compact 搬移后调用点 .get() 取新址）
         // bug-74：元素取出的函数值（const g = arr[0]）——与 genLetStmt 同（元素槽内
@@ -735,10 +1003,8 @@ void CodeGenerator::genConstStmt(std::ostream& cpp, const ConstDecl& decl) {
                 ? dynamic_cast<const RecordSemType*>(ma->object->inferredType) : nullptr;
             if (ro) {
                 std::string recKey = ro->canonicalName;
-                size_t lt = recKey.find('<');
-                if (lt != std::string::npos) recKey = recKey.substr(0, lt);
-                auto mIt = recordMethods_.find(recKey);
-                if (mIt == recordMethods_.end() || !mIt->second.count(ma->member))
+                if (const size_t lt = recKey.find('<'); lt != std::string::npos) recKey = recKey.substr(0, lt);
+                if (const auto mIt = recordMethods_.find(recKey); mIt == recordMethods_.end() || !mIt->second.contains(ma->member))
                     initIsFunFieldRead = true;
             }
         }

@@ -187,6 +187,21 @@ public:
     // 列出已加载的 .aurai 文件（用于调试）
     const std::set<std::string>& loadedAurai() const { return loadedAurai_; }
 
+    // feature-13 C0-5 (2026-09-17): builtin module alias support.
+    // Reports whether `prefix` is a loaded builtin module name, i.e. some
+    // .aurai declaration registered a function literally named
+    // "<prefix>.<name>" (see doLoadAurai).
+    // Used by Sema to resolve the alias of `import path as p` back to the
+    // real module name `path`. Does not depend on ModuleManager: the .aurai
+    // loading path already injects module functions by literal name.
+    bool hasModulePrefix(const std::string& prefix) const {
+        if (prefix.empty()) return false;
+        const std::string dot = prefix + ".";
+        for (auto& f : functions_)
+            if (f.name.compare(0, dot.size(), dot) == 0) return true;
+        return false;
+    }
+
     // 内置接口声明（interfaces.aurai），SemAnalyzer::declareTopLevel 注册符号用
     const std::vector<std::unique_ptr<InterfaceDecl>>& auraiInterfaces() const {
         return auraiInterfaces_;
@@ -196,6 +211,7 @@ private:
     void doLoadAurai(const Program& ast) {
         for (auto& d : ast.decls) {
             if (!d) continue;
+            if (isComptimeDecl(*d)) continue;   // feature-21：编译期声明不进内置注册表
             if (auto* td = dynamic_cast<const TypeDecl*>(d.get())) {
                 // .aurai 中的 type Name 是前向声明 — 不覆盖已有类型
                 if (types_.count(td->name)) continue;
@@ -277,6 +293,20 @@ private:
             // CallableSemType（非 GenericSemType）；CodeGen mapNamedType 经 findType
             // 命中本条目输出 CallableErased*。
             {"Callable", {"Callable", true, true, BuiltinPrim::Other, "aura_rt::CallableErased*"}},
+            // feature-21 Phase 5（P5-7，change.md §2.3a）：reflect 模块值类型。
+            // isHeap=false（与 "Path" 同款）；cppType 精确指向 C++ 值类型（mapNamedType 直接输出）。
+            {"Type",   {"Type",   false, true, BuiltinPrim::Other, "aura_rt::reflect::Type"}},
+            {"Field",  {"Field",  false, true, BuiltinPrim::Other, "aura_rt::reflect::Field"}},
+            {"Method", {"Method", false, true, BuiltinPrim::Other, "aura_rt::reflect::Method"}},
+            {"Entry",  {"Entry",  false, true, BuiltinPrim::Other, "aura_rt::reflect::Entry"}},
+            {"Any",    {"Any",    false, true, BuiltinPrim::Other, "aura_rt::reflect::Any"}},
+            {"Config", {"Config", false, true, BuiltinPrim::Other, "aura_rt::reflect::Config"}},
+            // feature-21 P8 阶段 3（D3，change.md 第 3.7 步）：VariantSpec 句柄视图
+            // （不透明值类型，同 Type/Field/Method/Entry）。cppType 必须在 C++ 侧精确指向
+            //   `aura_rt::reflect::VariantSpec`（否则 CodeGen 产空类型 / 坏 C++）；
+            //   `builtins/reflect.aurai` 的 `type VariantSpec` 同批声明（Sema 找类型名），
+            //   但 init() 先跑 ⇒ `types_.count` 命中 ⇒ doLoadAurai 不覆盖 cppType。
+            {"VariantSpec", {"VariantSpec", false, true, BuiltinPrim::Other, "aura_rt::reflect::VariantSpec"}},
         };
 
         // ============================================================
@@ -329,6 +359,15 @@ private:
             // --- Optional<T> 方法 ---
             {"Optional", "is_none", {}, ReturnTypeInfo::Named("bool")},
             {"Optional", "unwrap",  {}, ReturnTypeInfo::Generic(0, "T")},
+
+            // --- feature-21 P8 阶段 3（D3/D6）：enum 变体句柄视图 ---
+            // 与 builtins/reflect.aurai 的同名声明**同源**（`.aurai` 也会登记一遍；本处硬编码
+            //   保证「未 import reflect 也能在 Sema 查表」并锁死 C++ 桥接签名）。
+            // `value()` 返回 `Optional<Any>`（Any 已由阶段 2 登记为值类型）。
+            {"VariantSpec", "name",  {}, ReturnTypeInfo::Named("string")},
+            {"VariantSpec", "tag",   {}, ReturnTypeInfo::Named("int")},
+            {"VariantSpec", "value", {}, ReturnTypeInfo::Optional("Any")},
+            {"Type",        "variants", {}, ReturnTypeInfo::Named("[VariantSpec]")},
         };
 
         // ============================================================
@@ -381,8 +420,15 @@ private:
 
     static ReturnTypeInfo extractReturnType(const TypeExpr* t) {
         if (!t) return ReturnTypeInfo::None();
-        if (auto* nt = dynamic_cast<const NamedType*>(t))
+        if (auto* nt = dynamic_cast<const NamedType*>(t)) {
+            // feature-21 Phase 5（P5-7）：aurai 的 `Optional<X>` 返回类型必须保留元素实参
+            // （`reflect.type -> Optional<Type>`）。旧实现只取基名 "Optional" ⇒
+            // semTypeFromBuiltinReturn 拿不到元素、CodeGen 退化成 BuiltinRegistry 的
+            // `aura_rt::Optional*`（缺模板实参，坏 C++）。typeName 复用 Optional 元素槽。
+            if (nt->name == "Optional" && nt->typeArgs.size() == 1)
+                return ReturnTypeInfo::Optional(typeExprToName(nt->typeArgs[0].get()));
             return ReturnTypeInfo::Named(nt->name);
+        }
         if (auto* lt = dynamic_cast<const ListType*>(t)) {
             std::string inner = typeExprToName(lt->elementType.get());
             return ReturnTypeInfo::Named("[" + inner + "]");
