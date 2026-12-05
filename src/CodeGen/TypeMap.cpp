@@ -287,6 +287,16 @@ std::string CodeGenerator::mapType(const TypeExpr& type) {
                         }
                     }
                 }
+                // feature-21 P8 s2-fix2（T2 连带）：`Any` 变体 —— mapType 产物是
+                // **值结构体**（`aura_rt::reflect::Any`，不以 '*' 结尾），但 v.p 是
+                // GC 指针（GcPtrLayout<Any>），与 isUnionHeapVariant 的显式 Any 分支、
+                // Sema unionVariantGcUnsafe（Any 落末尾 `return true` ⇒ 不进
+                // std::variant、保持 UnionSemType 不折叠）三重对齐 ⇒ 必须进 Variant
+                // 堆封装。否则声明侧 ValueVariant 与表达式侧 Variant* 形态分裂（坏 C++）。
+                if (!heap && v) {
+                    if (auto* n = dynamic_cast<const NamedType*>(v.get()))
+                        if (n->namespacePrefix.empty() && n->name == "Any") heap = true;
+                }
             }
             if (heap) { hasHeap = true; break; }
         }
@@ -504,6 +514,12 @@ std::string CodeGenerator::mapParamType(const TypeExpr& type) {
 // ============================================================
 
 std::string CodeGenerator::mapSemType(const SemType& semType) {
+    // feature-21 P8（2.8 A1/A2）：Any 的声明点替换
+    //   A1：能推断 ⇒ **不生成 Any**，直接用 inner 的 C++ 类型（零成本）
+    //   A2：推断不出 ⇒ 运行期 Any 值
+    if (auto* a = dynamic_cast<const AnySemType*>(&semType)) {
+        return a->inner ? mapSemType(*a->inner) : std::string("aura_rt::reflect::Any");
+    }
     if (auto* p = dynamic_cast<const PrimSemType*>(&semType)) {
         switch (p->kind) {
             case PrimSemType::Int:    return "int32_t";
@@ -684,7 +700,8 @@ void CodeGenerator::genTypeDescriptor(std::ostream& cpp,
                                        const std::string& structName,
                                        const std::vector<std::string>& templateParams,
                                        const std::vector<std::string>& ptrFieldNames,
-                                       const std::vector<std::string>& deferredPtrFieldNames) {
+                                       const std::vector<std::string>& deferredPtrFieldNames,
+                                       const std::vector<std::string>& anyFieldNames) {
     // 构建 C++ 模板前缀: template<typename A, typename B>
     std::string tprefix, tparamsStr;
     if (!templateParams.empty()) {
@@ -705,34 +722,61 @@ void CodeGenerator::genTypeDescriptor(std::ostream& cpp,
 
     if (!isTemplate) {
         // 非模板类型：cpp 中直接定义（现状不变）
-        if (ptrFieldNames.empty()) {
+        if (ptrFieldNames.empty() && anyFieldNames.empty()) {
             cpp << "const aura_rt::TypeDescriptor " << fullName
                 << "::_desc = { sizeof(" << fullName << "), 0, nullptr };\n";
-        } else {
+            return;
+        }
+        if (!ptrFieldNames.empty()) {
             cpp << "static const size_t _" << structName << "_ptrs[] = {";
             for (size_t i = 0; i < ptrFieldNames.size(); ++i) {
                 if (i > 0) cpp << ", ";
                 auto& pf = ptrFieldNames[i];
                 // 视图字段条目格式 "field+ViewType" → offsetof(Self, field) + offsetof(ViewType, self)
+                // feature-21 P8：任意成员路径 "field+<CppType>#<memberPath>"（保留给非 Any 场景）
+                //   → offsetof(Self, field) + offsetof(<CppType>, <memberPath>)
                 auto plus = pf.find('+');
                 if (plus != std::string::npos) {
-                    cpp << "offsetof(" << fullName << ", " << pf.substr(0, plus)
-                        << ") + offsetof(" << pf.substr(plus + 1) << ", self)";
+                    const std::string tail = pf.substr(plus + 1);
+                    const auto hash = tail.find('#');
+                    if (hash == std::string::npos) {
+                        // 既有语义：视图 self 子偏移
+                        cpp << "offsetof(" << fullName << ", " << pf.substr(0, plus)
+                            << ") + offsetof(" << tail << ", self)";
+                    } else {
+                        // 任意成员路径（非 Any 场景；Any 字段已走 _anys 表）
+                        cpp << "offsetof(" << fullName << ", " << pf.substr(0, plus)
+                            << ") + offsetof(" << tail.substr(0, hash) << ", "
+                            << tail.substr(hash + 1) << ")";
+                    }
                 } else {
                     cpp << "offsetof(" << fullName << ", " << pf << ")";
                 }
             }
             cpp << "};\n";
-            cpp << "const aura_rt::TypeDescriptor " << fullName
-                << "::_desc = { sizeof(" << fullName << "), "
-                << ptrFieldNames.size() << ", _"
-                << structName << "_ptrs };\n";
         }
+        // feature-21 P8（D13）：Any 槽表（**字段起始**偏移，kind-aware 扫描）
+        if (!anyFieldNames.empty()) {
+            cpp << "static const size_t _" << structName << "_anys[] = {";
+            for (size_t i = 0; i < anyFieldNames.size(); ++i) {
+                if (i > 0) cpp << ", ";
+                cpp << "offsetof(" << fullName << ", " << anyFieldNames[i] << ")";
+            }
+            cpp << "};\n";
+        }
+        cpp << "const aura_rt::TypeDescriptor " << fullName
+            << "::_desc = { sizeof(" << fullName << "), "
+            << ptrFieldNames.size() << ", "
+            << (ptrFieldNames.empty() ? "nullptr" : "_" + structName + "_ptrs");
+        if (!anyFieldNames.empty()) {
+            cpp << ", " << anyFieldNames.size() << ", _" << structName << "_anys";
+        }
+        cpp << " };\n";
         return;
     }
 
-    // 模板类型：若既无确定指针字段也无延迟字段 → 原快速路径（现状不变）
-    if (ptrFieldNames.empty() && deferredPtrFieldNames.empty()) {
+    // 模板类型：若既无确定指针字段、无延迟字段、也无 Any 字段 → 原快速路径（现状不变）
+    if (ptrFieldNames.empty() && deferredPtrFieldNames.empty() && anyFieldNames.empty()) {
         cpp << tprefix << "const aura_rt::TypeDescriptor " << fullName
             << "::_desc = { sizeof(" << fullName << "), 0, nullptr };\n";
         return;
@@ -760,14 +804,28 @@ void CodeGenerator::genTypeDescriptor(std::ostream& cpp,
         // 逗号不被分裂；offsetof 是宏，多模板参数 Pair2<A, B> 时 g++ 报
         // "macro 'offsetof' passed 3 arguments"）。视图子偏移同样替换。
         cpp << "    __builtin_offsetof(" << fullName << ", " << pf.substr(0, plus) << ")";
-        if (plus != std::string::npos)
-            cpp << " + __builtin_offsetof(" << pf.substr(plus + 1) << ", self)";
+        if (plus != std::string::npos) {
+            const std::string tail = pf.substr(plus + 1);
+            const auto hash = tail.find('#');
+            if (hash == std::string::npos)
+                cpp << " + __builtin_offsetof(" << tail << ", self)";
+            else   // feature-21 P8：任意成员路径（Any 的 v.p）
+                cpp << " + __builtin_offsetof(" << tail.substr(0, hash) << ", "
+                    << tail.substr(hash + 1) << ")";
+        }
         cpp << ",\n";
     }
     for (size_t i = 0; i < deferredPtrFieldNames.size(); ++i) {
         cpp << "    " << genDeferredSelectExpr(fullName, deferredPtrFieldNames, 0, i + 1) << ",\n";
     }
     cpp << "};\n";
+    // feature-21 P8（D13）：Any 槽表（字段起始偏移；kind-aware 扫描）
+    if (!anyFieldNames.empty()) {
+        cpp << tprefix << "static const size_t _" << structName << "_anys[] = {\n";
+        for (const auto& af : anyFieldNames)
+            cpp << "    __builtin_offsetof(" << fullName << ", " << af << "),\n";
+        cpp << "};\n";
+    }
     cpp << tprefix << "constexpr size_t _" << structName << "_cnt = " << ptrFieldNames.size();
     for (auto& df : deferredPtrFieldNames) {
         auto bar = df.find('|');
@@ -788,7 +846,17 @@ void CodeGenerator::genTypeDescriptor(std::ostream& cpp,
         if (i > 0) cpp << ", ";
         cpp << templateParams[i];
     }
-    cpp << "> };\n";
+    cpp << ">";
+    // feature-21 P8（D13）：anySlotCount / anySlotOffsets（省略尾字段的既有形态不变）
+    if (!anyFieldNames.empty()) {
+        cpp << ", " << anyFieldNames.size() << ", _" << structName << "_anys<";
+        for (size_t i = 0; i < templateParams.size(); ++i) {
+            if (i > 0) cpp << ", ";
+            cpp << templateParams[i];
+        }
+        cpp << ">";
+    }
+    cpp << " };\n";
 }
 
 // #54（审查后修正，问题 C）：递归生成「第 k 个有效延迟字段偏移」嵌套条件表达式。
@@ -804,6 +872,9 @@ void CodeGenerator::genTypeDescriptor(std::ostream& cpp,
 // 读越界偏移、或视图 self 漏标）。
 std::string CodeGenerator::viewSlotCoreCond(const std::string& cppType) {
     std::string ptrConv = "std::is_convertible_v<" + cppType + ", aura_rt::GcObject*>";
+    // feature-21 P8（P0-2 第五路径 / 闭包捕获 Any）：不在此加 GcPtrLayout 分支——Any 由
+    //   `GcViewSlot<reflect::Any>` 特化计入（偏移 = 槽 + sizeof(void*)，与 Any 的 v 布局恒等），
+    //   ⇒ 本判据串与既有 CodeGen 测试锁死的形态逐字一致（_ptrs/_cnt 构造性同源，G1）。
     return ptrConv + " || (!" + ptrConv + " && aura_rt::GcViewSlot<" + cppType + ">::value)";
 }
 
@@ -830,6 +901,7 @@ std::string CodeGenerator::genDeferredSelectExpr(
     // 槽偏移 + sizeof(void*)——接口/迭代器视图布局恒为 {fnPtr, self}，self 偏移恒
     // sizeof(void*)（与 iterator.h MapFnIter desc 的 offsetof(Iterator<T>, self) 语义
     // 等价，规避泛型上下文非标准布局 UB 面）。分支判据 = ptrConv（与 cond 同源）
+    // feature-21 P8：Any 的 v.p 也恒在 sizeof(void*)（布局见 reflect.h）⇒ 同一公式
     std::string off = "(" + ptrConv + " ? __builtin_offsetof(" + fullName + ", " + name + ")"
         + " : __builtin_offsetof(" + fullName + ", " + name + ") + sizeof(void*))";
     if (k == 1) {

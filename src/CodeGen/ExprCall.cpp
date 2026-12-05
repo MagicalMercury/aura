@@ -502,6 +502,11 @@ std::string CodeGenerator::genCallExpr(const CallExpr& e, bool isCoroutine) {
     // G3：被 record→view / XFunc 转换的实参 idx → 视图类型标记（genGcRootedArgs
     // 据此走视图值分支，不生成 GcRootHandle<视图> 坏根；见 makeIfaceViewMarker）
     std::map<size_t, std::unique_ptr<SemType>> viewArgTypes;
+    // feature-21 P8 补批（s2-fix1 T1）：被 genAnyParamBoxing 装箱成 `aura_rt::reflect::Any`
+    // **值**（非指针）的实参 idx。genGcRootedArgs 按原堆类型（record/string/list…）判定会
+    // 生成 GcRootHandle<Any>（ptr_ref_ 指向 Any::type_ ⇒ 坏根）⇒ 这些位按非堆处理
+    // （见下方 gcArgs / anyHeapArg 两处）。
+    std::set<size_t> anyValueArgs;
     // #48：非 ctor 调用的泛型形参物化映射（{T:"int32_t"}）——A 遍 fnParamCppTypes_
     // 预存的泛型形参 C++ 类型（如 "aura_rt::Optional<T>*"）在调用点（非模板作用域）
     // 裸 T 未定义，装箱会生成 make_optional<T> 坏 C++；装箱前按实参物化为具体类型
@@ -604,6 +609,27 @@ std::string CodeGenerator::genCallExpr(const CallExpr& e, bool isCoroutine) {
                     && !dynamic_cast<const CallableSemType*>(e.args[i]->inferredType))
                     arg = genErasedInitValue(*e.args[i], nullptr);
                 boxable = false;   // 已包装为 Erased 值，跳过 Optional/Union 装箱
+            }
+            // feature-21 P8 补批（s2-fix1 T1）：标量 Any 形参（`fun f(x: Any)` / ctor 的
+            // Any 形参）→ 实参位装箱（复用 genAnyBoxing，change.md §2.8 ①）。既有
+            // genParamBoxing 只认 Optional/Variant ⇒ 此前 take(5) 直传裸值 → 坏 C++。
+            if (boxable && pCpp == "aura_rt::reflect::Any") {
+                std::string anyBoxed = genAnyParamBoxing(pCpp, *e.args[i], arg);
+                if (!anyBoxed.empty()) arg = anyBoxed;
+                // 形参是标量 Any ⇒ 实参求值结果是 Any **值**（装箱结果，或透传的运行期
+                // Any 变量）⇒ 一律按非堆处理（见下方 gcArgs；否则 GcRootHandle<Any> 坏根）
+                if (!anyBoxed.empty()
+                    || dynamic_cast<const AnySemType*>(e.args[i]->inferredType))
+                    anyValueArgs.insert(i);
+                boxable = false;              // 已处理（genParamBoxing 对 Any 恒返回 ""）
+            }
+            // feature-21 P8 补批（s2-fix1 T3）：`[Any]` 形参 + 列表字面量 → 元素装箱
+            if (boxable && pCpp == "aura_rt::Array<aura_rt::reflect::Any>*") {
+                if (auto* listArg = dynamic_cast<const ListExpr*>(e.args[i].get())) {
+                    std::string anyList = genAnyElemListExpr(*listArg, isCoroutine);
+                    if (!anyList.empty()) arg = anyList;
+                }
+                boxable = false;
             }
             if (boxable) {
                 std::string boxed = genParamBoxing(pCpp, *e.args[i], isCoroutine);
@@ -764,6 +790,7 @@ std::string CodeGenerator::genCallExpr(const CallExpr& e, bool isCoroutine) {
         && (!argExprs.empty() || forceCalleeGuard)) {
         bool anyHeapArg = false;
         for (size_t i = 0; i < argExprs.size(); ++i) {
+            if (anyValueArgs.contains(i)) continue;   // s2-fix1：Any 值实参（非指针）不算堆
             const SemType* ty = nullptr;
             if (auto vit = viewArgTypes.find(i); vit != viewArgTypes.end()) ty = vit->second.get();
             else if (i < e.args.size()) ty = e.args[i]->inferredType;
@@ -854,6 +881,10 @@ std::string CodeGenerator::genCallExpr(const CallExpr& e, bool isCoroutine) {
                 if (auto fit = fnDefaultArgs_.find(calleeName); fit != fnDefaultArgs_.end() && fit->second[i])
                     ty = fit->second[i]->inferredType;
             }
+            // feature-21 P8 补批（s2-fix1 T1）：已装箱成 `Any` **值**的实参按非堆处理
+            // （否则 genGcRootedArgs 生成 GcRootHandle<Any>：ptr_ref_ 指向 Any::type_
+            // 被 GC 当 GcObject* 扫 ⇒ 坏根；Any 的 v.p 由接收方形参的 _any_p_ 根接管）。
+            if (anyValueArgs.contains(i)) ty = nullptr;
             gcArgs.emplace_back(argExprs[i], ty);
         }
         return genGcRootedArgs(gcArgs, callExpr, isCoroutine);

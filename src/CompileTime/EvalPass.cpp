@@ -148,7 +148,20 @@ void EvalPass::walkMetaValues(Program& program) {
 void EvalPass::collectMounts(Program& program) {
     Env env;                                          // 字段值无自由变量
     for (auto& d : program.decls) {
-        if (!d || isComptimeDecl(*d)) continue;
+        if (!d) continue;
+        if (isComptimeDecl(*d)) {
+            // feature-21 P8（F19a）：`#type`/`#fun` 上的 `#X{...}` 构造前缀**不支持**（规范 §6.2
+            //   的四目标是 type/method/interface/fun，`#type`/`#fun` 声明自身不在其中）。
+            //   P1-2 要求「实现或报错，不得静默」→ 选**报错**：实现会让「元数据挂在元数据声明上」
+            //   产生一层无消费方的记录（`#type` 不进运行期类型表），语义模糊。
+            for (auto& p : d->metaPrefixes) {
+                if (auto* mc = dynamic_cast<MetaConstructExpr*>(p.get()))
+                    diag_.error(mc->line, mc->col,
+                                "metadata '" + mc->typeName + "' cannot be mounted on a compile-time "
+                                "declaration ('#type' / '#fun'); mount it on a type/method/interface/fun");
+            }
+            continue;
+        }
         std::set<std::string> seenTypes;
         int order = 0;
         // 反序：metaPrefixes 按源码序 push ⇒ 最近的在末尾
@@ -374,7 +387,59 @@ void EvalPass::collectRuntimeNames(const BlockStmt& block, std::set<std::string>
 // 声明层（1A）
 // ============================================================
 
+// feature-21 P8（B7/F23）：类型槽的递归下钻 —— 表达式位（数组长度 / `#fixed` 的实参）
+// 走 `walkExpr` 求值回写；类型节点本身只递归。
+// 注：`src/AST/Type.h` 的 `ListType` **没有**长度字段（Parser 只解析 `[T]`），
+//   因此本函数当前遍历的表达式位为空；保留递归结构以承接 sized-array / `#fixed` 语法。
+void EvalPass::walkTypeExpr(TypeExpr* t) {
+    if (!t) return;
+    if (auto* l = dynamic_cast<ListType*>(t)) {
+        walkTypeExpr(l->elementType.get());
+        return;
+    }
+    // `#fixed(int, #n)`：Sema 侧落成 NamedType 的 typeArgs（若语法存在）
+    if (auto* n = dynamic_cast<NamedType*>(t)) {
+        for (auto& a : n->typeArgs) walkTypeExpr(a.get());
+        return;
+    }
+    if (auto* u = dynamic_cast<UnionType*>(t)) { for (auto& x : u->types) walkTypeExpr(x.get()); return; }
+    if (auto* r = dynamic_cast<RecordType*>(t)) { for (auto& f : r->fields) walkTypeExpr(f.type.get()); return; }
+    if (auto* tp = dynamic_cast<TupleTypeExpr*>(t)) { for (auto& e : tp->elementTypes) walkTypeExpr(e.get()); return; }
+    if (auto* fn = dynamic_cast<FunctionType*>(t)) {
+        for (auto& p : fn->paramTypes) walkTypeExpr(p.get());
+        walkTypeExpr(fn->returnType.get());
+        return;
+    }
+    if (auto* en = dynamic_cast<EnumTypeExpr*>(t)) { for (auto& b : en->bindingTypes) walkTypeExpr(b.get()); return; }
+}
+
 void EvalPass::walkDecl(Decl& d) {
+    // feature-21 P8（B7，F23）：类型位求值 —— 数组长度与 `#fixed(...)` 里的 `#const` 必须求值。
+    //   既有 walkDecl 只走 body / 默认参数 ⇒ 类型槽里的 `#n` 永不求值（静默留 `#n`）。
+    //   位置：**声明级**（不受 isComptimeDecl 早退影响 —— `#type` 的字段类型同样要能求值）。
+    //   注：当前 Parser 只产出 `[T]`（无 sized-array）/ 无 `#fixed` 语法 ⇒ 本递归是
+    //   类型槽求值的**统一入口**；一旦语法落地即自动覆盖，无需再改求值侧。
+    if (phase_ == Phase::Meta) {
+        if (auto* td = dynamic_cast<TypeDecl*>(&d)) walkTypeExpr(td->type.get());
+        if (auto* mt = dynamic_cast<MetaTypeDecl*>(&d)) {
+            for (auto& f : mt->fields) walkTypeExpr(f.type.get());
+        }
+        if (auto* fd = dynamic_cast<FunDecl*>(&d)) {
+            if (fd->returnType) walkTypeExpr(fd->returnType.get());
+            for (auto& p : fd->params) walkTypeExpr(p.type.get());
+        }
+        if (auto* md = dynamic_cast<MethodDecl*>(&d)) {
+            if (md->returnType) walkTypeExpr(md->returnType.get());
+            for (auto& p : md->params) walkTypeExpr(p.type.get());
+            for (auto& ta : md->implTypeArgs) walkTypeExpr(ta.get());
+        }
+        if (auto* id = dynamic_cast<InterfaceDecl*>(&d)) {
+            for (auto& sig : id->methods) {
+                if (sig.returnType) walkTypeExpr(sig.returnType.get());
+                for (auto& p : sig.params) walkTypeExpr(p.type.get());
+            }
+        }
+    }
     if (isComptimeDecl(d)) return;                 // 1A：不进入 #fun/#type/#const 体
 
     // feature-21 Phase 4a §3.3/§3.4：挂载前缀（`#X{...}` / `#X(...)`）的字段值在

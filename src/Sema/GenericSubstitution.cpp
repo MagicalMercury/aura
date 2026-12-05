@@ -61,6 +61,12 @@ static bool needsExpectedType(const ASTNode& arg) {
 
 std::unique_ptr<SemType> SemAnalyzer::substitute(
     const SemType& type, const std::string& genericName, const SemType& concrete) {
+    // feature-21 P8：Any 的 inner 递归替换（applyGenericMap 经本函数实现 2.7 的要求）
+    if (auto* a = dynamic_cast<const AnySemType*>(&type)) {
+        auto n = std::make_unique<AnySemType>();
+        if (a->inner) n->inner = substitute(*a->inner, genericName, concrete);
+        return n;
+    }
     // GenericSemType(name) → concrete；否则深拷贝
     if (auto* g = dynamic_cast<const GenericSemType*>(&type)) {
         if (g->name == genericName) return concrete.clone();

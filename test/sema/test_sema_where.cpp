@@ -176,12 +176,26 @@ TEST(sema_where, w13_call_bound_mismatch_on_interface_value) {
 }
 
 // W13b：用户 record 显式 `impl Iterator<string>`，传给要求 `Iterator<int>` 的 collect
-// —— 裸名匹配（已知降级）⇒ 固化「通过」行为（精确实参比较留 Phase 8）
-TEST(sema_where, w13b_bare_name_match_is_known_degradation) {
+// —— feature-21 P8（B8）起 `implHas` **精确比较**接口泛型实参 ⇒ 拒绝。
+// （Phase 7 的「按裸名等价」是已知降级，已由 Phase 8 取代；源码不变，只改断言方向。）
+TEST(sema_where, w13b_impl_typeargs_mismatch_is_rejected) {
     DiagnosticEngine diag;
     analyzeSource(std::string(kPrelude) +
                       " type S = { v: int }"
                       " fun (self S impl Iterator<string>) next() -> Optional<string> { return none() }"
+                      " fun collect(it: <It>) where { It impl Iterator<int> } { }"
+                      " fun caller() { let s: S = { v = 1 }; collect(s) }",
+                  diag);
+    EXPECT_DIAG_CONTAINS(diag, "does not implement");
+}
+
+// W13c（T46 的真源）：同实参 `impl Iterator<int>` + 要求 `Iterator<int>` ⇒ 照常通过。
+// 判别力：与 W13b 只差 impl 的实参（string → int），用于锁定「精确比较」不是「一律拒绝」。
+TEST(sema_where, w13c_impl_typeargs_match_passes) {
+    DiagnosticEngine diag;
+    analyzeSource(std::string(kPrelude) +
+                      " type S = { v: int }"
+                      " fun (self S impl Iterator<int>) next() -> Optional<int> { return none() }"
                       " fun collect(it: <It>) where { It impl Iterator<int> } { }"
                       " fun caller() { let s: S = { v = 1 }; collect(s) }",
                   diag);
@@ -206,6 +220,51 @@ TEST(sema_where, w18_call_site_where_violation) {
                       " fun caller() { let p: Point = { x = 1 }; let r = need(p) }",
                   diag);
     EXPECT_DIAG_CONTAINS(diag, "does not implement 'Cmp'");
+}
+
+// ============================================================
+// feature-21 Phase 8（B8）：union 判等的 Comparable 变体检查 / Callable 标注约束
+// ============================================================
+
+// T48（= change.md §3.7 的 T48）：union 接收者 `v == v` —— B 变体缺 Comparable ⇒ 报错。
+// 判别力：A 有 `impl Comparable<A>`，B 无；若逐变体检查缺失则静默通过（本用例即红）。
+TEST(sema_where, t48_union_eq_requires_comparable_on_each_variant) {
+    DiagnosticEngine diag;
+    analyzeSource(
+        "type A = { x: int }"
+        " type B = { y: int }"
+        " fun (self A impl Comparable<A>) cmp(o: A) -> int { return 0 }"
+        " fun f(v: A | B) { if v == v { } }",
+        diag);
+    EXPECT_DIAG_CONTAINS(diag, "does not implement Comparable");
+}
+
+// T49（= change.md §3.7 的 T49）——**P8 收口（方案 B）后由「无错」改为「预期该错误」**：
+// 泛型函数值（签名含自由泛型）不能存入 `Callable`，**含 `Callable<int>` 这种带参写法**。
+//
+// 判据链：
+//   · `g<T>(x: T) -> T` 的函数值签名 `(<T>) -> <T>` 含自由泛型 ⇒ rejectPolymorphicCallableInit
+//     命中（target 是 CallableSemType、init 是 FuncSemType、containsUnresolvedGeneric）。
+//   · `Callable` 是**内置非泛型类型**（BuiltinRegistry.h:295），`semTypeFromAuraName` 对名字
+//     "Callable" 无条件返回 CallableSemType（SemTypeUtils.cpp:98-101）⇒ `Callable<int>` 的
+//     `<int>` **被静默忽略**（既有缺口，Sema 不校验内置类型参数个数；本批不改，已列遗留）。
+//   · 旧行为为何不成立（实测证据，本批 T49 改造时复跑）：关掉判据后该形态 Sema 放行，
+//     产物为 `int32_t need(aura_rt::CallableErased<int32_t>* f_raw);` /
+//     `aura_rt::CallableErased<int32_t>* c_raw = g;` ⇒ g++ 直接报
+//     `error: 'aura_rt::CallableErased' is not a template`（runtime/builtin/callable.h:133
+//     是 `struct CallableErased final : GcObject`，非模板）——即**该形态本来就不被支持**。
+TEST(sema_where, t49_callable_annotation_rejects_generic_function) {
+    DiagnosticEngine diag;
+    analyzeSource(
+        "fun need(f: Callable<int>) -> int { return f(1) }"
+        " fun g<T>(x: T) -> T { return x }"
+        " fun caller() { let c: Callable<int> = g  need(c) }",
+        diag);
+    EXPECT_TRUE(diag.hasErrors());
+    EXPECT_EQ(diag.errorCount(), 1);   // 恰好 1 条（不级联到 need(c) 的 erased 调用）
+    EXPECT_DIAG_CONTAINS(diag, "polymorphic function value");
+    // 反向断言：不得级联出 erased 调用文案（inferCallableCall 的「已有诊断不叠加」守卫）
+    EXPECT_FALSE(hasErrorContaining(diag, "erased 'Callable' call"));
 }
 
 // ============================================================
@@ -345,12 +404,22 @@ TEST(sema_where, w15_closure_call_site_implicit_where) {
     EXPECT_EQ(diag.errorCount(), 1);   // 恰好 1 条（不重复报、不级联）
 }
 
-// W15b：防御用例——`let m: Callable = make_mapper()` 的**标注**形态。
-// 实测：`callableOriginsFromType`（SemTypeUtils.cpp）对「含未绑定泛型的 FuncSemType」
-// 返回空 origins ⇒ CallableSemType 变 erased，调用点走 inferCallableCall 的 erased 分支，
-// 报既有文案 `cannot infer result of erased 'Callable' call`。
-// ⇒ B″ 的 where 在该形态下**不可达**（W15 因此必须用无标注的 `let m = make_mapper()`）。
-TEST(sema_where, w15b_callable_annotation_erases_where) {
+// W15b：`let m: Callable = make_mapper()` 的**标注**形态。
+// ⚠️ feature-21 P8 收口（s6-fix3，方案 B，2026-12-04 主人裁定）：
+//   多态函数值（签名含**自由泛型** T/U，如 `fun([T], fun(T)->U) -> [U]`）**无法擦除**
+//   进 `Callable`——C++ 侧 `CallableErased*` 是单签名容器，rank-2 的参数/返回类型只能
+//   写 `auto`（旧产物 `CallableObj<Array<auto>*, ...>` 坏 C++），运行时也无契约可依
+//   ⇒ **编译期拒绝**（Sema：rejectPolymorphicCallableInit）。
+//
+//   历史沿革（为什么不再是原来的断言）：
+//     · P8 阶段 6（6.6）：origins 保留、擦除下移到 CodeGen 包装侧 ⇒ 调用点报精确
+//       where 诊断（`'Point' does not implement 'Cmp'`）。
+//     · s6-fix2：CodeGen 改用「运行时抛 runtime_error」占位（= 静默降级）。
+//     · 方案 B（本批）：两者都撤 —— 诊断前移到**声明点**，CodeGen 无占位。
+//   · 无标注形态（W15：`let m = make_mapper()`）不受影响，仍走精确 where 诊断。
+//   · 恰好 1 条：调用点**不得**级联出 `erased 'Callable' call`（inferCallableCall 的
+//     erased 分支有「已有诊断不叠加」守卫，s6-fix3）。
+TEST(sema_where, w15b_callable_annotation_rejects_polymorphic_value) {
     DiagnosticEngine diag;
     analyzeSource(std::string(kPrelude) +
                       " fun make_mapper() throws -> fun([T], fun(T) -> U) -> [U]"
@@ -365,10 +434,42 @@ TEST(sema_where, w15b_callable_annotation_erases_where) {
                       " }",
                   diag);
     EXPECT_TRUE(diag.hasErrors());
-    EXPECT_EQ(diag.errorCount(), 1);   // erased 边界只报 1 条
-    EXPECT_DIAG_CONTAINS(diag, "erased 'Callable' call");
-    // B″ 的 where 文案不应出现（该形态下 where 不可达，见上方注释）
-    EXPECT_FALSE(hasErrorContaining(diag, "does not implement"));
+    EXPECT_EQ(diag.errorCount(), 1);   // 恰好 1 条（不重复报、不级联到调用点）
+    EXPECT_DIAG_CONTAINS(diag, "polymorphic function value");
+    // 反向断言：旧文案（erased 降级）不得再出现（防旧路径残留）
+    EXPECT_FALSE(hasErrorContaining(diag, "erased 'Callable' call"));
+}
+
+// ============================================================
+// feature-21 P8 收口（s6-fix3）：T65 改造
+// `Callable` 持**多签名**（origins ≥ 2）时的 **erased 分派**（Sema 侧无诊断）。
+//
+// ⚠️ 用途变化（原「多签名 where」在方案 B 下**不可构造**）：
+//   · 唯一能制造「Callable + 带 where 的泛型 origin」的路径
+//     `let c: Callable = make_mapper()` 现在被编译期拒绝（T2 / W15b）
+//     ⇒ Callable 上不再存在「带 where 的 origin」。
+//   · s6-fix1 在 `inferCallableCall` 多签名分支加的 `evaluateWhere(..., quiet=true)`
+//     **保留**：对无 where 的签名是 no-op；`CallInfer.cpp` 该处已加注释说明
+//     「Callable 场景已无法构造带 where 的 origin，此判定为将来多态擦除预留」。
+//   · 本用例保留「多签名 erased 分派」的覆盖（与 s6-fix2 的 p_multi_run 同形）：
+//     两个**具体签名**（形参类型不同 ⇒ 每个调用点恰一个候选匹配）重赋值。
+//     真正的 CG 侧重签名分支覆盖在 test/compile_time/test_p8_s6fix2.cpp 的 T66。
+// ============================================================
+TEST(sema_where, t65_callable_multi_origin_erased_dispatch) {
+    DiagnosticEngine diag;
+    analyzeSource(std::string(kPrelude) +
+                      " fun a(x: int) -> string { return \"a\" }"
+                      " fun b(s: string) -> int { return 1 }"
+                      " fun caller() throws {"
+                      " let c: Callable = a;"
+                      " c = b;"
+                      " let r2 = c(\"z\");"
+                      " c = a;"
+                      " let r1 = c(2)"
+                      " }",
+                  diag);
+    // 多签名 erased 分派：Sema 不报错（实参只与其中一个候选匹配）
+    EXPECT_NO_ERRORS(diag);
 }
 
 // ============================================================
@@ -453,4 +554,68 @@ TEST(sema_where, w16c_cross_module_function_where_violation) {
     std::filesystem::remove_all(dir);
     EXPECT_FALSE(ok);
     EXPECT_DIAG_CONTAINS(diag, "does not implement 'Comparable'");
+}
+
+// ============================================================
+// feature-21 Phase 8（B8/F26）：跨模块 where 的 T47 / T50b
+// ============================================================
+
+// T47（= change.md §3.7 的 T47）：跨模块**函数** where —— 依赖模块的
+// `fun need<T> where { T impl Cmp }` 在导入方用不满足约束的 Point 调用 ⇒ 诊断命中。
+TEST(sema_where, t47_cross_module_function_where_violation) {
+    auto dir = whereModTempDir();
+    writeWhereMod(dir, "llib.aura",
+        "pub interface Cmp { cmp(other: int) -> int }\n"
+        "pub type User = { v: int }\n"
+        "pub fun (self User impl Cmp) cmp(other: int) -> int { return 0 }\n"
+        "pub fun need(a: <T>) -> T where { T impl Cmp } { return a }\n");
+    std::string entry = writeWhereMod(dir, "main.aura",
+        "import \"llib.aura\" as lib\n"
+        "type Point = { x: int }\n"
+        "fun main(io: Io) { let p: Point = { x = 1 }; let r = lib.need(p) }\n");
+    DiagnosticEngine diag;
+    const bool ok = analyzeFile(entry, diag);
+    EXPECT_FALSE(ok);
+    EXPECT_DIAG_CONTAINS(diag, "does not implement 'Cmp'");
+    // 正向（6.4 的 `impls` 导出链判别）：lib.User 的 `impl Cmp` 随导出表带回，
+    // 导入方 `lib.need(lib.User)` 必须通过——不导出 impl 时这里会误报。
+    std::string okEntry = writeWhereMod(dir, "main_ok.aura",
+        "import \"llib.aura\" as lib\n"
+        "fun main(io: Io) { let u: lib.User = { v = 1 }; let r = lib.need(u) }\n");
+    {
+        DiagnosticEngine okDiag;
+        const bool ok2 = analyzeFile(okEntry, okDiag);
+        EXPECT_TRUE(ok2);
+        if (okDiag.hasErrors()) aura_test::fail(__FILE__, __LINE__, "diag: " + allErrorsOf(okDiag));
+    }
+    std::filesystem::remove_all(dir);
+}
+
+// T50b（= change.md §3.7 的 T50b）：跨模块泛型 **type** 的 where（`typeWhere`）——
+// 正向：int 满足内置 Comparable ⇒ 通过；负向：Q 无 impl ⇒ 诊断命中。
+// 判别点：只有 `ModuleExports::typeWhere` 真的随导入带回 `sym.where`，负向才报。
+TEST(sema_where, t50b_cross_module_generic_type_where) {
+    auto dir = whereModTempDir();
+    writeWhereMod(dir, "llib.aura",
+        "pub type Grid<T> where { T impl Comparable<T> } = { item: T }\n");
+    std::string okEntry = writeWhereMod(dir, "main_ok.aura",
+        "import \"llib.aura\" as lib\n"
+        "fun f(g: lib.Grid<int>) { }\n");
+    {
+        DiagnosticEngine diag;
+        const bool ok = analyzeFile(okEntry, diag);
+        EXPECT_TRUE(ok);
+        if (diag.hasErrors()) aura_test::fail(__FILE__, __LINE__, "diag: " + allErrorsOf(diag));
+    }
+    std::string badEntry = writeWhereMod(dir, "main_bad.aura",
+        "import \"llib.aura\" as lib\n"
+        "type Q = { z: int }\n"
+        "fun f(g: lib.Grid<Q>) { }\n");
+    {
+        DiagnosticEngine diag;
+        const bool ok = analyzeFile(badEntry, diag);
+        EXPECT_FALSE(ok);
+        EXPECT_DIAG_CONTAINS(diag, "does not implement 'Comparable'");
+    }
+    std::filesystem::remove_all(dir);
 }

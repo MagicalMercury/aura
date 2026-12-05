@@ -153,6 +153,22 @@ std::unique_ptr<SemType> EnumSemType::clone() const {
 }
 
 // ============================================================
+// AnySemType（feature-21 P8，A1/A2）
+// ============================================================
+bool AnySemType::equals(const SemType& other) const {
+    auto* o = dynamic_cast<const AnySemType*>(&other);
+    if (!o) return false;
+    if (!inner || !o->inner) return !inner && !o->inner;   // 都空 ⇒ 等；一空一非空 ⇒ 不等
+    return inner->equals(*o->inner);
+}
+std::string AnySemType::toString() const { return inner ? ("Any<" + inner->toString() + ">") : "Any"; }
+std::unique_ptr<SemType> AnySemType::clone() const {
+    auto n = std::make_unique<AnySemType>();
+    if (inner) n->inner = inner->clone();
+    return n;
+}
+
+// ============================================================
 // ListSemType
 // ============================================================
 bool ListSemType::equals(const SemType& other) const {

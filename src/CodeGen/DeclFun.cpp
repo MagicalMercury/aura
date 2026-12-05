@@ -18,6 +18,7 @@ void CodeGenerator::clearVarTrackingState() {
     gcRootTypes_.clear();
     viewRootVarNames_.clear();
     viewRootTypes_.clear();
+    anyValueVarNames_.clear();   // D13：Any 变量名集合（函数级隔离）
 }
 
 void CodeGenerator::registerParamTracking(const Param& p) {
@@ -169,6 +170,7 @@ void CodeGenerator::genFunDecl(std::ostream& h, std::ostream& cpp,
     gcRootTypes_.clear();
     viewRootVarNames_.clear();
     viewRootTypes_.clear();
+    anyValueVarNames_.clear();   // D13：Any 变量名集合（函数级隔离）
     const auto savedCallableObjVars = callableObjVars_;   // feature-06：函数级快照（尾部恢复）
     ioInScope_ = false;
     for (auto& p : decl.params) {
@@ -218,6 +220,13 @@ void CodeGenerator::genFunDecl(std::ostream& h, std::ostream& cpp,
         } else if (isIfaceViewTypeName(ptype)) {
             out << "  aura_rt::ViewRoot<decltype(" << varName << "_raw)> "
                 << varName << "(" << varName << "_raw);\n";
+        } else if (ptype == "aura_rt::reflect::Any") {
+            // feature-21 P8（2.8 / P0-2 第二路径）：Any 形参 —— v.p 是 GC 指针，
+            //   Ref 模式根把 ptr_ref_ 指到形参自身的 v.p（之后形参被改写，GC 读到新值）。
+            out << "  aura_rt::GcRootHandle<aura_rt::GcObject*> _any_p_" << varName
+                << "(" << varName << ".v.p);\n";
+            // D13：登记 Any 变量名 —— 闭包捕获时 desc 走 anySlotOffsets（kind-aware）
+            anyValueVarNames_.insert(varName);
         }
     }
     // ---- 🔴 feature-18 P4a 批 2（A7a，change.md §3.2 / §3.1.3）：函数体入口注入逻辑栈帧 ----
@@ -783,6 +792,13 @@ void CodeGenerator::genMethodDecl(std::ostream& h, std::ostream& cpp,
         } else if (isIfaceViewTypeName(ptype)) {
             out << "  aura_rt::ViewRoot<decltype(" << varName << "_raw)> "
                 << varName << "(" << varName << "_raw);\n";
+        } else if (ptype == "aura_rt::reflect::Any") {
+            // feature-21 P8（2.8 / P0-2 第二路径）：Any 形参 —— v.p 是 GC 指针，
+            //   Ref 模式根把 ptr_ref_ 指到形参自身的 v.p（之后形参被改写，GC 读到新值）。
+            out << "  aura_rt::GcRootHandle<aura_rt::GcObject*> _any_p_" << varName
+                << "(" << varName << ".v.p);\n";
+            // D13：登记 Any 变量名 —— 闭包捕获时 desc 走 anySlotOffsets（kind-aware）
+            anyValueVarNames_.insert(varName);
         }
     }
     // ---- 🔴 feature-18 P4a 批 2（A7b，change.md §3.2）：方法体入口注入逻辑栈帧 ----
@@ -897,6 +913,13 @@ void CodeGenerator::genConstructor(std::ostream& cpp, const MethodDecl& decl) {
         } else if (isIfaceViewTypeName(ptype)) {
             out << "  aura_rt::ViewRoot<decltype(" << varName << "_raw)> "
                 << varName << "(" << varName << "_raw);\n";
+        } else if (ptype == "aura_rt::reflect::Any") {
+            // feature-21 P8（2.8 / P0-2 第二路径）：Any 形参 —— v.p 是 GC 指针，
+            //   Ref 模式根把 ptr_ref_ 指到形参自身的 v.p（之后形参被改写，GC 读到新值）。
+            out << "  aura_rt::GcRootHandle<aura_rt::GcObject*> _any_p_" << varName
+                << "(" << varName << ".v.p);\n";
+            // D13：登记 Any 变量名 —— 闭包捕获时 desc 走 anySlotOffsets（kind-aware）
+            anyValueVarNames_.insert(varName);
         }
     }
     for (auto& p : decl.params) {

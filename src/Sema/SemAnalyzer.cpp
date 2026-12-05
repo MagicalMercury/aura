@@ -295,7 +295,20 @@ void SemAnalyzer::importExports(const std::string& alias, const ModuleExports& e
         sym.name = alias.empty() ? name : (alias + "." + name);
         sym.type = type->clone();
         if (sym.type) qualifyRecordTypes(sym.type, alias);
+        // feature-21 P8（P1-8）：跨模块泛型 type 的 where 随类型一起导入
+        if (auto it = exports.typeWhere.find(name); it != exports.typeWhere.end())
+            sym.where = it->second;
+        // P8（T50b 必要项）：泛型形参表 —— 否则 applyTypeArgs 不执行、where 静默跳过
+        if (auto it = exports.typeParams.find(name); it != exports.typeParams.end())
+            sym.typeParams = it->second;
         symtab_.defineGlobal(std::move(sym));
+    }
+    // feature-21 P8（P1-8）：显式 impl 合并进本模块 map（键 = alias + "::" + recordKey，
+    // 与 importedMethods_ 的 :310 同款）。容器类型不同（map vs unordered_map）⇒ 逐条拷贝。
+    for (const auto& [key, recs] : exports.impls) {
+        const std::string qkey = alias.empty() ? key : (alias + "::" + key);
+        auto& dst = recordImplIfaces_[qkey];
+        dst.insert(dst.end(), recs.begin(), recs.end());
     }
     auto qualified = [&](const std::string& name) {
         return alias.empty() ? name : (alias + "." + name);
@@ -355,6 +368,8 @@ ModuleExports SemAnalyzer::extractExports() const {
             switch (sym.kind) {
                 case SymKind::TypeAlias:
                     e.types[name] = sym.type ? sym.type->clone() : ErrorSemType::make();
+                    e.typeWhere[name] = sym.where;             // feature-21 P8（P1-8）：类型侧 where
+                    e.typeParams[name] = sym.typeParams;       // P8：跨模块泛型实参替换/where 检查所需
                     // ctorDeclared：无参构造函数 ctorParams 为空，不能用 !empty() 判断
                     if (sym.ctorDeclared) {
                         const SemType* ctorRet = sym.ctorReturnType ? sym.ctorReturnType.get()
@@ -393,6 +408,9 @@ ModuleExports SemAnalyzer::extractExports() const {
         for (auto& s : it->second) sigs.push_back(cloneMethodSig(s));
         e.methods[key] = std::move(sigs);
     }
+    // feature-21 P8（P1-8/P0-4）：显式 impl 随模块导出（跨模块 `where { T impl I }` 判定用）。
+    // 容器类型不同（std::map vs std::unordered_map）⇒ **不能整体赋值**，逐条拷。
+    for (const auto& [recKey, recs] : recordImplIfaces_) e.impls.emplace(recKey, recs);
     return e;
 }
 
@@ -520,10 +538,12 @@ std::string SemAnalyzer::resolveSelfTarget(const Decl& decl) const {
 // ============================================================
 
 // 对一个 where 子句求值（genericMap = 类型参数 → 实际 SemType）。
-// 返回 false = 已报错。Pack 内部 AND。
+// 返回 false = 不满足（quiet=false 时已报错）。Pack 内部 AND。
+// feature-21 P8 阶段 6 补批（B4/F27）：quiet=true 时**不产生诊断**（`inferCallableCall`
+//   多签名分支用「满足 / 不满足」筛选候选，失败只排除候选、不报错）。
 bool SemAnalyzer::evaluateWhere(const WhereClause& where,
                                 const std::map<std::string, std::unique_ptr<SemType>>& genericMap,
-                                const ASTNode& at) {
+                                const ASTNode& at, bool quiet) {
     bool ok = true;
     for (const auto& item : where.items) {
         auto it = genericMap.find(item.target);
@@ -537,7 +557,7 @@ bool SemAnalyzer::evaluateWhere(const WhereClause& where,
         if (auto* g = dynamic_cast<const GenericSemType*>(it->second.get());
             g && g->resolvedName.empty()) continue;
         if (!item.hasBound) continue;                           // 审查 1.1：hasBound 是标志，bound 是值
-        ok = evaluateBound(item.bound, *it->second, item.target, at) && ok;
+        ok = evaluateBound(item.bound, *it->second, item.target, at, &genericMap, quiet) && ok;
     }
     return ok;
 }
@@ -554,7 +574,8 @@ const FunDecl* SemAnalyzer::lookupComptimeFun(const std::string& name) const {
 // feature-21 Phase 7：调用 `by #f` 谓词（收 #reflect.Type，返 bool）。
 // `callMountPredicate` 的 bool 校验失败以 `ct::EvalFailure` 抛出（Evaluator.h:224），
 // 这里就地转成 Sema 诊断（否则异常会逃出 analyze）。谓词返回 false 不是异常，由调用方报错。
-bool SemAnalyzer::callTypePredicate(const FunDecl& pred, const SemType& concrete, const ASTNode& at) {
+bool SemAnalyzer::callTypePredicate(const FunDecl& pred, const SemType& concrete, const ASTNode& at,
+                                    bool quiet) {
     if (!evaluator_) return true;                       // 未注入 ⇒ 保守放行（S3 前）
     const std::string name = semTypeDisplayName(concrete);   // 审查 1.2：typeNameOf 不存在
     const std::string kind = semTypeKind(concrete);          // 同上
@@ -566,13 +587,16 @@ bool SemAnalyzer::callTypePredicate(const FunDecl& pred, const SemType& concrete
         return evaluator_->callMountPredicate(pred, {}, view, at);
     } catch (const ct::EvalFailure& f) {
         // 唯一 bool 校验点：`'by #f' predicate must return bool`（原样转诊断）
-        error(at, f.message);
+        // feature-21 P8 阶段 6 补批（B4/F27）：quiet ⇒ 只判「不满足」，不转诊断
+        if (!quiet) error(at, f.message);
         return false;
     }
 }
 
 bool SemAnalyzer::evaluateBound(const Bound& b, const SemType& concrete,
-                                const std::string& target, const ASTNode& at) {
+                                const std::string& target, const ASTNode& at,
+                                const std::map<std::string, std::unique_ptr<SemType>>* genericMap,
+                                bool quiet) {
     switch (b.kind) {
         case Bound::Kind::Impl: {
             // 约束侧的实参先 resolveType 成 SemType（生命周期：resolved 容器保证存活）
@@ -580,29 +604,54 @@ bool SemAnalyzer::evaluateBound(const Bound& b, const SemType& concrete,
             std::vector<const SemType*> argPtrs;
             for (const auto& te : b.implArgs) {
                 if (!te) continue;
+                // feature-21 P8（T50b）：约束实参里的泛型形参（`Comparable<T>` 的 T）先按
+                //   genericMap 代入。跨模块时该 T 是依赖模块的 GenericParam，本模块符号表
+                //   没有它 ⇒ 直接 resolveType 会误报 undefined type 'T'。
+                if (genericMap) {
+                    const std::string* pname = nullptr;
+                    if (auto* nt = dynamic_cast<const NamedType*>(te.get());
+                        nt && nt->namespacePrefix.empty() && nt->typeArgs.empty())
+                        pname = &nt->name;
+                    else if (auto* gt = dynamic_cast<const GenericTypeRef*>(te.get()))
+                        pname = &gt->name;
+                    if (pname) {
+                        auto mit = genericMap->find(*pname);
+                        if (mit != genericMap->end() && mit->second) {
+                            resolved.push_back(mit->second->clone());
+                            argPtrs.push_back(resolved.back().get());
+                            continue;
+                        }
+                    }
+                }
                 resolved.push_back(resolveType(*te));          // 存容器保证存活
                 argPtrs.push_back(resolved.back().get());
             }
             if (!implHas(concrete, b.name, argPtrs)) {
-                error(at, "'" + semTypeDisplayName(concrete) + "' does not implement '" + b.name + "'"
-                          + " (required by 'where { " + target + " ... }')");
+                // feature-21 P8 阶段 6 补批（B4/F27）：quiet ⇒ 只判「不满足」不报诊断
+                if (!quiet)
+                    error(at, "'" + semTypeDisplayName(concrete) + "' does not implement '" + b.name + "'"
+                              + " (required by 'where { " + target + " ... }')");
                 return false;
             }
             return true;
         }
         case Bound::Kind::Pack: {
             bool ok = true;
-            for (const auto& sub : b.pack) ok = evaluateBound(sub, concrete, target, at) && ok;
+            for (const auto& sub : b.pack)
+                ok = evaluateBound(sub, concrete, target, at, genericMap, quiet) && ok;
             return ok;
         }
         case Bound::Kind::By: {
             // 审查 1.16：DeclIndex 的查询 API 以实测为准（plan 的 `index_.fun(name, modulePath_)` 未核实）
             const FunDecl* f = lookupComptimeFun(b.name);
-            if (!f) { error(at, "unknown compile-time function '#" + b.name + "'"); return false; }
+            if (!f) {
+                if (!quiet) error(at, "unknown compile-time function '#" + b.name + "'");
+                return false;
+            }
             const int before = diag_.errorCount();
-            if (!callTypePredicate(*f, concrete, at)) {
+            if (!callTypePredicate(*f, concrete, at, quiet)) {
                 // 谓词抛 EvalFailure（如返回非 bool）时 callTypePredicate 已转诊断 ⇒ 不重复报
-                if (diag_.errorCount() == before) {
+                if (!quiet && diag_.errorCount() == before) {
                     error(at, "constraint 'by #" + b.name + "' returned false for '"
                               + semTypeDisplayName(concrete) + "'");
                 }
@@ -627,7 +676,7 @@ std::string SemAnalyzer::semTypeDisplayName(const SemType& t) const {
 // 供 `#reflect.Type` 视图的 kind 字段：record/prim/array/optional/interface/generic
 std::string SemAnalyzer::semTypeKind(const SemType& t) const {
     if (dynamic_cast<const RecordSemType*>(&t))      return "record";
-    if (dynamic_cast<const EnumSemType*>(&t))        return "record";
+    if (dynamic_cast<const EnumSemType*>(&t))        return "enum";
     if (dynamic_cast<const ListSemType*>(&t))        return "array";
     if (dynamic_cast<const OptionalSemType*>(&t))    return "optional";
     if (dynamic_cast<const InterfaceSemType*>(&t))   return "interface";

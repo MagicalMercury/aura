@@ -104,7 +104,7 @@ struct ThreadChannel : GcObject {
 
 template <typename T>
 const TypeDescriptor ThreadChannel<T>::_desc = {
-    sizeof(ThreadChannel<T>), 0, nullptr, 0, nullptr,
+    sizeof(ThreadChannel<T>), 0, nullptr, 0, nullptr, 0, nullptr,
     [](GcObject* o) {
         auto* ch = static_cast<ThreadChannel<T>*>(o);
         delete ch->inner_;

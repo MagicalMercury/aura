@@ -33,6 +33,27 @@ CallableErased* matOk(const CallArg*) {
     };
     return &g_ok;
 }
+
+// feature-21 P8（T14）：四类实参原样回传（记录 kind，供调用方断言分派）
+CallableErased g_echo;
+CallArg::Kind g_echoArgKind = CallArg::Kind::Nonev;
+CallableErased* matEcho(const CallArg*) {
+    g_echo.invokeErased = [](CallableErased*, const CallArg* a, size_t n) {
+        if (n == 0) return CallArg::none();
+        g_echoArgKind = a[0].kind;
+        return a[0];
+    };
+    return &g_echo;
+}
+
+// feature-21 P8（T19）：F64 结果（returnType 有/无两种符号共用）
+CallableErased g_f64;
+CallableErased* matF64(const CallArg*) {
+    g_f64.invokeErased = [](CallableErased*, const CallArg*, size_t) {
+        return CallArg::of(1.5);
+    };
+    return &g_f64;
+}
 } // namespace
 
 const SymbolInfo kSymbolTable[] = {
@@ -40,10 +61,21 @@ const SymbolInfo kSymbolTable[] = {
     { "okFn",  "t.aura", 1u, SymbolKind::Fn,     nullptr, nullptr, 0u, nullptr, 0u, &matOk },   // [0]
     { "noMat", "t.aura", 2u, SymbolKind::Fn,     nullptr, nullptr, 0u, nullptr, 0u, nullptr },  // [1]
     { "T.m",   "t.aura", 3u, SymbolKind::Method, nullptr, nullptr, 0u, nullptr, 0u, &matOk },   // [2]
+    // feature-21 P8（阶段 2）：T14 / T19 的夹具（追加在既有 3 行之后 ⇒ 旧索引不变）
+    { "echo",   "t.aura", 4u, SymbolKind::Fn, nullptr, nullptr, 0u, nullptr,       0u, &matEcho },  // [3]
+    { "retF64", "t.aura", 5u, SymbolKind::Fn, nullptr, nullptr, 0u, &kBuiltinFloat, 0u, &matF64 },  // [4]
+    { "retNull","t.aura", 6u, SymbolKind::Fn, nullptr, nullptr, 0u, nullptr,       0u, &matF64 },   // [5]
 };
-const uint32_t kSymbolCount = 3;
+const uint32_t kSymbolCount = 6;
 
-const AnnotEntry kAnnotTable[] = { { 0u, 0u, "Anno", nullptr, nullptr, 0u } };
+// feature-21 P8（T16）：挂载字段（2 字段）——metadata() 的行序与 kAnnotFieldTable 同源
+namespace {
+const char* const kAnnotNames0[] = { "name", "value" };
+const char* const kAnnotValues0[] = { "x", "y" };
+} // namespace
+const AnnotEntry kAnnotTable[] = {
+    { 0u, 0u, "Anno", kAnnotNames0, kAnnotValues0, 2u }
+};
 const uint32_t kAnnotCount = 1;
 
 } // namespace aura_rt::meta
@@ -56,7 +88,7 @@ namespace {
 // 5b 的 Any 只承载 int；这里给 invoke 结果一个可比较的静态类型身份
 const meta::TypeInfo kFakeInt = {
     "int", static_cast<uint32_t>(meta::TypeKindBits::Prim),
-    nullptr, nullptr, 0u, nullptr, 0u, nullptr, 0u
+    nullptr, nullptr, 0u, nullptr, 0u, nullptr, 0u, nullptr
 };
 
 // 捕获 TypeError 文案；非 TypeError（或其他异常）⇒ 返回 false
@@ -80,11 +112,11 @@ TEST(ReflectRuntime, InvokeSuccessfulIntReturn) {
     Array<Any>* args = Array<Any>::make(0);
     ASSERT_TRUE(args != nullptr);
     GcRootHandle<Array<Any>*> h(args);
-    args->append(Any{&kFakeInt, 7});
+    args->append(Any::of_int(&kFakeInt, 7));
     ASSERT_EQ(args->length, 1);
 
     const Any r = invoke(Entry{0u, 0u}, args);
-    EXPECT_EQ(r.asInt, static_cast<int64_t>(7));
+    EXPECT_EQ(r.as_int(), static_cast<int64_t>(7));
     EXPECT_TRUE(r.type_ != nullptr);
     EXPECT_TRUE(r.type_ == &kFakeInt || r.type_->name != nullptr);   // K6③：可推断具体类型
 }
@@ -94,7 +126,7 @@ TEST(ReflectRuntime, InvokeNonMaterializableThrows) {
     Array<Any>* args = Array<Any>::make(0);
     ASSERT_TRUE(args != nullptr);
     GcRootHandle<Array<Any>*> h(args);
-    args->append(Any{&kFakeInt, 7});
+    args->append(Any::of_int(&kFakeInt, 7));
 
     std::string msg;
     EXPECT_TRUE(catchTypeError([&] { invoke(Entry{0u, 1u}, args); }, msg));
@@ -106,7 +138,7 @@ TEST(ReflectRuntime, InvokeMethodEntryNeedsReceiver) {
     Array<Any>* args = Array<Any>::make(0);
     ASSERT_TRUE(args != nullptr);
     GcRootHandle<Array<Any>*> h(args);
-    args->append(Any{&kFakeInt, 7});
+    args->append(Any::of_int(&kFakeInt, 7));
 
     std::string msg;
     EXPECT_TRUE(catchTypeError([&] { invoke(Entry{0u, 2u}, args); }, msg));
@@ -118,7 +150,7 @@ TEST(ReflectRuntime, InvokeRejectsAnyWithoutKnownType) {
     Array<Any>* bad = Array<Any>::make(0);
     ASSERT_TRUE(bad != nullptr);
     GcRootHandle<Array<Any>*> hbad(bad);
-    bad->append(Any{nullptr, 7});
+    bad->append(Any::of_int(nullptr, 7));
 
     std::string msg;
     EXPECT_TRUE(catchTypeError([&] { invoke(Entry{0u, 0u}, bad); }, msg));
@@ -128,8 +160,8 @@ TEST(ReflectRuntime, InvokeRejectsAnyWithoutKnownType) {
     Array<Any>* good = Array<Any>::make(0);
     ASSERT_TRUE(good != nullptr);
     GcRootHandle<Array<Any>*> hgood(good);
-    good->append(Any{&kFakeInt, 7});
+    good->append(Any::of_int(&kFakeInt, 7));
     const Any r = invoke(Entry{0u, 0u}, good);
-    EXPECT_EQ(r.asInt, static_cast<int64_t>(7));
+    EXPECT_EQ(r.as_int(), static_cast<int64_t>(7));
     EXPECT_TRUE(r.type_ != nullptr);
 }

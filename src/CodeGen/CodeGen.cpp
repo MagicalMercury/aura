@@ -3,6 +3,7 @@
 #include "MetaCollect.h"   // feature-18 P3：MetaCollector / MetaMerger / MetaSymbolRec / MetaTypeRec
 #include "MetaEmit.h"      // feature-18 P3：thunkSignature / emitTablesInline
 #include <algorithm>
+#include <cstring>         // feature-21 P8 阶段 3：fillVariantPayload 的 float 位模式 memcpy
 #include <filesystem>
 #include <sstream>
 #include <unordered_set>
@@ -204,6 +205,14 @@ CompileUnit CodeGenerator::generate(const Program& program,
         }
     }
     header << "\n";
+    // feature-21 P8（阶段 1）：生成头必须**幂等**。
+    //   原因：`aura.meta.cpp` 会按模块序 include 多个 `<stem>.aura.h`；而 A 依赖 B 时
+    //   `A.aura.h` 自己也会 `#include "B.aura.h"` ⇒ 无 guard 时 `struct aura_mod_b::X` 重定义
+    //   （实测：`g++ -fsyntax-only out/aura.meta.cpp` 报 redefinition）。
+    //   ⚠️ 位置：必须放在 include 块**之后**——`test/codegen/test_codegen_meta.cpp:483-485`
+    //   断言 header 前缀逐字节等于 `#include "aura.meta.h"\n`，放首行会红。
+    //   `#pragma once` 在首次包含时执行、二次包含整文件跳过 ⇒ diamond import 一并根治。
+    header << "#pragma once\n\n";
 
     // 生成翻译单元级别的命名空间别名
      // 有 alias 时只生成别名，屏蔽原名
@@ -796,11 +805,62 @@ CompileUnit CodeGenerator::generate(const Program& program,
                                               : (1u << 0);   // TypeKindBits::Record
             trec.nsName = nsName_;
             trec.descSymbol = "";      // 🔴 O11：基础投影阶段 desc 恒为空串（不解析 `_desc` 列）
+            // feature-21 P8（B1/D11）：Aura 限定名 = 文件 stem + "." + 类型名（与编译期
+            //   Evaluator.cpp:56-58 的 moduleNameOf 同口径：stem，不是 moduleName，不是别名）。
+            trec.auraQualifiedName = std::filesystem::path(sourceFile_).stem().string() + "." + name;
+            // feature-21 P8（D10）：泛型**声明**级 fields/methods/typeParams 全 0（布局随实参变化）。
+            trec.isGeneric = typeAliasTemplateParams_.contains(name);
+            if (!trec.isGeneric) {
+                auto fit = recordFieldsOf_.find(name);
+                if (fit != recordFieldsOf_.end()) trec.fields = fit->second;
+            }
             // ⚠️ 范围说明：`kTypeTable` 本阶段只含**用户声明类型**（内建/容器类型不收集 ——
             //   它们的 desc 是手写的，见 §1.1-B3）。
             metaCollector_->collectType(std::move(trec));
+
+            // ============================================================
+            // feature-21 P8（D6，change.md 阶段 3 第 3.4 步）：enum 变体收集（形态 1/2）
+            //
+            // 收集条件（F34/P1-新3）：**只遍历 `registeredTypes_`** ⇒ 导入 enum **不在**其中
+            //   （F34）⇒ 本模块不产导入 enum 的行（行由声明模块产，F33 探针实证 / D6）。
+            // 形态 1：tag = intValue，无 payload（valueKind = 0）。
+            // 形态 2：tag = 变体下标；关联值按 design §5.1 五行表分派（fillVariantPayload）。
+            // ============================================================
+            if (auto et = enumTypes_.find(name); et != enumTypes_.end()) {
+                const EnumSemType& en = *et->second;
+                for (size_t i = 0; i < en.variants.size(); ++i) {
+                    const EnumVariantSem& v = en.variants[i];
+                    EnumVariantRec vr;
+                    vr.enumName = name;
+                    vr.name = v.name;
+                    if (en.plainInt) {
+                        vr.tag = static_cast<uint32_t>(v.intValue);
+                        vr.valueKind = 0;
+                        vr.scalar = 0;
+                    } else {
+                        vr.tag = static_cast<uint32_t>(i);
+                        // 取值口径（design §5.1 五行表）：
+                        //   绑定 int/bool → kind 1、scalar=值
+                        //   绑定 float   → kind 2、scalar=位模式
+                        //   绑定 string/record → kind 3、getter
+                        //   绑定 enum 壳/None（值语义）→ kind 1、scalar=_Tag 整数值
+                        fillVariantPayload(vr, v, static_cast<uint32_t>(i));
+                    }
+                    // 3.5 的 `_valgetter_<V>` 定义落在本模块命名空间内（多文件 ⇒ 非空）。
+                    vr.getterNs = nsName_;
+                    metaCollector_->collectEnumVariant(std::move(vr));
+                }
+            }
         }
     }
+
+    // ============================================================
+    // feature-21 P8（2.9）：容器/组合/泛型实例的 TypeInfo 行（kContainerTypeTable 的生产者）
+    // ⚠️ 顺序（§2.9）：类型收集（上方 registeredTypes_）→ collectContainerTypes_() →
+    //   collectAnnotations → finalize()（容器行必须参与 finalize 的下标分配）。
+    //   本函数只在本模块的 CodeGenerator 内跑 ⇒ 仍是无锁的线程私有收集。
+    // ============================================================
+    collectContainerTypes_();
 
     // ============================================================
     // 🔵 feature-21 Phase 5（P5-6，change.md §8.3 / M14）：注解配对
@@ -834,8 +894,74 @@ CompileUnit CodeGenerator::generate(const Program& program,
 }
 
 // ============================================================
+// feature-21 P8（阶段 3 / D3，change.md §3.4 末段）：enum 变体的收集记录填充
+//
+// 取值口径 = design §5.1 五行表（判据顺序固定：字面量种类 → AST 形态）：
+//   形态 1（无 payload）        → valueKind 0、scalar 0
+//   绑定 int / bool             → valueKind 1、scalar = 值（bool 走 I64：Any 无 Bool 通道）
+//   绑定 float                  → valueKind 2、scalar = **double 位模式**（memcpy）
+//   绑定 string / record        → valueKind 3、运行期 getter（`_valgetter_<V>`，与 DeclEnum 同源）
+//   其余值语义（另一 enum 壳 / None）→ valueKind 1、scalar = `_Tag` 整数（唯一无损表示）
+// ⚠️ `getterName` 只在 `valueKind == 3` 时非空；`getterNs` 由调用点填（本函数不碰）。
+// ============================================================
+void CodeGenerator::fillVariantPayload(EnumVariantRec& r, const EnumVariantSem& v,
+                                       uint32_t variantIndex) {
+    r.name = v.name;
+    r.tag  = v.hasExplicitValue ? static_cast<uint32_t>(v.intValue) : variantIndex;
+    const ASTNode* ve = v.valueExpr;
+    if (!ve) { r.valueKind = 0; r.scalar = 0; return; }          // 形态 1：无 payload
+    r.valueTypeName = v.valueType ? anyTypeNameOf(*v.valueType) : std::string();
+    if (auto* il = dynamic_cast<const IntLiteral*>(ve)) {
+        r.valueKind = 1; r.scalar = il->value; return;
+    }
+    if (auto* bl = dynamic_cast<const BoolLiteral*>(ve)) {
+        r.valueKind = 1; r.scalar = bl->value ? 1 : 0; return;   // bool 走 I64（Any 无 Bool 通道）
+    }
+    if (auto* fl = dynamic_cast<const FloatLiteral*>(ve)) {
+        r.valueKind = 2; double d = fl->value;
+        std::memcpy(&r.scalar, &d, sizeof(double)); return;       // 位模式（design §5.1）
+    }
+    if (dynamic_cast<const StringLiteral*>(ve) || dynamic_cast<const RecordExpr*>(ve)) {
+        r.valueKind = 3;                                          // 指针类
+        r.getterName = "_valgetter_" + safeName(v.name);          // 与 §2 3.5 的生成名同源
+        return;
+    }
+    // 其余 = 值语义（另一 enum 壳 / None）：按 `_Tag` 整数走 I64（唯一无损表示）
+    r.valueKind = 1; r.scalar = static_cast<int64_t>(v.intValue);
+}
+
+// ============================================================
 // 调度
 // ============================================================
+
+// ============================================================
+// feature-21 P8（B1）：TypeExpr → Aura 类型名（供 kParamTable/kFieldTable 的 TypeInfo 取址）
+//
+// 为什么不用 mapType：mapType 产出 **C++ 名**（"int32_t" / "aura_rt::GcString*"），而
+//   typeIndexOf_ 的键是 **Aura 名**（"int" / "string" / "Point"）。二者不可互推。
+// 返回 "" ⇒ 渲染 nullptr（仅 void/未知类型允许，见铁律 7）。
+// ============================================================
+std::string CodeGenerator::auraTypeNameOf(const TypeExpr& t) {
+    if (auto* n = dynamic_cast<const NamedType*>(&t)) {
+        std::string s;
+        for (const auto& p : n->namespacePrefix) s += p + ".";
+        s += n->name;
+        if (!n->typeArgs.empty()) {
+            s += "<";
+            for (size_t i = 0; i < n->typeArgs.size(); ++i) {
+                if (i) s += ", ";
+                s += n->typeArgs[i] ? auraTypeNameOf(*n->typeArgs[i]) : std::string("?");
+            }
+            s += ">";
+        }
+        return s;
+    }
+    if (auto* l = dynamic_cast<const ListType*>(&t))
+        return "Array<" + (l->elementType ? auraTypeNameOf(*l->elementType) : std::string("?")) + ">";
+    if (auto* g = dynamic_cast<const GenericTypeRef*>(&t))
+        return g->name;
+    return "";
+}
 
 void CodeGenerator::genDecl(std::ostream& h, std::ostream& cpp,
                              const Decl& decl, CompileUnit& /*unit*/,
@@ -916,6 +1042,19 @@ void CodeGenerator::genDecl(std::ostream& h, std::ostream& cpp,
             rec.ownerName = "";                                 // 函数无 owner
             rec.nsName    = nsName_;                            // 🔴 O26-①：genDecl 内 `unit` 被注释掉（B9）
             rec.isFrame   = true;                               // §3.2.2：函数/方法恒进帧表
+            // feature-21 P8（B1）：返回类型 + 形参表
+            rec.returnTypeName = f->returnType ? auraTypeNameOf(*f->returnType) : std::string();
+            for (const auto& p : f->params) {
+                ParamRec pr;
+                pr.name = p.name;
+                pr.typeName = p.type ? auraTypeNameOf(*p.type) : std::string();
+                if (p.type) {
+                    const std::string ct = mapParamType(*p.type);
+                    pr.isGc = isGcPointerType(ct);      // 与 DeclGen.cpp:102 同判据（'*' 结尾）
+                }
+                pr.hasDefault = (p.defaultExpr != nullptr);
+                rec.params.push_back(std::move(pr));
+            }
             // 🔴 feature-18 P4a 批 1（A3，change.md §3.1.3）：把本模块 seq 记进 `frameSeqOf_`（B 遍注入查）。
             //   ⚠️ 键**必须**在 `std::move(rec)` **之前**取 —— `collectSymbol` 是**按值收**，
             //     move 之后调用方这份 `rec.name` 已是空串（而 `rec.seqInModule` 也仍是默认 0，
@@ -942,6 +1081,16 @@ void CodeGenerator::genDecl(std::ostream& h, std::ostream& cpp,
             rec.ownerName = m->receiverType;
             rec.nsName    = nsName_;
             rec.isFrame   = true;
+            // feature-21 P8（B1）：方法同样带返回类型与形参表（kMethodTable 行要用）
+            rec.returnTypeName = m->returnType ? auraTypeNameOf(*m->returnType) : std::string();
+            for (const auto& p : m->params) {
+                ParamRec pr;
+                pr.name = p.name;
+                pr.typeName = p.type ? auraTypeNameOf(*p.type) : std::string();
+                if (p.type) pr.isGc = isGcPointerType(mapParamType(*p.type));
+                pr.hasDefault = (p.defaultExpr != nullptr);
+                rec.params.push_back(std::move(pr));
+            }
             // 🔴 feature-18 P4a 批 1（A3，change.md §3.1.3）：同函数侧 —— 键 = `rec.name`
             //   （= `ReceiverType.method`）；同样必须在 `std::move(rec)` 之前取。
             const std::string symKey = rec.name;

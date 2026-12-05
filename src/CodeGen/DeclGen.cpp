@@ -90,6 +90,7 @@ void CodeGenerator::genRecordStruct(std::ostream& h, std::ostream& cpp,
 
     std::vector<std::string> ptrFields;
     std::vector<std::string> deferredPtrFields;   // #54：未绑定泛型字段（val: T），desc 延迟判定
+    std::vector<std::string> anyFields;           // feature-21 P8（D13）：Any 字段（槽起始偏移）
     std::set<std::string> fieldNames;
 
     for (auto& f : body.fields) {
@@ -106,6 +107,12 @@ void CodeGenerator::genRecordStruct(std::ostream& h, std::ostream& cpp,
             // 格式 "field+ViewType"，genTypeDescriptor 展开为
             // offsetof(Self, field) + offsetof(ViewType, self)
             ptrFields.push_back(safeName(f.name) + "+" + cppType);
+        } else if (cppType == "aura_rt::reflect::Any") {
+            // feature-21 P8（D13）：record 含 Any 字段 ⇒ 进 anySlotOffsets（**字段起始**偏移），
+            //   扫描按 Any::kind 判断（I64/F64 的 v.p 位模式不得当指针解引用）。
+            //   ⚠️ 不再编码 "f+Any#v.p"（补批 3 前的实现：offsetof(Rec,f)+offsetof(Any,v.p)
+            //   是 v.p 子偏移，GC 无条件解引用 ⇒ 0xC0000005）。
+            anyFields.push_back(safeName(f.name));
         } else if (std::ranges::find(tparams, cppType) != tparams.end()) {
             // #54：未绑定泛型字段（val: T / val: <T>）→ mapType 产物为裸名（genRecordStruct
             // 上下文 ifaceTypeMap_/defaultArgMaterializedTypes_ 为空，mapType 对泛型字段
@@ -119,6 +126,26 @@ void CodeGenerator::genRecordStruct(std::ostream& h, std::ostream& cpp,
         }
     }
 
+    // feature-21 P8（B1）：登记声明体 + 字段投影（Aura 名 / GC 指针性）。
+    //   isGcPointer 判据 = 与下方 ptrFields 同源（mapType 产物以 '*' 结尾）；
+    //   接口视图（值类型含 self）**不算** GC 指针字段（is_gc_pointer=false，由 desc 子偏移管）。
+    //   ⚠️ 文档原在 genRecordStruct 内构造一次性 `MetaTypeRec`，实际落成 `recordFieldsOf_`
+    //      成员（与 change.md 1.7 的「为避免构造一次性 MetaTypeRec」注记一致）。
+    recordBodyOf_[name] = &body;
+    {
+        std::vector<FieldRec> fields;
+        fields.reserve(body.fields.size());
+        for (auto& f : body.fields) {
+            FieldRec fr;
+            fr.name = f.name;
+            fr.typeName = f.type ? auraTypeNameOf(*f.type) : std::string();
+            const std::string ct = f.type ? mapType(*f.type) : std::string();
+            fr.isGcPointer = !ct.empty() && ct.back() == '*';
+            fields.push_back(std::move(fr));
+        }
+        recordFieldsOf_[name] = std::move(fields);
+    }
+
     structFieldNames_[name] = fieldNames;
 
     emitPendingMethodDecls(h, name, fieldNames);   // 行为逐字等价（helper = 上面整段原样搬出）
@@ -127,7 +154,7 @@ void CodeGenerator::genRecordStruct(std::ostream& h, std::ostream& cpp,
     h << "};\n\n";
 
     // 模板类型的 _desc 必须在头文件中实例化（跨模块链接需要）
-    genTypeDescriptor(tparams.empty() ? cpp : h, name, tparams, ptrFields, deferredPtrFields);
+    genTypeDescriptor(tparams.empty() ? cpp : h, name, tparams, ptrFields, deferredPtrFields, anyFields);
 }
 
 // ============================================================
@@ -530,7 +557,7 @@ void CodeGenerator::genIfaceAdapter(std::ostream& h,
         h << "  static const aura_rt::TypeDescriptor& desc() {\n";
         h << "    static const size_t _o[] = { offsetof(" << adapterName << ", owner) };\n";
         h << "    static const aura_rt::TypeDescriptor d = { sizeof(" << adapterName
-          << "), 1, _o, 0, nullptr, nullptr };\n";
+          << "), 1, _o, 0, nullptr, 0, nullptr, nullptr };\n";
         h << "    return d;\n";
         h << "  }\n";
         h << "};\n\n";
@@ -580,7 +607,7 @@ void CodeGenerator::genIfaceAdapter(std::ostream& h,
     h << "  static const aura_rt::TypeDescriptor& desc() {\n";
     h << "    static const size_t _o[] = { offsetof(" << adapterName << ", owner) };\n";
     h << "    static const aura_rt::TypeDescriptor d = { sizeof(" << adapterName
-      << "), 1, _o, 0, nullptr, nullptr };\n";
+      << "), 1, _o, 0, nullptr, 0, nullptr, nullptr };\n";
     h << "    return d;\n";
     h << "  }\n";
     h << "};\n\n";

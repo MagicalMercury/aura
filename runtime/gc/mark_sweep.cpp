@@ -9,6 +9,7 @@
 
 #include "gc.h"
 #include "../builtin/string.h"
+#include "../builtin/reflect.h"   // feature-21 P8（D13）：Any 槽的 kind-aware 扫描
 #include <map>
 #include <unordered_map>
 
@@ -234,16 +235,24 @@ void GcHeap::markObject(GcObject* obj) {
 void GcHeap::markFields(GcObject* obj) {
     const TypeDescriptor* desc = obj->desc;
     if (desc && desc->dynamicDesc) desc = desc->dynamicDesc(obj);  // P2b
-    if (!desc || desc->ptrFieldCount == 0) return;
+    if (!desc) return;
 
-    const size_t* offsets = desc->ptrFieldOffsets;
     char* base = reinterpret_cast<char*>(obj);
 
+    const size_t* offsets = desc->ptrFieldOffsets;
     for (size_t i = 0; i < desc->ptrFieldCount; ++i) {
         void** fieldPtr = reinterpret_cast<void**>(base + offsets[i]);
         GcObject* child = static_cast<GcObject*>(*fieldPtr);
         if (child) {
             markObject(child);
+        }
+    }
+    // feature-21 P8（D13）：Any 槽 —— 只有 kind==Ptr 才解引用 v.p。
+    // I64/F64/Nonev 时 v.p 那 8 字节是位模式（42 / 2.5 的 double 位），绝不当作指针。
+    for (size_t i = 0; i < desc->anySlotCount; ++i) {
+        auto* a = reinterpret_cast<reflect::Any*>(base + desc->anySlotOffsets[i]);
+        if (a->kind == reflect::Any::Kind::Ptr && a->v.p) {
+            markObject(a->v.p);
         }
     }
 }
@@ -257,14 +266,25 @@ void GcHeap::markInlineArrayFields(GcObject* obj) {
 
     for (size_t i = 0; i < desc->inlineArrayFieldCount; ++i) {
         const InlineArrayField& iaf = desc->inlineArrayFields[i];
-        // #7：无 GC 引用的值数组（isPtrArray=false 且无 self 子偏移，如 int）跳过
-        if (!iaf.isPtrArray && iaf.elemGCOffset < 0) continue;
+        // #7：无 GC 引用的值数组（isPtrArray=false 且无 self 子偏移）跳过；
+        // feature-21 P8（D13）：Any 元素数组（elemAnyKindOffset >= 0）走第三条路径。
+        if (!iaf.isPtrArray && iaf.elemGCOffset < 0 && iaf.elemAnyKindOffset < 0) continue;
 
         // 读取长度字段（如 ArrayChunk::used）
         int32_t* lenField = reinterpret_cast<int32_t*>(base + iaf.lengthOffset);
         int32_t  count = *lenField;
 
-        if (iaf.isPtrArray) {
+        if (iaf.elemAnyKindOffset >= 0) {
+            // feature-21 P8（D13）：`Array<Any>` —— 元素起始即 Any 起始；按 kind 判定。
+            char* elemBase = base + iaf.offset;
+            for (int32_t j = 0; j < count; ++j) {
+                auto* a = reinterpret_cast<reflect::Any*>(
+                    elemBase + static_cast<size_t>(j) * iaf.elemStride);
+                if (a->kind == reflect::Any::Kind::Ptr && a->v.p) {
+                    markObject(a->v.p);
+                }
+            }
+        } else if (iaf.isPtrArray) {
             // 快路径：扫描内联数据区中的 GC 指针（元素本身就是指针）
             GcObject** elems = reinterpret_cast<GcObject**>(base + iaf.offset);
             for (int32_t j = 0; j < count; ++j) {
@@ -382,14 +402,36 @@ void GcHeap::promoteToOld(GcObject* obj) {
             }
         }
     }
+    // feature-21 P8（D13）：Any 槽 —— kind==Ptr 才读 v.p（I64/F64 绝不 generation() 解引用）
+    if (!hasYoungRef && desc->anySlotCount > 0 && desc->anySlotOffsets) {
+        for (size_t i = 0; i < desc->anySlotCount; ++i) {
+            auto* a = reinterpret_cast<reflect::Any*>(base + desc->anySlotOffsets[i]);
+            if (a->kind == reflect::Any::Kind::Ptr && a->v.p && a->v.p->generation() == 0) {
+                hasYoungRef = true;
+                break;
+            }
+        }
+    }
     // 扫描内联数组字段
     if (!hasYoungRef && desc->inlineArrayFieldCount > 0 && desc->inlineArrayFields) {
         for (size_t i = 0; i < desc->inlineArrayFieldCount; ++i) {
             const InlineArrayField& iaf = desc->inlineArrayFields[i];
-            // #7：无 GC 引用的值数组（isPtrArray=false 且无 self 子偏移）跳过
-            if (!iaf.isPtrArray && iaf.elemGCOffset < 0) continue;
+            // #7：无 GC 引用的值数组跳过；D13：Any 元素数组走第三分支
+            if (!iaf.isPtrArray && iaf.elemGCOffset < 0 && iaf.elemAnyKindOffset < 0) continue;
             int32_t count = *reinterpret_cast<int32_t*>(base + iaf.lengthOffset);
-            if (iaf.isPtrArray) {
+            if (iaf.elemAnyKindOffset >= 0) {
+                // D13：Array<Any> —— kind==Ptr 才检查 v.p 的代际
+                char* elemBase = base + iaf.offset;
+                for (int32_t j = 0; j < count; ++j) {
+                    auto* a = reinterpret_cast<reflect::Any*>(
+                        elemBase + static_cast<size_t>(j) * iaf.elemStride);
+                    if (a->kind == reflect::Any::Kind::Ptr && a->v.p
+                        && a->v.p->generation() == 0) {
+                        hasYoungRef = true;
+                        break;
+                    }
+                }
+            } else if (iaf.isPtrArray) {
                 GcObject** elems = reinterpret_cast<GcObject**>(base + iaf.offset);
                 for (int32_t j = 0; j < count; ++j) {
                     if (elems[j] && elems[j]->generation() == 0) {

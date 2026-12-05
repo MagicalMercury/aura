@@ -493,8 +493,14 @@ std::string CodeGenerator::genErasedInvoke(
         const std::string& cppTy = args[i].cppType;
         if (const bool isEnum = isEnumValueSemType(args[i].sem); !isEnum && erasedIsPtrCpp(cppTy) && !cppTy.empty() && cppTy != "auto") {
             std::string hn = "__ca_" + std::to_string(n) + "_" + std::to_string(i);
+            // s6-fix2：右值实参（`c("z")` 的 intern_string(...) / 调用返回的堆值）不能
+            // 直接绑定 `GcRootHandle<T>::GcRootHandle(T&)`（非 const 左值引用）⇒
+            // `cannot bind non-const lvalue reference ... to an rvalue` 坏 C++。
+            // 先物化成局部变量再包根（变量实参多一行，语义/根窗口不变）。
+            const std::string cv = "__cv_" + std::to_string(n) + "_" + std::to_string(i);
+            oss << indentStr() << "auto " << cv << " = (" << args[i].text << ");\n";
             oss << indentStr() << "aura_rt::GcRootHandle<" << cppTy
-                << "> " << hn << "(" << args[i].text << ");\n";
+                << "> " << hn << "(" << cv << ");\n";
             packs.push_back("aura_rt::CallArg::of(static_cast<aura_rt::GcObject*>("
                             + hn + ".get()))");
         } else {
@@ -562,6 +568,13 @@ std::string CodeGenerator::genErasedInitValue(const ASTNode& init,
                                               const FuncSemType* sig) {
     const SemType* it = init.inferredType;
     if (!it) return genExpr(init, false);
+    // feature-21 P8 收口（s6-fix3，方案 B）：签名含**自由泛型**（rank-2 多态，
+    // 如 `fun([T], fun(T)->U) -> [U]` 的 T/U 不属于任何模板上下文）的函数值
+    // 无法擦除进 `Callable` ⇒ 由 **Sema 编译期拒绝**（StmtChecker 的
+    // checkLetDecl/checkConstDecl + ExprInferMisc 的 inferAssign，同一文案）。
+    // 此处不再需要 s6-fix2 的「运行时抛 runtime_error」占位——那是静默降级，
+    // 已由主人裁定撤掉；Sema 报错后主流程阻断 CodeGen，该形态不可达。
+    //（保留本注释指明落点：CodeGen 侧不再有 rank-2 → Callable 的兜底。）
     // Callable 值拷贝（已是 CallableErased*）→ 透传。
     // 特例：functor record 构造调用（Adder(10)）在目标带 origins（sig）时 Sema 的
     // initializer 推断可能已折叠为 CallableSemType（origins 写回路径），但 C++ 值是
@@ -570,7 +583,14 @@ std::string CodeGenerator::genErasedInitValue(const ASTNode& init,
         if (sig) {
             if (auto* ce = dynamic_cast<const CallExpr*>(&init)) {
                 if (auto* cid = dynamic_cast<const Identifier*>(ce->callee.get())) {
-                    if (registeredTypes_.contains(cid->name)) {
+                    // s6-fix2：`registeredTypes_` 的键同时包含**函数名**（CodeGen.cpp 对每个
+                    // FunDecl 调 `registerTypeName(f->name, false)`）⇒ 裸 `contains` 会把
+                    // `make_mapper()`（普通函数调用）误判成 functor record 构造，生成
+                    // kind4 包装（`auto* __vr_N = (make_mapper())` + `make_mapper*` 类型 ⇒
+                    // 坏 C++）。functor record 必须是**堆 record 名**（isHeap=true）；
+                    // 函数/enum 登记为 false ⇒ 用它精确区分。
+                    auto rtIt = registeredTypes_.find(cid->name);
+                    if (rtIt != registeredTypes_.end() && rtIt->second) {
                         ErasedWrapSpec sp;
                         sp.kind = 4;
                         sp.expr = genExpr(init, false);

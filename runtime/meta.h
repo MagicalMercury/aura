@@ -56,7 +56,8 @@ struct SymbolInfo;
 // feature-18 帧表（全量）：P4 的逻辑栈帧注入引用它；本阶段只产出表本身。
 struct FrameDesc { const char* name; const char* file; uint32_t defLine; };
 
-struct ParamInfo { const char* name; const TypeInfo* type; bool is_gc; };
+struct ParamInfo { const char* name; const TypeInfo* type; bool is_gc;
+                    bool has_default; };   // feature-21 P8：末位追加（既有 3 值聚合仍合法）
 struct FieldInfo { const char* name; const TypeInfo* type; uint32_t offset; bool is_gc_pointer; };
 
 struct SymbolInfo {
@@ -74,13 +75,36 @@ struct SymbolInfo {
 };
 
 struct TypeInfo {
-    const char*            name;
+    const char*            name;        // Aura **裸名**（P2-3 定案：`Type::name()` 继续用它）
     uint32_t               kind;        // TypeKindBits 位组合
     const TypeDescriptor*  desc;        // GC desc（可空）
     const FieldInfo*       fields;  uint32_t fieldCount;    // 初步投影可为空（裁定 ⑥）
     const SymbolInfo*      methods; uint32_t methodCount;
     const TypeInfo* const* typeParams; uint32_t typeParamCount;
+    // ---- feature-21 P8（D11，change.md 阶段 3 第 3.10 步）：末位追加 ----
+    // Aura 限定名 = 文件 stem + "." + 类型名（如 "a.Color"）；内置标量 / 无限定名 = nullptr。
+    // ⚠️ **只用于** `reflect.typeByName` 的限定名匹配；`Type::name()` 仍是上式 `name`（裸名）。
+    // ⚠️ 末尾追加 ⇒ 既有聚合初始化必须补第 10 个值（`nullptr`），字段序不得插队。
+    const char*            auraName;
 };
+
+// ============================================================
+// feature-21 P8（D3 / design §5.1）：enum 变体表
+// 语义：形态 1（int 支撑）= tag 即值；形态 2（绑定类型）按 valueKind 分派。
+//   形态 2 的 string/record 关联值需要**运行期 getter**（_valgetter_*）——AST 文本不是运行期值。
+// ============================================================
+struct VariantInfo {
+    const char* enumName;      // 枚举的 Aura 裸名（= kTypeTable 行 name）
+    const char* name;          // 变体名
+    uint32_t    tag;           // 形态 1 = intValue；形态 2 = 变体下标（DeclEnum.cpp:399-408）
+    uint32_t    valueKind;     // 0=无值 1=I64 2=F64 3=Ptr
+    int64_t     scalar;        // 1/2 的位模式；值语义 enum 的 tag 也放这里（kind=1）
+    const void* (*getter)();   // 仅 3（string/record）非空
+    const char* valueTypeName; // 绑定类型的 Aura 名（供 typeInfoOf）
+};
+// 定义落生成码（`reflectUsed` 门控，D5 零成本）；测试 exe 由 `reflect_tables.cpp` 的 weak 兜底。
+extern const VariantInfo kEnumVariantTable[];
+extern const uint32_t    kEnumVariantCount;
 
 // ---- feature-21 Phase 5（P5-6，change.md §8.1）：注解表 ----
 // 🔵 独立表：**不改 `SymbolInfo` 布局**（R4 零成本前提）——注解条目单独成表，`indexKind` 指示
@@ -114,6 +138,40 @@ extern const SymbolInfo  kSymbolTable[];
 extern const uint32_t    kSymbolCount;
 extern const TypeInfo    kTypeTable[];
 extern const uint32_t    kTypeCount;
+
+// ---- feature-21 Phase 8（B1）：符号子表（参数/字段/方法）----
+// 语义：kSymbolTable 行的 params 列、kTypeTable 行的 fields/methods 列分别指向下面三张表；
+//   「先 extern 后定义」⇒ 渲染顺序与互相引用解耦（定义落生成码 / reflect_tables.cpp 的 weak 表）。
+extern const ParamInfo  kParamTable[];
+extern const uint32_t   kParamCount;
+extern const FieldInfo  kFieldTable[];
+extern const uint32_t   kFieldCount;
+// 每类型一段 SymbolInfo（同 owner 的方法行连续；**不复用 kSymbolTable 连续段、不重排 kSymbolTable**）
+extern const SymbolInfo kMethodTable[];
+extern const uint32_t   kMethodCount;
+
+// ---- feature-21 Phase 8（P0-1 终审）：内置标量 TypeInfo 的导出符号 ----
+// 定义落 runtime/builtin/reflect_tables.cpp（与其它 k*Table 同一 TU；**不加 weak** ——
+// 内置类型不可被覆盖，重复定义就是 bug）。生成表在 namespace aura_rt::meta 内裸名取址。
+extern const TypeInfo kBuiltinInt;
+extern const TypeInfo kBuiltinFloat;
+extern const TypeInfo kBuiltinBool;
+extern const TypeInfo kBuiltinString;
+
+// ---- feature-21 Phase 8（阶段 2 第 6 步）：容器/组合/泛型实例/匿名 record 的 TypeInfo ----
+extern const TypeInfo   kContainerTypeTable[];
+extern const uint32_t   kContainerTypeCount;
+
+// ---- feature-21 Phase 8（阶段 2）：Entry::metadata()/params() 的投影表 ----
+// Field 只吃 FieldInfo（reflect.h 的 Field 持有 `const FieldInfo*`），而 AnnotEntry::fieldNames
+//   是 `const char* const*`、SymbolInfo::params 是 `const ParamInfo*` ⇒ 两张长存投影表：
+//   · kAnnotFieldTable：按 kAnnotTable 行序展开，行 = { name, &kBuiltinString, 0u, false }
+//   · kParamAsFieldTable：按 kSymbolTable 行序展开，行 = { name, type, 0u, is_gc }
+// 定义落生成码（renderTables）；测试 exe 由 reflect_tables.cpp 的 weak 空表兜底。
+extern const FieldInfo  kAnnotFieldTable[];
+extern const uint32_t   kAnnotFieldCount;
+extern const FieldInfo  kParamAsFieldTable[];
+extern const uint32_t   kParamAsFieldCount;
 
 // ---- 🔴 feature-18 P4a 批 1（A5，change.md §3.1.4 + §10）：模块起始下标表 ----
 // `symbolIdx = kModuleBase[moduleIdx] + seqInModule` —— 与 `MetaMerger::finalize()` 分配的全局

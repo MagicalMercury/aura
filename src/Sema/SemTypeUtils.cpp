@@ -99,6 +99,10 @@ std::unique_ptr<SemType> SemAnalyzer::semTypeFromAuraName(const std::string& nam
     // 擦除，origins 由赋值/传播点维护）。先于 BuiltinRegistry 通用 GenericSemType
     // 占位路径（registry 条目仍用于 CodeGen mapNamedType 输出 C++ 名 CallableErased*）。
     if (name == "Callable") return std::make_unique<CallableSemType>();
+    // feature-21 P8（A1/A2）：`Any` 标注 → AnySemType（inner 由标注点按初始化器/实参回填；
+    // 此处只造动态形态）。BuiltinRegistry 的 "Any" 条目仍用于 CodeGen 的 C++ 名映射
+    // （aura_rt::reflect::Any），两者分工同 "Callable"（:290-295）。
+    if (name == "Any") return std::make_unique<AnySemType>();
     // 先查 BuiltinRegistry：基础类型 → Prim；其他内置类型 → GenericSemType 占位
     if (auto* ti = BuiltinRegistry::get().findType(name)) {
         switch (ti->primKind) {
@@ -632,9 +636,10 @@ const InterfaceSemType::MethodSig* SemAnalyzer::findRecordMethod(
 
 std::vector<std::shared_ptr<const FuncSemType>>
 SemAnalyzer::callableOriginsFromType(const SemType& initTy) const {
-    // 函数签名值 → 单签名（未绑定泛型无法静态生成 C++ 包装 → 剔除落 erased）
-    if (auto* f = dynamic_cast<const FuncSemType*>(&initTy)) {
-        if (containsUnboundGenericParam(f)) return {};
+    // 函数签名值 → 单签名
+    if (dynamic_cast<const FuncSemType*>(&initTy)) {
+        // feature-21 P8（F27）：含未绑定泛型的签名**保留** origins（调用点据此做约束检查）；
+        //   擦除只发生在「生成 C++ 包装」侧（ExprClosure），不在 Sema 的 origins 面。
         return originsOf(initTy);
     }
     // Callable 值拷贝 → 沿用其 origins（erased 保持 erased）

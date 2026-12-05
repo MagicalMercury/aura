@@ -50,7 +50,7 @@ static const TypeDescriptor makeTupleDesc(std::index_sequence<offs...>) {
     constexpr size_t count =
         (size_t((std::is_pointer_v<Ts> || is_iface_view_v<Ts>)) + ...);
     static const size_t offArr[] = { offs... };
-    static const TypeDescriptor d = { sizeof(TupleT), count, offArr, 0, nullptr, nullptr };
+    static const TypeDescriptor d = { sizeof(TupleT), count, offArr, 0, nullptr, 0, nullptr, nullptr };
     return d;
 }
 

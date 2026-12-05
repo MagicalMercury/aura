@@ -208,7 +208,44 @@ public:
 
     void typeSlot(std::unique_ptr<TypeExpr>& slot) {
         if (!slot) return;
-        // 类型位是叶（§8.5）：走同一入口只为覆盖计数/统一路径；正常不会发生替换。
+        // feature-21 P8（B7）：类型位**不再是叶** —— 至少数组长度表达式可被展开
+        //   （`[0; #n]` / `#fixed(int, #n)`）。下钻后仍用同一 exprSlot 处理表达式位。
+        //   注：当前 Parser 只产 `[T]`（ListType 无长度字段）/ 无 `#fixed` 语法 ⇒
+        //   本批实际只递归子类型槽；语法落地后自动覆盖，无需再改本 pass。
+        if (auto* l = dynamic_cast<ListType*>(slot.get())) {
+            typeSlot(l->elementType);
+            return;
+        }
+        if (auto* n = dynamic_cast<NamedType*>(slot.get())) {
+            if (!n->typeArgs.empty()) {
+                for (auto& a : n->typeArgs) typeSlot(a);
+                return;
+            }
+        }
+        if (auto* r = dynamic_cast<RecordType*>(slot.get())) {
+            if (!r->fields.empty()) {
+                for (auto& f : r->fields) typeSlot(f.type);
+                return;
+            }
+        }
+        if (auto* u = dynamic_cast<UnionType*>(slot.get())) {
+            for (auto& x : u->types) typeSlot(x);
+            return;
+        }
+        if (auto* tp = dynamic_cast<TupleTypeExpr*>(slot.get())) {
+            for (auto& e : tp->elementTypes) typeSlot(e);
+            return;
+        }
+        if (auto* fn = dynamic_cast<FunctionType*>(slot.get())) {
+            for (auto& p : fn->paramTypes) typeSlot(p);
+            typeSlot(fn->returnType);
+            return;
+        }
+        if (auto* en = dynamic_cast<EnumTypeExpr*>(slot.get())) {
+            for (auto& b : en->bindingTypes) typeSlot(b);
+            return;
+        }
+        // 其余（GenericTypeRef / 无实参的标量命名类型 / 空 record）：保持叶语义（计数口径不变）
         std::unique_ptr<ASTNode> proxy(slot.release());
         exprSlot(proxy);
         slot.reset(dynamic_cast<TypeExpr*>(proxy.release()));

@@ -72,6 +72,8 @@ private:
 
     void walkDecls(const Program& program);
     void walkDecl(Decl& decl);
+    // feature-21 P8（B7/F23）：递归下钻类型槽里的表达式位（数组长度 / 泛型实参里的 `#const`）。
+    void walkTypeExpr(TypeExpr* t);
     void walkStmt(Stmt& stmt, const std::set<std::string>& runtimeNames);
     void walkBlock(const BlockStmt& block, const std::set<std::string>& runtimeNames);
     void walkExpr(std::unique_ptr<ASTNode>& slot, const std::set<std::string>& runtimeNames);

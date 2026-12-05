@@ -384,21 +384,44 @@ std::string CodeGenerator::genFunExprCallableObj(const ClosureGenSpec& spec)
     }
     oss << indentStr() << "static const aura_rt::TypeDescriptor& desc() {\n";
     indentLevel_++;
+    // feature-21 P8（D13）：Any 捕获槽 —— 槽类型 = Any 时**不进** _ptrs（v.p 子偏移会
+    //   让 GC 无条件解引用；I64/F64 的 v.p 是位模式 ⇒ 0xC0000005），改入 _anys（槽起始
+    //   偏移，GC 按 Any::kind 判定）。生成期按 anyValueVarNames_ 选择；生成代码里用
+    //   std::is_same_v 复核，复核失败时该槽不计数（安全地退化为不追踪而非崩）。
+    std::vector<size_t> anySlotIdx;
+    std::vector<std::string> ptrSlotDescs;
+    for (size_t i = 0; i < slots.size(); ++i) {
+        if (anyValueVarNames_.contains(slots[i].auraKey)) anySlotIdx.push_back(i);
+        else ptrSlotDescs.push_back(slotDescs[i]);
+    }
+    // 第 k 个（1-based）「确为 Any」的槽偏移的嵌套选择表达式（与 genDeferredSelectExpr 同型）
+    auto anySelectExpr = [&](auto&& self, size_t pos, size_t k) -> std::string {
+        if (pos >= anySlotIdx.size()) return "0";
+        const auto& s = slots[anySlotIdx[pos]];
+        const std::string cond = "(std::is_same_v<decltype(" + cls + "::" + s.slotName
+            + "), aura_rt::reflect::Any>";
+        const std::string condFull = cond + ")";
+        const std::string off = "__builtin_offsetof(" + cls + ", " + s.slotName + ")";
+        if (k == 1)
+            return "(" + condFull + " ? " + off + " : " + self(self, pos + 1, 1) + ")";
+        return "(" + condFull + " ? " + self(self, pos + 1, k - 1) + " : "
+            + self(self, pos + 1, k) + ")";
+    };
     if (slots.empty()) {
         oss << indentStr() << "static const aura_rt::TypeDescriptor d = { sizeof(" << cls
             << "), 0, nullptr };\n";
     } else {
         oss << indentStr() << "static const size_t _ptrs[] = {\n";
-        for (size_t k = 0; k < slots.size(); ++k) {
+        for (size_t k = 0; k < ptrSlotDescs.size(); ++k) {
             // 第 k+1 个"有效"槽的偏移；有效 = is_convertible(GC指针) || self 成员为
             // GcObject*(视图)；偏移 = GC 指针槽取槽偏移 / 视图槽取槽偏移 + sizeof(void*)
             // （G5 常量；视图布局 {fnPtr, self}）。嵌套条件表达式保证有效槽稳定排前。
             oss << indentStr() << "  " << genDeferredSelectExpr(
-                cls, slotDescs, /*idx=*/0, /*kth=*/k + 1, /*viewSlots=*/viewSlotNames) << ",\n";
+                cls, ptrSlotDescs, /*idx=*/0, /*kth=*/k + 1, /*viewSlots=*/viewSlotNames) << ",\n";
         }
         oss << indentStr() << "};\n";
         oss << indentStr() << "static constexpr size_t _cnt = 0";
-        for (auto& sd : slotDescs) {
+        for (auto& sd : ptrSlotDescs) {
             auto bar = sd.find('|');
             std::string dt = sd.substr(bar + 1);            // decltype 表达式
             // 判据由 viewSlotCoreCond 单点产出 —— 与 _ptrs 内 genDeferredSelectExpr 的
@@ -407,8 +430,23 @@ std::string CodeGenerator::genFunExprCallableObj(const ClosureGenSpec& spec)
             oss << "\n    + ((" << viewSlotCoreCond(dt) << ") ? 1 : 0)";
         }
         oss << ";\n";
-        oss << indentStr() << "static const aura_rt::TypeDescriptor d = { sizeof(" << cls
-            << "), _cnt, _ptrs };\n";
+        if (anySlotIdx.empty()) {
+            oss << indentStr() << "static const aura_rt::TypeDescriptor d = { sizeof(" << cls
+                << "), _cnt, _ptrs };\n";
+        } else {
+            oss << indentStr() << "static const size_t _anys[] = {\n";
+            for (size_t k = 0; k < anySlotIdx.size(); ++k)
+                oss << indentStr() << "  " << anySelectExpr(anySelectExpr, 0, k + 1) << ",\n";
+            oss << indentStr() << "};\n";
+            oss << indentStr() << "static constexpr size_t _anyCnt = 0";
+            for (auto i : anySlotIdx) {
+                oss << "\n    + ((std::is_same_v<decltype(" << cls << "::" << slots[i].slotName
+                    << "), aura_rt::reflect::Any>) ? 1 : 0)";
+            }
+            oss << ";\n";
+            oss << indentStr() << "static const aura_rt::TypeDescriptor d = { sizeof(" << cls
+                << "), _cnt, _ptrs, _anyCnt, _anys };\n";
+        }
     }
     oss << indentStr() << "return d;\n";
     indentLevel_--;

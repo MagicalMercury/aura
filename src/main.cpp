@@ -682,8 +682,11 @@ int compileMultiFile(const CliOptions& opts, bool keepIntermediate, Aura::Diagno
         //     「任务线程零共享写，无锁」。
         //  🔴 O24：`sanitizeId` 是 `ModuleManager` 的 static 成员（批 2 已移入 public 段）。
         // bug-94：thunk 前缀 = 本源文件的身份键（撞车工程下为相对路径 slug ⇒ 不重名）
+        // P0-新2：第 3 参必须是**未 sanitize** 的原始 stem —— 模块头文件名就是它
+        // （main.cpp:708-709 的 `<stem>.aura.h`），而第 2 参是 sanitize 过的 thunk 前缀。
         Aura::MetaCollector localMeta(mod->sourcePath,
-                                      Aura::ModuleManager::sanitizeId(moduleKeyOfPath(mod->sourcePath)));
+                                      Aura::ModuleManager::sanitizeId(moduleKeyOfPath(mod->sourcePath)),
+                                      moduleKeyOfPath(mod->sourcePath));
 
         // 代码生成
         Aura::CodeGenerator cg(*modDiag);

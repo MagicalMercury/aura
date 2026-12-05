@@ -112,20 +112,52 @@ static bool builtinImpl(const std::string& typeName, const std::string& iface) {
 // feature-21 Phase 5（change.md §4.2）：`#where` 五界校验
 // ============================================================
 
-bool SemAnalyzer::implHas(const std::string& typeName, const std::string& iface) const {
+// feature-21 P8（B8）：**精确比较**接口泛型实参。
+//   · `implArgs == nullptr` 或 `empty()` 都视为「调用方未约束实参」⇒ 同名接口唯一实现才命中；
+//     多份实现时不猜（返回 false，宁可报错）。
+//   · 有实参时现场解析 `implDecl->implTypeArgs`（容器保活，照抄 evaluateBound 的 resolved 模式）。
+bool SemAnalyzer::implHas(const std::string& typeName, const std::string& iface,
+                          const std::vector<const SemType*>* implArgs) {
     // recordImplIfaces_ 的键来自 recordTypeKey（DeclChecker.cpp:172），统一走同函数（审查 🔴-4）
-    auto it = recordImplIfaces_.find(recordTypeKey(typeName));
-    if (it != recordImplIfaces_.end() && it->second.count(iface) > 0) return true;   // 用户显式 impl 优先
-    return builtinImpl(typeName, iface);                                             // 内置 fallback（S2b）
+    // feature-21 P8：跨模块 SemType 的 canonicalName 形如 `a::B`（qualifyRecordTypes 产物），
+    //   它不是符号名 ⇒ recordTypeKey 查不到；此时直接用规范名作键（导入 impls 表即按此键合并）。
+    std::string key = recordTypeKey(typeName);
+    if (key.empty() && typeName.find("::") != std::string::npos) key = typeName;
+    if (const std::vector<ImplRec>* recs = implsOf(key)) {
+        const ImplRec* match = nullptr;
+        int matchCount = 0;
+        for (const ImplRec& r : *recs) {
+            if (r.iface != iface) continue;
+            match = &r; ++matchCount;
+        }
+        if (matchCount == 0) return builtinImpl(typeName, iface);       // 内置 fallback（D9）
+        if (!implArgs || implArgs->empty() || matchCount > 1) {
+            // 调用方没给实参（或给不出）：同名接口**唯一**实现才命中，多份不猜（P1-2 定案）
+            // P1-6：**空 vector 也视为「未约束实参」**（`impl Iterator` 这种裸接口约束的常态）
+            return matchCount == 1;
+        }
+        // 精确比较：现场解析 implDecl->implTypeArgs（容器保活到函数返回）
+        if (!match->implDecl) return false;
+        const std::vector<std::unique_ptr<TypeExpr>>& src = match->implDecl->implTypeArgs;
+        if (src.size() != implArgs->size()) return false;
+        std::vector<std::unique_ptr<SemType>> resolved;
+        resolved.reserve(src.size());
+        for (const auto& ta : src) resolved.push_back(ta ? resolveType(*ta) : nullptr);
+        for (size_t k = 0; k < src.size(); ++k) {
+            const SemType* a = resolved[k].get();
+            const SemType* b = (*implArgs)[k];
+            if (!a || !b) return false;
+            if (!a->equals(*b)) return false;
+        }
+        return true;
+    }
+    return builtinImpl(typeName, iface);                                 // 内置 fallback（S2b）
 }
 
-// feature-21 Phase 7：SemType 版本。
-// 审查 P1-2.4：recordImplIfaces_ 是 map<string, set<string>>（只存**裸接口名**）
-// ⇒ 本阶段 **忽略 implArgs、按裸名匹配**（不写误导性的半截分支）；精确实参比较留 Phase 8。
-// 该降级同时写进 change.md §5 边界 10 与 W13b 用例。
+// feature-21 Phase 8：SemType 版本 —— 把 implArgs 真正传下去（内置 fallback 由 string 版统一负责）。
 bool SemAnalyzer::implHas(const SemType& concrete, const std::string& iface,
-                          const std::vector<const SemType*>& /*implArgs*/) const {
-    return implHas(semTypeDisplayName(concrete), iface);   // 复用旧重载（含 S2b 的内置 fallback）
+                          const std::vector<const SemType*>& implArgs) {
+    return implHas(semTypeDisplayName(concrete), iface, &implArgs);
 }
 
 bool SemAnalyzer::checkBound(const ct::MountRecord& rec, const Decl& decl, const Bound& b,
@@ -139,6 +171,16 @@ bool SemAnalyzer::checkBound(const ct::MountRecord& rec, const Decl& decl, const
             lastMountFail_ = "'throws' bound is not satisfied";                          // F7：覆盖写
             return false;
         case Bound::Kind::Impl: {
+            // feature-21 P8（B8）：界里的接口实参现解析 —— 保活容器必须活到 implHas 返回之后
+            //   （Bound 结构不改：`implArgs` 是 vector<shared_ptr<TypeExpr>>，值语义、3 处
+            //    WhereClause 拷贝依赖它，见 Stmt.h:380-384）。
+            std::vector<std::unique_ptr<SemType>> keepAlive;
+            std::vector<const SemType*> boundArgPtrs;
+            keepAlive.reserve(b.implArgs.size());
+            for (const auto& te : b.implArgs) {
+                keepAlive.push_back(te ? resolveType(*te) : nullptr);
+                boundArgPtrs.push_back(keepAlive.back().get());
+            }
             if (b.selfTarget) {                                              // 审查 🔴-5
                 if (target != "method") {
                     error(decl, "'Self impl' is only valid for 'method'");
@@ -146,19 +188,19 @@ bool SemAnalyzer::checkBound(const ct::MountRecord& rec, const Decl& decl, const
                     return false;
                 }
                 auto* m = dynamic_cast<const MethodDecl*>(&decl);
-                const bool ok = m && implHas(receiverTypeName(*m), b.name);
+                const bool ok = m && implHas(receiverTypeName(*m), b.name, &boundArgPtrs);
                 if (!ok) lastMountFail_ = "'Self impl " + b.name + "' is not satisfied";  // F7
                 return ok;
             }
             if (target == "method") {
                 auto* m = dynamic_cast<const MethodDecl*>(&decl);
-                const bool ok = m && implHas(receiverTypeName(*m), b.name);              // 第 3 条 A
+                const bool ok = m && implHas(receiverTypeName(*m), b.name, &boundArgPtrs);  // 第 3 条 A
                 if (!ok) lastMountFail_ = "'impl " + b.name + "' is not satisfied";       // F7
                 return ok;
             }
             if (target == "type") {
                 auto* t = dynamic_cast<const TypeDecl*>(&decl);
-                const bool ok = t && implHas(t->name, b.name);
+                const bool ok = t && implHas(t->name, b.name, &boundArgPtrs);
                 if (!ok) lastMountFail_ = "'impl " + b.name + "' is not satisfied";       // F7
                 return ok;
             }
@@ -234,12 +276,29 @@ bool SemAnalyzer::checkWhere(const ct::MountRecord& rec, const Decl& decl, const
 void SemAnalyzer::checkMetaMounts() {
     for (const auto& rec : metaMounts_->records()) {
         if (rec.modulePath != modulePath_) continue;             // 多文件：只处理本模块
+        // feature-21 P8（B4）：`#type` 元数据自身 `#where` 声明的目标集合限制「能不能贴在本声明类别上」。
+        //   与下面 `if (rec.meta->mountWhere)` 的「被挂载声明的 #where 校验」是两件事，顺序不能换：
+        //   先判「本类别是否在元数据允许的目标内」，越界 ⇒ 精确文案 + 短路（不再走 checkWhere，
+        //   否则只会得到泛化的 "cannot be mounted here"）。四界白名单来自 ct::mountTargets()，
+        //   此处只消费声明 → 目标名映射（ct::declMountTarget）。
+        const std::string declTarget = ct::declMountTarget(*rec.decl);
+        if (rec.meta && !declTarget.empty()
+            && !ct::annotatorAllowsTarget(rec.meta->mountWhere.get(), declTarget)) {
+            const ASTNode& at = rec.at ? *rec.at : *rec.decl;      // 前缀锚点（第 18 条 B）
+            error(at, "metadata '" + rec.meta->name + "' cannot be mounted on '" + declTarget
+                      + "' (its '#where' restricts targets)");
+            continue;
+        }
         if (rec.meta->mountWhere) {
             const ASTNode& at = rec.at ? *rec.at : *rec.decl;            // 前缀锚点（第 18 条 B）
             // M2/K5：interface 挂载**本轮不做**（D18 记录缺口）——Sema 报专门诊断，不静默丢失；
             // 运行期侧无需处理（interface 不进 kTypeTable，挂载到不了运行期，见 §8.3）
+            // feature-21 P8（5.5/F21）：维持报错，只更正文案（旧「Phase 5 暂缺」措辞已过时）。
+            //   `#where { interface }` 是**注解器**的筛选目标，不代表 interface 可被挂载。
             if (dynamic_cast<const InterfaceDecl*>(rec.decl)) {
-                error(at, "annotating an interface is not supported in Phase 5 (recorded gap D18)");
+                error(at, "annotating an interface is not supported (interfaces are not runtime "
+                          "metadata targets; '#where { interface }' selects annotators, it does not "
+                          "make interfaces mountable)");
                 continue;
             }
             if (!checkWhere(rec, *rec.decl, *rec.meta->mountWhere)) {

@@ -50,6 +50,17 @@ void MetaCollector::collectType(MetaTypeRec rec) {
     types_.push_back(std::move(rec));
 }
 
+void MetaCollector::collectContainerType(MetaTypeRec rec) {
+    // feature-21 P8（2.9）：容器行从 CodeGenerator::collectContainerTypes_ 来（本模块线程私有）
+    containerTypes_.push_back(std::move(rec));
+}
+
+void MetaCollector::collectEnumVariant(EnumVariantRec rec) {
+    // feature-21 P8（阶段 3 / D3）：enum 变体从 CodeGenerator 的 registeredTypes_ 循环来
+    //   （本模块线程私有 ⇒ 无锁；只追加、不重排）。
+    enumVariants_.push_back(std::move(rec));
+}
+
 // ============================================================
 // feature-21 Phase 5（P5-6，change.md §8.3 / M8 / M14）：注解配对
 //
@@ -161,11 +172,23 @@ void MetaMerger::addModule(const MetaCollector& mc) {
     //   `addModule` 调用序（= 模块序 × 表内序）**追加**，**不二次排序**（审查 🟡-8）。
     for (const MetaSymbolRec& rec : mc.symbols()) symbols_.push_back(rec);
     for (const MetaTypeRec&   rec : mc.types())   types_.push_back(rec);
+    // feature-21 P8（2.9）：容器行合并 —— 按 name 去重，重复者保留**首次**（先到先得，
+    //   与渲染期 `containerIndex_[name]` 的单值键一致）。容器行必须参与 finalize 的下标分配。
+    for (const MetaTypeRec& rec : mc.containerTypes_) {
+        bool dup = false;
+        for (const MetaTypeRec& have : containerTypes_)
+            if (have.name == rec.name) { dup = true; break; }
+        if (!dup) containerTypes_.push_back(rec);
+    }
     // 🔵 feature-18 P4b-1 B5（裁定⑧）：匿名帧区 —— 与上方 `moduleBase_` **同款铁律**：
     //   本模块在匿名帧区内的起始下标必须在 append **之前**取（`anonFrames_.size()`），
     //   否则前缀和错位、注入的 `anonFrameIndexAt` 会指向别条匿名帧（静默错 trace）。
+    headerStems_.push_back(mc.headerStem());   // feature-21 P8：记录本模块 header stem（External include 用）
     anonBase_.push_back(static_cast<uint32_t>(anonFrames_.size()));
     for (const MetaAnonFrameRec& rec : mc.anonFrames()) anonFrames_.push_back(rec);
+    // feature-21 P8（阶段 3 / D6）：enum 变体行按 addModule 调用序追加（= 声明模块产行；
+    //   导入模块的 collector 里 enumVariants_ 恒空 —— 收集面只遍历 registeredTypes_，F34）。
+    for (const EnumVariantRec& rec : mc.enumVariants()) enumVariants_.push_back(rec);
 }
 
 void MetaMerger::finalize() {
@@ -178,8 +201,67 @@ void MetaMerger::finalize() {
         rec.index = nextSymbolIndex_++;
         symbolIndexOf_[rec.name] = rec.index;
     }
+    typeIndexOf_.clear();
     for (MetaTypeRec& rec : types_) {
         rec.index = nextTypeIndex_++;
+        // 三个键都登记：裸名（既有向后兼容）/ C++ 限定名（ns::Name，渲染 offsetof 与 owner 用）
+        // / Aura 限定名（阶段 3 的 typeByName 两级匹配用）。
+        typeIndexOf_[rec.name] = rec.index;
+        if (!rec.nsName.empty()) typeIndexOf_[rec.nsName + "::" + rec.name] = rec.index;
+        if (!rec.auraQualifiedName.empty()) typeIndexOf_[rec.auraQualifiedName] = rec.index;
+    }
+
+    // ---- feature-21 P8（B1）：三张子表的段偏移（前缀和）----
+    // ⚠️ 必须在 index 分配之后、且 `symbols_` / `types_` 不再改动之后填充（地址稳定）。
+    paramBase_.clear();
+    {
+        uint32_t base = 0;
+        for (MetaSymbolRec& rec : symbols_) {
+            paramBase_[&rec] = base;
+            base += static_cast<uint32_t>(rec.params.size());
+        }
+    }
+    fieldBase_.clear();
+    {
+        uint32_t base = 0;
+        for (MetaTypeRec& rec : types_) {
+            fieldBase_[&rec] = base;
+            if (!rec.isGeneric) base += static_cast<uint32_t>(rec.fields.size());
+        }
+    }
+    methodBase_.clear();
+    methodCountByName_.clear();
+    {
+        uint32_t base = 0;
+        for (MetaTypeRec& rec : types_) {
+            uint32_t count = 0;
+            if (!rec.isGeneric) {
+                // 渲染顺序 = `types_` 序 × `symbols_` 声明序（同 owner 连续成段）
+                for (const MetaSymbolRec& s : symbols_) {
+                    if (s.kind != 1) continue;             // SymbolKind::Method
+                    if (s.ownerName != rec.name) continue;
+                    ++count;
+                }
+            }
+            methodBase_[&rec] = base;
+            methodCountByName_[rec.name] = count;
+            base += count;
+        }
+    }
+    containerIndex_.clear();   // 阶段 2 才装填；阶段 1 恒空
+    // feature-21 P8（2.9）：容器行的全局下标 + 字段段偏移
+    containerIndex_.clear();
+    containerFieldBase_.clear();
+    for (size_t i = 0; i < containerTypes_.size(); ++i)
+        containerIndex_[containerTypes_[i].name] = static_cast<uint32_t>(i);
+    {
+        uint32_t base = 0;
+        for (const MetaTypeRec& rec : types_)
+            if (!rec.isGeneric) base += static_cast<uint32_t>(rec.fields.size());
+        for (MetaTypeRec& rec : containerTypes_) {
+            containerFieldBase_[&rec] = base;
+            base += static_cast<uint32_t>(rec.fields.size());
+        }
     }
 }
 

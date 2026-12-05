@@ -170,6 +170,19 @@ void CodeGenerator::genReturnStmt(std::ostream& cpp, const ReturnStmt& stmt,
         }
     }
 
+    // feature-21 P8（2.8 / P0-2 第四路径）：返回类型为 Any —— 装箱（若表达式不是 Any 值）
+    //  + Ref 模式根保护「装箱后 → return」之间的窗口（design §4.1(c) 第三行）。
+    if (stmt.expr && currentReturnCppType_ == "aura_rt::reflect::Any") {
+        const SemType* it = stmt.expr->inferredType;
+        std::string val = genExpr(*stmt.expr, isCoroutine);
+        if (it && !dynamic_cast<const AnySemType*>(it))
+            val = genAnyBoxing(*it, val);
+        writeLine(cpp, "aura_rt::reflect::Any __ret = " + val + ";");
+        writeLine(cpp, "aura_rt::GcRootHandle<aura_rt::GcObject*> __gcroot_ret(__ret.v.p);");
+        writeLine(cpp, prefix + " __ret;");
+        return;
+    }
+
     if (stmt.expr)
         writeLine(cpp, prefix + " " + genExpr(*stmt.expr, isCoroutine) + ";");
     else if (closureBodyDepth_ > 0 && currentReturnCppType_ == "aura_rt::NoneType"
@@ -522,11 +535,35 @@ void CodeGenerator::genForStmt(std::ostream& cpp, const ForStmt& stmt,
     std::string itemVar = safeName(stmt.itemName);
     bool savedElemIsFun = elemIsFun;
     if (elemIsFun) callableObjVars_.insert(itemVar);
+    // ============================================================
+    // feature-21 P8 阶段 3：**值语义元素**的 for-in 变量登记
+    //
+    // 缺口实测：`for v in reflect.type("Color").unwrap().variants() { v.name() }` 旧产物
+    //   `v->name()`（`_h.get()->name()`）⇒ g++ `base operand of '->' has non-pointer type
+    //   'aura_rt::reflect::VariantSpec'`。根因：`ForStmt` **没有 itemType 字段** ⇒ 循环变量
+    //   的 Identifier 无 inferredType ⇒ genMethodCall 的 access 判定落到裸 Identifier 的
+    //   `->` 兜底；1008 行的「接收者是否需要根」也会给值语义句柄包 GcRootHandle（假根）。
+    //   修法：与 `let` 变量同款——元素类型是值语义（isValueSemType）时把 itemVar 登记进
+    //   `valueTypeVarNames_`（块作用域，循环结束恢复；仅影响 `.`/`->` 与根化的判定）。
+    // ============================================================
+    bool elemIsValueSem = false;
+    if (stmt.iterable->inferredType) {
+        if (auto* ls = dynamic_cast<const ListSemType*>(stmt.iterable->inferredType))
+            elemIsValueSem = isValueSemType(ls->elementType.get());
+    }
+    const bool savedValueSem = valueTypeVarNames_.contains(itemVar);
+    const bool savedForElem = forElemValueVars_.contains(itemVar);
+    if (elemIsValueSem) {
+        valueTypeVarNames_.insert(itemVar);   // access 判据（`.`）
+        forElemValueVars_.insert(itemVar);    // 「接收者不包 GC 根」判据（表达式方法调用的根化）
+    }
     cpp << indentStr() << "for (auto " << itemVar
         << " : *" << iter << ") {\n";
     if (stmt.body) genBlock(cpp, *stmt.body, isCoroutine, /*opensScope=*/true);
     writeLine(cpp, "aura_rt::gc_safepoint();");  // L2 safepoint
     cpp << indentStr() << "}\n";
+    if (!savedValueSem) valueTypeVarNames_.erase(itemVar);
+    if (!savedForElem) forElemValueVars_.erase(itemVar);
     if (savedElemIsFun) callableObjVars_.erase(itemVar);
 }
 

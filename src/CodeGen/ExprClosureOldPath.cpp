@@ -349,26 +349,63 @@ std::string CodeGenerator::genGcUClosure(const FunExpr& e,
         if (s.cppType.rfind("decltype(", 0) == 0) continue;
         if (isIfaceViewTypeName(s.cppType)) viewSlotNames.insert(s.slotName);
     }
+    // feature-21 P8（D13）：Any 捕获槽 —— 槽类型 = Any 时**不进** _ptrs（v.p 子偏移会
+    //   让 GC 无条件解引用 ⇒ I64/F64 崩溃），改入 _anys（槽起始偏移，kind-aware）。
+    std::vector<size_t> anySlotIdx;
+    std::vector<std::string> ptrSlotDescs;
+    for (size_t i = 0; i < slots.size(); ++i) {
+        if (anyValueVarNames_.contains(slots[i].auraKey)) anySlotIdx.push_back(i);
+        else ptrSlotDescs.push_back(slotDescs[i]);
+    }
+    auto anySelectExpr = [&](auto&& self, size_t pos, size_t k) -> std::string {
+        if (pos >= anySlotIdx.size()) return "0";
+        const auto& s = slots[anySlotIdx[pos]];
+        const std::string cond = "(std::is_same_v<std::remove_const_t<decltype(" + cls
+            + "::" + s.slotName + ")>, aura_rt::reflect::Any>)";
+        const std::string off = "__builtin_offsetof(" + cls + ", " + s.slotName + ")";
+        if (k == 1)
+            return "(" + cond + " ? " + off + " : " + self(self, pos + 1, 1) + ")";
+        return "(" + cond + " ? " + self(self, pos + 1, k - 1) + " : "
+            + self(self, pos + 1, k) + ")";
+    };
     hdr << "\n    static const aura_rt::TypeDescriptor& desc() {\n";
     if (slots.empty()) {
         hdr << "        static const aura_rt::TypeDescriptor d = { sizeof(" << cls
             << "), 0, nullptr };\n";
     } else {
         hdr << "        static const size_t _ptrs[] = {\n";
-        for (size_t k = 0; k < slots.size(); ++k)
-            hdr << "            " << genDeferredSelectExpr(cls, slotDescs, 0, k + 1,
+        for (size_t k = 0; k < ptrSlotDescs.size(); ++k)
+            hdr << "            " << genDeferredSelectExpr(cls, ptrSlotDescs, 0, k + 1,
                                                             viewSlotNames) << ",\n";
         hdr << "        };\n";
         hdr << "        static constexpr size_t _cnt = 0";
-        for (auto& sd : slotDescs) {
+        for (auto& sd : ptrSlotDescs) {
             auto bar = sd.find('|');
             std::string dt = sd.substr(bar + 1);
             hdr << "\n            + ((" << viewSlotCoreCond(dt) << ") ? 1 : 0)";
         }
         hdr << ";\n";
-        hdr << "        static const aura_rt::TypeDescriptor d = { sizeof(" << cls
-            << "), _cnt, _ptrs };\n";
+        if (anySlotIdx.empty()) {
+            hdr << "        static const aura_rt::TypeDescriptor d = { sizeof(" << cls
+                << "), _cnt, _ptrs };\n";
+        } else {
+            hdr << "        static const size_t _anys[] = {\n";
+            for (size_t k = 0; k < anySlotIdx.size(); ++k)
+                hdr << "            " << anySelectExpr(anySelectExpr, 0, k + 1) << ",\n";
+            hdr << "        };\n";
+            hdr << "        static constexpr size_t _anyCnt = 0";
+            for (auto i : anySlotIdx) {
+                hdr << "\n            + ((std::is_same_v<std::remove_const_t<decltype(" << cls
+                    << "::" << slots[i].slotName << ")>, aura_rt::reflect::Any>) ? 1 : 0)";
+            }
+            hdr << ";\n";
+            hdr << "        static const aura_rt::TypeDescriptor d = { sizeof(" << cls
+                << "), _cnt, _ptrs, _anyCnt, _anys };\n";
+        }
     }
+    // ⚠️ return 必须在生成器 if/else **之外**：slots 空的闭包同样要 `return d;`
+    //    （零捕获 __GcUClosure 的 desc 曾是死函数 ⇒ 缺 return ⇒ g++ 插 ud2 ⇒ 运行
+    //    SIGILL 0xC000001D；used/2.aura 的 make_mapper 实测）。
     hdr << "        return d;\n";
     hdr << "    }\n";
     hdr << "};\n\n";

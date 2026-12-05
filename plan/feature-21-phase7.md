@@ -257,6 +257,8 @@ bool implHas(const SemType& concrete, const std::string& iface,
 ```
 
 - 旧重载**原地不动**；新重载内部可复用旧逻辑（`SemType` 取规范名后调旧重载的 `recordImplIfaces_` 查询）
+  > ⚠️ 已被 Phase 8 取代（implHas 改为精确比较，见 change.md 阶段 6）。
+  > （两版 `implHas` 均去 `const`、string 版加第 3 参 `implArgs`；`recordImplIfaces_` 由 `map<string,set<string>>` 改为 `map<string,vector<ImplRec>>`。）
 - ⚠️ **生命周期（终审 P2-7）**：`implArgs` 是**裸指针** vector ⇒ 元素必须由调用方保证在调用期间存活（`resolveType` 的产物存进 `typeStore_` 或局部容器，change.md 落实）
 - 衔接：`evaluateWhere` 拿到 `Bound::implArgs`（`TypeExpr`）后**先 `resolveType(...)`**（Sema 内已有该函数）再调用新重载
 - 内置标量分支由 **S2b** 提供（本批不特判）
@@ -361,6 +363,8 @@ bool implHas(const SemType& concrete, const std::string& iface,
 3. 泛型转发（`T` → 未绑定 `U`）维持 `cannot infer`（Q6）。
 4. 泛型 receiver（`fun (self Stack<T>) m()`）的 `Self` 约束不支持（Q2）。
 5. **`ModuleExports::types` 不带 where** ⇒ 跨模块泛型 `type` 的实例化约束不支持（R-C）。
+   > ⚠️ 已被 Phase 8 取代（implHas 改为精确比较，见 change.md 阶段 6）。
+   > （Phase 8 起 `ModuleExports::{typeWhere,typeParams}` 随导入带回，跨模块 `type` 的 where 已检查。）
 6. `Bound::implArgs` 用 `shared_ptr` ⇒ `Decl::clone()` 后与克隆体共享 `TypeExpr` 节点（只读，安全）（R-B）。
 7. 内置标量按 Q1-C′：`int`/`float`/`bool`/`string` 视为 `Comparable`，`string` 另有 `Stringer`；用户 record 仍需显式 `impl`。
 8. **浮点 NaN**（`out.md` §2.1 提醒）：`compare_any` 的算术分支把 NaN 视为相等（返回 0），与 IEEE 全序不一致；Aura 的 `float` 比较不要求 NaN 全序时**可接受**，写明即止。

@@ -7,6 +7,9 @@
 #include <cstdint>
 #include <cstring>
 #include <optional>
+// ⚠️ 不得在此处 include "../gc/ptr_layout.h"：本文件是被 array.h 在 `namespace aura_rt`
+//    **内部** include 的（array.h:218-221）⇒ 在此展开会得到 `aura_rt::aura_rt::GcPtrLayout`。
+//    ptr_layout.h 由 array.h 在命名空间外 include（feature-21 P8）。
 
 // ============================================================
 // ArrayIndex 实现
@@ -43,6 +46,7 @@ inline const TypeDescriptor& ArrayIndex::desc() {
     static const TypeDescriptor d = {
         sizeof(ArrayIndex),
         0, nullptr,    // 无指针字段
+        0, nullptr,    // any 槽：无
         0, nullptr     // int32_t 非指针，无需 inlineArrayField 扫描
     };
     return d;
@@ -886,7 +890,7 @@ const TypeDescriptor& ArrayChunk<T>::desc() {
         };
         static const TypeDescriptor d = {
             sizeof(ArrayChunk) + AURA_ARRAY_CHUNK_CAP * sizeof(T),
-            2, ptrOffsets,
+            2, ptrOffsets, 0, nullptr,
             1, inlineFields
         };
 #pragma GCC diagnostic pop
@@ -906,7 +910,47 @@ const TypeDescriptor& ArrayChunk<T>::desc() {
         };
         static const TypeDescriptor d = {
             sizeof(ArrayChunk) + AURA_ARRAY_CHUNK_CAP * sizeof(T),
-            2, ptrOffsets,
+            2, ptrOffsets, 0, nullptr,
+            1, inlineFields
+        };
+#pragma GCC diagnostic pop
+        return d;
+    } else if constexpr (GcPtrLayout<T>::anyKindOffset >= 0) {
+#pragma GCC diagnostic push
+#pragma GCC diagnostic ignored "-Winvalid-offsetof"
+        // feature-21 P8（D13）：`Array<Any>` —— 元素是 Any 值（元素起始即 Any 起始）。
+        //   扫描按元素内 kind 字段判断：Ptr 才取 v.p，I64/F64/Nonev 跳过。
+        //   ⚠️ 消费端判据优先级：`elemAnyKindOffset >= 0` **先于** `elemGCOffset` 检查
+        //   （mark_sweep/parallel_mark/compact 三处同款）⇒ elemGCOffset 不再参与扫描，
+        //   仅保留「布局查询」语义（= v.p 偏移 8），与既有 T16c 的布局断言一致。
+        static const InlineArrayField inlineFields[] = {
+            { sizeof(ArrayChunk), offsetof(ArrayChunk, used), false,
+              static_cast<uint32_t>(sizeof(T)),
+              static_cast<int32_t>(GcPtrLayout<T>::offsets()[0]),
+              static_cast<int32_t>(GcPtrLayout<T>::anyKindOffset),
+              static_cast<int32_t>(GcPtrLayout<T>::offsets()[0]) }
+        };
+        static const TypeDescriptor d = {
+            sizeof(ArrayChunk) + AURA_ARRAY_CHUNK_CAP * sizeof(T),
+            2, ptrOffsets, 0, nullptr,
+            1, inlineFields
+        };
+#pragma GCC diagnostic pop
+        return d;
+    } else if constexpr (GcPtrLayout<T>::count > 0) {
+#pragma GCC diagnostic push
+#pragma GCC diagnostic ignored "-Winvalid-offsetof"
+        // 非 Any 的值类型内含 GC 指针（保留语义，供将来的 Variant 等）——
+        // 元素内第 0 个子偏移是 GC 指针（GcPtrLayout<T>::offsets()[0]）。
+        // 与 is_iface_view 分支同模式：isPtrArray=false + elemGCOffset=子偏移。
+        static const InlineArrayField inlineFields[] = {
+            { sizeof(ArrayChunk), offsetof(ArrayChunk, used), false,
+              static_cast<uint32_t>(sizeof(T)),
+              static_cast<int32_t>(GcPtrLayout<T>::offsets()[0]) }
+        };
+        static const TypeDescriptor d = {
+            sizeof(ArrayChunk) + AURA_ARRAY_CHUNK_CAP * sizeof(T),
+            2, ptrOffsets, 0, nullptr,
             1, inlineFields
         };
 #pragma GCC diagnostic pop
@@ -915,7 +959,7 @@ const TypeDescriptor& ArrayChunk<T>::desc() {
         // 值元素数组（int/float/bool 等，无 GC 引用）
         static const TypeDescriptor d = {
             sizeof(ArrayChunk) + AURA_ARRAY_CHUNK_CAP * sizeof(T),
-            2, ptrOffsets,
+            2, ptrOffsets, 0, nullptr,
             0, nullptr
         };
         // 值元素数组：无 offsetof，无需 pragma（原实现在此处误留一个 pop，
@@ -947,7 +991,7 @@ const TypeDescriptor& Array<T>::desc() {
     static const TypeDescriptor d = {
         sizeof(Array),
         3, ptrOffsets,
-        0, nullptr
+        0, nullptr, 0, nullptr
     };
 #pragma GCC diagnostic pop
     return d;

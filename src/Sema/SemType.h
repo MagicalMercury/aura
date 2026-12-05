@@ -108,6 +108,14 @@ struct EnumSemType : SemType {
     [[nodiscard]] std::unique_ptr<SemType> clone() const override;
 };
 
+// feature-21 P8（A1/A2）：Any 的语义类型。inner 非空 = 编译期已推导；空 = 动态（首次定型）。
+struct AnySemType : SemType {
+    std::unique_ptr<SemType> inner;
+    [[nodiscard]] bool equals(const SemType& other) const override;
+    [[nodiscard]] std::string toString() const override;
+    [[nodiscard]] std::unique_ptr<SemType> clone() const override;
+};
+
 struct ListSemType : SemType {
     std::unique_ptr<SemType> elementType;
     [[nodiscard]] bool equals(const SemType& other) const override;

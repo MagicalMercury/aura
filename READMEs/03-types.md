@@ -6,6 +6,8 @@
 
 其中 `None` 既是值（表示"无"），也是类型标记（表示函数无返回值）。`None` 不能作为变量的声明类型（联合类型除外，如 `int | None`），但函数的返回类型可以写 `None`。
 
+> **标量与 `where` 约束的交叉引用**：`int` / `float` / `bool` 在泛型约束里**内置**视为 `Comparable`，`string` 另有 `Stringer`（内置豁免，不是隐式 `impl`；标量无法声明 impl 方法）。详见 [§17.6.3 使用限制](17-compile-time.md#1763-泛型约束-where函数) 与 [§7.4 内置接口](07-methods-interfaces.md#74-内置接口)。
+
 ```aura
 // --- 基础类型变量声明与使用 ---
 let age: int = 25                // int
@@ -297,6 +299,25 @@ let s = t._1                   // "ab"
 - **上限 8 个元素**：超过报编译期错误（暂不支持）。
 - **嵌套元组**：元组字段可为元组/任意 GC 类型，GC 按字段类型精确扫描（指针/接口视图字段注册偏移，值字段过滤）。
 
+**枚举类型（`enum type`，feature-20 v1.1）**：
+
+```aura
+enum type Color = { Red, Green, Blue }                        // 形态 1：无关联值（tag = 变体下标）
+enum type WebColor = { Red = 0xFF0000, Green = 0x00FF00 }     // 显式 int 支撑值
+enum type ErrorCode<string> = { not_found = "NOT_FOUND" }     // 形态 2：string 关联值
+```
+
+- **变体访问**：`Color.Red`（类型名 + `.` + 变体名），可赋给带标注的变量（`let c: Color = Color.Red`）；
+- **比较**：`c == Color.Red` / `c != Color.Green` 按**变体身份**比较，不比较关联值；
+- **方法**：`fun (self Color) code() -> int { ... }` 与 record 同款（见 [§7](07-methods-interfaces.md)）；
+- **空枚举**：`enum type Never = { }` 合法（但没有可构造的值）；
+- **`match`**：按变体穷尽匹配，见 [§9](09-pattern-matching.md)；
+- **限制**：形态 3（泛型绑定，如 `enum type Option<T> = { Some }`）v1 **未支持**，Sema 报 `generic enum type binding (spectrum 3) is not supported in v1`；`None` 不能作变体名。
+
+运行期 `reflect` 视角（Phase 8 阶段 3）：`reflect.type("Color").unwrap().kind()` 返回 `"enum"`；`variants()` 返回 `[VariantSpec]`（`name()` / `tag()` / `value()`），`value()` 对无关联值的变体返回 `none()`，对有值变体按 kind 1/2/3（int / float / GC 指针）装箱为 `Any`。跨模块同名类型靠 `TypeInfo.auraName`（Aura 限定名 = 文件 stem + "." + 类型名，如 `a.Color`）区分——`Type.name()` 仍是裸名。
+
+> 实测（2026-12-04）：`reflect.type("Color").unwrap()` ⇒ `name() == "Color"`、`kind() == "enum"`、`variants()` 依次为 `Red` / `Green` / `Blue`、`tag()` 为 `0` / `1` / `2`；`ErrorCode<string>` 的 `not_found.value().unwrap().as_string()` ⇒ `"NOT_FOUND"`。
+
 **接口类型**：
 
 接口名直接用作类型，表示任何实现了该接口的值（见第 7 节）。
@@ -470,4 +491,20 @@ fun main(io: Io) throws {
 ```
 
 > 与 `#where` 的区别：`where` 约束**类型参数**（AND 语义），`#where` 约束**挂载点**（OR 语义）——见 [§17.6.1](17-compile-time.md)。泛型语法细节见 [§6](06-generics.md)。
+
+## 3.7 `Any` 类型（reflect 边界，Phase 8）
+
+`Any` 只出现在 **`reflect` 边界**（`[Any]` 实参、`Entry.metadata()` 的字段投影、`VariantSpec.value()` 等）。语义由四条铁律锁定（`plan/reflect-any-design.md` §1.2，Phase 8 全部落地）：
+
+| # | 铁律 | 实现含义 / 实测行为 |
+| :-- | :-- | :-- |
+| **A1** | 能推断 ⇒ **编译期替换为具体类型**（零成本，不产生 `Any`） | `let a: Any = 5` 的产物是 `int32_t a = 5`，`a + 1` 可直接计算（= 6） |
+| **A2** | 推断不出 ⇒ 留 `Any`，**运行期首次定型** | `Any = { type_; Kind; union }`：第一次写入确定 `type_` / `kind`，之后固定 |
+| **A3** | **定型后不可换类型**（编译期或运行期） | 编译期：`let a: Any = 5` 后 `a = "s"` ⇒ `assignment type mismatch: cannot assign 'string' to 'Any<int>'`；运行期：动态 `Any` 首次定型后换 kind/type ⇒ `TypeError: 'Any' already holds 'int', cannot store 'string'` |
+| **A4** | **所有可推导类型都能装箱**（禁止降级） | `list` / `optional` / `union` 都有 `TypeInfo` 生产者；`typeInfoOf` 查不到 = **编译器 bug**（Debug 断言 / Release 返回 `<unknown>`，绝不静默合成临时 `TypeInfo`） |
+
+- **`[2, "d"]` 是允许的**：`let xs: [Any] = [2, "d"]` 的**元素位**按元素自身推断，推断为**联合** `int | string`（C++ `Variant<int32_t, GcString*>*`），不是「一个 `Any` 混两种类型」。A3 禁止的是**同一位置定型后换类型**。
+- **四类表示**：`I64`（`int` / `bool`）、`F64`（`float`）、`Ptr`（GC 指针：`string` / record / `[T]` / `Optional<T>`）、`Nonev`；读取面 `as_int()` / `as_float()` / `as_string()` **按 kind 取值、不跨 kind 转换**（跨 kind 读返回零值 / 空串；`as_string()` 只在 `Ptr` + 类型为内置 `string` 时转型）。
+- **GC 契约**：`v.p` 是 GC 指针（`GcPtrLayout<Any>` 子偏移 + `Array` / `Optional` / record 字段的子偏移追踪），可安全进堆、跨 GC 存活。
+- 运行期 API 见 [§17.6.5](17-compile-time.md#1765-运行期读取挂载reflect-库phase-5b)；`reflect.type_of(v)` 由 `Any` 值探类型。
 

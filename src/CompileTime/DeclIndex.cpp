@@ -17,6 +17,7 @@
 #include "DeclIndex.h"
 
 #include <algorithm>
+#include <set>
 
 namespace Aura::ct {
 
@@ -25,6 +26,18 @@ namespace {
 std::string baseTypeName(const std::string& t) {
     const auto lt = t.find('<');
     return lt == std::string::npos ? t : t.substr(0, lt);
+}
+
+// feature-21 P8：接收者类型名归一化 —— 剥 `#` 与 `\x1fmeta.` 两种哨兵前缀。
+//   实测依据：`MethodDecl::receiverType` 是源码字符串（`Stmt.h:661`），解析器对 `#X` 接收者
+//   保留 `#`（`DeclParser.cpp:943`，探针实测 `receiverType='#Command'`）；
+//   而编译期构造值 `Value::s` 是 `\x1fmeta.Command`（`Evaluator.cpp:276`）。
+//   本函数对两种形态都归一，从而**不依赖**具体来源 —— 索引侧与调用侧共用同一归一、幂等。
+std::string normalizeReceiverKey(const std::string& t) {
+    std::string s = t;
+    if (s.rfind("\x1fmeta.", 0) == 0) s = s.substr(6);
+    if (!s.empty() && s[0] == '#') s = s.substr(1);
+    return s;
 }
 
 void collectTypeParamsFromType(const TypeExpr* t, std::vector<std::string>& out) {
@@ -92,9 +105,12 @@ void DeclIndex::addModule(const std::string& modulePath, const Program& program)
             continue;
         }
         if (auto* m = dynamic_cast<const MethodDecl*>(d.get())) {
-            if (m->isConstructor || isComptimeMethod(*m)) continue;
+            // feature-21 P8（F17）：`#X` 接收者的编译期方法**进索引**（不再 continue ⇒ 永不入索引）；
+            //   构造器仍排除（其物化形态与编译期调用无关）。
+            if (m->isConstructor) continue;
             methods_.push_back(MethodInfo{.decl = m, .typeParams = typeParamsOf(*m),
-                                          .modulePath = modulePath, .isPublic = m->isPublic});
+                                          .modulePath = modulePath, .isPublic = m->isPublic,
+                                          .isComptime = isComptimeMethod(*m)});
             continue;
         }
     }
@@ -128,10 +144,12 @@ const MethodInfo* DeclIndex::method(const std::string& receiverType,
     if (ambiguous) *ambiguous = false;
     const MethodInfo* pub = nullptr;
     int pubCount = 0;
-    const std::string base = baseTypeName(receiverType);
+    const std::string base = normalizeReceiverKey(baseTypeName(receiverType));
     for (const auto& m : methods_) {
         if (!m.decl || m.decl->name != name) continue;
-        if (baseTypeName(m.decl->receiverType) != base) continue;
+        if (normalizeReceiverKey(baseTypeName(m.decl->receiverType)) != base) continue;
+        // 编译期方法只对 `#X` 接收者的调用可见；运行期方法只对具名类型可见。
+        // （同模块优先/跨模块 pub 的既有规则不变）
         if (m.modulePath == currentModule) return &m;
         if (m.isPublic) {
             if (!pub) pub = &m;
@@ -143,6 +161,21 @@ const MethodInfo* DeclIndex::method(const std::string& receiverType,
         return nullptr;
     }
     return pub;
+}
+
+std::vector<const MethodInfo*> DeclIndex::methodsOf(const std::string& receiverType,
+                                                    const std::string& currentModule) const {
+    std::vector<const MethodInfo*> out;
+    std::set<std::string> seen;
+    const std::string base = baseTypeName(receiverType);
+    for (const auto& m : methods_) {
+        if (!m.decl) continue;
+        if (baseTypeName(m.decl->receiverType) != base) continue;
+        if (m.modulePath != currentModule && !m.isPublic) continue;
+        if (!seen.insert(m.decl->name).second) continue;   // 同名去重（本仓无重载）
+        out.push_back(&m);
+    }
+    return out;
 }
 
 } // namespace Aura::ct

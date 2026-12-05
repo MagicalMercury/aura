@@ -160,6 +160,25 @@ void CodeGenerator::genLetStmt(std::ostream& cpp, const LetDecl& decl) {
             type = "aura_rt::CallableErased*";
         }
     }
+    // ============================================================
+    // feature-21 P8（2.8 A1/A2/A3）：Any 标注的声明点替换
+    //   · Any{inner} ⇒ 直接用 inner 的 C++ 类型（A1，零成本）；同时登记装箱点（容器表生产者）
+    //   · Any{}      ⇒ 运行期 aura_rt::reflect::Any（A2，首次定型）
+    //   · [Any]/Optional<Any> 等容器 ⇒ mapSemType 展开（[2,"d"] ⇒ Array<Variant<int,string>*>*）
+    // ============================================================
+    if (decl.inferredType && containsAnySemType(decl.inferredType)) {
+        if (auto* anyT = dynamic_cast<const AnySemType*>(decl.inferredType)) {
+            if (anyT->inner) {
+                type = mapSemType(*anyT->inner);
+                registerAnyPackingSite(*anyT->inner);
+            } else {
+                type = "aura_rt::reflect::Any";
+            }
+        } else {
+            type = mapSemType(*decl.inferredType);
+            registerAnyPackingSite(*decl.inferredType);
+        }
+    }
     // 提取类型标注中的模板参数（如 math.Pair<float, bool>），供 genMethodCall 用于跨模块构造
     expectedTemplateArgs_.clear();
     if (decl.type) {
@@ -777,6 +796,18 @@ void CodeGenerator::genLetStmt(std::ostream& cpp, const LetDecl& decl) {
     } else {
         writeLine(cpp, type + " " + varName +
                   (init.empty() ? ";" : " = " + init + ";"));
+    }
+
+    // feature-21 P8（2.8 / P0-2 第三路径）：静态类型 Any 的局部变量 —— `v.p` 是 GC 指针，
+    //   声明后立刻发 Ref 模式根（gc.h:92 `GcRootHandle(T& ref)`；ptr_ref_ 指向 Any::v.p 的
+    //   地址 ⇒ 之后 `a = <新 Any>` 改同一地址，GC 读到新值）。
+    //   A1 已替换成具体类型的场景不产生 Any ⇒ 本处只在真出现 Any 时发。
+    // ⚠️ 落点 = 五分支链**之后**（不是分支内部）：Any 走的是上面的 else 值声明分支。
+    if (!init.empty() && type == "aura_rt::reflect::Any") {
+        writeLine(cpp, "aura_rt::GcRootHandle<aura_rt::GcObject*> _any_h_"
+                  + std::to_string(recordAllocCounter_++) + "(" + varName + ".v.p);");
+        // D13：登记 Any 变量名 —— 闭包捕获时 desc 走 anySlotOffsets（kind-aware）
+        anyValueVarNames_.insert(varName);
     }
 
     // 跟踪字符串变量（用于后续 string + T 拼接检测 / s = s + x → append 优化）

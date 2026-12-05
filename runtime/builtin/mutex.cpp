@@ -17,6 +17,8 @@ const TypeDescriptor Mutex::_desc = {
     sizeof(Mutex),         // size
     0,                      // ptrFieldCount（inner_ 不是 GC 指针）
     nullptr,                // ptrFieldOffsets
+    0,                      // anySlotCount（D13：无 Any 槽）
+    nullptr,                // anySlotOffsets
     0,                      // inlineArrayFieldCount
     nullptr,                // inlineArrayFields
     mutex_finalizer         // finalizer
@@ -34,6 +36,8 @@ const TypeDescriptor RWMutex::_desc = {
     sizeof(RWMutex),        // size
     0,                      // ptrFieldCount（inner_ 不是 GC 指针）
     nullptr,                // ptrFieldOffsets
+    0,                      // anySlotCount（D13：无 Any 槽）
+    nullptr,                // anySlotOffsets
     0,                      // inlineArrayFieldCount
     nullptr,                // inlineArrayFields
     rwmutex_finalizer       // finalizer
@@ -52,6 +56,8 @@ const TypeDescriptor Once::_desc = {
     sizeof(Once),           // size
     0,                      // ptrFieldCount（m_ 和 done_ 都不是 GC 指针）
     nullptr,                // ptrFieldOffsets
+    0,                      // anySlotCount（D13：无 Any 槽）
+    nullptr,                // anySlotOffsets
     0,                      // inlineArrayFieldCount
     nullptr,                // inlineArrayFields
     once_finalizer          // finalizer

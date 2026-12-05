@@ -301,6 +301,12 @@ private:
             {"Entry",  {"Entry",  false, true, BuiltinPrim::Other, "aura_rt::reflect::Entry"}},
             {"Any",    {"Any",    false, true, BuiltinPrim::Other, "aura_rt::reflect::Any"}},
             {"Config", {"Config", false, true, BuiltinPrim::Other, "aura_rt::reflect::Config"}},
+            // feature-21 P8 阶段 3（D3，change.md 第 3.7 步）：VariantSpec 句柄视图
+            // （不透明值类型，同 Type/Field/Method/Entry）。cppType 必须在 C++ 侧精确指向
+            //   `aura_rt::reflect::VariantSpec`（否则 CodeGen 产空类型 / 坏 C++）；
+            //   `builtins/reflect.aurai` 的 `type VariantSpec` 同批声明（Sema 找类型名），
+            //   但 init() 先跑 ⇒ `types_.count` 命中 ⇒ doLoadAurai 不覆盖 cppType。
+            {"VariantSpec", {"VariantSpec", false, true, BuiltinPrim::Other, "aura_rt::reflect::VariantSpec"}},
         };
 
         // ============================================================
@@ -353,6 +359,15 @@ private:
             // --- Optional<T> 方法 ---
             {"Optional", "is_none", {}, ReturnTypeInfo::Named("bool")},
             {"Optional", "unwrap",  {}, ReturnTypeInfo::Generic(0, "T")},
+
+            // --- feature-21 P8 阶段 3（D3/D6）：enum 变体句柄视图 ---
+            // 与 builtins/reflect.aurai 的同名声明**同源**（`.aurai` 也会登记一遍；本处硬编码
+            //   保证「未 import reflect 也能在 Sema 查表」并锁死 C++ 桥接签名）。
+            // `value()` 返回 `Optional<Any>`（Any 已由阶段 2 登记为值类型）。
+            {"VariantSpec", "name",  {}, ReturnTypeInfo::Named("string")},
+            {"VariantSpec", "tag",   {}, ReturnTypeInfo::Named("int")},
+            {"VariantSpec", "value", {}, ReturnTypeInfo::Optional("Any")},
+            {"Type",        "variants", {}, ReturnTypeInfo::Named("[VariantSpec]")},
         };
 
         // ============================================================

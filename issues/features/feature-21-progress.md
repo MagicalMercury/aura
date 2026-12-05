@@ -3,8 +3,8 @@ type: feature_progress
 feature: feature-21
 status:
   - in_progress
-current_step: Phase 7 **S1–S5 全部完成（2026-12-02）**——全量 **1848/1848**、`example/` 回归通过（aurac rc=0 / 运行 rc=0 / md5 未变）、READMEs 与 change.md §7 已回写；**下一步：等主人指令后提交**（工作区含 Phase 6 后所有未提交改动 + bug-126）
-updated: 2026-12-02
+current_step: Phase 7 **已提交 `4c4b5a2`**；Phase 8 **阶段 0–7 全部完成（2026-12-04）**——阶段 0：`kind="enum"` + `parseTypeInfo`；阶段 1：B1 元数据表 + 生成头 `#pragma once`；阶段 2：B2 reflect 类型族 + `Any` v2 + 3 批补批（实参位装箱 / 字段面+读取面 / **D13 kind-aware GC 扫描**）；阶段 3：enum 变体表 + `variants()` + `VariantSpec.value()` + `TypeInfo.auraName`（9→10 值）；阶段 4：B3 编译期方法形态 5/6；阶段 5：B4 `#where` 消费者 + B5 注解器 fun/method 多目标；阶段 6：B7 类型位求值 + B8 泛型精确化（`ImplRec`/`implHas` 精确比较/跨模块 where+impl/callable origins；T43/T44 因 `[T; N]`/`#fixed` 语法缺失顺延，台账 F1）；阶段 7：B10 文档收尾（READMEs 5 文件 + 台账，实测纠正 change.md 3 处）；**收口补批 s6-fix1/2/3**：B4 多签名 where 真修、C 崩溃（既有 UAF）修复、`Any` 变量赋值、多态函数值→`Callable` 改编译期诊断（主人裁定方案 B）、`return None` 修复；单测 **1922/1922 / 0 failed**；`example/` 端到端 rc=0、`used/1..6` 0/0/0；md5 未变；**已登记 bug-127 / bug-128 / bug-129 / bug-130（原误用 100–103 编号，已重排）**
+updated: 2026-12-04
 tags:
   - progress
   - metadata
@@ -43,8 +43,8 @@ related_issues:
 | 4 | `#type` 登记 + `#where` + 挂载 | ⬜ 未开工 | §4.3 / §6.7 例集全过；同一配置器两次报错 |
 | 5 | `#reflect`（编译期）+ reflect 库（运行期） | ⬜ 未开工 | `#reflect.target()` 可用；**零成本**（无 import + 无注解 ⇒ 产物零变化） |
 | 6 | 注解器（`Code` / `Aura{...}` / `target.func`） | ✅ **完成（2026-12-01）**：P6-A1–A5 / B1–B2 / T（测试批）/ C 全批落地；**1820/1820**；提交 `268ffed` | §7.4 `Logged` 端到端 ✅；`Code` 出现在表达式位置报错 ✅ |
-| 7 | `where`（泛型约束） | ✅ **实施完成（2026-12-02）**：S1–S5 全部落地；**1848/1848**；`example/` 回归通过；**待提交** | §5.7 例集全过；实例化时检查；`where { T }` 不报错 |
-| 8 | enum 替换（#26）+ 文档 | ⬜ 未开工 | `kind` 值域改 enum；READMEs 同步；全量回归 |
+| 7 | `where`（泛型约束） | ✅ **完成并提交（2026-12-02 实施 / 2026-12-03 复核提交 `4c4b5a2`）**：S1–S5 全部落地；**1848/1848**；`example/` 回归通过 | §5.7 例集全过；实例化时检查；`where { T }` 不报错 |
+| 8 | enum 替换（#26）+ **降级拯救**（合规审查 B1–B10）+ 文档 | 🟡 **规划中（v4，未开工）**：`plan/feature-21-phase8.md` v4（3 P0 + 9 P1 已修）+ `decisions.md` D1–D9 全裁 + `reflect-any-design.md` v2 + `known-degradations.md` 台账；P1-1 跨模块探针已实测 | `kind` 加 `"enum"`（D1=A 保持 string）；`variants()`/`value()` 完整；`Any` v2（A1–A4）；元数据表整表非空；B1–B10 全消；1848 + 54 新用例 |
 | **V** | **独立验证批**（每期实施后必跑） | ✅ **Phase 3 V 批完成（2026-11-14）**：fresh eyes、不看实施报告；29 正例 / 47 负例全 PASS；报 F1–F7 | fresh eyes：**不看实施报告**、自造正/负例、两步铁律（`aurac` + `g++ -fsyntax-only`） |
 | D | 文档收尾 | — | READMEs / `TODO.txt` / feature-21 状态回写 |
 
@@ -221,6 +221,8 @@ related_issues:
 
 5. **Phase 4a/4b 实施（2026-11-15）**：✅ **完成**——见 §9 变更日志末行；三支子 Agent（4a 核心 / 4b reflect / 测试批）均经主 Agent 独立复核：编译 `no work to do`、全量 **1746 → 1769/1769**（测试批 +23 用例）、`example/test.aura` md5 未变、example 冒烟通过、4a/4b 探针全 PASS。**下一步：Phase 5**（完整 reflect：`type`/`target`/`metadata`/`invoke`/`call`/运行期静态表 + 五界校验 + `#fun` 返回 `Code` 检查）。
 
+6. **Phase 8（规划中，2026-12-03）**：`plan/feature-21-phase8.md` **v4**（8 阶段 / T1–T50b / F1–F37）已吸收 v3 审查 **3 P0 + 9 P1**；`feature-21-phase8-decisions.md` **D1–D9 全部裁定**（D8=F22 采纳实现+补文档；D9=F25 保留 `bool` 在 `Comparable` 内置表）；`plan/reflect-any-design.md` v2（`Any` A1–A4）；P1-1 探针实测见 `scripts/f21_p8_probe_enum_import/`。**下一步：Plan v4 外审 → 覆盖写 `change.md` → 按阶段实施**（阶段 0 可先动，独立小修）。
+
 ## 9. 变更日志
 
 | 日期 | 事件 |
@@ -274,6 +276,15 @@ related_issues:
 | 2026-12-02（Phase 7 **S4**） | **S4 完成 + 主 Agent 独立复核通过**（5 文件 + 测试）：`FuncSemType::where`（`SemType.h:125`）+ `clone` 复制（`SemType.cpp:203`，`equals`/`toString` 未动）+ **7 处 `attachWhere`**（`CallInfer.cpp:213` 函数 /`:314` 构造 /`:470` **functor（R-S4-3，文档 8 处表漏了它）** /`:498` import /`:706` 接口 `retType` /`:750` enum /`:830` record）+ `joinOrigins` 迭代器形态整体替换（`SemTypeUtils.cpp:592-601`）+ `extractExports` 的 `FuncExport.where` 生产侧（`SemAnalyzer.cpp:363` ctor /`:368` func）+ `inferCallableCall` 的 `if (!diag_.hasErrors() && sig.where) evaluateWhere(...)`；测试 **W15/W15b/W16a/W16b/W16c** 5 条（`test_sema_where.cpp` 现 **23 TEST / 456 行**）。**主 Agent 独立复核（亲跑）**：全量 **1848/1848 / 0 failed**、5 条新用例全 PASSED、**探针独立重编**（`f21_p7_s4_probe.aura` rc=1 且**恰好 1 条** `error: 'Point' does not implement 'Cmp' (required by 'where { T ... }')` 于 `:21:14`）、`example/test.aura` md5 未变。**⭐ V36 推翻文档（重要）**：`change.md §2.5.4` 假设消费端是 `inferCallableCall` 的 `sig.where`，**不成立**——① `let m: Callable = make_mapper()` 被 `callableOriginsFromType`（`SemTypeUtils.cpp:636-637`，含未绑定泛型的 `FuncSemType` → `return {}`）剔除成 erased；② `let m = make_mapper()`（无标注）走 `inferCall` 的 **FuncSemType 变量分支**（`CallInfer.cpp:334-342`），而 S2 该处传的是变量符号的 `sym->where`（恒 nullptr）⇒ 约束被丢。**裁定 A（R-S4-4）**：`:341-342` 改为 `checkCallArgs(..., sym->where ? sym->where : fst->where)`（主 Agent 亲手落地）——B″ 的真实消费端就在这里；`inferCallableCall` 的 `sig.where` 保留作防御/Phase 8。**其他实测**：文档 8 处表里「inferCall 的 import 分支」**不存在**（`lookupGlobal` 全文件只出现在 `inferMethodCall`）⇒ 7 处挂接覆盖 8 行表；`joinOrigins` 的 `*it = o` 对 `shared_ptr<const FuncSemType>` 合法；**「返回函数类型 CodeGen 缺口」是误判**——4d5bed65 的探针用 `throw` 占位无 `return` ⇒ `auto` 推导 void；本鲸鱼娘用真实 `return fun(...)` 实测 `aurac` rc=0 → 运行输出 `fnret-ok`（`scripts/f21_p7_s4_fnret.aura`），**不登记 bug**。**⚠️ 编排事故（记录）**：前一个子 Agent 发完 V36 消息后未真正结束、继续写 W15/W16，主 Agent 误判其收工又派了第二个 ⇒ 两 Agent 并发写 `test_sema_where.cpp`；所幸为追加、未互相覆盖（最终 23 TEST 全在）。教训：派发前必须确认前一 Agent **已 finished 通知**，不能凭「发了消息」判断收工。**已知边界（给 S5 文档）**：`Callable` 标注形态仍 erased（B″ where 不可达，W15b 固化）；跨模块 impl 关系不导出（`recordImplIfaces_` 不跨模块，W16 跨模块正例改用内置 `Comparable`）；`scripts/` 下两批临时件待清理。**未提交** |
 | 2026-12-02（Phase 7 **S5 · 收官**） | **Phase 7 全批完成（S1–S5）**。① **`READMEs/17-compile-time.md`（+29/−3）**：`:473` 「只解析不检查」→ **Phase 7 已实现检查**（`impl I`/`by #f`/多界包在实例化时逐项求值，`Self` 例外为声明期）；`:485-487` 补三条要点（界三种写法/`where { T }` 合法/约束 ≠ body 方法可用）；`:489-502` **新增 10 条「使用限制（Phase 7 实测）」表**；`:515` 阶段表改 ✅ Phase 7；`:562` 泛型侧 `by #f` 改 ✅；`:647-653` 诊断速查补 **7 条** Phase 7 文案（逐字核对源码 `:465/472/476/497/587/601/606`）。② **`READMEs/03-types.md`（+87）**：新增 **§3.6 泛型约束 `where`**（目标/界/只有目标合法/检查时机 4 行表/3 正例 + 1 负例/与 `#where` 的 AND vs OR 区别）。③ **`change.md` 新增 §7 实施偏差汇总**（**12 条** + 8 条已知边界），把 V36 推翻、7 处 vs 8 处、try/catch、`unit.header`、误判澄清等全部回写。④ **`example/` 回归（主 Agent 亲跑）**：`aurac example\test.aura` **rc=0** → `example\test.exe` **rc=0**（Complex Closure Tests 全过）→ `test.aura` md5 **`5F1760A5A360F4139D176434775ABDDD` 未变**。⑤ `scripts/` 编译产物清理（只剩 `.aura` 探针 + `.md` 简报）。**主 Agent 独立复核**：最终全量 **1848/1848 / 0 failed**、`git diff --stat READMEs/` 只有那两个文件、禁碰文件零改动。**文档子 Agent 的示例全部实测**（max / Grid / pack / 裸目标 / `Self` 正例 rc=0；负例 rc=1 恰好 1 条；`Self` 声明期负例无 `(required by ...)` 后缀，与源码一致）。**Phase 7 出口判据达成**：§5.7 例集（W1–W17 + W11a/b、W13b、W15b、W16a/b/c）全覆盖；`where { T }` 不报错；实例化时检查。**未提交，等主人指令**。 |
 
+
+---
+
+### 2026-12-03（Phase 7 提交复核 + Phase 8 plan v4）
+
+- **Phase 7 已提交** `4c4b5a2`（34 文件，+2809/−1270，1848/1848 全绿）——本文件此前「待提交」的状态已过期，§1 表格已订正。
+- **Phase 8 plan v4**：吸收 `out.md` v3 审查的 **3 P0 + 9 P1**（P0-1 子表对齐 `meta.h`、P0-2 `Any` 的 GC 契约、P0-3 `typeInfoOf` 运行期寻址；P1-1~P1-9 逐条落点见 plan §9.2）。
+- **P1-1 探针实测**（`scripts/f21_p8_probe_enum_import/`）：多文件 External 模式合并单表，`out/aura.meta.cpp:27-30` 只有一行 `{ "Color", Enum, ... }`（声明模块产出，导入方**无重复行**）⇒ D6「跨模块 variants」无需降级；遗留同名二义性 → `TypeInfo` 末位追加 `nsName`（plan 阶段 3 第 5 步）。
+- **两项裁定落盘**：**D8**（F22：`target.func` 采纳实现 = 实参读形参**当前值**，只补文档 `READMEs/17:607`）、**D9**（F25：内置标量表保留 `int`/`float`/`bool` → `Comparable`、`string` → `+Stringer`，写进文档；`builtinImpl` 代码不改）。
 
 ---
 

@@ -105,12 +105,27 @@ struct InlineArrayField {
     uint32_t elemStride;    // 元素步长（字节）：指针数组=sizeof(void*)，视图=sizeof(T)
     int32_t  elemGCOffset;  // 元素内 GC 子偏移；-1=元素本身就是指针（isPtrArray 快路径），
                             //   >=0=元素内 self 子偏移（接口视图，如 offsetof(T, self)）
-};                          // 20B（原 12B + elemStride 4B + elemGCOffset 4B）
+    // feature-21 P8（D13）：元素是 `reflect::Any` 时的 kind-aware 扫描参数。
+    //   >=0 ⇒ 该数组按 Any 元素处理：kind 字段在 elemAnyKindOffset、v.p 在
+    //   elemAnyPtrOffset；扫描时 kind==Ptr 才取 v.p，其余跳过（int/float 位模式不是指针）。
+    //   elemGCOffset 必须保持 -1（Any 槽不进普通子偏移路径，否则又变无条件解引用）。
+    int32_t  elemAnyKindOffset = -1;
+    int32_t  elemAnyPtrOffset  = -1;
+};                          // 28B（原 20B + 两个 Any 布局字段）
 
 struct TypeDescriptor {
     uint32_t        size;               // 对象总大小（字节），含内联数据（对象 ≤4GB）
     uint32_t        ptrFieldCount;      // 普通指针字段数量
     const size_t* ptrFieldOffsets;      // 普通指针字段偏移数组
+
+    // feature-21 P8（D13）：Any 槽表 —— 指向 `reflect::Any` 对象**起始**的偏移数组。
+    // 扫描/重写时按 `((Any*)(base+off))->kind` 判断：kind==Ptr ⇒ 处理 v.p；其余跳过
+    // （I64/F64/Nonev 的 8 字节不是指针，绝不入队/解引用）。
+    // ⚠️ 同一个 Any 槽**不得**再出现在 ptrFieldOffsets（否则又变无条件解引用 ⇒ 崩溃）。
+    // ⚠️ 位置在 ptrFieldOffsets 之后（D13 契约）；生成代码的 3 元素聚合初始化省略尾字段
+    //    ⇒ 默认 0/nullptr；runtime 内的 5/6/7 元素初始化已同批补齐。
+    uint32_t        anySlotCount = 0;
+    const size_t*   anySlotOffsets = nullptr;
 
     // 内联数组字段 — 用于 ArrayChunk 等将数据紧跟在对象体之后的类型
     uint32_t              inlineArrayFieldCount = 0;

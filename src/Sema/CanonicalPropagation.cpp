@@ -72,6 +72,25 @@ static bool isSomeDescendArg(const ASTNode* arg) {
 void SemAnalyzer::propagateCanonicalName(const ASTNode& expr, const SemType* type) {
     if (!type) return;
 
+    // ============================================================
+    // feature-21 P8 阶段 2 补批 2（T1 前置，缺口 A 的 Sema 侧根因）：
+    //   **Any 期望位不得把值节点改写成裸 `Any{空}`**。
+    // 实测（补批 2 复现）：`type ABox = { a: Any }` + `let ab: ABox = { a = 5 }`
+    //   时本函数末尾的「叶节点」兜底（下方 L298）把 IntLiteral 的 inferredType
+    //   写成裸 Any ⇒ CodeGen 的字段位**既**丢失值的内层类型（无法选
+    //   of_int/of_float/of_ptr 装箱通道），**又**因 isHeapSemType(Any) 生成
+    //   GcRootHandle<int> ⇒ g++ 报 `no match for 'operator='`（Any vs int）。
+    // 设计口径（与 StmtChecker::bindAnyInnerInto 的 A1/A2 分工一致）：
+    //   · Any 的 **C++ 形态由声明位决定**（记录字段 = `aura_rt::reflect::Any` 值 ⇒
+    //     由 genRecordFieldValue 按字段声明类型装箱；let/形参的 A1 替换由
+    //     bindAnyInnerInto 回填 inner），与「值节点」的类型无关；
+    //   · 装箱点（记录字段 / 实参位 / return Any）要读的是**值自身的真实类型**，
+    //     因此这里直接保留值节点原有的推断类型（inferExpr 已写入）。
+    // 影响面：Any 期望位的 record 字段值 / 实参 / 初始化器全部保持真实类型；
+    //   Identifier 本就保留（下方 L288），本分支把它们统一到同一口径。
+    // ============================================================
+    if (dynamic_cast<const AnySemType*>(type)) return;
+
     // GenericSemType：通过符号表解析回具体类型（如 Tree → RecordSemType）
     if (auto* gs = dynamic_cast<const GenericSemType*>(type)) {
         // 已解析的自引用（如 Tree<int32_t>）：用模板体逐字段传播到嵌套 RecordExpr

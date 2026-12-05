@@ -272,9 +272,20 @@ void CodeGenerator::genStmt(std::ostream& cpp, const Stmt& stmt,
 // 变量声明
 // ============================================================
 
-// P3b：识别 none() 调用（Optional 占位构造，make_none<T>）
+// P3b：识别 None 值形态（none() 调用 / `None` 字面量，Optional 占位构造，make_none<T>）
 // 当赋值目标是"含 None 变体的联合"（int | None）时，应生成 NoneType 值 aura_rt::None
+//
+// feature-21 P8 收口（s6-fix3，T5 = B 缺陷）：**`None` 字面量必须与 `none()` 同判**。
+//   Sema 侧 inferExpr 对两者都产 NoneSemType（ExprInfer.cpp:49 `inferNoneLiteral`），
+//   值语义完全一致；但旧实现只认 `CallExpr{callee "none"}` ⇒
+//   `fun f() -> string | None { return None }` 的 return 走到
+//   `genOptionalTargetInit` 的兜底分支 `genOptionalBoxByElem` ⇒ 产物
+//   `make_optional<GcString*>(NoneType)`（`NoneLiteral` 的 C++ 值是 `NoneType`）⇒
+//   g++ `cannot convert 'NoneType' to 'GcString*'`。补本分支后同一路径产
+//   `make_none<GcString*>()`（Optional 位）/ `aura_rt::None`（全值 variant 位），
+//   与 none() 逐字一致（无需在 genOptionalTargetInit 另开分支）。
 bool CodeGenerator::isNoneCallExpr(const ASTNode& e) {
+    if (dynamic_cast<const NoneLiteral*>(&e)) return true;
     if (auto* ce = dynamic_cast<const CallExpr*>(&e)) {
         if (auto* id = dynamic_cast<const Identifier*>(ce->callee.get()))
             return id->name == "none" && ce->args.empty();

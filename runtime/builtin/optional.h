@@ -18,6 +18,7 @@
 
 #include "../types.h"        // GcObject / TypeDescriptor / NoneType
 #include "../gc/gc.h"
+#include "../gc/ptr_layout.h"   // feature-21 P8：GcPtrLayout<T>（Any 的 value_ 子偏移）
 #include "variant.h"         // is_iface_view_v（P2：接口视图 T 的 self 子偏移注册）
 #include "error.h"
 #include <type_traits>       // std::is_pointer_v
@@ -34,7 +35,7 @@ struct Optional : GcObject {
         if constexpr (std::is_pointer_v<T>) {
             static const size_t offsets[] = { offsetof(Optional<T>, value_) };
             static const TypeDescriptor d = {
-                sizeof(Optional<T>), 1, offsets, 0, nullptr, nullptr
+                sizeof(Optional<T>), 1, offsets, 0, nullptr, 0, nullptr, nullptr
             };
             return d;
         } else if constexpr (is_iface_view_v<T>) {
@@ -46,12 +47,31 @@ struct Optional : GcObject {
                 offsetof(Optional<T>, value_) + offsetof(T, self)
             };
             static const TypeDescriptor d = {
-                sizeof(Optional<T>), 1, offsets, 0, nullptr, nullptr
+                sizeof(Optional<T>), 1, offsets, 0, nullptr, 0, nullptr, nullptr
+            };
+            return d;
+        } else if constexpr (GcPtrLayout<T>::anyKindOffset >= 0) {
+            // feature-21 P8（D13）：Optional<Any> —— 注册 **Any 槽起始偏移**
+            // （value_），GC 按 Any::kind 判断是否把 v.p 当指针。**不再**登记
+            // value_+offsetof(Any,v.p) 的复合子偏移：I64/F64 时那 8 字节是整/浮点
+            // 位模式，无条件解引用即 0xC0000005（补批 3 崩溃负例）。
+            static const size_t anyOffsets[] = { offsetof(Optional<T>, value_) };
+            static const TypeDescriptor d = {
+                sizeof(Optional<T>), 0, nullptr, 1, anyOffsets, 0, nullptr, nullptr
+            };
+            return d;
+        } else if constexpr (GcPtrLayout<T>::count > 0) {
+            // 非 Any 的值类型内含 GC 指针（保留语义：value_ 起始 + 子偏移）
+            static const size_t offsets[] = {
+                offsetof(Optional<T>, value_) + GcPtrLayout<T>::offsets()[0]
+            };
+            static const TypeDescriptor d = {
+                sizeof(Optional<T>), 1, offsets, 0, nullptr, 0, nullptr, nullptr
             };
             return d;
         } else {
             static const TypeDescriptor d = {
-                sizeof(Optional<T>), 0, nullptr, 0, nullptr, nullptr
+                sizeof(Optional<T>), 0, nullptr, 0, nullptr, 0, nullptr, nullptr
             };
             return d;
         }

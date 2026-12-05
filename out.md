@@ -1,221 +1,138 @@
-# change.md 终审报告（Phase 7 实施稿 v2）
+# `scripts/f21_p8_bugfix_plan.md` 审查报告
 
-> 终审对象：`change.md`（Phase 7 实施稿，已按上轮 16 类 P0 修订）
-> 对照基线：上轮 out.md（16 P0 + 4 P1 + 4 P2）
-> 终审方式：逐条复核修订 + 源码实证（行号为当前仓库实测）。
-> 裁决：**需修改（Changes Requested）——仅剩 5 项 P0 + 5 项 P1**。上轮 16 类 P0 已闭合 11 类，设计方向全部正确，修完 P0 即可开工。
-
----
-
-## 0. 终审结论摘要
-
-| 上轮问题 | 状态 | 说明 |
-| :-- | :-: | :-- |
-| 1.1 `WhereItem.bound` 值/指针 | ✅ | 已改 `item.hasBound` + `item.bound`（`Stmt.h:382-386`） |
-| 1.2 不存在的成员/辅助 | ⚠️ | `typeSymbols_`/`ok_`/`typeNameOf`/`kindOf` 已替换；但 `canonicalNameOf`/`genericNameOf` 仍未定义（P0-5） |
-| 1.3 `checkComptimeWhere` 无 program | ✅ | 已改 `checkComptimeWhere(const Program&)` |
-| 1.4 `MethodDecl::typeParams` | ✅ | 已改 `receiverTypeArgs + params/return` 收集；**但 FunDecl 漏参数收集（P0-1）** |
-| 1.5 type 前向变量名 | ✅ | 已改 `fwd.where = t->where.get()` |
-| 1.6 `declareInterface` 形参 | ✅ | 已改 `i.where.get()` |
-| 1.7 `checkCallArgs` 签名 | ⚠️ | 前 7 参已对齐；**`defaultCount` 丢默认值（P0-2）** |
-| 1.8 `evaluateBound` 未声明 | ✅ | 已补声明 |
-| 1.9 `applyTypeArgs` 无 decl/at | ✅ | 已改 `sym.where`/`sym.typeParams`/`*typeArgs.front()` |
-| 1.10 `resolveType` 接口变量 | ⚠️ | 已改 `interfaceSym`/`n`，但仍注明「实施时 grep 改名」——P1-10 |
-| 1.11 `:377` S2 引用 `sig.where` | ✅ | S2 传 `nullptr`，S4 再改 |
-| 1.12 `symWhere` 未定义 | ✅ | 已改为 `sig.where` 说明 |
-| 1.13 `joinOrigins` 去 const cast | ✅ | 已改 `*it = o` 替换 shared_ptr |
-| 1.14 id 类型 / find 返回值 | ✅ | 已改 `uint32_t` + `entry->id` |
-| 1.15 `Value` 命名空间 | ✅ | 已用 `ct::Value` |
-| 1.16 `lookupComptimeFun`/Evaluator 构造 | ✅ | `DeclIndex::fun(name, module, bool*)` 与 `FunInfo{decl,isComptime}` 实测匹配（`DeclIndex.h:23-26/44-45`）；Evaluator 已创建——**但注入调用点参数不一致（P0-3）** |
-
-**新发现 P0**：`collectDeclTypeParams` 对 FunDecl 漏参数泛型（W3/W13 会红）、`checkCallArgs` 丢 `defaultCount` 默认值、`setComptimeDeps` 调用点参数不一致、SemAnalyzer.h 缺三个 `ct::` 前置声明、`canonicalNameOf`/`genericNameOf` 未定义。
+> 审查对象：2026-12-04 缺陷修复计划（pending_fix 8 + blocked 6，批次 B1–B8）
+> 审查方式：逐项对照当前工作区源码 + `issues/bugs` 实际状态 + `git status`。
+> 裁决：**需修改（Changes Requested）——1 项 P0（基线不成立）+ 4 项 P1（计划事实过时/与未提交改动重叠）+ 若干 P2**。
 
 ---
 
-## 1. P0：必须修（否则编译红 / 测试红）
+## 0. 核心结论
 
-### P0-1 ❌ `collectDeclTypeParams` 对 `FunDecl` 只读 `typeParams`，漏参数中的旧式 `<T>`
+计划本身的结构（一次一批、串行、每批复核、三处构建 + 全量 + example 回归）**符合仓库缺陷工作流**；编号（最大 130）、pending_fix 8 个、blocked 6 个均与实际笔记一致。但有两个致命的现状偏差：
 
-**证据链**：
-
-1. `TypeParser.cpp:42-50`：旧式 `<T>` 在 `parsePrimaryType` 中直接生成 `GenericTypeRef`，**不会**写入 `decl->typeParams`。
-2. `DeclParser.cpp:694-708`：`collectImplicitTypeParams` 只扫**返回类型**中的 NamedType（且需命中 where 目标或单大写字母），**不扫参数**。
-3. `DeclChecker.cpp:457-469`：Sema 在 `sym.typeParams.empty()` 时，才从 **params/return** 的 `forEachGenericRef` 收集——说明 `FunDecl::typeParams` 本身可能不完整。
-
-**后果**（直接测试失败）：
-
-- W3：`fun f(a: <T>, b: <U>) -> T where { T impl Comparable, U impl Stringer }`——`U` 只在参数中，`decl->typeParams` 不含 U ⇒ S1 误报 `'U' is not a type parameter`。
-- W13：`fun collect(it: <It>) -> [int] where { It impl Iterator<int> }`——返回类型 `[int]` 不含 It ⇒ `decl->typeParams` 可能为空 ⇒ S1 误报。
-
-**修法**（与 `DeclChecker.cpp:457-469` 同源）：
-
-```cpp
-if (auto* f = dynamic_cast<const FunDecl*>(&decl)) {
-    out.insert(f->typeParams.begin(), f->typeParams.end());
-    for (const auto& p : f->params) collectGenericRefsFromType(p.type.get(), out);
-    collectGenericRefsFromType(f->returnType.get(), out);
-    return;
-}
-```
-
-更推荐：**直接复用既有 `SemAnalyzer::forEachGenericRef`**（声明 `SemAnalyzer.h:213`，实现 `DeclChecker.cpp:59-90`），删除自写的 `collectGenericRefsFromType`——后者对 `RecordType`/`TupleTypeExpr` 等分支覆盖不全（P2-11）。
-
-### P0-2 ❌ `checkCallArgs` 的 `defaultCount` 丢默认值
-
-change.md §2.2.2 声明：
-
-```cpp
-size_t defaultCount,                            // ← 不是 int；默认值只写声明
-const WhereClause* where = nullptr);
-```
-
-源码声明是 `size_t defaultCount = 0`（`SemAnalyzer.h:198`）。而 `CallInfer.cpp:327` 的调用是：
-
-```cpp
-checkCallArgs(e, callee->name, "function", formalTypes, e.args, genericMap);   // 只传 6 个实参
-```
-
-⇒ `defaultCount` 无默认值会编译失败。**修法**：`size_t defaultCount = 0, const WhereClause* where = nullptr`（两个默认值都写在声明，定义不写）。
-
-### P0-3 ❌ `setComptimeDeps` 调用点与签名不一致
-
-签名（§2.4.2）是 3 参数：
-
-```cpp
-void setComptimeDeps(const ct::DeclIndex* idx, const ct::TypeIndex* ti, std::string modulePath);
-```
-
-但 §2.4.4 写：
-
-- 单文件：`sema.setComptimeDeps(&ctIndex, &typeIndex)`（**少 modulePath**）；
-- 多文件：`sema.setComptimeDeps(ctIndex, typeIndex)`（**少 modulePath，且未取地址**）。
-
-⇒ 两处都编译失败。**修法**：
-
-```cpp
-// 单文件
-sema.setComptimeDeps(&ctIndex, &typeIndex, opts.inputPath);
-// 多文件（runSemaModule 内；ctIndex/typeIndex 为函数级变量）
-sema.setComptimeDeps(&ctIndex, &typeIndex, mod->sourcePath);
-```
-
-（或给 `modulePath` 默认值 `= ""`，但仍需补 `&`。）
-
-### P0-4 ❌ `SemAnalyzer.h` 缺 `ct::DeclIndex` / `ct::TypeIndex` / `ct::Evaluator` 前置声明
-
-现有前置声明块（`SemAnalyzer.h:22-27`）只有：
-
-```cpp
-namespace ct {
-class MetaRegistry;
-class MountTable;
-struct MountRecord;
-struct ByResult;
-}
-```
-
-change.md 新增的成员 `const ct::DeclIndex*` / `const ct::TypeIndex*` / `std::unique_ptr<ct::Evaluator>` 都**未声明** ⇒ 编译失败。**修法**：在该块补 `class DeclIndex; class TypeIndex; class Evaluator;`（Evaluator 只需前置声明 + `~SemAnalyzer();` 的 `= default` 已覆盖不完整类型析构）。
-
-### P0-5 ❌ `canonicalNameOf` / `genericNameOf` 未定义
-
-§2.2.3b：
-
-```cpp
-if (dynamic_cast<const RecordSemType*>(&t))   return canonicalNameOf(t);
-if (dynamic_cast<const EnumSemType*>(&t))     return canonicalNameOf(t);
-if (dynamic_cast<const GenericSemType*>(&t))  return genericNameOf(t);
-```
-
-这两个函数全仓不存在（grep 未命中）⇒ 编译失败。**修法**（直接字段访问）：
-
-```cpp
-if (auto* r = dynamic_cast<const RecordSemType*>(&t))  return r->canonicalName;
-if (auto* e = dynamic_cast<const EnumSemType*>(&t))    return e->canonicalName;
-if (auto* g = dynamic_cast<const GenericSemType*>(&t)) return g->name;
-return t.toString();   // int/float/bool/string（需实测 toString 输出）
-```
+1. **工作区存在大量未提交的 feature-21 Phase 8 实施改动**（`git status` 40+ 文件：`runtime/builtin/reflect.h/.cpp`、`reflect_tables.cpp`、`meta.h`、`BuiltinRegistry` 相关、`AnySemType` 已出现在 `Assignability.cpp`/`GenericSubstitution.cpp`/`CallInfer.cpp`/`CodeGen.h`/`SemType.cpp` 等）——计划假设的「Phase 7 已提交、1848 全绿」干净基线**不成立**。
+2. **bug-106 已在源码修复**（`TokType.cpp:37` 已有 `{TokType::Pub, "pub"}`、`:78` 已有 `{TokType::Hash, "#"}`；`test/lexer/test_toktype.cpp:80-83` 已强化为「全枚举不得返回 `???`」）——计划 B1 的根因与修法全部过时。
 
 ---
 
-## 2. P1：建议本稿修
+## 1. P0：必须先在计划里解决
 
-### P1-6 `parseType().release()` 可能存空指针
+### P0-1 ❌ 未识别工作区里的未提交 P8 改动，批量修复没有干净基线
 
-§2.2.5：
+`git status --short`（本次实测）显示未提交修改至少包括：
 
-```cpp
-b.implArgs.push_back(std::shared_ptr<TypeExpr>(parseType().release()));
+```
+M runtime/builtin/reflect.h / reflect.cpp / reflect_tables.cpp
+M runtime/meta.h / types.h / array.tcc / optional.h / callable.h
+M builtins/reflect.aurai
+M src/CodeGen/CodeGen.h / CodeGen.cpp / DeclEnum.cpp / DeclFun.cpp / DeclGen.cpp
+M src/CodeGen/ExprCall.cpp / ExprClosureArgs.cpp / ExprClosureCallableObj.cpp / ExprGen.cpp
+M src/CodeGen/MetaCollect.cpp / MetaEmit.cpp(可能) / TypeMap.cpp(可能)
+M src/Sema/Assignability.cpp / GenericSubstitution.cpp / CanonicalPropagation.cpp ...
 ```
 
-`parseType()` 失败可返回 `nullptr`（Parser 的错误恢复路径），存入空 shared_ptr 后 `evaluateBound` 的 `resolveType(*te)` 会**解引用空指针**。**修法**：
+且 `AnySemType` 已出现在 `Sema/Assignability.cpp:15/23`、`GenericSubstitution.cpp:65`、`CallInfer.cpp:1027/1141`、`CodeGen.h:486-497`、`SemType.cpp:156`；`BuiltinRegistry.h:302/309` 已有 `Any` 与 `VariantSpec` 映射——**Phase 8 的实施已进行到阶段 2/3 一带但未提交**。
 
-```cpp
-auto te = parseType();
-if (!te) break;                                  // 错误恢复：停止收集
-b.implArgs.push_back(std::shared_ptr<TypeExpr>(te.release()));
-```
+**后果**：
 
-### P1-7 `match(TokType::Greater)` 静默接受缺失 `>`
+- 子 Agent 在脏工作区修 bug，会把 P8 改动混入 bug 修复 diff，无法归因/回滚；
+- 计划验收用的「1848 全绿」基线已失真（当前工作区全量数未知）；
+- bug-127/129/130 的修复点可能已被 P8 改动覆盖或移动，按旧行号修会冲突。
 
-原 `parseBound` 是 `consume(TokType::Greater, "expected '>' after interface type arguments")`（`DeclParser.cpp:569/579`），change.md 改成 `match(TokType::Greater)` 静默放行——丢失诊断且改变既有行为。**修法**：保留 `consume`（若担心错误恢复，可保留 consume 后 `return b`，与既有 error 路径一致）。
+**修法**：开工前先做**基线裁定**（写进计划 §〇）：
 
-### P1-8 `FuncExport.where` 的 `:334/:338` 赋值代码缺失
-
-§2.5.6 只说「在 `SemAnalyzer.cpp:334`/`:338` 填值」，没有给出代码。需补：
-
-```cpp
-case SymKind::TypeAlias:
-    ...
-    e.ctors[name] = buildFuncExport(sym.ctorParams, ctorRet, sym.throws);
-    e.ctors[name].where = sym.where;        // ← 新增
-    break;
-case SymKind::Function:
-    e.funcs[name] = buildFuncExport(sym.params, sym.type.get(), sym.throws);
-    e.funcs[name].where = sym.where;        // ← 新增
-    break;
-```
-
-（`sym.where` 在 S1 已填；`FuncExport.where` 在 S1 已加。）
-
-### P1-9 S4 的 8 处挂接没有具体调用代码
-
-§2.5.3 只有表格 + `attachWhere` 工具，没有写 8 处各自对哪个 `ret` 变量调用 `attachWhere`。实施时容易漏。**修法**：至少列出每处的所在函数与返回变量名（如 `inferCall` 的 `applied`、`inferMethodCall` 的 `result`），或在 change.md 中给出 8 行调用示例。
-
-### P1-10 `resolveType` 接口实例化检查仍是占位
-
-§2.2.7 用 `interfaceSym` / `n`，并注明「实施时先 grep 实际变量名」。这不符合 change.md「精确可执行」的要求。**修法**：先读 `TypeResolution.cpp` 的 `resolveType`/`resolveNamedType`，把实际变量名（如 `n`、`sym`）与接口符号查询写法固定下来。
+1. 把 P8 工作区改动提交为一个 WIP 提交（或 stash / 独立分支），并在干净基线上重跑 `aura_tests` 记录**实际**基线；
+2. 或明确「bugfix 批次在 P8 WIP 之上串行」，但每批的 diff 必须限定文件清单、验收必须基于同一 WIP 基线；
+3. 计划里的「1848」改为「基线以开工前实测为准」。
 
 ---
 
-## 3. P2：可随实施修
+## 2. P1：计划事实/落点需更新
 
-1. **`collectGenericRefsFromType` 覆盖不全**：未处理 `RecordType`（匿名 record 字段）、`TupleTypeExpr` 等；建议直接用 `forEachGenericRef`（已覆盖 `DeclChecker.cpp:59-90` 的全部分支）。
-2. **`SemAnalyzer.h` 的 `evaluateWhere` 声明需要 `WhereClause` 前置声明**（`SemType.h` 已加；`SemAnalyzer.h` 需同样处理），以及 `<map>`/`<memory>`/`<set>`/`<functional>` include。
-3. **`isInterfaceName` 的 `lookupGlobal`** 已被 `DeclChecker.cpp:397` 证实存在；跨模块别名接口名（`alias.Iface`）可能查不到，写进边界。
-4. **`builtinImpl` 与 `semTypeDisplayName` 的内置名一致性**：`int/float/bool/string` 已对齐 `BuiltinRegistry.h:267/270`；`t.toString()` 对内置标量的实际输出需实测（若输出 `Int`/`String` 而非 `int`/`string`，需改用 BuiltinRegistry 名）。
-5. **`semTypeKind` 的 `EnumSemType → "record"`** 与 Phase 8 的 enum 值域调整一致，保留。
+### P1-1 ❌ bug-106 已修，B1 是空批次
+
+证据（本次实测）：
+
+- `src/TokType.cpp:37`：`{TokType::Pub, "pub"},`；
+- `src/TokType.cpp:78`：`{TokType::Hash, "#"},`；
+- `test/lexer/test_toktype.cpp:80-83`：循环断言 `n != "???"`（弱检查已强化）。
+
+计划 §一 的「反向名表无 Pub/Hash ⇒ 打印 ???」与「测试改断言具体值 + 守护测试」**均已完成**。B1 若照修，子 Agent 会重复添加（`unordered_map` 重复 key 静默覆盖，不报错，但白费一批）或误改。
+
+**修法**：B1 改为「复核上述三处 + 把笔记 `status` 改 `fixed`、标题 `[x]`、追加修复记录（注明修复提交/日期）」，并**从批次表移除**。
+
+### P1-2 ❌ bug-127 的根因已过时（`Any` 已在 BuiltinRegistry）
+
+计划 §四 写「`Any` 不在 `BuiltinRegistry::findType`」。实测 `BuiltinRegistry.h:302` 已有：
+
+```cpp
+{"Any", {"Any", false, true, BuiltinPrim::Other, "aura_rt::reflect::Any"}},
+```
+
+且 `AnySemType` 已进入 Sema/CodeGen 多个文件（P8 阶段 2 实施中）。`TypeMap.cpp:662` 的 `return "auto"` 仍存在，但 `Box<Any>`/`Box<auto>` 是否仍复现取决于 P8 是否已补 `mapSemType` 的 `AnySemType` 分支（`CodeGen.h:486-497` 已有相关注释与 `containsAnySemType` 声明）。
+
+**修法**：B4 先跑 `lead_probe_genbox.aura` 复现；若已不出现 `Box<auto>`，标记 bug-127 已修（附 P8 落点）；若仍现，按当前 `mapSemType` 的 AnySemType 分支修，不再引用「Any 不在 registry」的旧根因。
+
+### P1-3 ❌ bug-129 的前置扫描漏项、校验落点不准确
+
+- 笔记的修复方向写「在 `resolveType` / `semTypeFromAuraName` 的内置类型分支增加类型实参个数校验」，计划只写「解析内置类型名时…」——但 `semTypeFromAuraName(const std::string&)` **只收 name，拿不到 typeArgs**；校验必须落在 `resolveType` 的 `GenericTypeRef` / `NamedType + typeArgs` 路径（或 `BuiltinRegistry` 的类型实参校验入口）。计划应写死落点。
+- 前置扫描 `grep -rn "Callable<\|Type<\|Field<\|Method<\|Entry<\|VariantSpec<"` 漏了 `Any<`（`Any` 已注册为非泛型），且 `VariantSpec` 映射已在 `BuiltinRegistry.h:309` 出现（P8 阶段 3 已实施）——扫描应在当前工作区做，结果可能与计划假设不同。
+
+### P1-4 ❌ bug-128/130 的修复落点与未提交的 P8 s6-fix3 改动重叠
+
+两笔记均标注「feature-21 P8 s6-fix3 实施期发现」，且 `ExprClosureArgs.cpp`、`ExprClosureCallableObj.cpp`、`ExprCall.cpp`、`CodeGen.h` 已在工作区修改。计划 B3 的验收（`lead_probe_methclosure.aura` 三关）与「普通函数形态零回归」需要在 **P8 冻结后的同一基线**上做；否则无法判断失败是 bug 还是 P8 中间态。
+
+**修法**：B3 增加前置条件「P8 工作区已提交/冻结」；修复落点按解冻后的 `genReturnStmt`/`declaredFunRetTypes_` 实测，不引用计划里的旧行号。
+
+### P1-5 ❌ 计划未写「bugfix 与 P8 实施的先后关系」
+
+计划通篇假设独立修 bug，但 P8 正在同一工作区改 `reflect`/`meta`/`CodeGen`/`Sema`。至少需要一条明确约定：
+
+- 先冻结 P8（提交或 stash）→ 再按 B1–B8 串行；或
+- 先让 P8 实施走完阶段 0–3（涉及 Any/变体/元数据表）→ 再修 bug（因 bug-127/129/130 与 P8 同源）。
+
+### P1-6 ⚠️ bug-36/84/100/104/76 的「可独立修」判定需要解冻后复测
+
+计划 B6/B7 的结论（bug-36/84-spawn/100纯计算/104 可独立修）来自笔记的静态分析；但工作区 P8 改动了 `CodeGen`/`Coroutine` 相关文件（`ExprCall`/`ExprGen` 等），这些缺陷的可复现性可能变化。计划应把「先复现、再修」写进每批的前置（B8 已对 bug-76 这么写，B6/B7 也应同款）。
 
 ---
 
-## 4. 已确认正确（终审通过项）
+## 3. P2：细节
 
-1. **`DeclIndex` API 匹配**：`fun(name, currentModule, bool* ambiguous)`（`DeclIndex.h:44-45`）与 `FunInfo{ const FunDecl* decl; bool isComptime; }`（`:23-26`）——`lookupComptimeFun` 可编译 ✓。
-2. **`recordTypeKey` 行为**：`symtab_.lookup(name)` 失败返回 `""`（`DeclChecker.cpp:172-184`）⇒ 接口值 `Iterator<string>` 查 `recordImplIfaces_` 必不命中 ⇒ W13 报错成立 ✓；用户 record 的 canonicalName 裸名匹配 ⇒ W13b 通过 ✓。
-3. **`joinOrigins` 的 `*it = o` 替换**（对照 `SemTypeUtils.cpp:584-586` 的 `shared_ptr<const FuncSemType>`）✓。
-4. **`ct::Value` / `uint32_t id` / `TypeEntry::id`**（`Value.h:25`、`Evaluator.cpp:64-71`、`TypeIndex.h:21/27-28`）✓。
-5. **`compare_any`/`to_string_any`** 与 plan v4 一致（`string.h:43-51`、`types.h:41-42`）✓。
-6. **`checkCallArgs` 前 7 参对齐**（`SemAnalyzer.h:191-198`）——只差 defaultCount 默认值（P0-2）✓。
-7. **`applyTypeArgs` 用 `sym.where`/`sym.typeParams`/`*typeArgs.front()`**（`TypeResolution.cpp:272-281`，`TypeExpr : ASTNode` 见 `Type.h:12`）✓。
-8. **`parseType()` 返回 `unique_ptr<TypeExpr>`**（`Parser.h:249`）、`atEnd()` 存在（`Parser.h:75`）✓。
-9. **`checkGenericWhere` 跳过 `isComptimeDecl`**、`checkComptimeWhere(const Program&)` ✓（避免重复报错）。
-10. **`diag_.hasErrors()`** 存在（`SemAnalyzer::analyze` 末尾使用）✓。
+1. **验收基线数字**：计划 §九 写「全量 `aura_tests`（只增不减）」但没给当前数。建议写「基线 = 开工前实测（提交 4c4b5a2 为 1848/1848；工作区 WIP 需重测）」。
+2. **bug-119 的前置扫描**（`grep -rn "str(" test/ example/used/`）合理；「大量依赖 ⇒ 先回报」符合批次纪律 ✓。
+3. **bug-105 先判定不可达 ⇒ 改 `[x]` + 证据**合理 ✓；建议明确「若可复现，根必须挂协程帧」的具体落点（当前只写"补根"）。
+4. **bug-76 先实测**与笔记一致 ✓；「不可修则保持 blocked + 证据」合理。
+5. **bug-99 等 feature-19** 与笔记一致 ✓（feature-19 状态 `designing`）。
+6. **编号说明**：`issues/bugs` 实际同时存在 100–104 与 127–130，内容不同；「最大 130、新缺陷从 131 起」正确 ✓。
+7. **bug-129 的测试落点**：计划写「`test/sema/` 增加负例」，建议写具体文件（如 `test/sema/test_builtin_type_args.cpp`）并纳入 CMake GLOB。
+8. **bug-130 形态 1 的语义判定**：计划已写「先判定语义（不允许 ⇒ 改清晰编译错）」✓，建议在 B3 前置里明确「先与主人裁定」。
+
+---
+
+## 4. 已确认正确（应保留）
+
+1. **pending_fix 8 个**（106/129/128/130/127/125/119/105）与 `grep "  - pending_fix"` 完全一致 ✓。
+2. **blocked 6 个**（104/99/84/100/76/36）与笔记一致 ✓。
+3. **bug-119 根因**：`string.h:218-223` 五个重载 + 容器指针隐转 `bool`——逐字准确 ✓。
+4. **bug-129 根因**：`semTypeFromAuraName` 无条件返回 `CallableSemType`（`SemTypeUtils.cpp:101`）+ `BuiltinRegistry.h:295` 非泛型登记——准确 ✓（仅修法落点需细化）。
+5. **bug-130 根因/方向**：`genErasedInitValue` 只覆盖 let/赋值位、return 位未接——与 `CodeGen` 现有结构一致 ✓。
+6. **bug-128 现象**：方法返回闭包 `f()` 坏 C++、普通函数正常——与笔记/探针一致 ✓。
+7. **批次拆分**：B2（Sema 校验）、B3（函数值/return）、B4（CodeGen 映射/闭包 old-path）、B6（协程 main/接口默认方法）、B7（实参/线程 spawn）、B8（实测）按依赖分组合理；一次一批、串行 ✓。
+8. **登记收口**：`status: fixed` + `[x]` + 修复记录 + 三处构建 + example/used/md5 ✓（仅基线数字需补）。
 
 ---
 
 ## 5. 放行条件
 
-1. 修 **P0-1 ~ P0-5**（5 项，均为编译红或 W3/W13 直接失败）；
-2. 修 **P1-6 / P1-7 / P1-8 / P1-9**（空指针、诊断、跨模块赋值、8 处挂接代码）；
-3. P2 可随实施修。
+**P0**：先裁定「P8 WIP 的冻结/提交方式」，并在计划里写死干净基线与实测基线数。
 
-修完即可开工 S1。当前不建议按稿直接落地。
+**P1**（开工前复核）：
+
+1. B1 改为「bug-106 复核 + 更新笔记」（源码与测试已修）；
+2. B4 的 bug-127 先复现，按当前 `BuiltinRegistry`（已有 Any）与 `AnySemType` 现状重写根因；
+3. B2 的 bug-129 落点改为 `resolveType` 的 typeArgs 校验，扫描补 `Any<`；
+4. B3 增加「P8 冻结后定位」前置；
+5. B6/B7 每批前置加「先复现」。
+
+修完这些即可按 B1（复核）→ B2 → … 串行开工。

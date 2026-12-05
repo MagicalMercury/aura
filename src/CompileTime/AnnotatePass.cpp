@@ -9,7 +9,9 @@
 #include "AnnotatePass.h"
 #include "DeclIndex.h"
 #include "Evaluator.h"
+#include "MetaRegistry.h"   // feature-21 P8 阶段 5：注解器 `#where` 的来源（FunDecl::mountWhere）
 #include "MountTable.h"
+#include "MountTarget.h"    // feature-21 P8 阶段 5：declMountTarget / annotatorAllowsTarget
 #include "Value.h"
 #include "../AST/Stmt.h"
 #include "../Diag/DiagnosticEngine.h"
@@ -23,11 +25,12 @@ namespace Aura::ct {
 
 // 前置声明（C1）：五个 helper 的唯一定义在文件末尾的匿名 namespace，
 // 而调用点（run / applyAnnotators / applyOne / spliceInBlock）在更早处 ⇒ 先声明。
+// feature-21 P8 阶段 5：`makeClosure` 提升为成员（私有嵌套类型 AnnotTargetView 不能在
+//   文件级匿名 namespace 里命名）⇒ 不再需要此处声明。
 namespace {
 bool isCodeReturn(const Decl& d);
 std::string targetParamName(const FunDecl& f);
 bool hasTargetParam(const FunDecl& f);
-std::shared_ptr<FunExpr> makeClosure(const FunDecl& f);
 void checkNestedAnnotator(const BlockStmt& body, DiagnosticEngine& diag);
 }
 
@@ -53,38 +56,85 @@ bool AnnotatePass::run(Program& program) {
 }
 
 void AnnotatePass::applyAnnotators(Decl& d) {
-    if (isComptimeDecl(d)) {
-        // M2：`#type`/`#fun` 上贴 `#ann()` 不能静默消失
-        for (auto& p : d.metaPrefixes)
-            if (dynamic_cast<MetaCallExpr*>(p.get())) {
-                diag_.error(p->line, p->col, "annotators are only supported on 'fun' in Phase 6");   // D9
-                break;
-            }
-        return;
-    }
-    if (!dynamic_cast<FunDecl*>(&d)) {
-        // 有 MetaCallExpr 前缀但不是 fun ⇒ D9
-        for (auto& p : d.metaPrefixes)
-            if (dynamic_cast<MetaCallExpr*>(p.get())) {
-                diag_.error(p->line, p->col, "annotators are only supported on 'fun' in Phase 6");
-                return;
-            }
-        return;
-    }
-    auto& f = static_cast<FunDecl&>(d);
+    // feature-21 P8（B5）阶段 5：注解器（`#fun` 返回 `Code`）= **替换目标函数体**
+    //   ⇒ 可贴目标只有「有函数体的声明」：`fun` 与 `method`。
+    //   `type` / `interface` 没有体可替换 ⇒ 明确报错（主人 2026-12-03 定案）。
+    //   `#where` 的界按**消费者**分：注解器 → `ct::annotatorTargets()`（fun/method）；
+    //   `#type` 元数据 → `ct::mountTargets()`（四界，不动）。
+    //   目标集合只有一个真源：`ct::annotatorTargets()`；声明 → 目标名走 `ct::declMountTarget`。
+    const std::string declTarget = ct::declMountTarget(d);
+    const bool allowedTarget = ct::annotatorTargets().contains(declTarget);
     // 从近到远：metaPrefixes 源码序 ⇒ rbegin
-    for (auto it = f.metaPrefixes.rbegin(); it != f.metaPrefixes.rend(); ++it) {
+    for (auto it = d.metaPrefixes.rbegin(); it != d.metaPrefixes.rend(); ++it) {
         auto* mc = dynamic_cast<MetaCallExpr*>(it->get());
         if (!mc) continue;
-        applyOne(f, *mc);
-        *it = nullptr;                        // 已消费（终审 §三-4）
+        if (!allowedTarget) {
+            diag_.error(mc->line, mc->col,
+                        std::string("annotators can be applied to 'fun'/'method' only (got '")
+                        + declTarget + "'); annotators replace the target function "
+                          "body, so 'type'/'interface' targets are not supported");
+            continue;
+        }
+        // 构造器：没有「普通函数体」语义可替换（P1-1 终审：此检查必须在派发处）
+        if (declTarget == "method" && static_cast<MethodDecl&>(d).isConstructor) {
+            diag_.error(mc->line, mc->col, "annotators cannot be applied to a constructor");
+            continue;
+        }
+        applyOne(d, *mc);                    // ← 泛化后的入口（按 FunDecl/MethodDecl 分派）
+        *it = nullptr;                       // 已消费（终审 §三-4）
     }
     // C6：真实清除（不是占位）——C++20 的 std::erase_if
-    std::erase_if(f.metaPrefixes,
+    std::erase_if(d.metaPrefixes,
                   [](const std::unique_ptr<ASTNode>& p) { return p == nullptr; });
 }
 
-void AnnotatePass::applyOne(FunDecl& f, const MetaCallExpr& mc) {
+// feature-21 P8（B5）阶段 5：声明 → 织入视图（fun 与 method 共用一条路径）。
+AnnotatePass::AnnotTargetView AnnotatePass::viewOf(Decl& d) {
+    AnnotTargetView v;
+    if (auto* f = dynamic_cast<FunDecl*>(&d)) {
+        v.decl    = f;
+        v.params  = &f->params;
+        v.body    = &f->body;
+        v.throws  = f->throws;
+        v.retType = f->returnType.get();
+        return v;                                   // fun：selfName 为空
+    }
+    auto* m = dynamic_cast<MethodDecl*>(&d);
+    if (!m) return v;
+    v.decl    = m;
+    v.params  = &m->params;
+    v.body    = &m->body;
+    v.throws  = m->throws;
+    v.retType = m->returnType.get();
+    v.selfName = m->receiverName.empty() ? std::string("self") : m->receiverName;
+    v.selfType = m->receiverType;                   // Aura 接收者名（如 "Point"）
+    return v;
+}
+
+// H1 / R2：把目标的函数签名 + 体复制成一个可调用的闭包（带原形参，不靠捕获）。
+//   method：接收者作为**首个形参**（名字 = receiverName / "self"），于是
+//   `target.func()` 的展开 `(fun(self, sql){原体})(self, sql)` 在方法体内成立
+//   （`self` 是方法体作用域里的既有名字 ⇒ QuoteSubstitute 的「按形参名传实参」天然可用）。
+std::shared_ptr<FunExpr> AnnotatePass::makeClosure(const AnnotTargetView& v) {
+    auto c = std::make_unique<FunExpr>();
+    if (!v.selfName.empty()) {
+        Param self;
+        self.name = v.selfName;
+        self.type = std::make_unique<NamedType>();      // 类型 = 接收者 Aura 名（如 "Point"）
+        static_cast<NamedType&>(*self.type).name = v.selfType;
+        c->params.push_back(std::move(self));
+    }
+    for (const auto& p : *v.params) c->params.push_back(cloneParam(p));
+    c->throws = v.throws;
+    if (v.retType) c->returnType.reset(static_cast<TypeExpr*>(v.retType->clone().release()));
+    if (*v.body) c->body.reset(static_cast<BlockStmt*>((*v.body)->clone().release()));
+    c->line = v.decl->line; c->col = v.decl->col;
+    return std::shared_ptr<FunExpr>(c.release());
+}
+
+void AnnotatePass::applyOne(Decl& d, const MetaCallExpr& mc) {
+    AnnotTargetView v = viewOf(d);
+    if (!v.body) return;                        // 防御：派发处已限 fun/method（二者都有 body 槽）
     // C3：callee 是 unique_ptr<ASTNode>，取 MetaValueRefExpr::name（不是字符串）
     const auto* ref = dynamic_cast<const MetaValueRefExpr*>(mc.callee.get());
     if (!ref) { diag_.error(mc.line, mc.col, "annotator name must be a '#fun' identifier"); return; }
@@ -103,10 +153,20 @@ void AnnotatePass::applyOne(FunDecl& f, const MetaCallExpr& mc) {
         diag_.error(mc.line, mc.col, "annotator '" + name + "' must return 'Code'"); return;              // D3
     }
 
-    // 2. 目标泛型（D15）
-    if (!f.typeParams.empty()) {
+    // 2. 构造器（派发处已挡；此处为防御，保证 applyOne 单独被调也不织入构造器）
+    if (auto* m = dynamic_cast<const MethodDecl*>(v.decl); m && m->isConstructor) {
+        diag_.error(mc.line, mc.col, "annotators cannot be applied to a constructor"); return;
+    }
+
+    // 2b. feature-21 P8（B4/B5）：注解器自身的 `#where` 限制「能贴哪些目标」。
+    //   注解器是 `#fun` ⇒ 它的 `#where` 挂在 FunDecl::mountWhere（MetaRegistry 只登记 `#type`）。
+    //   注意这条与 5.2（MetaMountChecker 的 `#type` 元数据挂载目标校验）是两套消费面。
+    const std::string declTarget = ct::declMountTarget(*v.decl);
+    if (ann.mountWhere && !ct::annotatorAllowsTarget(ann.mountWhere.get(), declTarget)) {
         diag_.error(mc.line, mc.col,
-                    "annotators on generic functions are not supported (Phase 6)"); return;
+                    "annotator '" + name + "' cannot be applied to '" + declTarget
+                    + "' (its '#where' restricts targets; annotators allow fun/method only)");
+        return;
     }
 
     // 3. 注解器**必须**有 target（主人 2026-11-30：没有 Target 的 `#fun -> Code` 不是注解器，是 Code 生产者）
@@ -124,13 +184,13 @@ void AnnotatePass::applyOne(FunDecl& f, const MetaCallExpr& mc) {
     std::vector<Value> args = bindArgs(mc, ann, tParam);
     if (!ok_) return;
 
-    // 5. 构造 Target（funcBody = 当前 body 的闭包）
+    // 5. 构造 Target（funcBody = 当前体的闭包；method 时闭包前置 self 形参）
     ct::MountRecord rec;
-    rec.decl = &f;
+    rec.decl = v.decl;                            // `MountRecord.decl` 是 `const Decl*` ⇒ fun/method 都可指
     rec.at   = &mc;
     rec.modulePath = modulePath_;
     Value target = ev_.makeTargetView(rec);
-    target.funcBody = makeClosure(f);                     // §B.5
+    target.funcBody = makeClosure(v);             // §B.5
     args.push_back(std::move(target));
 
     // 6. 调用 + 写回（M2：逐注解器捕获；C5：EvalFailure 只有 node）
@@ -140,9 +200,9 @@ void AnnotatePass::applyOne(FunDecl& f, const MetaCallExpr& mc) {
         if (!code.code) {
             diag_.error(mc.line, mc.col, "internal error: annotator returned an empty Code value"); return;   // M4
         }
-        f.body.reset(static_cast<BlockStmt*>(code.code->clone().release()));                // N6
+        v.body->reset(static_cast<BlockStmt*>(code.code->clone().release()));                // N6：写回落点 = 目标体
         // H5：D10——新 body 顶层声明上若还有注解器前缀，说明是嵌套应用
-        checkNestedAnnotator(*f.body, diag_);
+        checkNestedAnnotator(**v.body, diag_);
     } catch (const EvalFailure& e) {
         const int line = e.node ? e.node->line : mc.line;
         const int col  = e.node ? e.node->col  : mc.col;
@@ -266,17 +326,8 @@ bool hasTargetParam(const FunDecl& f) {
     return false;
 }
 
-// H1 / R2：把注解器的 `#fun` 声明复制成一个可调用的闭包体（带原形参，不靠捕获）
-// 调用点：`§B.5 applyOne` 里的 `target.funcBody = makeClosure(f)`（该处靠顶部前置声明可见）
-std::shared_ptr<FunExpr> makeClosure(const FunDecl& f) {
-    auto c = std::make_unique<FunExpr>();
-    for (const auto& p : f.params) c->params.push_back(cloneParam(p));   // H1：形参搬进闭包
-    c->throws = f.throws;
-    if (f.returnType) c->returnType.reset(static_cast<TypeExpr*>(f.returnType->clone().release()));
-    if (f.body) c->body.reset(static_cast<BlockStmt*>(f.body->clone().release()));
-    c->line = f.line; c->col = f.col;
-    return std::shared_ptr<FunExpr>(c.release());
-}
+// H1 / R2：`makeClosure` 已提升为成员函数（见上方 applyOne 之前的定义；
+//   私有嵌套类型 `AnnotTargetView` 不能在文件级匿名 namespace 里命名）。
 
 // H5（D10）：织入后的 body 若还有 `MetaCallExpr` 前缀 ⇒ 嵌套注解器应用（M3：递归进嵌套块）
 void checkNestedAnnotator(const BlockStmt& body, DiagnosticEngine& diag) {

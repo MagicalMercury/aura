@@ -170,6 +170,9 @@ private:
     // `type_of` 产 `\x1freflect.Type` 记录；`type_equal` 4b 按 name 字段近似比较。
     Task<Value> evalReflectTypeOf(const Value& v, const ASTNode& at);
     bool evalReflectTypeEqual(const Value& a, const Value& b, const ASTNode& at);
+    // feature-21 P8（2.11 / F32）：`#reflect.Type` 的 fields()/methods()/params()。
+    //   数据源 = TypeIndex 的声明骨架（**不是**运行期 kTypeTable）。
+    Task<Value> typeViewMembers(const Value& obj, const std::string& name, const ASTNode& at);
 
     Task<Value> evalCall(const CallExpr& call, Env& env, bool comptime);
     Task<Value> evalMethod(const MethodCallExpr& call, Env& env);

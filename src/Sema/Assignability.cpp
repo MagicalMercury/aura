@@ -8,6 +8,23 @@ bool SemAnalyzer::isAssignable(const SemType& target, const SemType& source) con
     if (dynamic_cast<const ErrorSemType*>(&target) || dynamic_cast<const ErrorSemType*>(&source))
         return true;
 
+    // feature-21 P8（A4）：T → Any 恒真（任何类型都能装箱）；Any → T 按 inner（空则放行，
+    // 运行期校验 —— A2）。必须放最前：否则 Any 会落到「其他类型不能满足」的兜底。
+    // ⚠️ A3（定型后不可换类型）：目标 Any 的 **inner 非空** ⇒ 该位置已定型，赋值按 inner 判
+    //   （`let a: Any = 5; a = "s"` 必须报错）。只有动态 Any（inner 空）才「T → Any 恒真」。
+    if (auto* targetAny = dynamic_cast<const AnySemType*>(&target)) {
+        if (auto* src = dynamic_cast<const AnySemType*>(&source)) {
+            if (!targetAny->inner || !src->inner) return true;   // 动态一侧放行
+            return isAssignable(*targetAny->inner, *src->inner);
+        }
+        if (targetAny->inner) return isAssignable(*targetAny->inner, source);  // A3：静态 inner 判
+        return true;                                              // 动态 Any：T → Any
+    }
+    if (auto* sa = dynamic_cast<const AnySemType*>(&source)) {
+        if (!sa->inner) return true;                              // 动态 Any → T：运行期校验
+        return isAssignable(target, *sa->inner);                  // A1：静态 inner 判
+    }
+
     // 泛型形参（未解析，resolvedName 为空，如泛型函数体内的 T）——模板体/构造体内
     // 字段类型为未绑定 T，实例化时再检查；但容器型 source（Optional/物化 Optional<T>/
     // Union）在任意实例化下均 ≠ T（Aura 无隐式解箱/解包）→ 恒非法，直接拒绝，
@@ -151,8 +168,7 @@ bool SemAnalyzer::isAssignable(const SemType& target, const SemType& source) con
         if (gt->name == "Iterator") {
             if (dynamic_cast<const IterSemType*>(&source)) return true;
             if (auto* srcRec = dynamic_cast<const RecordSemType*>(&source)) {
-                auto it = recordImplIfaces_.find(srcRec->canonicalName);
-                if (it != recordImplIfaces_.end() && it->second.count("Iterator"))
+                if (hasIface(srcRec->canonicalName, "Iterator"))
                     return true;
             }
             return false;
@@ -307,9 +323,8 @@ bool SemAnalyzer::isAssignable(const SemType& target, const SemType& source) con
         // 2. 具体 record → 必须显式 impl 该接口（无结构匹配）
         //    （impl 方法签名一致性由 checkMethodBody 验证；完整性由 verifyImplCompleteness 验证）
         if (auto* rec = dynamic_cast<const RecordSemType*>(&source)) {
-            auto it = recordImplIfaces_.find(rec->canonicalName);   // 空 = 匿名 record
-            if (it == recordImplIfaces_.end()) return false;
-            return it->second.count(iface->name) > 0;
+            // 空 canonicalName（匿名 record）在 map 中查不到 ⇒ hasIface 返回 false。
+            return hasIface(rec->canonicalName, iface->name);
         }
         return false; // 其他类型不能满足接口
     }

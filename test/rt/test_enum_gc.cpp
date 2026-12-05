@@ -114,7 +114,7 @@ const size_t kEnumWrapperPtrOffsets[] = { offsetof(EnumWrapper, name) };
 } // namespace
 
 const aura_rt::TypeDescriptor EnumWrapper::_desc = {
-    sizeof(EnumWrapper), 1, kEnumWrapperPtrOffsets, 0, nullptr, nullptr, nullptr
+    sizeof(EnumWrapper), 1, kEnumWrapperPtrOffsets, 0, nullptr, 0, nullptr, nullptr, nullptr
 };
 
 TEST(EnumGc, FormBRecordValueSurvivesCompactAll) {

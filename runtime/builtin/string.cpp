@@ -574,7 +574,7 @@ const TypeDescriptor GcRopeNode::_desc = {
     sizeof(GcRopeNode),   // 64 字节
     4,                      // ptrFieldCount = 4
     kGcRopeNodePtrOffsets,
-    0, nullptr, nullptr
+    0, nullptr, 0, nullptr, nullptr
 };
 
 // ============================================================

@@ -258,6 +258,38 @@ std::string CodeGenerator::genRecordFieldValue(const SemType* recType,
     }
     if (!fldTy) return genExpr(fieldValue, isCoroutine);
 
+    // ============================================================
+    // feature-21 P8 阶段 2 补批 2（T1，缺口 A）：记录字面量的 `Any` 字段值装箱。
+    // 缺口实测：`type ABox = { a: Any }` + `{ a = 5 }` ⇒ g++
+    //   `no match for 'operator=' (operand types are 'aura_rt::reflect::Any' and 'int')`
+    //   （旧产物 `ab.get()->a = _fh_0_a.get();`，_fh 是 GcRootHandle<int>）。
+    // 语义（与补批 1 的 genAnyParamBoxing 同构，装箱通道仍只有 genAnyBoxing）：
+    //   · 字段声明 Any{inner 非空}（理论形态）：mapSemType 会让 C++ 字段就是 inner
+    //     类型（A1 零成本），值已是该类型 ⇒ 直赋不装箱；
+    //   · 字段声明 Any{空}（`a: Any` 的真实形态）：C++ 字段是 `aura_rt::reflect::Any`
+    //     值语义结构体 ⇒ 值必须走 of_int/of_float/of_ptr：
+    //       - 值静态类型 Any{inner 非空}（`let a: Any = 5` 的 A1 替换变量）⇒ 按 inner 装；
+    //       - 值静态类型 Any{空}（动态 Any 值）⇒ 透传（防双层装箱）；
+    //       - 其余非空类型 ⇒ 按值自身类型装；
+    //       - inferredType 缺失 ⇒ 透传（防御，不臆测）。
+    // outViewValue 置 true：装箱结果是**值**（不在 GC 堆中直接持有指针），调用方必须
+    //   跳过 GcRootHandle——否则对 Any 值 / int 值包根即坏 C++（GcRootHandle<int>）。
+    //   与接口视图字段（值类型）走同一旁路标志（既有语义即「值类型字段」）。
+    // ============================================================
+    if (auto* anyFld = dynamic_cast<const AnySemType*>(fldTy)) {
+        if (anyFld->inner) return genExpr(fieldValue, isCoroutine);
+        const SemType* valueTy = fieldValue.inferredType;
+        if (!valueTy) return genExpr(fieldValue, isCoroutine);
+        const SemType* inner = valueTy;
+        if (dynamic_cast<const AnySemType*>(valueTy)) {
+            inner = static_cast<const AnySemType*>(valueTy)->inner.get();
+            while (auto* ai = dynamic_cast<const AnySemType*>(inner)) inner = ai->inner.get();
+            if (!inner) return genExpr(fieldValue, isCoroutine);
+        }
+        if (outViewValue) *outViewValue = true;
+        return genAnyBoxing(*inner, genExpr(fieldValue, isCoroutine));
+    }
+
     if (auto* os = dynamic_cast<const OptionalSemType*>(fldTy)) {
         if (const std::string elem = os->elementType ? mapSemType(*os->elementType) : ""; !elem.empty())
             return genOptionalTargetInit(fieldValue, elem, isCoroutine);
@@ -382,7 +414,18 @@ std::string CodeGenerator::genUnionBoxingImpl(
     // （record 需 canonicalName 已传播，如 let 场景 checkLetDecl 的 propagateCanonicalName）
     int idx = -1;
     if (init.inferredType) {
-        const std::string initCpp = mapSemType(*init.inferredType);
+        // feature-21 P8（A3）：`[Any]` 元素位的 inferredType 已被写成**元素位类型**（Any<联合>），
+        // 值的具体类型只能按语法形态取；其余路径照旧用 inferredType 的映射。
+        std::string initCpp;
+        if (dynamic_cast<const AnySemType*>(init.inferredType)) {
+            if (dynamic_cast<const IntLiteral*>(&init))            initCpp = "int32_t";
+            else if (dynamic_cast<const FloatLiteral*>(&init))     initCpp = "double";
+            else if (dynamic_cast<const StringLiteral*>(&init))    initCpp = "aura_rt::GcString*";
+            else if (dynamic_cast<const BoolLiteral*>(&init))      initCpp = "bool";
+            else initCpp = mapSemType(*init.inferredType);
+        } else {
+            initCpp = mapSemType(*init.inferredType);
+        }
         for (size_t k = 0; k < cppTypes.size(); ++k) {
             if (cppTypes[k] == initCpp) { idx = static_cast<int>(k); break; }
         }

@@ -27,6 +27,31 @@ struct MountedAnnot {
     std::vector<std::pair<std::string, std::string>> fields;   // 键 → 原值文本
 };
 
+// ============================================================
+// feature-21 P8（B1）：符号子表的收集记录（**不含 C++ 语法**）
+// ============================================================
+struct ParamRec { std::string name; std::string typeName; bool isGc = false; bool hasDefault = false; };
+struct FieldRec { std::string name; std::string typeName; bool isGcPointer = false; };
+
+// ============================================================
+// feature-21 P8（D3 / design §5.1）：**一条 enum 变体记录**（阶段 3）
+//
+// 渲染面 = `runtime/meta.h` 的 `VariantInfo`（七字段）；本记录多一个 `getterNs`
+//   （getter 所在 C++ 命名空间：单文件 = 空串、多文件 = `aura_mod_<stem>`），
+//   与 `MetaSymbolRec::nsName` 同源，供 `MetaEmit` 拼 `&<ns>::<Shell>::_valgetter_<V>`。
+// ⚠️ 收集条件（F34）：只遍历 `registeredTypes_` ⇒ **导入 enum 不产行**（行由声明模块产，F33/D6）。
+// ============================================================
+struct EnumVariantRec {
+    std::string enumName;      // 枚举 Aura 裸名
+    std::string name;          // 变体名
+    uint32_t    tag = 0;
+    uint32_t    valueKind = 0; // 0/1/2/3
+    int64_t     scalar = 0;
+    std::string getterName;    // 仅指针类非空（"_valgetter_<Variant>"，与 DeclEnum 同源）
+    std::string getterNs;      // getter 所在 C++ 命名空间
+    std::string valueTypeName; // 绑定类型 Aura 名
+};
+
 // 一条「收集记录」：编译期中间形态（**不含 C++ 语法，纯数据**）
 struct MetaSymbolRec {
     std::string name;        // Aura 限定名（裁定 ②）
@@ -48,6 +73,9 @@ struct MetaSymbolRec {
     // ---- feature-21 Phase 5（P5-6，change.md §8.2）：本符号已挂载的注解（追加序）----
     //   仅在 `MetaCollector::collectAnnotations`（A 遍收集之后、`finalize()` 之前）追加。
     std::vector<MountedAnnot> annotations;
+    // ---- feature-21 P8（B1）：符号子表数据（追加在既有字段之后）----
+    std::string returnTypeName;        // 返回类型的 Aura 名（"" = void / 未知 ⇒ 渲染 nullptr）
+    std::vector<ParamRec> params;      // 形参表（顺序 = 声明序）
 };
 
 // ============================================================
@@ -86,6 +114,13 @@ struct MetaTypeRec {
     // ---- feature-21 Phase 5（P5-6，change.md §8.2）：本类型已挂载的注解（追加序）----
     //   `#type` 合成记录（kind 带 bit10）与普通 `type` 记录**都**可能带注解（K2：不去重）。
     std::vector<MountedAnnot> annotations;
+    // ---- feature-21 P8（B1/D10/D11）：类型子表数据与限定名 ----
+    std::string auraQualifiedName;     // Aura 限定名 = 文件 stem + "." + 类型名（如 "a.Color"）
+    std::vector<FieldRec> fields;      // 非泛型 record 才有内容（D10：泛型声明级恒空）
+    bool isGeneric = false;            // true ⇒ 声明级 fields/methods/typeParams 全 0（D10）
+    // ---- feature-21 P8（2.9）：容器/泛型实例行的渲染数据 ----
+    std::string              cppName;      // 已代换的 C++ 名（如 "aura_mod_a::Pair<int32_t, aura_rt::GcString*>"）——offsetof 用
+    std::vector<std::string> typeParams;   // 类型实参的 Aura 名（如 {"int","string"}）——渲染期 typeInfoRef
 };
 
 // ============================================================
@@ -130,8 +165,9 @@ class MetaCollector {
 public:
     // 🔴 O1：模块身份**随构造传入** —— 上下文随实例天然隔离 ⇒ **不再需要** setCurrentModule
     //   （单文件模式同样用它：`MetaCollector(opts.inputPath, Aura::ModuleManager::sanitizeId(moduleName))` ⇒ O7 一并消解）
-    MetaCollector(std::string moduleKey, std::string nsStem)
-        : moduleKey_(std::move(moduleKey)), nsStem_(std::move(nsStem)) {}
+    MetaCollector(std::string moduleKey, std::string nsStem, std::string headerStem = "")
+        : moduleKey_(std::move(moduleKey)), nsStem_(std::move(nsStem)),
+          headerStem_(std::move(headerStem)) {}
 
     // ---- 收集（**本模块内串行**调用 ⇒ 无锁安全）----
     // `thunkName` 在这里**一次定型**（N2 单源化）："_aura_mat_" + nsStem_ + "_" + seqSymbol_
@@ -143,6 +179,12 @@ public:
     // 返回值 = 分配前的计数器值（与写入 rec.seqInModule 的值恒等）。
     uint32_t collectSymbol(MetaSymbolRec rec);   // ⚠️ **按值收**（内部补 moduleKey/seqInModule/thunkName）
     void collectType  (MetaTypeRec   rec);   // 🔴 O8：类型也走本模块计数（seqType_）
+    // feature-21 P8（2.9）：容器/组合/泛型实例/匿名 record 的 TypeInfo 行
+    //   （由 CodeGenerator::collectContainerTypes_ 在 generate() 末尾调用）
+    void collectContainerType(MetaTypeRec rec);
+    // feature-21 P8（阶段 3 / D3）：enum 变体记录（由 CodeGenerator 的 registeredTypes_ 循环调用；
+    //   本模块线程私有 ⇒ 无锁）。与 `collectType` 同款：只追加、不重排。
+    void collectEnumVariant(EnumVariantRec rec);
 
     // ---- feature-21 Phase 5（P5-6，change.md §8.3 / M8 / M14）：注解配对 ----
     // M8：**完整实现**（v4 只有声明）。配对键 = **本模块已入表的 name** —— `MetaTypeRec` 没有
@@ -188,14 +230,21 @@ public:
     const std::vector<MetaSymbolRec>& symbols() const { return symbols_; }
     const std::vector<MetaTypeRec>&   types()   const { return types_; }
     const std::vector<MetaAnonFrameRec>& anonFrames() const { return anonFrames_; }
+    // feature-21 P8（阶段 3）：本模块的 enum 变体记录（模块内声明序 × 变体序）
+    const std::vector<EnumVariantRec>& enumVariants() const { return enumVariants_; }
     const std::string& moduleKey() const { return moduleKey_; }
     const std::string& nsStem()    const { return nsStem_; }
+    // feature-21 P8：模块头文件名 stem（External 模式 `#include "<stem>.aura.h"` 用）
+    const std::string& headerStem() const { return headerStem_; }
 
 private:
     std::string moduleKey_;   // 拓扑序稳定键（= `mod->sourcePath`）
     std::string nsStem_;      // `sanitizeId(stem)`（`ModuleManager.cpp:90-94`）⇒ 供 thunk 命名
+    std::string headerStem_;  // 模块头文件名 stem（External 模式 include "<stem>.aura.h" 用）
     std::vector<MetaSymbolRec> symbols_;   // **本模块**记录（模块内声明序）
     std::vector<MetaTypeRec>   types_;
+    std::vector<MetaTypeRec>   containerTypes_;   // feature-21 P8：容器行（模块内追加序）
+    std::vector<EnumVariantRec> enumVariants_;   // feature-21 P8 阶段 3：enum 变体（声明序 × 变体序）
     std::vector<MetaAnonFrameRec> anonFrames_;   // 🔵 P4b-1 B5：本模块匿名帧（注入序）
     uint32_t seqSymbol_ = 0;  // per-module 计数器（**线程私有 ⇒ 无需原子/锁**）
     uint32_t seqType_   = 0;
@@ -233,6 +282,40 @@ public:
     //   与 `addModule` 的调用序一一对应（第 i 项 = 模块 i 的首个符号的全局 index）。
     //   消费者：`MetaEmit::renderTables` 渲染 `kModuleBase[]` / `kModuleCount`。
     const std::vector<uint32_t>& moduleBase() const { return moduleBase_; }
+
+    // ---- feature-21 P8（B1）：类型名 → kTypeTable 下标（C++ 限定名 / Aura 裸名 / Aura 限定名）----
+    const std::unordered_map<std::string, uint32_t>& typeIndex() const { return typeIndexOf_; }
+    // 每模块 header stem（addModule 调用序；与 moduleBase_ 同序）
+    const std::vector<std::string>& headerStems() const { return headerStems_; }
+    // 符号形参段偏移（键 = `symbols_` 内记录的稳定地址；`finalize()` 末尾填充）
+    const std::unordered_map<const MetaSymbolRec*, uint32_t>& paramBase() const { return paramBase_; }
+    // 类型字段段偏移 / 方法段偏移（键 = `types_` 内记录的稳定地址）
+    uint32_t fieldBaseOf(const MetaTypeRec* t) const {
+        auto it = fieldBase_.find(t);
+        return it == fieldBase_.end() ? 0u : it->second;
+    }
+    uint32_t methodBaseOf(const MetaTypeRec* t) const {
+        auto it = methodBase_.find(t);
+        return it == methodBase_.end() ? 0u : it->second;
+    }
+    bool hasMethods(const std::string& typeName) const {
+        auto it = methodCountByName_.find(typeName);
+        return it != methodCountByName_.end() && it->second > 0;
+    }
+    uint32_t methodCountOf(const std::string& typeName) const {
+        auto it = methodCountByName_.find(typeName);
+        return it == methodCountByName_.end() ? 0u : it->second;
+    }
+    // 容器/组合/泛型实例（阶段 2 才有内容；阶段 1 恒空）
+    const std::unordered_map<std::string, uint32_t>& containerIndex() const { return containerIndex_; }
+    const std::vector<MetaTypeRec>& allContainerTypes() const { return containerTypes_; }
+    // feature-21 P8（阶段 3 / D3/D6）：**全局** enum 变体记录（= addModule 调用序 × 模块内序）
+    const std::vector<EnumVariantRec>& allEnumVariants() const { return enumVariants_; }
+    // 容器行字段在 kFieldTable 内的段偏移（types_ 的字段段之后连续排布）
+    uint32_t containerFieldBaseOf(const MetaTypeRec* t) const {
+        auto it = containerFieldBase_.find(t);
+        return it == containerFieldBase_.end() ? 0u : it->second;
+    }
     // 🔴 O36 修订（终审直核）：以下三个接口 + 私有 `moduleKeys_`/`moduleIdx_` map **本档流程零消费者** ⇒ **删除**。
     //   ⚠️ 原注释声称「moduleRecords 供 emitMetaImpl 按模块列清单」—— **不成立**：
     //      emit 侧用 `allSymbols()` 逐条取 `nsName` + `thunkName` 即可渲染（同 nsName 的连续块天然成组，
@@ -253,6 +336,22 @@ private:
     std::unordered_map<std::string, uint32_t> symbolIndexOf_;
     uint32_t nextSymbolIndex_ = 0;
     uint32_t nextTypeIndex_   = 0;
+
+    // ---- feature-21 P8（B1）：类型名 → 下标 + 三张子表的段偏移缓存 ----
+    // ⚠️ 键用 `const MetaSymbolRec*` / `const MetaTypeRec*`：它们指向 `symbols_` / `types_`
+    //    的稳定地址（`finalize()` 之后两容器不再改动 ⇒ 地址稳定）。渲染期只查表、不重算前缀和。
+    std::unordered_map<std::string, uint32_t> typeIndexOf_;
+    std::vector<std::string> headerStems_;
+    std::unordered_map<const MetaSymbolRec*, uint32_t> paramBase_;
+    std::unordered_map<const MetaTypeRec*, uint32_t>   fieldBase_;
+    std::unordered_map<const MetaTypeRec*, uint32_t>   methodBase_;
+    std::unordered_map<std::string, uint32_t>          methodCountByName_;
+    // 阶段 2 才装填（阶段 1 恒空，只为渲染期 `typeInfoRef` 的容器分支可编译）
+    std::vector<MetaTypeRec> containerTypes_;
+    std::unordered_map<std::string, uint32_t> containerIndex_;
+    std::unordered_map<const MetaTypeRec*, uint32_t> containerFieldBase_;
+    // feature-21 P8（阶段 3）：enum 变体全局序（D6：行只来自声明模块）
+    std::vector<EnumVariantRec> enumVariants_;
 };
 
 // ============================================================

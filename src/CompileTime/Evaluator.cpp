@@ -348,7 +348,7 @@ std::string Evaluator::kindNameOfInfo(const TypeInfo& t) {
         case K::List:     return "array";
         case K::Optional: return "optional";
         case K::Union:    return "union";
-        case K::Enum:     return "record";                     // evalReflectTypeOf 亦为 record
+        case K::Enum:     return "enum";                       // D1：enum 的 kind 值域
         case K::Record: {
             // N14：parseTypeInfo("Optional<int>") 会落成 Record "Optional" ⇒ 仅此误判做 fallback
             if (t.name == "Optional" && !t.typeArgs.empty()) return "optional";
@@ -460,6 +460,56 @@ Value Evaluator::makeMetadata(const ct::MountRecord& rec) {
     return md;
 }
 
+// feature-21 P8（2.11 / F32）：`#reflect.Type` 的 fields()/methods()/params()
+// 数据源 = TypeIndex 的声明骨架（**不是**运行期 kTypeTable）：
+//   fields  → TypeDecl::type 是 RecordType ⇒ 每字段 `\x1freflect.Field{name,type}`
+//   methods → DeclIndex::methodsOf（同模块含私有 + 跨模块 pub，声明序）⇒ `\x1freflect.Symbol{name}`
+//   params  → Type 视图本身没有符号形参 ⇒ 空列表（与 Target 的 type/interface 空 params 同口径）
+Task<Value> Evaluator::typeViewMembers(const Value& obj, const std::string& name, const ASTNode& at) {
+    (void)at;
+    Value list;
+    list.kind = Value::Kind::List;
+    std::string tn;
+    for (size_t i = 0; i < obj.names.size() && i < obj.elems.size(); ++i)
+        if (obj.names[i] == "name" && obj.elems[i].kind == Value::Kind::String) tn = obj.elems[i].s;
+    bool amb = false;
+    const ct::TypeEntry* te =
+        (typeIndex_ && !tn.empty()) ? typeIndex_->find(tn, modulePath_, &amb) : nullptr;
+    if (!te || amb) co_return list;
+    if (name == "fields") {
+        auto* td = dynamic_cast<const TypeDecl*>(te->decl);
+        auto* rt = td ? dynamic_cast<const RecordType*>(td->type.get()) : nullptr;
+        if (rt) {
+            for (const auto& f : rt->fields) {
+                Value fv;
+                fv.kind = Value::Kind::Record;
+                fv.s = "\x1freflect.Field";
+                fv.names = {"name", "type"};
+                const std::string tyn = f.type ? typeNameOf(*f.type) : std::string("?");
+                auto info = parseTypeInfo(tyn);
+                fv.elems.push_back(Value::makeString(f.name));
+                fv.elems.push_back(makeTypeView(tyn, kindNameOfInfo(*info),
+                                                typeIndexIdOf(tyn, modulePath_)));
+                list.elems.push_back(std::move(fv));
+            }
+        }
+        co_return list;
+    }
+    if (name == "methods") {
+        for (const ct::MethodInfo* mi : index_.methodsOf(tn, modulePath_)) {
+            if (!mi || !mi->decl) continue;
+            Value mv;
+            mv.kind = Value::Kind::Record;
+            mv.s = "\x1freflect.Symbol";
+            mv.names = {"name"};
+            mv.elems.push_back(Value::makeString(mi->decl->name));
+            list.elems.push_back(std::move(mv));
+        }
+        co_return list;
+    }
+    co_return list;
+}
+
 // ============================================================
 // feature-21 Phase 4b §4.5：`#reflect.type_of` / `#reflect.type_equal`
 // ============================================================
@@ -484,7 +534,7 @@ Task<Value> Evaluator::evalReflectTypeOf(const Value& v, const ASTNode& at) {
             // feature-21 Phase 6（M10）：Code 值对外是 name="Code" / kind="code"。
             if (v.s == kCodePrefix) { name = "Code"; kind = "code"; break; }
             name = reflectViewTypeName(v.s); kind = "record"; break;
-        case Value::Kind::Enum:   name = v.s; kind = "record"; break;
+        case Value::Kind::Enum:   name = v.s; kind = "enum";   break;
     }
     co_return makeTypeView(name, kind, typeIndexIdOf(name, modulePath_));
 }
@@ -1051,7 +1101,15 @@ Task<Value> Evaluator::callMethodOn(Value obj, const std::string& name,
                 if (mt) co_return makeTypeView(mt->decl->name, "type", typeIndexIdOf(ref->name, modulePath_));   // Y3/M3：kind 统一 "type"
                 const ct::TypeEntry* te = typeIndex_ ? typeIndex_->find(ref->name, modulePath_, &amb) : nullptr;
                 if (amb) fail(at, "ambiguous type '#" + ref->name + "'");          // Y2：`TypeIndex::find` 的 ambiguous 同接
-                if (te) co_return makeTypeView(te->name, "record", te->id);
+                if (te) {
+                    // D1 落点 ④：enum 的编译期 kind 必须与运行期一致（"enum"）；其余保持 "record"。
+                    // 判据用 AST 形态（TypeDecl::type 是 EnumTypeExpr），不猜 SemType ——
+                    // TypeEntry 只带 decl 指针，没有 SemType。
+                    bool isEnum = false;
+                    if (auto* td = dynamic_cast<const TypeDecl*>(te->decl))
+                        isEnum = dynamic_cast<const EnumTypeExpr*>(td->type.get()) != nullptr;
+                    co_return makeTypeView(te->name, isEnum ? "enum" : "record", te->id);
+                }
                 fail(at, "unknown type '#" + ref->name + "'");                     // 跨模块情形更早由 ExpandConst 报（M9③，§6.2）
             }
             if (name == "type_of") {
@@ -1094,6 +1152,10 @@ Task<Value> Evaluator::callMethodOn(Value obj, const std::string& name,
             };
             if (name == "name") co_return field("name");
             if (name == "kind") co_return field("kind");
+            if (name == "id")   co_return field("id");          // F32：id 是字段，也开放方法读
+            // fields()/methods()/params()：数据源 = TypeIndex 的声明骨架（**不是**运行期 kTypeTable）
+            if (name == "fields" || name == "methods" || name == "params")
+                co_return co_await typeViewMembers(obj, name, at);
             fail(at, "'reflect.Type." + name + "' is not implemented yet (Phase 5)");
         }
         // feature-21 Phase 5c（§3.3/Y6）：`\x1freflect.Config` 分派必须在 `isBuiltinMethod`
@@ -1119,8 +1181,14 @@ Task<Value> Evaluator::callMethodOn(Value obj, const std::string& name,
     if (obj.kind != Value::Kind::Record)
         fail(at, "method '" + name + "' is not available on this compile-time value");
     bool ambiguous = false;
-    const MethodInfo* mi = index_.method(obj.s, name, modulePath_, &ambiguous);
-    if (ambiguous) fail(at, "ambiguous public method '" + name + "' on '" + obj.s + "'");
+    // feature-21 P8（F17）：`#Command{...}` 的 obj.s 是 `\x1fmeta.Command`，
+    //   而索引键归一为 `Command`；两处必须同一归一（DeclIndex 的 normalizeReceiverKey）。
+    //   ⇒ 传入**已归一**的接收者名，索引侧再归一一次是幂等的。
+    std::string recvKey = obj.s;
+    if (recvKey.rfind("\x1fmeta.", 0) == 0) recvKey = recvKey.substr(6);
+    if (!recvKey.empty() && recvKey[0] == '#') recvKey = recvKey.substr(1);
+    const MethodInfo* mi = index_.method(recvKey, name, modulePath_, &ambiguous);
+    if (ambiguous) fail(at, "ambiguous public method '" + name + "' on '" + recvKey + "'");
     if (!mi) fail(at, "undefined method '" + name + "' on '" + obj.s + "'");
 
     std::vector<Value> vals;
@@ -1311,7 +1379,18 @@ std::shared_ptr<TypeInfo> Evaluator::parseTypeInfo(const std::string& name) {
             }
         }
     } else {
-        t->kind = TypeInfo::Kind::Record;
+        // feature-21 Phase 8（阶段 0 收口，5 条 kind 路径的最后一条）：
+        //   已知 enum 名 ⇒ `Kind::Enum`。原实现一律 `Kind::Record` ⇒ `kindNameOfInfo` 的
+        //   `case K::Enum` 不可达，`#reflect.Target.params[*].type.kind()` 对 enum 形参错报 "record"。
+        bool isEnum = false;
+        if (typeIndex_) {
+            bool amb = false;
+            if (const ct::TypeEntry* e = typeIndex_->find(name, modulePath_, &amb)) {
+                if (auto* td = dynamic_cast<const TypeDecl*>(e->decl))
+                    isEnum = dynamic_cast<const EnumTypeExpr*>(td->type.get()) != nullptr;
+            }
+        }
+        t->kind = isEnum ? TypeInfo::Kind::Enum : TypeInfo::Kind::Record;
         t->name = name;
     }
     return t;

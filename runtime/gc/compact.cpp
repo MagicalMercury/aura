@@ -9,6 +9,7 @@
 
 #include "gc.h"
 #include "../builtin/string.h"
+#include "../builtin/reflect.h"   // feature-21 P8（D13）：Any 槽的 kind-aware 重写
 #include <algorithm>
 #include <cstdio>
 #include <cstdlib>
@@ -580,13 +581,20 @@ void GcHeap::updateObjectFields(GcObject* obj) {
     // P2b：动态 desc 钩子应用在 desc 恢复之后（dynamicDesc 依赖运行时字段如 index_）
     if (desc && desc->dynamicDesc) desc = desc->dynamicDesc(obj);
 
-    if (!desc || desc->ptrFieldCount == 0) return;
+    if (!desc || (desc->ptrFieldCount == 0 && desc->anySlotCount == 0)) return;
 
     char* base = reinterpret_cast<char*>(obj);
     for (size_t i = 0; i < desc->ptrFieldCount; ++i) {
         GcObject** fieldPtr = reinterpret_cast<GcObject**>(base + desc->ptrFieldOffsets[i]);
         if (*fieldPtr && (*fieldPtr)->forwarded()) {
             *fieldPtr = (*fieldPtr)->forwardingPtr();
+        }
+    }
+    // feature-21 P8（D13）：Any 槽 —— kind==Ptr 且 v.p 已转发才重写；I64/F64 原样保留
+    for (size_t i = 0; i < desc->anySlotCount; ++i) {
+        auto* a = reinterpret_cast<reflect::Any*>(base + desc->anySlotOffsets[i]);
+        if (a->kind == reflect::Any::Kind::Ptr && a->v.p && a->v.p->forwarded()) {
+            a->v.p = a->v.p->forwardingPtr();
         }
     }
 }
@@ -608,11 +616,21 @@ void GcHeap::updateInlineArrayElements(GcObject* obj) {
     char* base = reinterpret_cast<char*>(obj);
     for (size_t i = 0; i < desc->inlineArrayFieldCount; ++i) {
         const InlineArrayField& iaf = desc->inlineArrayFields[i];
-        // #7：无 GC 引用的值数组（isPtrArray=false 且无 self 子偏移）跳过
-        if (!iaf.isPtrArray && iaf.elemGCOffset < 0) continue;
+        // #7：无 GC 引用的值数组跳过；D13：Any 元素数组走第三分支
+        if (!iaf.isPtrArray && iaf.elemGCOffset < 0 && iaf.elemAnyKindOffset < 0) continue;
 
         int32_t count = *reinterpret_cast<int32_t*>(base + iaf.lengthOffset);
-        if (iaf.isPtrArray) {
+        if (iaf.elemAnyKindOffset >= 0) {
+            // feature-21 P8（D13）：Array<Any> —— kind==Ptr 才按 forwarded 重写 v.p
+            char* elemBase = base + iaf.offset;
+            for (int32_t j = 0; j < count; ++j) {
+                auto* a = reinterpret_cast<reflect::Any*>(
+                    elemBase + static_cast<size_t>(j) * iaf.elemStride);
+                if (a->kind == reflect::Any::Kind::Ptr && a->v.p && a->v.p->forwarded()) {
+                    a->v.p = a->v.p->forwardingPtr();
+                }
+            }
+        } else if (iaf.isPtrArray) {
             GcObject** elems = reinterpret_cast<GcObject**>(base + iaf.offset);
             for (int32_t j = 0; j < count; ++j) {
                 if (elems[j] && elems[j]->forwarded()) {
@@ -659,14 +677,31 @@ void GcHeap::updateObjectAllFields(GcObject* obj) {
             *fieldPtr = (*fieldPtr)->forwardingPtr();
         }
     }
+    // feature-21 P8（D13）：Any 槽（与 updateObjectFields 同口径）
+    for (size_t i = 0; i < desc->anySlotCount; ++i) {
+        auto* a = reinterpret_cast<reflect::Any*>(base + desc->anySlotOffsets[i]);
+        if (a->kind == reflect::Any::Kind::Ptr && a->v.p && a->v.p->forwarded()) {
+            a->v.p = a->v.p->forwardingPtr();
+        }
+    }
     // 内联数组元素
     if (desc->inlineArrayFieldCount && desc->inlineArrayFields) {
         for (size_t i = 0; i < desc->inlineArrayFieldCount; ++i) {
             const InlineArrayField& iaf = desc->inlineArrayFields[i];
-            // #7：无 GC 引用的值数组（isPtrArray=false 且无 self 子偏移）跳过
-            if (!iaf.isPtrArray && iaf.elemGCOffset < 0) continue;
+            // #7：无 GC 引用的值数组跳过；D13：Any 元素数组走第三分支
+            if (!iaf.isPtrArray && iaf.elemGCOffset < 0 && iaf.elemAnyKindOffset < 0) continue;
             int32_t count = *reinterpret_cast<int32_t*>(base + iaf.lengthOffset);
-            if (iaf.isPtrArray) {
+            if (iaf.elemAnyKindOffset >= 0) {
+                // feature-21 P8（D13）：Array<Any> —— kind==Ptr 才重写 v.p
+                char* elemBase = base + iaf.offset;
+                for (int32_t j = 0; j < count; ++j) {
+                    auto* a = reinterpret_cast<reflect::Any*>(
+                        elemBase + static_cast<size_t>(j) * iaf.elemStride);
+                    if (a->kind == reflect::Any::Kind::Ptr && a->v.p && a->v.p->forwarded()) {
+                        a->v.p = a->v.p->forwardingPtr();
+                    }
+                }
+            } else if (iaf.isPtrArray) {
                 GcObject** elems = reinterpret_cast<GcObject**>(base + iaf.offset);
                 for (int32_t j = 0; j < count; ++j) {
                     if (elems[j] && elems[j]->forwarded()) {

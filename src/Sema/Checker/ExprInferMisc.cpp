@@ -266,6 +266,13 @@ std::unique_ptr<SemType> SemAnalyzer::inferAssign(const AssignExpr& e) {
         } else {
             error(e, "assignment type mismatch: cannot assign '" + valueTy->toString() + "' to '" + targetTy->toString() + "'");
         }
+    } else if (!diag_.hasErrors()
+               && rejectPolymorphicCallableInit(*targetTy, *valueTy, *e.value)) {
+        // feature-21 P8 收口（s6-fix3 T2，方案 B）：把**多态函数值**（签名含自由泛型）
+        // 赋给已有的 `Callable` 变量（`c = make_mapper()`）与 let 标注同语义 ⇒
+        // 编译期拒绝（判据/文案与 checkLetDecl 同源：rejectPolymorphicCallableInit）。
+        // 本分支恒已报错；下方 origins 传播点有 `!diag_.hasErrors()` 守卫，不会再 join。
+        // 不误伤：`c = single`（具体签名）/ `c = c1`（Callable 拷贝）不命中判据②③。
     }
     // 目标类型有效但值仍含不可解析元素（如赋值目标自身类型错误时目标为 error 类型，
     // 此时由目标的 undefined identifier 等错误主导，不再叠加）→ 干净报错拦截 error_type 泄漏
@@ -284,6 +291,16 @@ std::unique_ptr<SemType> SemAnalyzer::inferAssign(const AssignExpr& e) {
         if (auto* id = dynamic_cast<const Identifier*>(e.target.get())) {
             if (auto* sym = symtab_.lookup(id->name)) {
                 if (auto* ct = dynamic_cast<const CallableSemType*>(sym->type.get())) {
+                    // 🔴 修复（s6-fix2）：旧 `sym->type` 可能已被**裸指针**引用——
+                    //   `checkLetDecl` 的 `propagateCanonicalName(*decl.initializer, sym->type.get())`
+                    //   会把初始化器节点的 `inferredType` 直接指向它（CanonicalPropagation 叶节点
+                    //   兜底 `expr.inferredType = type`）。若在此直接 `sym->type = ...` 覆盖释放旧
+                    //   对象，`decl.initializer->inferredType` 变悬垂 ⇒ CodeGen
+                    //   `genErasedInitValue` 读 vtable 即 SIGSEGV（实测 0xC0000005；
+                    //   ASAN: heap-use-after-free，释放点即本行，使用点 genErasedInitValue）。
+                    //   ⇒ 把旧对象的所有权移入 typeStore_（与其它「保活」点同源，寿命到
+                    //   SemAnalyzer 析构），`ct` 仍有效可继续读 origins。
+                    typeStore_.push_back(std::move(sym->type));
                     auto eff = std::make_unique<CallableSemType>();
                     eff->origins = ct->origins;
                     auto os = callableOriginsFromType(*valueTy);

@@ -14,6 +14,7 @@
 
 #include "gc.h"
 #include "../builtin/string.h"  // GcString 完整定义（oomError_.kind 转换 GcObject*）
+#include "../builtin/reflect.h" // feature-21 P8（D13）：Any 槽的 kind-aware 扫描
 #include <algorithm>
 
 namespace aura_rt {
@@ -33,13 +34,30 @@ void GcHeap::scanObjectFields(GcObject* obj, std::vector<GcObject*>& local) {
         GcObject* child = *reinterpret_cast<GcObject**>(base + offsets[i]);
         if (child && !child->forwarded() && child->tryMark()) local.push_back(child);
     }
+    // feature-21 P8（D13）：Any 槽 —— kind==Ptr 才入队（I64/F64 的位模式不是指针）
+    for (size_t i = 0; i < desc->anySlotCount; ++i) {
+        auto* a = reinterpret_cast<reflect::Any*>(base + desc->anySlotOffsets[i]);
+        if (a->kind != reflect::Any::Kind::Ptr || !a->v.p) continue;
+        GcObject* child = a->v.p;
+        if (!child->forwarded() && child->tryMark()) local.push_back(child);
+    }
     // 内联数组字段
     for (size_t i = 0; i < desc->inlineArrayFieldCount; ++i) {
         const InlineArrayField& iaf = desc->inlineArrayFields[i];
-        // #7：无 GC 引用的值数组（isPtrArray=false 且无 self 子偏移）跳过
-        if (!iaf.isPtrArray && iaf.elemGCOffset < 0) continue;
+        // #7：无 GC 引用的值数组跳过；D13：Any 元素数组走第三分支
+        if (!iaf.isPtrArray && iaf.elemGCOffset < 0 && iaf.elemAnyKindOffset < 0) continue;
         int32_t count = *reinterpret_cast<int32_t*>(base + iaf.lengthOffset);
-        if (iaf.isPtrArray) {
+        if (iaf.elemAnyKindOffset >= 0) {
+            // D13：Array<Any> —— 每个元素按 kind 判定
+            char* elemBase = base + iaf.offset;
+            for (int32_t j = 0; j < count; ++j) {
+                auto* a = reinterpret_cast<reflect::Any*>(
+                    elemBase + static_cast<size_t>(j) * iaf.elemStride);
+                if (a->kind != reflect::Any::Kind::Ptr || !a->v.p) continue;
+                GcObject* child = a->v.p;
+                if (!child->forwarded() && child->tryMark()) local.push_back(child);
+            }
+        } else if (iaf.isPtrArray) {
             GcObject** elems = reinterpret_cast<GcObject**>(base + iaf.offset);
             for (int32_t j = 0; j < count; ++j) {
                 GcObject* child = elems[j];

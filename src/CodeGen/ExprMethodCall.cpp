@@ -83,6 +83,39 @@ const EnumSemType* CodeGenerator::enumReceiverOf(const MethodCallExpr& e) const 
     return nullptr;
 }
 
+// ============================================================
+// feature-21 P8 阶段 2 补批 2（T4，缺口 D）：接收者是否为**值类型** ⇒ 成员访问用 `.`
+// ------------------------------------------------------------
+// 缺口实测：`reflect.type("Pt").unwrap().name()` 旧产物 `_a2_0->name()`
+//   ⇒ g++ `base operand of '->' has non-pointer type 'aura_rt::reflect::Type'`。
+//   根因：access 判定（下方 genMethodCall 的 object 分支）只认「裸 Identifier 且
+//   命中 valueTypeVarNames_」与「isIfaceView（接口视图）」，链式表达式（MethodCallExpr
+//   等）的接收者一律落 `->` 兜底。
+// 判据（静态类型，单一来源 BuiltinRegistry 的 isHeap/cppType 与 Sema 类型）：
+//   · AnySemType        = `aura_rt::reflect::Any` 值（T2 已把它显式判为非堆）；
+//   · EnumSemType       = 值语义壳（与 enum 既有窄守卫同源）；
+//   · Prim int/float/bool = 值（string 是指针 ⇒ 用 `->`）；
+//   · GenericSemType    = 内置非堆类型（Type/Field/Method/Entry/VariantSpec/Config：
+//                         registry isHeap=false 且 cppType 不以 `*` 结尾；Iterator 视图值）。
+// 其余（record / List / Optional<T> / 已物化泛型 record / string / interface 视图）
+//   都不命中 ⇒ 保持既有 `->`（视图由上方 isIfaceView 分支先行处理），零回归。
+// ⚠️ feature-21 P8 阶段 3：提升为 `CodeGenerator::isValueSemType`（声明见 CodeGen.h）——
+//   StmtControl 的 for-in 元素登记与 1008 行的「接收者是否需要根」共用**同一判据**。
+// ============================================================
+bool CodeGenerator::isValueSemType(const SemType* t) {
+    if (!t) return false;
+    if (dynamic_cast<const AnySemType*>(t)) return true;
+    if (dynamic_cast<const EnumSemType*>(t)) return true;
+    if (auto* p = dynamic_cast<const PrimSemType*>(t))
+        return p->kind != PrimSemType::String;
+    if (auto* g = dynamic_cast<const GenericSemType*>(t)) {
+        if (g->name == "Iterator") return true;   // 内置迭代器是值视图 {fn, self}
+        if (auto* ti = BuiltinRegistry::get().findType(g->name))
+            return !ti->isHeap && (ti->cppType.empty() || ti->cppType.back() != '*');
+    }
+    return false;
+}
+
 std::string CodeGenerator::genMethodCall(const MethodCallExpr& e, bool isCoroutine) {
 
     // 🔴 硬约束 (c)（A-1 撤销后两形态统一）：enum 接收者恒为【值语义】⇒ 成员访问运算符必须 `.`。
@@ -161,6 +194,29 @@ std::string CodeGenerator::genMethodCall(const MethodCallExpr& e, bool isCorouti
     }
 
     std::string obj = genExpr(*e.object, isCoroutine);
+
+    // ============================================================
+    // feature-21 P8 阶段 2 补批 2（T3 的 CodeGen 侧）：`Any` 接收者的方法调用
+    // 是**值语义**（`aura_rt::reflect::Any` 结构体的成员函数）⇒ 访问符 `.`。
+    //   · 形参 Any / 动态 Any 值：C++ 就是 `Any` 值 ⇒ 直接用；
+    //   · A1 声明点替换的局部（`let a: Any = 5`）：C++ 类型是 inner（int32_t /
+    //     GcString* …），没有 Any 的成员方法 ⇒ 先经 P0-8 唯一装箱通道
+    //     （genAnyBoxing，含 typeInfoOf 正确通道）包成 Any 值，再调读取面。
+    //     语义等同运行期 Any 的 kind 读取（as_int/as_float/as_string/type 都按
+    //     kind 取值，不跨 kind 转换——reflect.h:79-83）。
+    // 判据：接收者静态类型 AnySemType **且**方法名在 registry 的 "Any" 方法表里
+    //   （.aurai 登记，T3 的 Sema typeKey 同键）；其他同名方法不受影响。
+    // ============================================================
+    bool anyValueReceiver = false;
+    if (e.object->inferredType && BuiltinRegistry::get().hasMethodName("Any", e.method)) {
+        if (auto* anyT = dynamic_cast<const AnySemType*>(e.object->inferredType)) {
+            anyValueReceiver = true;
+            const SemType* inner = anyT->inner.get();
+            while (inner && dynamic_cast<const AnySemType*>(inner))
+                inner = static_cast<const AnySemType*>(inner)->inner.get();
+            if (inner) obj = genAnyBoxing(*inner, obj);
+        }
+    }
     std::ostringstream oss;
 
     // ============================================================
@@ -498,6 +554,9 @@ std::string CodeGenerator::genMethodCall(const MethodCallExpr& e, bool isCorouti
         //   窄守卫 = `enumValueReceiver`（由 `enumReceiverOf` 置位，**仅 enum**；不放宽到所有 object）。
         if (enumValueReceiver) {
             access = ".";
+        } else if (anyValueReceiver) {
+            // T3：Any 接收者（值语义结构体；A1 局部已在上方装箱成 Any 值）⇒ `.`
+            access = ".";
         } else if (auto* id = dynamic_cast<const Identifier*>(e.object.get())) {
             if (importNsNames_.contains(id->name)) {
                 access = "::";
@@ -515,6 +574,12 @@ std::string CodeGenerator::genMethodCall(const MethodCallExpr& e, bool isCorouti
         } else if (e.object->inferredType && isIfaceView(e.object->inferredType)) {
             // #3：对象是视图值（接口视图字段 r.s / Iterator 字段 / 条件表达式结果等）
             // → 用 . 访问（视图是值类型，C++ 不允许 ->；视图字段的接口方法调用）
+            access = ".";
+        } else if (isValueSemType(e.object->inferredType)) {
+            // T4：非裸 Identifier 的**值类型**接收者（链式表达式）⇒ `.`
+            // 例：`reflect.type("Pt").unwrap().name()` 的 unwrap() 返回 Type 值；
+            //     `reflect.type_of(x).name()` 返回 Type 值。堆接收者（record / 列表 /
+            //     Optional / 已物化泛型）不命中本判据 ⇒ 保持 `->` 零回归。
             access = ".";
         } else {
             access = "->";
@@ -589,6 +654,10 @@ std::string CodeGenerator::genMethodCall(const MethodCallExpr& e, bool isCorouti
     // G3：被 record→view 转换的实参 idx → 视图类型标记（genGcRootedArgs 据此走
     // 视图值分支，不生成 GcRootHandle<视图> 坏根；见 makeIfaceViewMarker）。
     std::map<size_t, std::unique_ptr<SemType>> viewArgTypes;
+    // feature-21 P8 补批（s2-fix1 T1）：被 genAnyParamBoxing 装箱成 `aura_rt::reflect::Any`
+    // **值**（非指针）的实参 idx —— mArgType 对这些位返回 nullptr（非堆），否则
+    // genGcRootedArgs 会生成 GcRootHandle<Any>（ptr_ref_ 指向 Any::type_ ⇒ 坏根）。
+    std::set<size_t> anyValueArgs;
     // #48：跨模块（isNs）调用的泛型形参物化映射（{T:"int32_t"}）——依赖模块 exports
     // 的形参 SemType 若为物化 GenericSemType{Optional, resolvedName="aura_rt::Optional<T>"}，
     // mapSemType 直接输出含裸 T 的 C++ 串 → 装箱 make_optional<T> 坏 C++（跨模块无
@@ -678,10 +747,61 @@ std::string CodeGenerator::genMethodCall(const MethodCallExpr& e, bool isCorouti
                                     if (containsBareToken(paramCpp, g)) { boxable = false; break; }
                             }
                             if (boxable) {
+                                // feature-21 P8 补批（s2-fix1 T1）：跨模块（isNs）函数的标量
+                                // Any 形参（`import reflect` 后 `reflect.type_of(5)`）→ 实参位
+                                // 装箱（genAnyBoxing 唯一通道，change.md §2.8 ①）。
+                                if (paramCpp == "aura_rt::reflect::Any") {
+                                    std::string anyBoxed = genAnyParamBoxing(
+                                        paramCpp, *e.args[i], marg);
+                                    if (!anyBoxed.empty()) marg = anyBoxed;
+                                    // 标量 Any 形参 ⇒ Any 值实参 ⇒ 非堆（mArgType → nullptr）
+                                    if (!anyBoxed.empty()
+                                        || dynamic_cast<const AnySemType*>(e.args[i]->inferredType))
+                                        anyValueArgs.insert(i);
+                                    boxable = false;
+                                }
+                                // feature-21 P8 补批（s2-fix1 T3）：跨模块 `[Any]` 形参
+                                // （`reflect.invoke(e, [1, 2])`）→ 列表字面量元素逐位装箱。
+                                if (boxable
+                                    && paramCpp == "aura_rt::Array<aura_rt::reflect::Any>*") {
+                                    if (auto* listArg = dynamic_cast<const ListExpr*>(e.args[i].get())) {
+                                        std::string anyList = genAnyElemListExpr(*listArg, isCoroutine);
+                                        if (!anyList.empty()) marg = anyList;
+                                    }
+                                    boxable = false;
+                                }
+                            }
+                            if (boxable) {
                                 std::string boxed = genParamBoxing(
                                     paramCpp, *e.args[i], isCoroutine);
                                 if (!boxed.empty()) marg = boxed;
                             }
+                        }
+                    }
+                }
+            }
+            // feature-21 P8 补批（s2-fix1 T1/T3）：**内置 .aurai 桥接函数**的 Any 形参位
+            // （`import reflect` 后的 `reflect.type_of(5)` / `reflect.invoke(e, [1, 2])`）。
+            // 这条路径没有跨模块 SemType 表（crossModuleParamSemTypes_ 只收导入模块的
+            // exports，.aurai 桥接不在其中）⇒ 唯一可用信号是 BuiltinRegistry 的声明级
+            // 形参类型名（typeExprToName："Any" / "[Any]"，见 BuiltinRegistry.h:395-404）。
+            if (auto* id = dynamic_cast<const Identifier*>(e.object.get())) {
+                if (const auto* bfn = BuiltinRegistry::get().findFunction(
+                        id->name + "." + e.method, static_cast<int>(e.args.size()));
+                    bfn && i < bfn->params.size()) {
+                    const std::string& ptn = bfn->params[i].typeName;
+                    if (ptn == "Any") {
+                        std::string anyBoxed = genAnyParamBoxing(
+                            "aura_rt::reflect::Any", *e.args[i], marg);
+                        if (!anyBoxed.empty()) marg = anyBoxed;
+                        // 标量 Any 形参 ⇒ Any 值实参 ⇒ 非堆（mArgType → nullptr）
+                        if (!anyBoxed.empty()
+                            || dynamic_cast<const AnySemType*>(e.args[i]->inferredType))
+                            anyValueArgs.insert(i);
+                    } else if (ptn == "[Any]") {
+                        if (auto* listArg = dynamic_cast<const ListExpr*>(e.args[i].get())) {
+                            std::string anyList = genAnyElemListExpr(*listArg, isCoroutine);
+                            if (!anyList.empty()) marg = anyList;
                         }
                     }
                 }
@@ -694,8 +814,27 @@ std::string CodeGenerator::genMethodCall(const MethodCallExpr& e, bool isCorouti
             std::string pCpp = mpInstFallback
                 ? instantiateMethodParamCpp(methodDefKey, mpIt->second[i], recvTypeKey)
                 : mpIt->second[i];
-            std::string boxed = genParamBoxing(pCpp, *e.args[i], isCoroutine);
-            if (!boxed.empty()) marg = boxed;
+            // feature-21 P8 补批（s2-fix1 T1/T2）：方法形参是标量 Any → 实参位装箱
+            // （`type Box { … fun put(x: Any) }` / `b.put(5)`）。方法形参 C++ 类型表
+            // methodParamCppTypes_ 已存在（DeclFun.cpp:431-440 在 A 遍注册）⇒ 直接复用。
+            if (pCpp == "aura_rt::reflect::Any") {
+                std::string anyBoxed = genAnyParamBoxing(pCpp, *e.args[i], marg);
+                if (!anyBoxed.empty()) marg = anyBoxed;
+                // 形参是标量 Any ⇒ 实参求值结果是 Any **值**（装箱结果 / 透传的 Any 变量）
+                // ⇒ 登记为非堆（mArgType 对这些位返回 nullptr，防 GcRootHandle<Any> 坏根）
+                if (!anyBoxed.empty()
+                    || dynamic_cast<const AnySemType*>(e.args[i]->inferredType))
+                    anyValueArgs.insert(i);
+            } else if (pCpp == "aura_rt::Array<aura_rt::reflect::Any>*") {
+                // 方法形参 `[Any]` + 列表字面量 → 元素装箱（与 T1 同通道）
+                if (auto* listArg = dynamic_cast<const ListExpr*>(e.args[i].get())) {
+                    std::string anyList = genAnyElemListExpr(*listArg, isCoroutine);
+                    if (!anyList.empty()) marg = anyList;
+                }
+            } else {
+                std::string boxed = genParamBoxing(pCpp, *e.args[i], isCoroutine);
+                if (!boxed.empty()) marg = boxed;
+            }
         }
         mArgExprs.push_back(marg);
     }
@@ -810,6 +949,10 @@ std::string CodeGenerator::genMethodCall(const MethodCallExpr& e, bool isCorouti
     // 第 i 个参数的 inferredType（实参 → 方法默认 → 跨模块默认），供 GC 保护判断
     // G3：record→view 转换后的实参返回视图类型标记（isIfaceView 判定用）
     auto mArgType = [&](const size_t i) -> const SemType* {
+        // feature-21 P8 补批（s2-fix1 T1）：已装箱成 `Any` **值**的实参按非堆处理
+        // （否则 genGcRootedArgs 生成 GcRootHandle<Any> ⇒ ptr_ref_ 指向 Any::type_ 的
+        // 坏根；Any 的 v.p 由接收方形参的 _any_p_ 根接管）。
+        if (anyValueArgs.contains(i)) return nullptr;
         if (const auto vit = viewArgTypes.find(i); vit != viewArgTypes.end()) return vit->second.get();
         if (i < e.args.size()) return e.args[i]->inferredType;
         if (const auto mmIt = methodDefaultArgs_.find(methodDefKey + "." + e.method);
@@ -864,8 +1007,27 @@ std::string CodeGenerator::genMethodCall(const MethodCallExpr& e, bool isCorouti
         }
         return genGcRootedArgs(ioArgs, buildRawCall(), isCoroutine);
     }
-    if (e.object.get() && e.object->inferredType
-        && !isHeapSemType(e.object->inferredType)) {
+    // feature-21 P8 阶段 3：**VariantSpec** 接收者**不包 GC 根**——
+    //   `aura_rt::reflect::VariantSpec` 是 8 字节 POD 句柄（{const VariantInfo*}），C++ 类型
+    //   没有 `*`；包 `GcRootHandle<VariantSpec>` 会把句柄值地址当 `GcObject**` 注册（假根 ⇒
+    //   GC 把 `VariantInfo*` 当对象指针 mark ⇒ 写 .rodata）。
+    //   ⚠️ **窄判据**（只认本批新增的 VariantSpec + for-in 值语义元素）：既有句柄视图
+    //      （Type/Field/Method/Entry/Config）的「接收者根化」产物被阶段 2 的断言锁死
+    //      （test_reflect_any.cpp:357 的 `.get().name()`）⇒ 本批**不得**改动（红线：既有
+    //      断言一字不改）。它们的历史假根登记为遗留（见阶段 3 回报「偏差与遗留」）。
+    //   ⚠️ for-in 变量在 AST 上**没有 inferredType**（ForStmt 无 itemType 字段）⇒ 走
+    //      `forElemValueVars_`（StmtControl 的数组遍历分支按元素类型登记，块作用域恢复）。
+    bool recvNeedsNoRoot = false;
+    if (e.object.get() && e.object->inferredType) {
+        if (auto* g = dynamic_cast<const GenericSemType*>(e.object->inferredType))
+            recvNeedsNoRoot = (g->name == "VariantSpec");
+    } else if (auto* id2 = dynamic_cast<const Identifier*>(e.object.get())) {
+        recvNeedsNoRoot = forElemValueVars_.contains(id2->name);
+    }
+    // 既有判据（阶段 2 之前）：静态类型非堆 ⇒ 不根（Any / enum / int/float/bool / Iterator）。
+    if (recvNeedsNoRoot
+        || (e.object.get() && e.object->inferredType
+            && !isHeapSemType(e.object->inferredType))) {
         std::vector<std::pair<std::string, const SemType*>> valArgs;
         for (size_t i = 0; i < mArgExprs.size(); ++i)
             valArgs.emplace_back(mArgExprs[i], mArgType(i));

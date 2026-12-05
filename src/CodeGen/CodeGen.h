@@ -258,6 +258,13 @@ public:
     //   转义规则（E1 的血泪教训：转义规则只能有一份）。**只移动声明（含注释），签名与函数体不动。**
     static std::string escapeStringLiteral(const std::string& s);
 
+    // feature-21 P8（B1）：标识符转义（safeName）必须与 record 字段/方法声明**同源**——
+    //   `kFieldTable` 的 `offsetof(<record>, <member>)` 成员名由 `MetaEmit` 拼出，
+    //   必须与 `DeclGen.cpp:97` 的 `safeName(f.name)` 逐字一致（禁止手写拼名）。
+    //   ⚠️ 实测修正（change.md 1.9 注称「public 段声明」：实际原在 `private:` 段，MetaEmit 够不着）
+    //   ⇒ **只移动声明到 public**（签名与函数体不动；先例 escapeStringLiteral，见上）。
+    static std::string safeName(const std::string& name);
+
     // feature-18 P3 §3.9：throwSite 的**模块序号**（多文件 = `orderedModules` 下标；单文件 = 0）。
     // ⚠️ 实测差异（见回报 §6）：change.md §3.9 要求 `moduleIdx` 在 `genThrowStmt` 内可用，并说
     //   「作为 `generate()` 的入参（或随 collector 的构造参数组一起传入）」 —— 但 §3.4(d) 把
@@ -451,8 +458,43 @@ private:
     [[nodiscard]] std::string mapGenericRef(const GenericTypeRef& g);
     // 参数类型映射 — 接口类型自动加 const&
     [[nodiscard]] std::string mapParamType(const TypeExpr& type);
+    // feature-21 P8（B1）：TypeExpr → Aura 类型名（供 kParamTable/kFieldTable 的 TypeInfo 取址）。
+    //   ⚠️ 与 mapType 不同：mapType 产出 **C++ 名**（"int32_t" / "aura_rt::GcString*"），
+    //   而 typeIndexOf_ 的键是 **Aura 名**（"int" / "string" / "Point"）。返回 "" = void/未知。
+    //   ⚠️ 文档原写「文件级 static」，但 `DeclGen.cpp` 的 `genRecordStruct` 是**另一个 TU**
+    //   ⇒ 落成 `CodeGenerator` 的静态成员（单一定义、两处可用），语义不变。
+    [[nodiscard]] static std::string auraTypeNameOf(const TypeExpr& t);
     // SemType → C++ 类型（从 ASTNode::inferredType 读取，替代文本启发式）
     [[nodiscard]] std::string mapSemType(const SemType& semType);
+
+    // ============================================================
+    // feature-21 P8（2.8 A2）：Any 的装箱面
+    // ============================================================
+    // SemType → Aura 类型名（typeInfoOf 的键；与 kContainerTypeTable 的去重键同源）
+    //   递归规则：标量裸名 / record·enum 的 Aura 名 / Array<T> / Optional<T> / union 的 toString()。
+    //   ⚠️ 泛型实例（RecordSemType 的 canonicalName 是 C++ 名 "Pair<int32_t, GcString*>"）
+    //   必须还原成 Aura 名 "Pair<int, string>"：T15b 的断言与 kContainerTypeTable 的 name 同源。
+    static std::string anyTypeNameOf(const SemType& t);
+    // 把 <exprValue> 装箱成 Any（按 inner 的 C++ 类别选 Kind）；**首行登记装箱点**（P0-8）
+    std::string genAnyBoxing(const SemType& inner, const std::string& exprValue);
+
+    // ============================================================
+    // feature-21 P8 阶段 2 补批（s2-fix1，change.md §2.8「调用点」①的执行版）
+    // ============================================================
+    // 实参位装箱（标量 Any 形参）：paramCpp == "aura_rt::reflect::Any" 时按实参静态类型
+    // 选通道；返回 "" = 本形参不是标量 Any / 实参类型缺失 / 已是运行期 Any 值（透传）。
+    //   · AnySemType 且 inner 空（动态 Any 值）⇒ ""（原样透传，防双层装箱）
+    //   · AnySemType 且 inner 非空（A1 已在声明点替换成具体 C++ 类型）⇒ genAnyBoxing(*inner)
+    //   · 其余非空类型（int/float/bool/string/record/enum/列表/Variant…）⇒ genAnyBoxing(*argTy)
+    // ⚠️ 必须复用 genAnyBoxing（P0-8 唯一登记点 + typeInfoOf 正确通道），不得另写装箱。
+    std::string genAnyParamBoxing(const std::string& paramCpp, const ASTNode& arg,
+                                  const std::string& argCpp);
+    // 实参位装箱（`[Any]` 形参）：paramCpp == "aura_rt::Array<aura_rt::reflect::Any>*"
+    // 时把列表**字面量**逐元素装箱成 Array<Any>（A3 的元素联合推断只给出元素的具体类型，
+    // 由本函数补元素位装箱）。返回 "" = 空列表/元素类型缺失（调用方保留 genListExpr 产物）。
+    std::string genAnyElemListExpr(const ListExpr& e, bool isCoroutine);
+    // 类型是否含 AnySemType（递归；StmtLet/DeclFun/StmtControl 的「真出现 Any」判定）
+    static bool containsAnySemType(const SemType* t);
     // bug-06：mapSemType 的「保留裸泛型名」变体——未解析的 GenericSemType 输出其泛型名
     // （gs->name，如 "T"）而非 "auto"，用于跨模块函数形参 FuncSemType 在泛型作用域内
     // 调用时的「保持含 T 原串」回退包装（std::function<T(T)>，与 mapGenericRef 返回模板
@@ -597,6 +639,11 @@ private:
     //   不留静态裸缓存（B-1/C-1/G-1：compact 后裸副本悬垂 + magic-static guard 阻塞分配）。
     void emitBoundValueAccessors(std::ostream& h, std::ostream& cpp,
                                  const TypeDecl& decl, const EnumSemType& en);
+    // feature-21 P8（阶段 3 / D3，change.md §3.4）：enum 变体的**收集记录**填充（形态 2 的
+    //   取值口径五行表：int/bool→kind1、float→kind2 位模式、string/record→kind3+getter、
+    //   其余值语义（另一 enum 壳 / None）→kind1+`_Tag` 整数）。
+    //   ⚠️ 落点 = `generate()` 末尾的 `registeredTypes_` 循环（只遍历本模块类型，F34/D6）。
+    void fillVariantPayload(EnumVariantRec& r, const EnumVariantSem& v, uint32_t variantIndex);
     // 壳保留成员名冲突检查（改动 5-④；R-2 的 6 类清单）⇒ 生成期 error（不产坏 C++）
     void checkShellMemberNameConflicts(const TypeDecl& decl, const EnumSemType& en) const;
     // 壳内 / record 内的方法声明内嵌（从 DeclGen.cpp 原样抽出，两处共用 ⇒ 不分叉）
@@ -606,6 +653,14 @@ private:
     // receiver 是否为 enum（形态 1/2 均是值对象）⇒ 硬约束 (c) 的 access 窄守卫判据。
     //  真源 = Sema 推断的 `e.object->inferredType`（EnumSemType），**不是名字集合**（E-1）。
     [[nodiscard]] const EnumSemType* enumReceiverOf(const MethodCallExpr& e) const;
+    // feature-21 P8 阶段 3（3.7/3.8）：接收者是否**值语义**（C++ 侧用 `.` 而非 `->`）。
+    //   判据单一来源：AnySemType / EnumSemType / 非 string 的 Prim / 内置非堆 GenericSemType
+    //   （registry `isHeap=false` 且 cppType 不以 `*` 结尾，如 Type/Field/Method/Entry/
+    //    VariantSpec/Config/Path）。**只**判「值」——record/列表/Optional/string/接口视图
+    //   一律 false（保持既有 `->` 分支零回归）。
+    //   ⚠️ 由 `isValueSemReceiver`（ExprMethodCall.cpp 原 file-static）提升为成员：StmtControl
+    //      的 for-in 元素登记需要同一判据（禁止第二份复刻 ⇒ 两处必然分叉）。
+    [[nodiscard]] static bool isValueSemType(const SemType* t);
     // TypeDecl 的 enum SemType 真源（§4.4-⑨「SemType 获取约定」）——非 enum 声明返回 nullptr
     [[nodiscard]] static const EnumSemType* enumTypeOf(const TypeDecl& decl) ;
 
@@ -629,11 +684,14 @@ private:
     [[nodiscard]] bool isImportedEnumTypeName(const NamedType& n) const;
 
     // --- TypeDescriptor 生成 (§4.2, §4.10) ---
+    // feature-21 P8（D13）：anyFieldNames = record 中 `Any` 字段名（**字段起始**偏移），
+    //   渲染为 desc.anySlotOffsets（kind-aware）；这些字段**不进** ptrFieldNames。
     static void genTypeDescriptor(std::ostream& cpp,
                                   const std::string& structName,
                                   const std::vector<std::string>& templateParams,
                                   const std::vector<std::string>& ptrFieldNames,
-                                  const std::vector<std::string>& deferredPtrFieldNames = {});
+                                  const std::vector<std::string>& deferredPtrFieldNames = {},
+                                  const std::vector<std::string>& anyFieldNames = {});
     // #54（审查后修正，问题 C）：递归生成「第 k 个有效延迟字段偏移」的嵌套条件
     // 表达式（k 1-based；有效 = is_convertible_v<裸名, GcObject*>）。用于延迟候选
     // 数组项：使有效字段稳定排前（消费协议「前 cnt 项」恰好是有效偏移），
@@ -987,9 +1045,6 @@ private:
 
     [[nodiscard]] std::string indentStr() const;
 
-    // 将 C++ 关键字/保留字做转义（如变量名和关键字冲突时加后缀）
-    static std::string safeName(const std::string& name) ;
-
     // bug-72：跨线程（spawn / sync thread / sync for）捕获发射处的 GC 根捕获形态。
     // ThreadLocal 句柄副本「提交线程注册、worker 线程析构」→ 摘错 thread-local 根链表 →
     // 提交线程残留已析构节点 → 后续扫根 GC heap-use-after-free。修复：GC 根 / 视图根捕获
@@ -1052,6 +1107,13 @@ private:
     // 已注册的类型名 → 是否为堆对象
     std::unordered_map<std::string, bool> registeredTypes_;
 
+    // ---- feature-21 P8（B1）：record 声明体 / 字段投影（Aura 类型名 → AST/字段）----
+    //   用途：generate() 末尾的类型收集循环只有名字（registeredTypes_ 键），需要声明体才能
+    //   收集 fields（name/typeName/isGcPointer）。在 genRecordStruct 内登记。
+    //   AST 常驻、只读 ⇒ 指针稳定。
+    std::unordered_map<std::string, const RecordType*> recordBodyOf_;
+    std::unordered_map<std::string, std::vector<FieldRec>> recordFieldsOf_;
+
     // ============================================================
     // feature-20（enum）批 3（change.md §4.4-⑨⑩⑪）
     // ============================================================
@@ -1080,6 +1142,11 @@ private:
 
     // 当前作用域内值类型变量名（用于决定 . vs -> 访问）
     std::set<std::string> valueTypeVarNames_;
+    // feature-21 P8 阶段 3：for-in 的**值语义元素**变量名（块作用域，StmtControl 数组遍历
+    //   分支登记/恢复）。用途 = genMethodCall 的「接收者不包 GC 根」判定（for 变量在 AST 上
+    //   没有 inferredType ⇒ 不能靠 SemType 判）。与 valueTypeVarNames_ 分开：后者被既有
+    //   句柄视图（Type 等）共用，混用会改阶段 2 锁定的产物（T27 的 `.get().name()`）。
+    std::set<std::string> forElemValueVars_;
 
     // 已声明的接口名（用于方法签名映射）
     std::set<std::string> interfaceNames_;
@@ -1425,6 +1492,26 @@ private:
     // 🔴 O5 顺带：`nsName_`（B12/V2：nsName 只是 generate() 的入参、不进生成器体内 ⇒ 需缓存一份）
     std::string nsName_;      // generate() 入口赋值，与 sourceFile_ 同处
 
+    // ---- feature-21 P8（2.9 / P0-8）：Any 装箱点 → kContainerTypeTable 的生产链 ----
+    // 所有「被装箱进 Any」的 inner 类型（去重键 = anyTypeNameOf）。
+    // 🔴 所有权（P2-1）：只允许登记「由 AST / AnySemType::inner 长期持有」的 SemType；
+    //   若某装箱点的 inner 只存在于临时对象（resolveType/applyGenericMap 的 unique_ptr），
+    //   必须先 push 到 anyPackingOwned_ 保活，再存裸指针。当前实现只登记这两类长期对象。
+    std::vector<const SemType*> anyPackingSites_;
+    std::vector<std::unique_ptr<SemType>> anyPackingOwned_;
+    // 递归登记 inner 及其元素（List/Optional/Union/Func/泛型实例）
+    void registerAnyPackingSite(const SemType& t);
+    // generate() 末尾调用：把 anyPackingSites_ 转成 MetaTypeRec 交给 collector
+    void collectContainerTypes_();
+    // 容器行的 kind 位（Array/Optional/Union/Fun/Record(匿名)/GenericInst）
+    static uint32_t containerKindOf(const SemType& t);
+    // 容器行的 Aura 限定名（与 typeIndex 的 auraQualifiedName 同口径：<stem>.<name>）
+    std::string qualAuraNameOf(const std::string& name) const;
+    // 类型实参的 Aura 名（泛型实例从 canonicalName 的 <...> 还原；List/Optional/Union/Func 递归）
+    static void collectTypeParamNames(const SemType& t, std::vector<std::string>& out);
+    // 泛型实例的字段投影（field 名 + 已代换的 Aura 类型名）
+    void fillInstanceFields(const SemType& t, MetaTypeRec& rec);
+
     // ---- feature-18 P3 §3.9：throwSite 接线（裁定 ⑤ / 裁定 ⑧）----
     // 本模块内 throw 点自增序号（每 CG 一份 ⇒ 并行安全；**单调、不 restore**）
     uint32_t throwSiteLocalSeq_ = 0;
@@ -1464,6 +1551,10 @@ private:
     // 分离，避免扰动既有生成编号（既有单测断言的 _hN_/_aN_ 序号保持稳定）。
     int calleeGuardCounter_ = 0;
     int unionBoxingCounter_ = 0;  // P3b 隐式装箱临时变量名计数器
+    // feature-21 P8 s2-fix2（T2）：`Any` 字段赋值的临时变量名计数器
+    //（`_anyv_N` 新值 / `_anyf_N` 字段引用）——与既有计数器分离，避免扰动既有
+    // 生成编号（既有单测断言锁死 `_hN_`/`_aN_`/`_fv_N_` 序号）。
+    int anyAssignCounter_ = 0;
     // bug-77：方法调用接收者延后物化（联合分派路径）——GcRootHandle 临时变量名计数器
     int unionDispatchCounter_ = 0;
 
@@ -1561,6 +1652,13 @@ private:
     // 当前函数内已注册为 GcRootHandle 的变量名集合
     // genIdentifier 遇到这些变量名时生成 .get()
     std::set<std::string> gcRootVarNames_;
+
+    // feature-21 P8（D13）：当前函数内「C++ 类型 = aura_rt::reflect::Any」的变量名集合
+    //（Any 形参 / Any 局部 let；由 DeclFun 三处形参根、StmtLet 的 Any 根登记）。
+    // 用途：闭包捕获这些变量时槽是 Any 值 ⇒ desc 走 anySlotOffsets（kind-aware），
+    // 不进 ptrFieldOffsets（否则 I64/F64 的 v.p 位模式被当指针解引用 ⇒ 0xC0000005）。
+    // ⚠️ 仅作**生成期选择**；生成代码内仍以 std::is_same_v<槽类型, Any> 精确复核。
+    std::set<std::string> anyValueVarNames_;
 
     // P1：栈上视图变量名集合（接口视图 / 迭代器视图，经 ViewRoot 包裹）
     // 视图含 GC 指针 self，compact 不重写栈上裸指针（GC 只重写 GcRootHandle），

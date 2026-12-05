@@ -259,7 +259,12 @@ TEST(CompileTimeDeclIndex, CrossModuleAmbiguous) {
 }
 
 // ============================================================
-// DeclIndex：构造器 / `#` 接收者方法不进 methods
+// DeclIndex：构造器不进 methods；`#` 接收者方法与普通方法都可查
+//
+// ⚠️ feature-21 P8 阶段 4（4.2）规格变更：`#X` 接收者的**编译期方法**由「不入索引」
+//   改为「入索引并置 `isComptime`」（形态 5/6 的 `#Command{...}.describe()` 依赖它）。
+//   本用例名保留阶段 3 的历史名称，但末尾两条断言已按新契约更新（旧契约见 change.md
+//   阶段 4：`if (m->isConstructor) continue;` 不再 continue 编译期方法）。构造器仍排除。
 // ============================================================
 TEST(CompileTimeDeclIndex, SkipsConstructorAndComptimeMethod) {
     DiagnosticEngine diag;
@@ -279,12 +284,20 @@ TEST(CompileTimeDeclIndex, SkipsConstructorAndComptimeMethod) {
     ASSERT_TRUE(dist != nullptr);
     ASSERT_TRUE(dist->decl != nullptr);
     EXPECT_EQ(dist->decl->name, "dist");
+    EXPECT_FALSE(dist->isComptime);
 
     // 构造器被跳过
     EXPECT_TRUE(index.method("Point", "Point", mod) == nullptr);
-    // `#` 接收者的编译期方法被跳过（基名 / 原名都查不到）
-    EXPECT_TRUE(index.method("#Command", "describe", mod) == nullptr);
-    EXPECT_TRUE(index.method("Command", "describe", mod) == nullptr);
+    // `#` 接收者的编译期方法**进索引**（P8 阶段 4；基名 / 原名两侧都归一后命中），
+    // 并以 isComptime 标记 —— 供编译期调用侧区分。
+    const Aura::ct::MethodInfo* hashRecv = index.method("#Command", "describe", mod);
+    ASSERT_TRUE(hashRecv != nullptr);
+    EXPECT_TRUE(hashRecv->isComptime);
+    EXPECT_EQ(hashRecv->decl->name, "describe");
+    const Aura::ct::MethodInfo* baseRecv = index.method("Command", "describe", mod);
+    ASSERT_TRUE(baseRecv != nullptr);
+    EXPECT_TRUE(baseRecv->isComptime);
+    EXPECT_EQ(baseRecv->decl->name, "describe");
 }
 
 // ============================================================

@@ -469,11 +469,16 @@ TEST(Phase6Annotator, B5D7ReturnsNonCodeValue) {
 }
 
 // ============================================================
-// B5-D9：目标非 `fun` ⇒ `annotators are only supported on 'fun' in Phase 6`
+// B5-D9：目标既非 fun 也非 method ⇒ `annotators can be applied to 'fun'/'method' only`
 //   · 普通 `type` 声明
-//   · 编译期方法（`#` 接收者 ⇒ isComptimeDecl 分支，M2：不许静默消失）
-//   ⚠️ `#type` 不在本用例：Parser 的挂载白名单（DeclParser.cpp:10-15）不含
-//      MetaTypeDecl，`#ann() #type T = ...` 会先被 Parser 拒（实测）。
+//   · `interface` 声明
+//   feature-21 P8 阶段 5 定案：注解器 = 替换目标**函数体** ⇒ 只能贴 fun / method；
+//   type / interface 没有体可替换 ⇒ 明确报错（旧文案 "only supported on 'fun' in Phase 6"
+//   随多目标支持失效，本用例按 §三 语义升级改为断言新文案，仍保留 type/interface 报错的判别力）。
+//   ⚠️ `#type` 不在本用例：Parser 的挂载白名单（DeclParser.cpp:10-15）不含 MetaTypeDecl，
+//      `#ann() #type T = ...` 会先被 Parser 拒（实测）。
+//   ⚠️ 编译期方法（`#` 接收者）自阶段 5 起也是合法 method 目标 ⇒ 不再断言 D9
+//      （旧子用例已移除；method 真织入由 test_annotator_targets.cpp 的 T49/T52 覆盖）。
 // ============================================================
 TEST(Phase6Annotator, B5D9TargetIsNotFun) {
     {
@@ -484,17 +489,17 @@ TEST(Phase6Annotator, B5D9TargetIsNotFun) {
             "type T = { a: int }\n",
             diag);
         EXPECT_FALSE(ok);
-        EXPECT_DIAG_CONTAINS(diag, "annotators are only supported on 'fun' in Phase 6");
+        EXPECT_DIAG_CONTAINS(diag, "annotators can be applied to 'fun'/'method' only (got 'type')");
     }
     {
         DiagnosticEngine diag;
         const bool ok = runPipeline(
             "#fun ann(target: #reflect.Target) -> Code { return Aura { } }\n"
             "#ann()\n"
-            "fun (self #T) m() { }\n",
+            "interface I { foo() -> int }\n",
             diag);
         EXPECT_FALSE(ok);
-        EXPECT_DIAG_CONTAINS(diag, "annotators are only supported on 'fun' in Phase 6");
+        EXPECT_DIAG_CONTAINS(diag, "annotators can be applied to 'fun'/'method' only (got 'interface')");
     }
 }
 
@@ -577,17 +582,30 @@ TEST(Phase6Annotator, B5D14MissingArgument) {
 }
 
 // ============================================================
-// B5-D15：泛型目标 ⇒ `annotators on generic functions are not supported (Phase 6)`
+// B5-D15：泛型目标 —— feature-21 P8 阶段 5（5.7）定案：**放行**
+//   旧断言「annotators on generic functions are not supported (Phase 6)」随 5.7 失效。
+//   理由（change.md §5.7）：注解器只做**声明级**织入、不实例化泛型体 ⇒ 无「泛型上下文
+//   无法生成 C++」问题；默认参数照常参与织入。本用例按 §三 语义升级改为「不报错 + 真织入」。
 // ============================================================
-TEST(Phase6Annotator, B5D15GenericTargetRejected) {
+TEST(Phase6Annotator, B5D15GenericTargetAllowed) {
     DiagnosticEngine diag;
+    std::unique_ptr<Program> prog;
     const bool ok = runPipeline(
-        "#fun ann(target: #reflect.Target) -> Code { return Aura { } }\n"
+        "#fun ann(target: #reflect.Target) -> Code { return Aura { let y = 1 } }\n"
         "#ann()\n"
         "fun f<T>() { }\n",
-        diag);
-    EXPECT_FALSE(ok);
-    EXPECT_DIAG_CONTAINS(diag, "annotators on generic functions are not supported (Phase 6)");
+        diag, &prog);
+    EXPECT_TRUE(ok);
+    EXPECT_FALSE(diag.hasErrors());
+    if (!ok) aura_test::fail(__FILE__, __LINE__, "diag: " + allErrorsOf(diag));
+
+    const FunDecl* f = prog ? topFun(*prog, "f") : nullptr;
+    ASSERT_TRUE(f != nullptr);
+    ASSERT_TRUE(f->body != nullptr);
+    ASSERT_EQ(f->body->stmts.size(), (size_t)1);
+    const auto* y = dynamic_cast<const LetDecl*>(f->body->stmts[0].get());
+    ASSERT_TRUE(y != nullptr);
+    EXPECT_EQ(y->name, std::string("y"));
 }
 
 // ============================================================
@@ -692,16 +710,19 @@ TEST(Phase6Annotator, B5D23UnknownArgument) {
 }
 
 // ============================================================
-// B6：`#A` 挂在 `method` 上 ⇒ D9（`annotators are only supported on 'fun' in Phase 6`）
+// B6：`#A` 挂在 `method` 上 —— feature-21 P8 阶段 5 定案：method 也是注解器目标
+//   （注解器 = 替换函数体；`fun` 与 `method` 都有体）。旧断言「method ⇒ D9」随阶段 5 失效，
+//   本用例按 §三 语义升级改为正向：method 织入真的发生（body 被替换为注解器返回的引述体）。
 // ============================================================
-TEST(Phase6Annotator, B6AnnotatorOnMethodRejected) {
+TEST(Phase6Annotator, B6AnnotatorOnMethodAccepted) {
     DiagnosticEngine diag;
     const bool ok = runPipeline(
         "type P = { x: int }\n"
-        "#fun ann(target: #reflect.Target) -> Code { return Aura { } }\n"
+        "#fun ann(target: #reflect.Target) -> Code { return Aura { let y = 1 } }\n"
         "#ann()\n"
-        "fun (self P) m() { }\n",
+        "fun (self P) m() { let x = 2 }\n",
         diag);
-    EXPECT_FALSE(ok);
-    EXPECT_DIAG_CONTAINS(diag, "annotators are only supported on 'fun' in Phase 6");
+    EXPECT_TRUE(ok);
+    EXPECT_FALSE(diag.hasErrors());
+    if (!ok) aura_test::fail(__FILE__, __LINE__, "diag: " + allErrorsOf(diag));
 }

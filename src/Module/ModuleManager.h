@@ -11,6 +11,7 @@
 
 #include "../AST/Stmt.h"
 #include "../Diag/DiagnosticEngine.h"
+#include "../Sema/ImplRec.h"   // feature-21 P8（P1-8）：ModuleExports::impls 的载体
 #include "../Sema/SemType.h"
 #include "../Sema/Symbol.h"
 
@@ -44,6 +45,14 @@ struct ModuleExports {
     // 供导入模块合入方法表（importedMethods_），否则跨模块 record 方法调用在
     // Sema 查不到方法 → 被 bug-01 的 E013 误伤（跨模块已注册方法调用必须放行）。
     std::unordered_map<std::string, std::vector<InterfaceSemType::MethodSig>> methods;
+    // ---- feature-21 P8（P1-8）：跨模块泛型 type 的 where + 显式 impl ----
+    // `typeWhere`：类型名 → 泛型约束（指针指向依赖模块 AST，编译期常驻；只读安全）。
+    std::unordered_map<std::string, const WhereClause*> typeWhere;
+    // `typeParams`：类型名 → 泛型形参表（跨模块 `Grid<Q>` 的 applyTypeArgs/where 检查
+    // 依赖它；缺此字段时导入侧 Symbol::typeParams 为空 ⇒ 实参不替换、where 静默跳过）。
+    std::unordered_map<std::string, std::vector<std::string>> typeParams;
+    // `impls`：recordKey → 显式 impl（ImplRec 只存 AST 指针）。
+    std::unordered_map<std::string, std::vector<ImplRec>> impls;
 };
 
 // ============================================================

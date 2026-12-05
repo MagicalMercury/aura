@@ -236,14 +236,17 @@ void SemAnalyzer::declareTopLevel(const Program& program) {
     // recordTypeKey 的 resolveType 安全（declareDecl 阶段前向/自引用类型可能未注册）
     buildTypeMethods(program);
     // 显式 impl 收集（第 1 遍末尾，record 类型已全部注册，recordTypeKey 安全）
-    recordImplIfaces_.clear();
+    // feature-21 P8（B8/6.4）：**不 clear** —— `importExports` 在 `analyze` 之前已把依赖
+    //   模块的 impls 注入本表（键 = `alias::recordKey`）。旧代码在此 clear 会把跨模块
+    //   impl 关系全部丢弃 ⇒ 导入方 `where { T impl I }` 对依赖模块类型误报。
+    //   每模块一个 SemAnalyzer 且 analyze 只调用一次（main.cpp:536-557）⇒ 无需清空。
     for (auto& d : program.decls) {
         if (isComptimeDecl(*d)) continue;   // feature-21：`#` 方法的 impl 不污染 recordImplIfaces_
         if (auto* m = dynamic_cast<const MethodDecl*>(d.get())) {
             if (m->implInterface.empty() || m->receiverType.empty()) continue;
             std::string key = recordTypeKey(m->receiverType);
             if (!key.empty())
-                recordImplIfaces_[key].insert(m->implInterface);
+                recordImplIfaces_[key].push_back(ImplRec{ m->implInterface, m });   // P8：保留 AST 节点（实参比较时现解析）
         }
     }
     // 显式 impl 完整性验证：record 声明 impl 接口 → 接口所有非默认方法必须已实现
@@ -254,8 +257,12 @@ void SemAnalyzer::declareTopLevel(const Program& program) {
 // 显式 impl 完整性验证（第 1 遍末尾）
 // ============================================================
 void SemAnalyzer::verifyImplCompleteness(const Program& program) {
-    for (auto& [recKey, ifaces] : recordImplIfaces_) {
-        for (auto& ifaceName : ifaces) {
+    for (auto& [recKey, recs] : recordImplIfaces_) {
+        // feature-21 P8（B8/6.4）：跨模块导入的 impl（键 `alias::recordKey`）由依赖模块自己
+        //   完成完整性验证；本模块 typeMethods_ 不含其方法 ⇒ 在此重验会误报。
+        if (recKey.find("::") != std::string::npos) continue;
+        for (const ImplRec& rec : recs) {
+            const std::string& ifaceName = rec.iface;
             auto* sym = symtab_.lookup(ifaceName);
             if (!sym || sym->kind != SymKind::Interface) continue;  // 未找到接口 → 已报错
             auto tmIt = typeMethods_.find(recKey);

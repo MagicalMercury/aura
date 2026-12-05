@@ -94,7 +94,7 @@ struct __MonoWrap final : CallableObj<U, T> {
     static const TypeDescriptor& desc() {
         static const size_t offs[] = { offsetof(__MonoWrap, cap_f) };
         static const TypeDescriptor d = {
-            sizeof(__MonoWrap), 1, offs, 0, nullptr, nullptr };
+            sizeof(__MonoWrap), 1, offs, 0, nullptr, 0, nullptr, nullptr };
         return d;
     }
 };
@@ -144,7 +144,7 @@ struct CallableErased final : GcObject {
         // invokeErased 为普通函数指针、sigId 为整数——非 GC 指针，不进 desc
         static const size_t offs[] = { offsetof(CallableErased, target) };
         static const TypeDescriptor d = {
-            sizeof(CallableErased), 1, offs, 0, nullptr, nullptr };
+            sizeof(CallableErased), 1, offs, 0, nullptr, 0, nullptr, nullptr };
         return d;
     }
 };

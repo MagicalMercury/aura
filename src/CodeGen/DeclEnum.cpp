@@ -174,6 +174,27 @@ std::string CodeGenerator::enumVariantCppName(const std::string& enumRawName,
 }
 
 // ============================================================
+// feature-21 P8（阶段 3 / 3.5）：变体关联值的**运行期 getter**
+//
+// 用途：`VariantInfo.getter`（kind 3 = string/record）必须是 `const void* (*)()`——
+//   Aura 侧的关联值文本（AST）不是运行期值，必须在生成码里现场求值。
+// 实现：**复用** `_val_<Variant>()`，只做指针转型（不重写取值逻辑 ⇒ 与形式 A/B 的
+//   GC 根策略、intern 缓存、模板选择全部同源）。
+// ⚠️ 命名必须与 `CodeGenerator::fillVariantPayload` 的 `getterName` 同源
+//   （`"_valgetter_" + safeName(v.name)`）——否则 `kEnumVariantTable` 取到悬空符号。
+// ============================================================
+static void emitVariantValueGetter(std::ostream& h, std::ostream& cpp,
+                                   const std::string& shell,
+                                   const std::string& variantName,
+                                   const std::string& accName) {
+    const std::string gname = "_valgetter_" + CodeGenerator::safeName(variantName);
+    h << "    static const void* " << gname << "();\n";
+    cpp << "const void* " << shell << "::" << gname << "() {\n"
+        << "    return static_cast<const void*>(" << shell << "::" << accName << "());\n"
+        << "}\n";
+}
+
+// ============================================================
 // 形态 2：关联值访问器（形式 A + 批 B 的形式 B / 零根直返）
 //
 // 🔴 B-1/C-1/G-1（本批核心口径）：**不留静态裸缓存**
@@ -211,6 +232,8 @@ void CodeGenerator::emitBoundValueAccessors(std::ostream& h, std::ostream& cpp,
             cpp << "const aura_rt::GcString* " << shell << "::" << accName << "() {\n"
                 << "    return " << genStringLiteral(*sl) << ";\n"
                 << "}\n";
+            // feature-21 P8（3.5）：字符串 = 指针类 ⇒ 也产运行期 getter（VariantInfo kind 3）
+            emitVariantValueGetter(h, cpp, shell, v.name, accName);
             continue;
         }
         // ---- 标量字面量：形式 A（直接返回字面量）----
@@ -311,6 +334,9 @@ void CodeGenerator::emitBoundValueAccessors(std::ostream& h, std::ostream& cpp,
             }
         }
         cpp << "}\n";
+        // feature-21 P8（3.5）：仅**指针类**（record/元组/List/Optional）需要运行期 getter；
+        //   值语义的形态 2（另一 enum 壳 / None）由 `scalar` 承载（valueKind = 1），不生成 getter。
+        if (cppTy.back() == '*') emitVariantValueGetter(h, cpp, shell, v.name, accName);
     }
 }
 

@@ -5,6 +5,7 @@
 #include "../AST/Stmt.h"
 #include "../AST/Type.h"
 #include "../Module/ModuleManager.h"
+#include "ImplRec.h"      // feature-21 P8（P0-3）：显式 impl 记录（ModuleExports 共用）
 #include "SemType.h"
 #include "SymbolTable.h"
 #include "BuiltinRegistry.h"
@@ -13,6 +14,7 @@
 #include <map>
 #include <set>
 #include <string>
+#include <string_view>
 #include <unordered_set>
 #include <vector>
 
@@ -213,20 +215,30 @@ private:
 
     // ============ feature-21 Phase 7：泛型约束的实例化检查 ============
     // 对一个 where 子句求值（genericMap = 类型参数 → 实际 SemType）。
-    // 返回 false = 已报错。Pack 内部 AND。目标未推断出时跳过（由 cannot infer 兜底）。
+    // 返回 false = 不满足（quiet=false 时已报错）。Pack 内部 AND。目标未推断出时跳过
+    // （由 cannot infer 兜底）。
+    // feature-21 P8 阶段 6 补批（B4/F27）：`quiet == true` 时**不产生任何诊断**，只让
+    //   返回值反映「满足 / 不满足」——供 `inferCallableCall` 多签名分支把候选逐个排除。
     bool evaluateWhere(const WhereClause& where,
                        const std::map<std::string, std::unique_ptr<SemType>>& genericMap,
-                       const ASTNode& at);
+                       const ASTNode& at, bool quiet = false);
     // 单个界求值（Impl / Pack 递归；By 见 `callTypePredicate`；Throws 属其它阶段，直接放行）
+    // feature-21 P8：第 5 参把 genericMap 带进 Impl 实参解析（跨模块 `Comparable<T>` 的 T
+    //   在约束侧 AST 里，本模块符号表无该 GenericParam ⇒ 不代入会误报 undefined type 'T'）。
+    // 第 6 参 quiet 同 evaluateWhere（默认 false 保既有调用零改动）。
     bool evaluateBound(const Bound& b, const SemType& concrete,
-                       const std::string& target, const ASTNode& at);
+                       const std::string& target, const ASTNode& at,
+                       const std::map<std::string, std::unique_ptr<SemType>>* genericMap = nullptr,
+                       bool quiet = false);
     // feature-21 Phase 7（S3）：`by #f` —— 从 DeclIndex 查 `#fun`，再以 `#reflect.Type`
-    // 视图调用谓词。返回 false = 已报错（未知谓词 / 非 bool 返回 / 谓词返回 false）。
+    // 视图调用谓词。返回 false = 不满足（quiet=false 时已报错：未知谓词 / 非 bool 返回 /
+    // 谓词返回 false）。
     [[nodiscard]] const FunDecl* lookupComptimeFun(const std::string& name) const;
-    bool callTypePredicate(const FunDecl& pred, const SemType& concrete, const ASTNode& at);
+    bool callTypePredicate(const FunDecl& pred, const SemType& concrete, const ASTNode& at,
+                           bool quiet = false);
     // 显示名（诊断文案用）：record/enum 取 canonicalName、generic 取 name、其余走 toString
     [[nodiscard]] std::string semTypeDisplayName(const SemType& t) const;
-    // `#reflect.Type` 视图的 kind 字段：record/prim/array/optional/interface/generic
+    // `#reflect.Type` 视图的 kind 字段：enum/record/prim/array/optional/interface/generic
     [[nodiscard]] std::string semTypeKind(const SemType& t) const;
 
     // 默认参数声明规则：尾部连续、类型可赋值、泛型参数拒绝（C3.1）
@@ -525,6 +537,22 @@ private:
     // 类型别名泛型参数全局注册使 lookup 恒命中（掩盖因素），此处仅按字面判定，
     // 供 inferListExpr 判定声明元素类型是否含需用首元素具体类型替代的泛型变量
     [[nodiscard]] bool containsUnboundGenericParam(const SemType* t) const;
+    // ============================================================
+    // feature-21 P8 收口（s6-fix3，方案 B，T2）：多态函数值 → `Callable` 的编译期拒绝
+    // ------------------------------------------------------------
+    // 语义：`Callable` 是**类型擦除的单一签名容器**（C++ 侧 `CallableErased*`）；rank-2
+    //   多态函数值（签名含自由泛型 T/U，如 `fun([T], fun(T)->U) -> [U]`）的参数/返回
+    //   类型在 C++ 侧是 `auto` ⇒ 无法生成 `CallableObj<...>` 包装（旧产物
+    //   `CallableObj<Array<auto>*, ...>` 坏 C++），运行时也无法凭单签名契约重新实例化。
+    //   ⇒ 必须**编译期**拒绝（主人裁定 2026-12-04 方案 B）；不接受「运行时抛
+    //   runtime_error」的占位（静默降级，s6-fix2 的实现已在本批撤掉）。
+    // 判据（三连）：target 是裸 Callable（CallableSemType）+ init 是 FuncSemType +
+    //   init 含自由泛型（containsUnresolvedGeneric：当前 fnGenericStack_ 的模板参数
+    //   视为可绑定、内置 Type/Field/… 视为已解析）。具体签名 / Callable 值拷贝 /
+    //   functor record 均不命中（不误伤）。
+    // 返回 true = 已报错（调用点据此走「已报错」分支，不再叠加其它诊断）。
+    bool rejectPolymorphicCallableInit(const SemType& target, const SemType& init,
+                                       const ASTNode& at);
     // bug-67：收紧判定辅助——target（列表字面量 elemType）含未绑定泛型形参时，
     // source 须与 target「结构同形 + 未绑定泛型位置同名」（isAssignable 递归到未绑定
     // 泛型 target 恒 true 的放行洞，Assignability L20-29）；target 此子树不含未绑定
@@ -638,9 +666,23 @@ private:
     void buildTypeMethods(const Program& program);
     // receiverType 规范名（查符号表 RecordSemType.canonicalName）
     [[nodiscard]] std::string recordTypeKey(const std::string& receiverType) const;
-    // receiverType 规范名 → 显式 impl 的接口名集合（declareDecl 收集；结构匹配已移除，
-    // 接口实现必须显式声明 impl。isAssignable / Comparable 校验据此判定）
-    std::map<std::string, std::set<std::string>> recordImplIfaces_;
+    // receiverType 规范名 → 显式 impl 记录（declareDecl 收集；结构匹配已移除，
+    // 接口实现必须显式声明 impl。isAssignable / Comparable / `where` 校验据此判定）
+    // feature-21 P8（B8，v6 纠正）：**不得**存 `const SemType*`（resolveType 返回
+    //   unique_ptr，implTypeArgs->inferredType 全仓无写回 ⇒ 裸指针必悬垂）。
+    //   存 AST 指针（全编译期常驻），需要比较时现场 resolveType。
+    std::map<std::string, std::vector<ImplRec>> recordImplIfaces_;
+    // 只读访问器：set → vector 的改动收敛到一处（消费者统一走这两个入口）
+    bool hasIface(const std::string& recKey, std::string_view iface) const {
+        auto it = recordImplIfaces_.find(recKey);
+        if (it == recordImplIfaces_.end()) return false;
+        for (const ImplRec& r : it->second) if (r.iface == iface) return true;
+        return false;
+    }
+    const std::vector<ImplRec>* implsOf(const std::string& recKey) const {
+        auto it = recordImplIfaces_.find(recKey);
+        return it == recordImplIfaces_.end() ? nullptr : &it->second;
+    }
     // 显式 impl 完整性验证：record 声明 impl 接口 → 接口所有非默认方法必须已实现
     // （第 1 遍末尾调用；报错定位用带 impl 的方法声明节点）
     void verifyImplCompleteness(const Program& program);
@@ -661,12 +703,16 @@ private:
                                      const std::vector<std::size_t>& packPath,
                                      const std::string& funName) const;
     std::string lastMountFail_;          // F7：最后一个失败项的原因
-    bool implHas(const std::string& typeName, const std::string& iface) const;
+    // feature-21 P8（B8）：**精确比较**接口泛型实参。
+    //   · 两版都**去 const**（函数体内要调非 const 的 resolveType，见 SemAnalyzer.h:97；
+    //     调用点全在非 const 上下文：checkGenericWhere / evaluateBound / checkBound）。
+    //   · string 版第 3 参默认值**只写在声明**（定义处重复写 = C++ 编译错误）。
+    //   · `implArgs == nullptr` 或 `empty()` 都视为「调用方未约束实参」。
+    bool implHas(const std::string& typeName, const std::string& iface,
+                 const std::vector<const SemType*>* implArgs = nullptr);
     // feature-21 Phase 7：SemType 版本（evaluateBound 用）。
-    // 审查 P1-2.4：recordImplIfaces_ 只存**裸接口名** ⇒ 本阶段忽略 implArgs、按裸名匹配；
-    // 精确实参比较留 Phase 8（已知降级，见 change.md §5 边界 10 / 测试 W13b）。
     bool implHas(const SemType& concrete, const std::string& iface,
-                 const std::vector<const SemType*>& implArgs) const;
+                 const std::vector<const SemType*>& implArgs);
 };
 
 } // namespace Aura

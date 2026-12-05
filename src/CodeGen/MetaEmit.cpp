@@ -15,6 +15,7 @@
 #include "MetaCollect.h"   // MetaMerger / MetaSymbolRec / MetaTypeRec
 #include "CodeGen.h"       // feature-18 P3（批 2）：CodeGenerator::escapeStringLiteral（O40-(a)：已移入 public）
 
+#include <map>
 #include <sstream>
 #include <string>
 #include <vector>
@@ -77,13 +78,28 @@ std::string typeKindExpr(const uint32_t bits) {
         { 1u << 11, "TypeKindBits::Fun" },           // 与 runtime/meta.h 的 Fun 同位
     };
     std::string out;
+    uint32_t matched = 0;
     for (const auto& [mask, name] : kB) {
         if (bits & mask) {
             if (!out.empty()) out += " | ";
             out += name;
+            ++matched;
         }
     }
-    return out.empty() ? std::string("0") : out;
+    if (out.empty()) return std::string("0");
+    // feature-21 P8：多位组合时 enum class 没有 operator| ⇒ 每个位各自 static_cast<uint32_t>
+    //（否则生成 `TypeKindBits::Record | TypeKindBits::GenericInst` 是坏 C++）。
+    // 单个位保持原名（既有单 bit 行的文本零变化）。
+    if (matched > 1) {
+        std::string casted;
+        for (const auto& [mask, name] : kB) {
+            if (!(bits & mask)) continue;
+            if (!casted.empty()) casted += " | ";
+            casted += std::string("static_cast<uint32_t>(") + name + ")";
+        }
+        return casted;
+    }
+    return out;
 }
 
 // MetaSymbolRec::flags（meta::SymbolFlags 位组合）→ 常量表达式。
@@ -159,6 +175,33 @@ std::string renderTables(const MetaMerger& merger, bool reflectUsed) {
     std::ostringstream o;
     o << "namespace aura_rt::meta {\n";
 
+    // ============================================================
+    // feature-21 P8（B1）：类型名 → TypeInfo 取址表达式
+    // 规则（铁律 7）：用户类型 → "&kTypeTable[i]"；内置标量 → "&kBuiltinInt" 等；
+    //   容器/泛型实例（阶段 2）→ "&kContainerTypeTable[j]"；void/未知 → "nullptr"。
+    // ============================================================
+    auto typeInfoRef = [&](const std::string& auraName) -> std::string {
+        if (auraName.empty() || auraName == "void") return "nullptr";
+        static const std::map<std::string, const char*> kBuiltin = {
+            {"int", "&kBuiltinInt"}, {"float", "&kBuiltinFloat"},
+            {"bool", "&kBuiltinBool"}, {"string", "&kBuiltinString"},
+        };
+        if (auto b = kBuiltin.find(auraName); b != kBuiltin.end()) return b->second;
+        auto it = merger.typeIndex().find(auraName);
+        if (it != merger.typeIndex().end()) return "&kTypeTable[" + std::to_string(it->second) + "]";
+        auto ct = merger.containerIndex().find(auraName);   // 阶段 2 引入
+        if (ct != merger.containerIndex().end())
+            return "&kContainerTypeTable[" + std::to_string(ct->second) + "]";
+        return "nullptr";   // 仅 void / 未知类型到此（调试期由 T7/T8 断言兜住）
+    };
+    // 参数表段偏移（前缀和）；params 为空 ⇒ "nullptr"
+    auto paramRef = [&](const MetaSymbolRec& s) -> std::string {
+        if (s.params.empty()) return "nullptr";
+        auto it = merger.paramBase().find(&s);
+        return it == merger.paramBase().end() ? "nullptr"
+             : "kParamTable + " + std::to_string(it->second);
+    };
+
     // ---- 帧表：`[0,kSymbolCount)` 与符号表**严格平行**（🔴 O12；非帧项填占位）
     //      ＋ `[kSymbolCount,kFrameCount)` **匿名帧区**（🔵 feature-18 P4b-1 B5，裁定⑧）----
     o << "const FrameDesc   kFrameTable[]  = {\n";
@@ -203,7 +246,10 @@ std::string renderTables(const MetaMerger& merger, bool reflectUsed) {
     for (const MetaSymbolRec& s : syms) {
         o << "    { " << lit(s.name) << ", " << lit(s.file) << ", " << s.defLine
           << ", " << symbolKindName(s.kind)
-          << ", nullptr, nullptr, 0, nullptr, " << symbolFlagsExpr(s.flags)
+          << ", " << typeInfoRef(s.ownerName)                 // owner（方法 = 所属类型；函数 = nullptr）
+          << ", " << paramRef(s) << ", " << s.params.size()   // params / paramCount
+          << ", " << typeInfoRef(s.returnTypeName)            // returnType
+          << ", " << symbolFlagsExpr(s.flags)
           << ", ";
         // 🔴 feature-18 P4a 批 1（A1b-②，change.md §8.1 A1b / R3）：**空 `thunkName` ⇒ 渲染裸
         //   `nullptr`（不带 `&`）**。A1「降级不删」的产物：记录留着（保编号）、物化列降级为空。
@@ -233,20 +279,206 @@ std::string renderTables(const MetaMerger& merger, bool reflectUsed) {
     o << "const uint32_t    kModuleCount   = " << merger.moduleBase().size() << ";\n";
 
     // ---- 类型表 ----
-    // TypeInfo 字段序（§3.1）：name/kind/desc/fields/fieldCount/methods/methodCount/typeParams/typeParamCount
+    // TypeInfo 字段序（§3.1 + 阶段 3 D11）：
+    //   name/kind/desc/fields/fieldCount/methods/methodCount/typeParams/typeParamCount/auraName
     // ⚠️ 见回报 §6：§3.3(A) 的示例 `{ "Player", "", TypeKindBits::Record, "", 0 }` 只有 5 个值、
-    //    且与 §3.1 的 TypeInfo 9 字段类型不符 ⇒ 此处按 §3.1 的定义（9 字段）渲染。
+    //    且与 §3.1 的 TypeInfo 字段类型不符 ⇒ 此处按 §3.1 的定义（9 字段 + D11 的 auraName = 10）渲染。
     o << "const TypeInfo    kTypeTable[]   = {\n";
     for (const MetaTypeRec& t : tys) {
-        // ⚠️ **批 2 实测缺陷修正（见回报 §6）**：`TypeInfo.kind` 是 **`uint32_t`**，而
-        //    `TypeKindBits` 是 **`enum class`（scoped）** ⇒ 直接写 `TypeKindBits::Record`
-        //    在聚合初始化里 **`cannot convert ... to 'uint32_t'`**（实测）。§3.3(A) 的
-        //    示例本身用的就是**裸数值** `/*kind*/1u`。此处按 §3.3(A) 的语义强制转换。
+        // D10：声明级 fields/methods/typeParams —— 非泛型 record 填 fields 段，泛型恒 0。
+        const std::string fieldsRef =
+            (t.isGeneric || t.fields.empty()) ? "nullptr"
+            : "kFieldTable + " + std::to_string(merger.fieldBaseOf(&t));
+        const std::string fieldCount = (t.isGeneric || t.fields.empty()) ? "0" : std::to_string(t.fields.size());
+        const bool hasMethods = !t.isGeneric && merger.hasMethods(t.name);
+        const std::string methodsRef = hasMethods ? "kMethodTable + " + std::to_string(merger.methodBaseOf(&t)) : "nullptr";
+        const std::string methodCount = hasMethods ? std::to_string(merger.methodCountOf(t.name)) : "0";
         o << "    { " << lit(t.name) << ", static_cast<uint32_t>(" << typeKindExpr(t.kind)
-          << "), nullptr, nullptr, 0, nullptr, 0, nullptr, 0 },\n";
+          << "), nullptr, "
+          << fieldsRef << ", " << fieldCount << ", "
+          << methodsRef << ", " << methodCount << ", "
+          // typeParams：声明级恒 0（D10）；末位 = D11 的 Aura 限定名（文件 stem + "." + 类型名）
+          << "nullptr, 0, "
+          << (t.auraQualifiedName.empty() ? "nullptr" : lit(t.auraQualifiedName)) << " },\n";
     }
     o << "};\n";
     o << "const uint32_t    kTypeCount     = " << tys.size() << ";\n";
+
+    // ============================================================
+    // feature-21 P8（D5，change.md 阶段 3 第 3.6 步）：enum 变体表 —— **门控在 if (reflectUsed) 内**
+    // 零成本红线：无 `import reflect` 且无注解 ⇒ 产物逐字节零变化（本段整段不发射）。
+    // 行形态 = `VariantInfo` 七字段（meta.h）；getter 仅 kind 3（string/record）非空：
+    //   `&<getterNs>::<safeName(Enum)>::_valgetter_<V>`（单文件 getterNs 空 ⇒ `&<safeName(Enum)>::…`）。
+    // ⚠️ 空表：零长度数组非法 ⇒ 占位单条 + Count = 0（既有 kAnnotTable 先例，R10）。
+    // ============================================================
+    if (reflectUsed) {
+        std::ostringstream v;
+        uint32_t vn = 0;
+        for (const auto& r : merger.allEnumVariants()) {
+            v << "    { " << lit(r.enumName) << ", " << lit(r.name) << ", " << r.tag << "u, "
+              << r.valueKind << "u, " << r.scalar << "LL, ";
+            if (r.getterName.empty()) v << "nullptr";
+            else v << "&" << (r.getterNs.empty() ? "" : r.getterNs + "::")
+                   << CodeGenerator::safeName(r.enumName) << "::" << r.getterName;
+            v << ", " << (r.valueTypeName.empty() ? "nullptr" : lit(r.valueTypeName)) << " },\n";
+            ++vn;
+        }
+        if (vn == 0) {
+            o << "const VariantInfo kEnumVariantTable[] = { { nullptr, nullptr, 0u, 0u, 0LL, nullptr, nullptr } };\n";
+            o << "const uint32_t    kEnumVariantCount   = 0;\n";
+        } else {
+            o << "const VariantInfo kEnumVariantTable[] = {\n" << v.str() << "};\n";
+            o << "const uint32_t    kEnumVariantCount   = " << vn << ";\n";
+        }
+    }
+
+    // ============================================================
+    // feature-21 P8（2.9）：kContainerTypeTable（容器/组合/泛型实例/匿名 record）
+    // ⚠️ 两遍渲染：**先**发类型实参的静态数组，**再**发表行（聚合初始化不能嵌套花括号）。
+    // ⚠️ 零长度数组非法 ⇒ 空表发占位单条 + Count = 0（既有 kAnnotTable 先例）。
+    // ============================================================
+    {
+        const std::vector<MetaTypeRec>& cts = merger.allContainerTypes();
+        if (cts.empty()) {
+            o << "const TypeInfo   kContainerTypeTable[] = {\n";
+            o << "    { nullptr, 0u, nullptr, nullptr, 0u, nullptr, 0u, nullptr, 0u, nullptr }\n";
+            o << "};\n";
+            o << "const uint32_t   kContainerTypeCount = 0;\n";
+        } else {
+            for (size_t i = 0; i < cts.size(); ++i) {
+                if (cts[i].typeParams.empty()) continue;
+                o << "static const TypeInfo* const kContainerParams_" << i << "[] = {";
+                for (size_t j = 0; j < cts[i].typeParams.size(); ++j)
+                    o << (j ? ", " : " ") << typeInfoRef(cts[i].typeParams[j]);
+                o << " };\n";
+            }
+            o << "const TypeInfo   kContainerTypeTable[] = {\n";
+            for (size_t i = 0; i < cts.size(); ++i) {
+                const MetaTypeRec& t = cts[i];
+                const std::string fieldsRef = t.fields.empty() ? "nullptr"
+                    : "kFieldTable + " + std::to_string(merger.containerFieldBaseOf(&t));
+                o << "    { " << lit(t.name) << ", static_cast<uint32_t>(" << typeKindExpr(t.kind)
+                  << "), nullptr, " << fieldsRef << ", " << t.fields.size()
+                  << ", nullptr, 0, "
+                  << (t.typeParams.empty() ? "nullptr" : ("kContainerParams_" + std::to_string(i)))
+                  << ", " << t.typeParams.size() << ", "
+                  // D11：容器行也带 Aura 限定名（qualAuraNameOf；空 ⇒ nullptr）
+                  << (t.auraQualifiedName.empty() ? "nullptr" : lit(t.auraQualifiedName)) << " },\n";
+            }
+            o << "};\n";
+            o << "const uint32_t   kContainerTypeCount = " << cts.size() << ";\n";
+        }
+    }
+
+    // ============================================================
+    // feature-21 P8（B1）：三张子表（kParamTable / kFieldTable / kMethodTable）
+    // ⚠️ 零长度数组非法 ⇒ 每张表为空时发**占位单条** + Count = 0（既有 kAnnotTable 先例）。
+    // ⚠️ 顺序无关：三张表都用 `extern` 声明（meta.h），互相引用只出现在上面的表行里。
+    // ============================================================
+    {
+        // ---- kParamTable ----
+        std::ostringstream p;
+        uint32_t pn = 0;
+        for (const MetaSymbolRec& s : syms) {
+            for (const ParamRec& pr : s.params) {
+                p << "    { " << lit(pr.name) << ", " << typeInfoRef(pr.typeName)
+                  << ", " << (pr.isGc ? "true" : "false")
+                  << ", " << (pr.hasDefault ? "true" : "false") << " },\n";
+                ++pn;
+            }
+        }
+        if (pn == 0) {
+            o << "const ParamInfo  kParamTable[] = { { nullptr, nullptr, false, false } };\n";
+            o << "const uint32_t   kParamCount   = 0;\n";
+        } else {
+            o << "const ParamInfo  kParamTable[] = {\n" << p.str() << "};\n";
+            o << "const uint32_t   kParamCount   = " << pn << ";\n";
+        }
+        // ---- kFieldTable ----
+        std::ostringstream f;
+        uint32_t fn = 0;
+        for (const MetaTypeRec& t : tys) {
+            if (t.isGeneric) continue;
+            for (const FieldRec& fr : t.fields) {
+                // offsetof 的 record 名 = C++ 命名空间 + safeName(类型名)；成员名 = safeName(字段名)
+                //   （DeclGen.cpp:97 用 safeName(f.name) 生成成员 ⇒ 必须同源）。
+                std::string q = t.nsName.empty() ? "" : (t.nsName + "::");
+                q += CodeGenerator::safeName(t.name);
+                f << "    { " << lit(fr.name) << ", " << typeInfoRef(fr.typeName)
+                  << ", static_cast<uint32_t>(offsetof(" << q << ", "
+                  << CodeGenerator::safeName(fr.name) << "))"
+                  << ", " << (fr.isGcPointer ? "true" : "false") << " },\n";
+                ++fn;
+            }
+        }
+        // feature-21 P8（2.9）：容器/泛型实例行的字段（offsetof 的 record 名 = 已代换 C++ 名）
+        // ⚠️ 必须用 `__builtin_offsetof`：`offsetof` 是宏，`Pair<int32_t, GcString*>` 的
+        //    逗号会被当宏实参分隔（实测 g++: "macro 'offsetof' passed 3 arguments"）。
+        for (const MetaTypeRec& ct : merger.allContainerTypes()) {
+            for (const FieldRec& fr : ct.fields) {
+                f << "    { " << lit(fr.name) << ", " << typeInfoRef(fr.typeName)
+                  << ", static_cast<uint32_t>(__builtin_offsetof(" << ct.cppName << ", "
+                  << CodeGenerator::safeName(fr.name) << "))"
+                  << ", " << (fr.isGcPointer ? "true" : "false") << " },\n";
+                ++fn;
+            }
+        }
+        if (fn == 0) {
+            o << "const FieldInfo  kFieldTable[] = { { nullptr, nullptr, 0u, false } };\n";
+            o << "const uint32_t   kFieldCount   = 0;\n";
+        } else {
+            o << "const FieldInfo  kFieldTable[] = {\n" << f.str() << "};\n";
+            o << "const uint32_t   kFieldCount   = " << fn << ";\n";
+        }
+        // ---- kMethodTable：每类型一段 SymbolInfo（同 owner 连续；组内声明序）----
+        std::ostringstream m;
+        uint32_t mn = 0;
+        for (const MetaTypeRec& t : tys) {
+            if (t.isGeneric) continue;
+            for (const MetaSymbolRec& s : syms) {
+                if (s.kind != 1) continue;                 // SymbolKind::Method
+                if (s.ownerName != t.name) continue;
+                m << "    { " << lit(s.name) << ", " << lit(s.file) << ", " << s.defLine
+                  << ", SymbolKind::Method, " << typeInfoRef(s.ownerName)
+                  << ", " << paramRef(s) << ", " << s.params.size() << "u"
+                  << ", " << typeInfoRef(s.returnTypeName)
+                  << ", " << symbolFlagsExpr(s.flags) << ", ";
+                if (s.thunkName.empty()) m << "nullptr },\n";
+                else                     m << "&" << thunkRef(s.nsName, s.thunkName) << " },\n";
+                ++mn;
+            }
+        }
+        if (mn == 0) {
+            o << "const SymbolInfo kMethodTable[] = { { nullptr, nullptr, 0u, SymbolKind::Method,"
+                 " nullptr, nullptr, 0u, nullptr, 0u, nullptr } };\n";
+            o << "const uint32_t   kMethodCount   = 0;\n";
+        } else {
+            o << "const SymbolInfo kMethodTable[] = {\n" << m.str() << "};\n";
+            o << "const uint32_t   kMethodCount   = " << mn << ";\n";
+        }
+        // ---- feature-21 P8（2.3-E）：kParamAsFieldTable（Entry::params() 的投影）----
+        // 顺序必须与 kSymbolTable 行序同源（paramAsFieldBase 的前缀和按同一循环）：
+        //   每个 `params != nullptr` 的符号，逐形参展开 `{ name, type, 0u, is_gc }`。
+        {
+            std::ostringstream pf;
+            uint32_t pfn = 0;
+            for (const MetaSymbolRec& s : syms) {
+                if (s.params.empty()) continue;
+                for (const ParamRec& pr : s.params) {
+                    pf << "    { " << lit(pr.name) << ", " << typeInfoRef(pr.typeName)
+                       << ", 0u, " << (pr.isGc ? "true" : "false") << " },\n";
+                    ++pfn;
+                }
+            }
+            if (pfn == 0) {
+                o << "const FieldInfo  kParamAsFieldTable[] = { { nullptr, nullptr, 0u, false } };\n";
+                o << "const uint32_t   kParamAsFieldCount   = 0;\n";
+            } else {
+                o << "const FieldInfo  kParamAsFieldTable[] = {\n" << pf.str() << "};\n";
+                o << "const uint32_t   kParamAsFieldCount   = " << pfn << ";\n";
+            }
+        }
+    }
 
     // ============================================================
     // 🔵 feature-21 Phase 5（P5-6，change.md §8.4 / R10 / M12）：注解表
@@ -287,6 +519,32 @@ std::string renderTables(const MetaMerger& merger, bool reflectUsed) {
             a << "};\n";
             a << "const uint32_t   kAnnotCount   = " << n << "u;\n";
         }
+        // ---- feature-21 P8（2.3-E）：kAnnotFieldTable（Entry::metadata() 的投影）----
+        // 行序必须与 kAnnotTable 行序**同源**（annotFieldBase 的前缀和按同一循环）；
+        // 行 = `{ name, &kBuiltinString, 0u, false }`（注解字段值在 Aura 侧就是 string）。
+        {
+            std::ostringstream af;
+            uint32_t afn = 0;
+            for (const auto& s : syms)
+                for (const auto& an : s.annotations)
+                    for (const auto& fld : an.fields) {
+                        af << "    { " << lit(fld.first) << ", &kBuiltinString, 0u, false },\n";
+                        ++afn;
+                    }
+            for (const auto& t : tys)
+                for (const auto& an : t.annotations)
+                    for (const auto& fld : an.fields) {
+                        af << "    { " << lit(fld.first) << ", &kBuiltinString, 0u, false },\n";
+                        ++afn;
+                    }
+            if (afn == 0) {
+                a << "const FieldInfo  kAnnotFieldTable[] = { { nullptr, &kBuiltinString, 0u, false } };\n";
+                a << "const uint32_t   kAnnotFieldCount   = 0;\n";
+            } else {
+                a << "const FieldInfo  kAnnotFieldTable[] = {\n" << af.str() << "};\n";
+                a << "const uint32_t   kAnnotFieldCount   = " << afn << ";\n";
+            }
+        }
         o << a.str();
     }
 
@@ -306,9 +564,14 @@ std::string emitTablesInline(const MetaMerger& merger, bool reflectUsed) {
     o << "// ⚠️ 若本 .cpp 将来被多个 TU 引用 ⇒ 必须切多文件 External 形态（aura.meta.h/.cpp）。\n";
     o << "#include \"meta.h\"\n";   // O2：不带 runtime/ 前缀（-I runtime 直接命中）；M2-(1)：header 段不能动
     o << "\n";
+    // feature-21 P8（B1）：record 派生 GcObject ⇒ offsetof 属「条件支持」，GCC 报
+    //   -Winvalid-offsetof（先例 array.tcc:871-877）。两种模式统一包 pragma（push/pop 配平）。
+    o << "#pragma GCC diagnostic push\n";
+    o << "#pragma GCC diagnostic ignored \"-Winvalid-offsetof\"\n";
     o << renderThunkDecls(merger);
     o << "\n";
     o << renderTables(merger, reflectUsed);   // 🔵 P5-6：注解表 gate 由此下传（唯一表渲染入口）
+    o << "#pragma GCC diagnostic pop\n";
     return o.str();
 }
 
@@ -335,10 +598,23 @@ std::string emitMetaHeader(const MetaMerger& /*merger*/) {
 std::string emitMetaImpl(const MetaMerger& merger, bool reflectUsed) {
     std::ostringstream o;
     o << "#include \"aura.meta.h\"\n";
+    o << "#include <cstddef>\n";        // P0-新2：offsetof 需要（FieldInfo.offset）
+    // P0-新2：每模块头（record 的**完整定义**在这里；aura.meta.h 只有 extern）——
+    //   缺它 ⇒ `offsetof(aura_mod_a::Point, x)` 报「类型未声明」，不是 -Winvalid-offsetof。
+    for (const std::string& stem : merger.headerStems()) {
+        if (stem.empty()) continue;
+        o << "#include \"" << stem << ".aura.h\"\n";
+    }
     o << "\n";
+    // record 派生 aura_rt::GcObject（DeclGen.cpp:89）⇒ 非 standard-layout，offsetof 属
+    // 「条件支持」，GCC 报 -Winvalid-offsetof（先例 array.tcc:871-877）。pragma 必须包住
+    // **表定义段**（放在 namespace 外、文件级；push/pop 配平，不得靠全局 -w 掩盖）。
+    o << "#pragma GCC diagnostic push\n";
+    o << "#pragma GCC diagnostic ignored \"-Winvalid-offsetof\"\n";
     o << renderThunkDecls(merger);
     o << "\n";
-    o << renderTables(merger, reflectUsed);   // 🔵 P5-6：注解表 gate（M13 级联：仅本函数 + emitTablesInline）
+    o << renderTables(merger, reflectUsed);
+    o << "#pragma GCC diagnostic pop\n";
     return o.str();
 }
 
