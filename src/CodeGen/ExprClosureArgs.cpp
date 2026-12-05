@@ -601,6 +601,23 @@ std::string CodeGenerator::genErasedInitValue(const ASTNode& init,
                 }
             }
         }
+        // bug-130 形态 3（B3）：init 是「返回具体签名函数值」的**调用**（CallExpr），
+        // 但其 inferredType 已被 propagateCanonicalName 改写为 CallableSemType（目标
+        // Callable 的签名）⇒ 不能按「值已是 CallableErased*」透传，否则产物
+        // `CallableErased* c = make_single();`（CallableObj 对象指针 → erased 指针）坏 C++。
+        // 判据：sig 非空（origins 来自初始化器签名，Sema 传播点 1）+ init 是 CallExpr
+        // ⇒ 按 sig 补 kind0 erased 包装（expr 求值为 CallableObj<sig>*，与 let/return 位同源）。
+        // 排除：`let c2: Callable = c1` 是 Identifier（拷贝语义 → 透传）；返回 Callable 的
+        // 调用其 CallableSemType 不带 origins（sig 为空）⇒ 不命中，同样透传。
+        // ⚠️ 必须放在上方 functor（kind4）判定之后：`Adder(10)` 也是 CallExpr，但
+        //    registeredTypes_ 命中堆 record ⇒ 已提前返回。
+        if (sig && dynamic_cast<const CallExpr*>(&init)) {
+            ErasedWrapSpec sp;
+            sp.kind = 0;
+            sp.sig = sig;
+            sp.expr = genExpr(init, false);
+            return genErasedWrap(sp);
+        }
         return genExpr(init, false);
     }
     // functor record → kind4（target = record 指针；adapt 转发 rec->invoke）

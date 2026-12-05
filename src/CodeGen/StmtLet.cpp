@@ -38,6 +38,44 @@ static std::string callableObjToStdFunction(const std::string& cbTy) {
     return "std::function<" + ret + "(" + ps + ")>";
 }
 
+// bug-128（B3）：初始化器是「返回 **CallableObj 值** 的调用」的判定（let/const 共用）。
+//   具名函数调用：声明侧返回类型（declaredFunRetTypes_）以 "aura_rt::CallableObj<" 开头，
+//     或该函数是「签名降 auto 的形参透传」函数（aliasRetTransparentFns_，产物实为形参
+//     承载的 CallableObj 指针，feature-12 批次 1 缺陷 B 补判）。
+//   方法调用（bug-128 本体）：`let f = h.make(1)` —— 声明侧返回类型由 genMethodDecl
+//     的 **A 遍**登记进 declaredMethodRetTypes_（键 = ReceiverType.methodName）。泛型
+//     接收者（`Box<int>`）在声明侧键是基名（`Box`）⇒ 原键未命中且 recvTypeKey 含 '<'
+//     时 fallback 截 '<' 前的基名（与 genMethodCall 查 methodParamCppTypes_ 同款归一化）。
+// ⚠️ 判据只认「C++ 值就是 CallableObj<...>*」的调用：返回 auto 的泛型闭包工厂、
+//    返回裸 Callable / 普通值的调用一律 false（保持 auto / 原类型，不得按 CallableObj
+//    静态类型绑定，否则坏 C++）。
+bool CodeGenerator::isCallableObjReturningCall(const ASTNode& init) const {
+    static const std::string kObjPfx = "aura_rt::CallableObj<";
+    if (auto* ce = dynamic_cast<const CallExpr*>(&init)) {
+        auto* cid = dynamic_cast<const Identifier*>(ce->callee.get());
+        if (!cid) return false;
+        if (auto rtIt = declaredFunRetTypes_.find(cid->name);
+            rtIt != declaredFunRetTypes_.end()
+            && rtIt->second.rfind(kObjPfx, 0) == 0)
+            return true;
+        return aliasRetTransparentFns_.contains(cid->name);
+    }
+    if (auto* mc = dynamic_cast<const MethodCallExpr*>(&init)) {
+        auto* ro = mc->object && mc->object->inferredType
+            ? dynamic_cast<const RecordSemType*>(mc->object->inferredType) : nullptr;
+        if (!ro || ro->canonicalName.empty()) return false;
+        const std::string recvKey = ro->canonicalName;
+        auto it = declaredMethodRetTypes_.find(recvKey + "." + mc->method);
+        if (it == declaredMethodRetTypes_.end() && recvKey.find('<') != std::string::npos) {
+            const std::string defKey = recvKey.substr(0, recvKey.find('<'));
+            it = declaredMethodRetTypes_.find(defKey + "." + mc->method);
+        }
+        if (it == declaredMethodRetTypes_.end()) return false;
+        return it->second.rfind(kObjPfx, 0) == 0;
+    }
+    return false;
+}
+
 void CodeGenerator::genLetStmt(std::ostream& cpp, const LetDecl& decl) {
     // 解构 let a, b = f()：临时元组成根后逐字段绑定（三形态分发与单名 let 一致）
     if (!decl.names.empty()) {
@@ -589,8 +627,14 @@ void CodeGenerator::genLetStmt(std::ostream& cpp, const LetDecl& decl) {
         if (auto* dct = dynamic_cast<const CallableSemType*>(decl.inferredType))
             if (dct->origins.size() == 1) sig = dct->origins[0].get();
         init = genErasedInitValue(*decl.initializer, sig);
-    } else if (!decl.type && decl.initializer && !init.empty()
+    } else if (decl.initializer && !init.empty()
                && dynamic_cast<const FuncSemType*>(decl.inferredType)) {
+        // bug-130 形态 4（B3）：**标注为具体函数类型**的 `let/const f: fun(int) -> string = single`
+        // 旧守卫是 `!decl.type`（只处理无标注绑定）⇒ 标注形态下具名函数名原样透传，
+        // 产物 `CallableObj<...>* f_raw = single;`（函数指针 → 对象指针）坏 C++。
+        // 去掉守卫后与无标注路径共用同一入口：genFnRefCallableObjValue 只对
+        // 「具名函数名 / 方法值 / 构造器引用」返回包装 IIFE（闭包字面量 / 函数值变量 /
+        // 普通调用返回空串 ⇒ 保持原值透传），不会再写第三份包装。
         std::string wrapped = genFnRefCallableObjValue(*decl.initializer);
         if (!wrapped.empty()) init = wrapped;
     }
@@ -648,22 +692,14 @@ void CodeGenerator::genLetStmt(std::ostream& cpp, const LetDecl& decl) {
         // 具名函数调用返回 CallableObj（非 auto 泛型闭包工厂）→ 值即 CallableObj，
         // 按类型根化（与 make_multiplier()->fun(int)->int 形态；compose()/retry() 等
         // auto 工厂返回模板 lambda，不在 declaredFunRetTypes_ 或返回 auto → 保持 auto）
-        bool initIsCallableObjFnCall = false;
-        if (auto* ce = dynamic_cast<const CallExpr*>(decl.initializer.get()))
-            if (auto* cid = dynamic_cast<const Identifier*>(ce->callee.get())) {
-                auto rtIt = declaredFunRetTypes_.find(cid->name);
-                if (rtIt != declaredFunRetTypes_.end())
-                    initIsCallableObjFnCall = rtIt->second.find("aura_rt::CallableObj<") == 0;
-                // feature-12 批次 1（缺陷 B 修复）：签名降 auto 的**形参透传**函数
-                // （`fun pick(f: Transform<T>) -> Transform<T> { return f }`）——产物
-                // 是形参承载的 CallableObj 指针（实测：体内裸 `return f;`，非 F 产物）。
-                // 其 declaredFunRetTypes_ 为 "auto"（isGenClosureRet 命中）故上方
-                // 判据漏判 → 这里按「函数名在 aliasRetTransparentFns_」补判，
-                // 使其走 CallableObj 静态类型根化（mapSemType），而非 F 的 decltype。
-                if (!initIsCallableObjFnCall
-                    && aliasRetTransparentFns_.contains(cid->name))
-                    initIsCallableObjFnCall = true;
-            }
+        // bug-128（B3）：具名函数 / **方法**调用返回 CallableObj（非 auto 泛型闭包工厂）
+        // → 值即 CallableObj，按类型根化（与 make_multiplier()->fun(int)->int 形态）；
+        // compose()/retry() 等 auto 工厂返回模板 lambda ⇒ 判据 false 保持 auto。
+        // 判定抽成共用入口 isCallableObjReturningCall（StmtLet.cpp 顶部；方法侧由
+        // declaredMethodRetTypes_ 的 A 遍登记支撑；feature-12 批次 1 的「签名降 auto 的
+        // 形参透传函数」aliasRetTransparentFns_ 补判已并入该入口）。
+        const bool initIsCallableObjFnCall =
+            decl.initializer && isCallableObjReturningCall(*decl.initializer);
         // record fun 字段读取（let back = box.f → box.get()->f）：值即字段槽内的
         // CallableObj 指针（record desc 追踪该槽，compact 会重写）——栈上副本须按
         // 静态类型根化（与显式标注 fun(int)->int 同语义），否则字段对象 compact
@@ -923,8 +959,14 @@ void CodeGenerator::genConstStmt(std::ostream& cpp, const ConstDecl& decl) {
         if (auto* dct = dynamic_cast<const CallableSemType*>(decl.inferredType))
             if (dct->origins.size() == 1) sig = dct->origins[0].get();
         init = genErasedInitValue(*decl.initializer, sig);
-    } else if (!decl.type && decl.initializer && !init.empty()
+    } else if (decl.initializer && !init.empty()
                && dynamic_cast<const FuncSemType*>(decl.inferredType)) {
+        // bug-130 形态 4（B3）：**标注为具体函数类型**的 `let/const f: fun(int) -> string = single`
+        // 旧守卫是 `!decl.type`（只处理无标注绑定）⇒ 标注形态下具名函数名原样透传，
+        // 产物 `CallableObj<...>* f_raw = single;`（函数指针 → 对象指针）坏 C++。
+        // 去掉守卫后与无标注路径共用同一入口：genFnRefCallableObjValue 只对
+        // 「具名函数名 / 方法值 / 构造器引用」返回包装 IIFE（闭包字面量 / 函数值变量 /
+        // 普通调用返回空串 ⇒ 保持原值透传），不会再写第三份包装。
         std::string wrapped = genFnRefCallableObjValue(*decl.initializer);
         if (!wrapped.empty()) init = wrapped;
     } else if (!decl.type && decl.initializer
@@ -943,12 +985,9 @@ void CodeGenerator::genConstStmt(std::ostream& cpp, const ConstDecl& decl) {
         static const std::string kClosurePfx = "[&]() -> aura_rt::CallableObj<";
         const bool initIsNewClosure = init.rfind(kClosurePfx, 0) == 0;
         const bool initIsOldLambda = init[0] == '[' && !initIsNewClosure;
-        bool initIsCallableObjFnCall = false;
-        if (auto* ce = dynamic_cast<const CallExpr*>(decl.initializer.get()))
-            if (auto* cid = dynamic_cast<const Identifier*>(ce->callee.get())) {
-                if (const auto rtIt = declaredFunRetTypes_.find(cid->name); rtIt != declaredFunRetTypes_.end())
-                    initIsCallableObjFnCall = rtIt->second.find("aura_rt::CallableObj<") == 0;
-            }
+        // bug-128（B3）：与 genLetStmt 共用同一入口（具名函数 / 方法调用返回 CallableObj）。
+        const bool initIsCallableObjFnCall =
+            decl.initializer && isCallableObjReturningCall(*decl.initializer);
         // record fun 字段读取（const back = box.f）：与 genLetStmt 同——字段槽内
         // CallableObj 指针须按静态类型根化（compact 搬移后调用点 .get() 取新址）
         // bug-74：元素取出的函数值（const g = arr[0]）——与 genLetStmt 同（元素槽内

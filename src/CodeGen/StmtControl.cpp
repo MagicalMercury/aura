@@ -183,6 +183,33 @@ void CodeGenerator::genReturnStmt(std::ostream& cpp, const ReturnStmt& stmt,
         return;
     }
 
+    // bug-130 形态 1（B3）：返回类型是**具体函数类型**（`-> fun(int) -> string`，
+    // C++ = `aura_rt::CallableObj<...>*`）且返回值是「函数形态引用」（具名函数名 /
+    // 方法值 / 构造器名）→ 与 let 位共用 genFnRefCallableObjValue 包装（不写第三份）。
+    // 否则产物 `return single;`（函数指针 → 对象指针）坏 C++。
+    // 非引用形态（闭包字面量 / 函数值变量 / 普通调用返回值）该入口返回空串 ⇒ 落兜底
+    // 直返（它们本来就是 CallableObj 值，禁二次包装）。
+    if (stmt.expr && currentReturnCppType_.rfind("aura_rt::CallableObj<", 0) == 0) {
+        std::string wrapped = genFnRefCallableObjValue(*stmt.expr);
+        if (!wrapped.empty()) {
+            writeLine(cpp, prefix + " " + wrapped + ";");
+            return;
+        }
+    }
+
+    // bug-130 形态 2（B3）：返回类型是**裸 Callable**（`-> Callable`，
+    // C++ = `aura_rt::CallableErased*`）且返回值是**函数形态**（inferredType 为
+    // FuncSemType：具名函数名 / 方法值 / 闭包字面量 / 返回函数值的调用）→ 与 let 位
+    // 共用 genErasedInitValue 生成 erased 包装（sig = 该函数签名）。
+    // `return c;`（Callable 变量）/ `return make_callable();`（返回 Callable 的调用）
+    // 的 inferredType 是 CallableSemType ⇒ 不命中 ⇒ 落兜底直返（值已是 CallableErased*）。
+    if (stmt.expr && currentReturnCppType_ == "aura_rt::CallableErased*") {
+        if (auto* fst = dynamic_cast<const FuncSemType*>(stmt.expr->inferredType)) {
+            writeLine(cpp, prefix + " " + genErasedInitValue(*stmt.expr, fst) + ";");
+            return;
+        }
+    }
+
     if (stmt.expr)
         writeLine(cpp, prefix + " " + genExpr(*stmt.expr, isCoroutine) + ";");
     else if (closureBodyDepth_ > 0 && currentReturnCppType_ == "aura_rt::NoneType"

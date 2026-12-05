@@ -534,6 +534,33 @@ void CodeGenerator::genMethodDecl(std::ostream& h, std::ostream& cpp,
             }
         }
     }
+    // ============================================================
+    // bug-128（B3）：登记方法**声明侧**的 C++ 返回类型（A 遍——调用点可能先于
+    // 方法体生成，如 `main` 在方法定义之前；B 遍的 retType 段此时还没跑）。
+    // 逻辑与下方 B 遍 retType（`isFuncAliasRet` / FunctionType 泛型判断）逐字一致：
+    //   · 返回函数类型别名或含「非方法模板参数」的自由泛型 ⇒ "auto"（体推导）；
+    //   · 其余 ⇒ mapType（具体签名 = `aura_rt::CallableObj<...>*`）。
+    // 键与 methodParamCppTypes_ 同款：`ReceiverType.methodName`。
+    // 用途：`let f = h.make(1)` 的初始化器是方法调用返回 CallableObj 时，genLetStmt
+    //   按 CallableObj<...>* 定型并根化（否则 `auto f` ⇒ 调用点生成直呼 `f()`）。
+    // ============================================================
+    if (!decl.isConstructor) {
+        std::string declaredRet = decl.returnType ? mapType(*decl.returnType) : "void";
+        if (decl.returnType && isFuncAliasRet(decl.returnType.get())) {
+            declaredRet = "auto";
+        } else if (decl.returnType
+                   && dynamic_cast<const FunctionType*>(decl.returnType.get())) {
+            std::vector<std::string> mparams = collectMethodTParams(decl);
+            std::set<std::string> retGen;
+            collectTParams(*decl.returnType, retGen);
+            for (auto& g : retGen)
+                if (std::ranges::find(mparams, g) == mparams.end()) {
+                    declaredRet = "auto";
+                    break;
+                }
+        }
+        declaredMethodRetTypes_[decl.receiverType + "." + decl.name] = declaredRet;
+    }
     if (decl.isConstructor) {
         if (declarationsOnly) {
             // A 遍：生成 ctor 前向声明（调用点可能先于定义生成，如 main 在前调用 Counter()）

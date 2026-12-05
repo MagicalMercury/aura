@@ -1324,6 +1324,10 @@ private:
     // 无标注 let/const 绑定"函数形态引用"（函数名/方法值/构造器名）→ CallableObj
     // 值包装（第 2 层目标）；非引用形态返回空串。
     [[nodiscard]] std::string genFnRefCallableObjValue(const ASTNode& init);
+    // bug-128（B3）：初始化器是否为「返回 CallableObj 值」的调用（具名函数 / 方法）。
+    // 判定成立 ⇒ let/const 按 mapSemType(fst) 静态定型并根化，值调用走 `->invoke`。
+    // 实现见 StmtLet.cpp（let / const 两处共用，禁止各写一份）。
+    [[nodiscard]] bool isCallableObjReturningCall(const ASTNode& init) const;
     // 从 FuncSemType 映射 "aura_rt::CallableObj<R, A...>*"（sigId 签名串与 target
     // 静态类型共用；与 mapSemType 同源）
     [[nodiscard]] std::string callableObjCppOf(const FuncSemType& sig);
@@ -1375,6 +1379,13 @@ private:
     // CallableObj<...>* = 值即 GC 堆 CallableObj（按类型根化）；auto = 模板 lambda
     //（旧路径值，保持 auto）。
     std::map<std::string, std::string> declaredFunRetTypes_;
+
+    // bug-128（B3）：方法声明侧的 C++ 返回类型（键 = "ReceiverType.methodName"，
+    // 与 methodParamCppTypes_ 同键；genMethodDecl 计算完 retType 后登记）。
+    // 用途：`let f = h.make(1)` —— 方法调用返回 `aura_rt::CallableObj<...>*` 时，
+    // genLetStmt 需要与「具名函数调用返回 CallableObj」同判定（否则按 auto 声明
+    // ⇒ 调用点 `f()` 生成直呼 ⇒ g++ 'f' cannot be used as a function）。
+    std::map<std::string, std::string> declaredMethodRetTypes_;
 
     // #56：当前方法体的 this 入口句柄名（非空 = 方法体入口已生成 GcRootHandle，
     // 如 "_this"）。genIdentifier 命中 currentReceiverName_ 且不在闭包句柄上下文时
