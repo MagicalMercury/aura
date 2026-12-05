@@ -299,6 +299,15 @@ std::string SemAnalyzer::semTypeToCppName(const SemType& t) const {
         }
     }
     if (dynamic_cast<const NoneSemType*>(&t)) return "aura_rt::NoneType";
+    // bug-127（B4）：`Any` 作为**泛型实参**（`Box<Any>` / `Pair<int, Any>`）时，
+    // resolveType 给的是 AnySemType（TypeResolver 的 semTypeFromAuraName "Any" 特判），
+    // 而本函数缺 AnySemType 分支 ⇒ 落到尾部 `return "auto";`
+    // ⇒ materializeCanonicalName 拼出 canonicalName = `Box<auto>`
+    // ⇒ 容器行名 / `__builtin_offsetof(Box<auto>, a)` / 局部变量类型全坏（g++ 编不过）。
+    // 口径与 CodeGen `mapSemType(AnySemType)`（`TypeMap.cpp`）及 BuiltinRegistry 的
+    // "Any" 条目（`BuiltinRegistry.h:302`，cppType = aura_rt::reflect::Any）一致：
+    // Any 是**值类型**（无尾 `*`）。
+    if (dynamic_cast<const AnySemType*>(&t)) return "aura_rt::reflect::Any";
     // feature-06（阶段 C）：CallableSemType → aura_rt::CallableErased*（与 CodeGen
     // mapSemType 分支一致；供嵌套容器 C++ 名拼接（如 [Callable] 列表元素/实参名））
     if (dynamic_cast<const CallableSemType*>(&t))

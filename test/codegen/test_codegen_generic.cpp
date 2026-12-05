@@ -838,8 +838,11 @@ TEST(CodeGen, GenericRecordDescPerInstantiationCnt) {
         "+ ((std::is_convertible_v<T, aura_rt::GcObject*>"
         " || (!std::is_convertible_v<T, aura_rt::GcObject*>"
         " && aura_rt::GcViewSlot<T>::value)) ? 1 : 0);");
+    // D13（bug-127，B4）：模板 record 的 desc 增加 any 槽表（第 4 字段 anySlotCount =
+    // `_Box_anyCnt<T>`、第 5 字段 anySlotOffsets = `_Box_anys<T>`，Any 按 kind 扫描）
+    // —— 泛型字段实例化为 `reflect::Any` 时不得进 ptrFieldOffsets（v.p 无条件解引用）。
     EXPECT_CONTAINS(all,
-        "const aura_rt::TypeDescriptor Box<T>::_desc = { sizeof(Box<T>), _Box_cnt<T>, _Box_ptrs<T> };");
+        "const aura_rt::TypeDescriptor Box<T>::_desc = { sizeof(Box<T>), _Box_cnt<T>, _Box_ptrs<T>, _Box_anyCnt<T>, _Box_anys<T> };");
 }
 
 // ============================================================
@@ -876,8 +879,9 @@ TEST(CodeGen, GenericRecordDescMultiParamSorted) {
         "a) + sizeof(void*)) : ((std::is_convertible_v<B, aura_rt::GcObject*>");
     EXPECT_CONTAINS(all,
         "b) + sizeof(void*)) : 0)),");
+    // D13（bug-127，B4）：同上——模板 desc 增加 any 槽表（Any 按 kind 扫描）
     EXPECT_CONTAINS(all,
-        "const aura_rt::TypeDescriptor Pair2<A, B>::_desc = { sizeof(Pair2<A, B>), _Pair2_cnt<A, B>, _Pair2_ptrs<A, B> };");
+        "const aura_rt::TypeDescriptor Pair2<A, B>::_desc = { sizeof(Pair2<A, B>), _Pair2_cnt<A, B>, _Pair2_ptrs<A, B>, _Pair2_anyCnt<A, B>, _Pair2_anys<A, B> };");
 }
 
 // ============================================================

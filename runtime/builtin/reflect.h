@@ -171,11 +171,19 @@ struct GcPtrLayout<reflect::Any> {
 };
 #pragma GCC diagnostic pop
 
-// feature-21 P8（P0-2 第五路径 / 闭包捕获 Any）：把 Any 视为「视图值槽」——
-//   捕获槽的 desc 判据（GcViewSlot<T>::value）因此计入 Any 槽，偏移公式
-//   `槽偏移 + sizeof(void*)` 与 Any 布局（v 紧跟 type_ ⇒ v.p 偏移 == sizeof(void*)）恒等。
-//   ⚠️ 不改 `viewSlotCoreCond` 的生成字符串（既有 CodeGen 测试锁死），只扩展 traits。
-template <>
-struct GcViewSlot<reflect::Any> : std::true_type {};
+// ============================================================
+// bug-127（B4）：**不再**把 Any 当「视图值槽」（原 `GcViewSlot<Any> : std::true_type` 已撤）
+//
+// 旧形态（feature-21 P8 P0-2「第五路径」）把 Any 特化成 GcViewSlot ⇒ 生成的 desc 把 Any 槽
+// 计入 ptrFieldOffsets，偏移公式 = 槽偏移 + sizeof(void*)（== Any::v.p，布局巧合恒等）。
+// 但 ptrFieldOffsets 是**无条件解引用**语义：I64/F64/None 载荷的 v.p 是位模式
+// ⇒ `Box<Any>{a = 42}` + `gc_force()` 把 42 当 `GcObject*` 标记 ⇒ 0xC0000005（实测崩溃）。
+// D13 的正确落点：Any 槽只进 `anySlotOffsets`（按 Any::kind 判定，见 types.h:121-128），
+// 且**同一个 Any 槽不得再出现在 ptrFieldOffsets**（types.h:124 的硬契约）。
+//   · 非模板 record 的 Any 字段：CodeGen `genTypeDescriptor` 的 anyFieldNames 路径（T28）；
+//   · 模板 record 的泛型字段在实例化为 Any：`_anys<T>` 条件表（TypeMap.cpp 的模板分支）；
+//   · 闭包捕获 Any：`_anys` + `_anyCnt`（ExprClosureCallableObj.cpp 的 D13 修订）。
+// 三处都已就位 ⇒ 该特化不再有任何消费者（撤掉后 `viewSlotCoreCond` 生成串零变化）。
+
 } // namespace aura_rt
 

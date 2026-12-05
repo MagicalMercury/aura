@@ -835,6 +835,51 @@ void CodeGenerator::genTypeDescriptor(std::ostream& cpp,
         cpp << "\n    + ((" << viewSlotCoreCond(df.substr(bar + 1)) << ") ? 1 : 0)";
     }
     cpp << ";\n";
+    // ============================================================
+    // bug-127（B4）：泛型 record 的**延迟候选**字段在实例化为 `reflect::Any` 时，
+    // D13 要求走 anySlotOffsets（kind-aware：kind==Ptr 才取 v.p），**不得**进
+    // ptrFieldOffsets（那是无条件解引用 ⇒ I64/F64 位模式被当指针 ⇒ 0xC0000005）。
+    // 生成期不知道 T 的实例化 ⇒ 条件表放到实例化期，用
+    // `std::is_same_v<T, aura_rt::reflect::Any>` 判定（与闭包捕获路径的 `_anys`/
+    // `_anyCnt` 同型，ExprClosureCallableObj.cpp:387-448）：
+    //   `_anys<T>`   = 声明侧 Any 字段（恒有效，K 项）在前 + 「第 i 个确为 Any 的
+    //                  延迟候选字段偏移」（不足 i 个时占位 0，不被消费）在后；
+    //   `_anyCnt<T>` = K + Σ(候选实例化为 Any ? 1 : 0)；
+    // → 前 `_anyCnt` 项恰好是真 Any 槽（嵌套条件式保证有效项稳定排前）。
+    // ⚠️ 与 ptr 表不重叠：`GcViewSlot<Any>` 特化已撤（runtime/builtin/reflect.h），
+    //    Any 实例的 `viewSlotCoreCond` 为 false ⇒ 不进 `_cnt`/`_ptrs`（D13 硬契约）。
+    // ⚠️ desc 聚合初始化按**位置**：第 4 字段是 `uint32_t anySlotCount`、第 5 是
+    //    `const size_t* anySlotOffsets` ⇒ 只能是 `{ ..., _anyCnt<T>, _anys<T> }`
+    //    五元素形态（4 元素会把指针塞进 uint32 字段）。
+    // ============================================================
+    const size_t kDeclAnyFields = anyFieldNames.size();
+    const bool hasDeferredCandidates = !deferredPtrFieldNames.empty();
+    auto anyOffsetSelect = [&](auto&& self, size_t idx, size_t k) -> std::string {
+        if (idx >= deferredPtrFieldNames.size()) return "0";
+        const auto bar = deferredPtrFieldNames[idx].find('|');
+        const std::string nm = deferredPtrFieldNames[idx].substr(0, bar);
+        const std::string ty = deferredPtrFieldNames[idx].substr(bar + 1);
+        const std::string cond = "(std::is_same_v<" + ty + ", aura_rt::reflect::Any>)";
+        const std::string off = "__builtin_offsetof(" + fullName + ", " + nm + ")";
+        if (k == 1)
+            return "(" + cond + " ? " + off + " : " + self(self, idx + 1, 1) + ")";
+        return "(" + cond + " ? " + self(self, idx + 1, k - 1) + " : "
+            + self(self, idx + 1, k) + ")";
+    };
+    if (hasDeferredCandidates) {
+        cpp << tprefix << "static const size_t _" << structName << "_anys[] = {\n";
+        for (const auto& af : anyFieldNames)
+            cpp << "    __builtin_offsetof(" << fullName << ", " << af << "),\n";
+        for (size_t k = 1; k <= deferredPtrFieldNames.size(); ++k)
+            cpp << "    " << anyOffsetSelect(anyOffsetSelect, 0, k) << ",\n";
+        cpp << "};\n";
+        cpp << tprefix << "constexpr size_t _" << structName << "_anyCnt = "
+            << kDeclAnyFields;
+        for (const auto& df : deferredPtrFieldNames)
+            cpp << "\n    + ((std::is_same_v<" << df.substr(df.find('|') + 1)
+                << ", aura_rt::reflect::Any>) ? 1 : 0)";
+        cpp << ";\n";
+    }
     cpp << tprefix << "const aura_rt::TypeDescriptor " << fullName
         << "::_desc = { sizeof(" << fullName << "), _" << structName << "_cnt<";
     for (size_t i = 0; i < templateParams.size(); ++i) {
@@ -847,9 +892,23 @@ void CodeGenerator::genTypeDescriptor(std::ostream& cpp,
         cpp << templateParams[i];
     }
     cpp << ">";
-    // feature-21 P8（D13）：anySlotCount / anySlotOffsets（省略尾字段的既有形态不变）
-    if (!anyFieldNames.empty()) {
-        cpp << ", " << anyFieldNames.size() << ", _" << structName << "_anys<";
+    // feature-21 P8（D13）：anySlotCount / anySlotOffsets
+    //   · 有延迟候选（泛型字段可能实例化为 Any）⇒ 计数走 `_anyCnt<T>`（含条件项）；
+    //   · 只有声明侧 Any 字段 ⇒ 保持既有字面量计数形态（T28 锁死的文本不变）。
+    if (hasDeferredCandidates || !anyFieldNames.empty()) {
+        cpp << ", ";
+        if (hasDeferredCandidates)
+            cpp << "_" << structName << "_anyCnt<";
+        else
+            cpp << anyFieldNames.size();
+        if (hasDeferredCandidates) {
+            for (size_t i = 0; i < templateParams.size(); ++i) {
+                if (i > 0) cpp << ", ";
+                cpp << templateParams[i];
+            }
+            cpp << ">";
+        }
+        cpp << ", _" << structName << "_anys<";
         for (size_t i = 0; i < templateParams.size(); ++i) {
             if (i > 0) cpp << ", ";
             cpp << templateParams[i];

@@ -138,6 +138,14 @@ bool CodeGenerator::funcTypeHasOwnUnboundGeneric(const FuncSemType* f) const {
             // 由声明提供——实例化后恒为 CallableObj<具体>*（堆）；闭包自身泛型
             // （不在 currentTParams_）→ 旧 lambda 路径值（非堆）。
             if (g->resolvedName.empty() && g->name != "Iterator") {
+                // bug-125（B4）：内置**具体**类型（`Io` / `Path` 等，`BuiltinRegistry.h:272-273`
+                // 登记、cppType 为确定的 `aura_rt::Io` / `aura_rt::Path`）不是「未绑定泛型」：
+                // 它们在 Sema 里就是 `GenericSemType{name, resolvedName=""}`（registry 提供
+                // C++ 名，没有模板形参语义），却被本判据当成闭包自身泛型 ⇒
+                // `fun (io2: Io)` 被推出 CallableObj 新路径、F 域也不收 ⇒ 落到永久防御断言
+                // 「removed old-path generator」内部错误（bug-125）。
+                // 判据：registry 命中即具体内置类型（模板形参名不可能与内置类型名同名）。
+                if (BuiltinRegistry::get().findType(g->name)) return false;
                 for (auto& tp : currentTParams_)
                     if (tp == g->name) return false;
                 // feature-06：M3 调用点已物化的默认参数闭包泛型名（defaultArgMaterializedTypes_）
