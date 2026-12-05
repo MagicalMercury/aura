@@ -3,7 +3,7 @@ type: bug_report
 module: Lexer
 sub_module: src/TokType.cpp 反向名表 tokTypeName
 status:
-  - pending_fix
+  - fixed
 severity:
   - low
 discover_date: 2026-10-14
@@ -13,7 +13,7 @@ tags:
   - lexer
 ---
 
-# 【词法 / 诊断】[ ] **主标题：Lexer + `tokTypeName` 反向名表缺 `Pub` / `Hash` 条目 ⇒ 诊断输出渲染为 `"???"`**
+# 【词法 / 诊断】[x] **主标题：Lexer + `tokTypeName` 反向名表缺 `Pub` / `Hash` 条目 ⇒ 诊断输出渲染为 `"???"`**
 
 > **一句话摘要**：`TokType::Pub` 与 `TokType::Hash` 两个记号在**反向名表**（`tokTypeName`）里没有条目，兜底返回 `"???"`，导致 `Token` 转储与含 `Token` 的诊断输出把这两个记号打印成 `???`；且既有单测的弱检查（断言"非空"）**抓不到**该缺陷。
 
@@ -72,3 +72,16 @@ tags:
 
 ---
 **当前状态**：`2026-10-14` 调研完成（待修复）
+
+## 8. 修复记录（2026-12-05 复核确认已修）
+
+**结论**：本缺陷在 feature-21 Phase 8 实施期间已被修复；本次为**复核确认**（未再改代码/测试）。
+
+**实测证据（`6e5dcc7` 基线）**：
+- `src/TokType.cpp:37`：`{TokType::Pub, "pub"},` ✓
+- `src/TokType.cpp:78`：`{TokType::Hash, "#"},` ✓
+- `test/lexer/test_toktype.cpp:80-84`：循环 `EXPECT_TRUE(n != "???")`（弱检查已强化为强断言）✓
+
+**判据**：`tokTypeName` 对 `Pub`/`Hash` 不再是兜底 `"???"`；`Token` 的 `operator<<`（`src/Token.h:22`）随之正常。
+
+**测试基线**：修复时点的全量为 `1481`（本笔记 §6 记录）；当前仓库基线已是 **1922 / 1922**（Phase 8 收官），本项无回归。
