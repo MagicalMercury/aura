@@ -87,7 +87,7 @@ std::string erasedJoin(const std::vector<std::string>& v, const std::string& sep
 // `.get()` / 裸名值拷贝）；G4 句柄 __o_h 为「未来槽源演化出 GC 触发点」兜底，
 // 但新增槽源仍须保持纯表达式。
 // ============================================================
-std::string CodeGenerator::genFunExprCallableObj(const ClosureGenSpec& spec)
+CodeGenerator::ClosureExprResult CodeGenerator::genFunExprCallableObj(const ClosureGenSpec& spec, FunctionGenContext& c)
 {
     // spec 局部绑定（最小改动面：下方既有生成逻辑原样引用这些名字）
     const FunExpr& e = spec.e;
@@ -123,7 +123,7 @@ std::string CodeGenerator::genFunExprCallableObj(const ClosureGenSpec& spec)
     // 此设置须在下方 L1331-1336 的状态保存/**条件**清空之前生效（B3）。
     if (closureIsCoro) {
         // co_return 特判用内层返回类型（旧路径 L879-881 同款）——B3 修正后不再被 clear
-        currentCoroTaskRetCpp_ = retCpp;
+        c.ret.coroTaskRetCpp = retCpp;
         retCpp = "aura_rt::task<" + retCpp + ">";
     }
     std::vector<std::string> paramCpp;
@@ -169,16 +169,16 @@ std::string CodeGenerator::genFunExprCallableObj(const ClosureGenSpec& spec)
         //     的 viewSlots 分支同机制，零新增机制）；init 取 ViewRoot::get()（视图值
         //     拷贝，捕获时点求值——与栈上源解耦）。
         //   • record 等 GC 指针 receiver：保持 `T*` 指针槽 + `.get()` 取最新地址。
-        if (isIfaceViewTypeName(currentReceiverCppType_)) {
-            addSlot(safeName(currentReceiverName_), "cap_recv",
-                    currentReceiverCppType_, receiverThisSourceExpr());
+        if (isIfaceViewTypeName(c.receiverCppType)) {
+            addSlot(safeName(c.receiverName), "cap_recv",
+                    c.receiverCppType, receiverThisSourceExpr(c));
         } else {
-            addSlot(safeName(currentReceiverName_), "cap_recv",
-                    currentReceiverCppType_ + "*", receiverThisSourceExpr());
+            addSlot(safeName(c.receiverName), "cap_recv",
+                    c.receiverCppType + "*", receiverThisSourceExpr(c));
         }
     }
     for (auto& cn : captures) {
-        if (needsThisCapture && cn == currentReceiverName_) continue;
+        if (needsThisCapture && cn == c.receiverName) continue;
         std::string sn = safeName(cn);
         // bug-71：嵌套捕获外层捕获变量 → 槽 init / 类型改取当前作用域表达式
         //（__c->cap_x）；非嵌套情形返回空串，保持原生成路径逐字不变
@@ -288,25 +288,18 @@ std::string CodeGenerator::genFunExprCallableObj(const ClosureGenSpec& spec)
     auto savedValueVars  = valueTypeVarNames_;
     auto savedClosureRootVars = gcRootVarNames_;
     auto savedClosureRootTypes = gcRootTypes_;
-    auto savedReturnElem = currentReturnElem_;
-    auto savedReturnCppType = currentReturnCppType_;
-    auto savedRetVariantTypes = std::move(currentReturnVariantCppTypes_);
-    auto savedHasNoneVariant = currentReturnHasNoneVariant_;
-    auto savedCoroTaskRet = currentCoroTaskRetCpp_;
+    // feature-15 S3a-1：返回族整体快照（原 5 个散装 savedXxx）。
+    // ⚠️ 必须在下方覆盖 ctx().ret 之前存 —— makeClosureReturnCtx 要读父值。
+    auto savedRet = c.ret;
     // feature-07 Step 3：callableObjVars_ 闭包级快照——函数类型形参在本体生成期
     // 注册（f(x) -> invoke 形态），闭包退出后必须恢复，防泄漏到外层/兄弟闭包
     //（DeclFun.cpp:166/233 函数级快照同模式）
     auto savedClosureCallableVars = callableObjVars_;
-    // feature-07 Step 4（B3 修正）：无条件 clear 会覆盖上方 retCpp 段对
-    // currentCoroTaskRetCpp_ 的设置（协程闭包需保留内层返回类型供 co_return 特判）→
-    // 仅非协程形态清空。
-    if (!closureIsCoro) currentCoroTaskRetCpp_.clear();   // 仅非协程闭包清空
-    currentReturnVariantCppTypes_.clear();
-    currentReturnHasNoneVariant_ = false;
     // 覆写为闭包自身返回类型（与 __invoke 签名一致；None → aura_rt::NoneType，
     // 使 genReturnStmt 生成 return aura_rt::NoneType{};）
-    currentReturnElem_ = optionalElemOf(e.returnType.get());
-    currentReturnCppType_ = retCpp == "void" ? std::string() : retCpp;
+    // feature-15 S3a-1：5 行散装赋值 + 条件清空 → 1 次整体替换。
+    // B3 修正（非协程闭包清空 coroTaskRetCpp / 协程保留父值）已收进 makeClosureReturnCtx。
+    c.ret = makeClosureReturnCtx(e, retCpp, closureIsCoro, savedRet);
     // 闭包体进入标记（genReturnStmt 的 NoneType/裸 return 区分机制，与旧路径一致）
     closureBodyDepth_++;
 
@@ -337,7 +330,7 @@ std::string CodeGenerator::genFunExprCallableObj(const ClosureGenSpec& spec)
     for (auto& st : e.body->stmts) {
         // feature-07 Step 4：协程闭包 body 以 isCoroutine=true 生成
         //（co_await 前缀 / genReturnStmt 的 co_return 路径）
-        if (st) genStmt(oss, *st, /*isCoroutine=*/closureIsCoro);
+        if (st) genStmt(oss, *st, /*isCoroutine=*/closureIsCoro, c);
     }
     bool lastIsReturn = !e.body->stmts.empty()
         && dynamic_cast<const ReturnStmt*>(e.body->stmts.back().get());
@@ -476,26 +469,22 @@ std::string CodeGenerator::genFunExprCallableObj(const ClosureGenSpec& spec)
     valueTypeVarNames_ = savedValueVars;
     gcRootVarNames_ = savedClosureRootVars;
     gcRootTypes_ = savedClosureRootTypes;
-    currentReturnElem_ = savedReturnElem;
-    currentReturnCppType_ = savedReturnCppType;
-    currentReturnVariantCppTypes_ = std::move(savedRetVariantTypes);
-    currentReturnHasNoneVariant_ = savedHasNoneVariant;
-    currentCoroTaskRetCpp_ = savedCoroTaskRet;
+    c.ret = std::move(savedRet);   // feature-15 S3a-1：返回族整体恢复
     callableObjVars_ = savedClosureCallableVars;   // feature-07 Step 3：恢复外层集合
 
     indentLevel_--;
     oss << indentStr() << "}()";
 
-    // feature-07 Step 4（B1）：lastClosureIsCoro_ 保持 false（不触发 coroClosureNames_
-    // 直呼排除——新路径变量经根化后根本无法直呼）；协程形态信号改经
-    // lastClosureIsCoroTask_ → StmtLet 登记 closureTaskVars_（needAwait 信号源）。
-    // lastClosureCppBase_ 回填基类 C++ 类型（协程 = CallableObj<task<T>, A...>）——
-    // StmtLet 根化类型单源（消除 mapSemType 内层签名与对象基类双源漂移）。
-    lastClosureIsCoro_ = false;   // CallableObj 路径恒非协程
-    lastClosureIsCoroTask_ = closureIsCoro;
-    lastClosureCppBase_ = base;
-    lastClosureCppBaseIsCoro_ = closureIsCoro;
-    return oss.str();
+    // feature-07 Step 4（B1）：本路径 isCoro 恒 false —— 不触发 coroClosureNames_
+    // 直呼排除（新路径变量经根化后根本无法直呼）；协程形态信号经 isCoroTask 传给
+    // StmtLet 登记 closureTaskVars_（needAwait 信号源）。
+    // cppBase 传基类 C++ 类型（协程 = CallableObj<task<T>, A...>）—— StmtLet 根化
+    // 类型单源（消除 mapSemType 内层签名与对象基类双源漂移）。
+    // feature-15 S2-3：原「成员回填 + 结构体返回」双写已收敛为**只返回结构体**。
+    return {oss.str(),
+            ClosureProps{/*isCoro=*/false, /*isCoroTask=*/closureIsCoro,
+                         /*isGcU=*/false, /*gcUBase=*/std::string(),
+                         /*cppBaseIsCoro=*/closureIsCoro, /*cppBase=*/base}};
 }
 
 // ============================================================

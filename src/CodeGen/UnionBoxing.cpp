@@ -114,16 +114,17 @@ static bool isAlreadyOptionalValue(const ASTNode& init) {
 // ============================================================
 std::string CodeGenerator::genUnionBoxing(const UnionSemType& u,
                                           const ASTNode& init,
-                                          bool isCoroutine) {
+                                          bool isCoroutine,
+                                          FunctionGenContext& c) {
     // 变体 C++ 类型列表 + 含堆判定
     std::vector<std::string> cppTypes;
     bool hasHeap = false;
     for (auto& v : u.variants) {
         cppTypes.push_back(v ? mapSemType(*v) : "void");
-        if (v && isUnionHeapVariant(v.get())) hasHeap = true;
+        if (v && isUnionHeapVariant(v.get(), &c.tParams)) hasHeap = true;
     }
     if (!hasHeap) return "";  // 全值联合（std::variant 路径）不走装箱
-    return genUnionBoxingImpl(cppTypes, init, isCoroutine);
+    return genUnionBoxingImpl(cppTypes, init, isCoroutine, c);
 }
 
 // record → 接口视图适配器 view() 预转换 IIFE（提取自 genLetStmt §3.10，供其与 genUnionBoxingImpl 共用）
@@ -159,7 +160,7 @@ std::string CodeGenerator::genRecordToViewIIFE(const std::string& expr,
 
 std::string CodeGenerator::genOptionalBoxIIFE(const std::string& elemCpp,
                                                const ASTNode& initExpr,
-                                               const bool isCoroutine) {
+                                               const bool isCoroutine, FunctionGenContext& c) {
     if (elemCpp.empty()) return "";
     // Phase 2-③：元素 C++ 名本身是容器（嵌套 Optional<inner>* / 联合 Variant<...>*）
     // 时，值非内层元素须先内层装箱（make_optional<inner> / make_variant），否则生成
@@ -180,18 +181,18 @@ std::string CodeGenerator::genOptionalBoxIIFE(const std::string& elemCpp,
         //      内层元素，防二次装箱，对照 p12b）
         //   3) 其余裸值（record 字面量 / 标量 / record 变量）→ 按内层元素装箱
         if (const ASTNode* innerSomeArg = innerSomeCallArg(initExpr))
-            valueExpr = genOptionalBoxByElem(nestedInner, *innerSomeArg, isCoroutine);
+            valueExpr = genOptionalBoxByElem(nestedInner, *innerSomeArg, isCoroutine, c);
         else if (isAlreadyOptionalValue(initExpr))
-            valueExpr = genExpr(initExpr, isCoroutine);
+            valueExpr = genExpr(initExpr, isCoroutine, c);
         else
-            valueExpr = genOptionalBoxByElem(nestedInner, initExpr, isCoroutine);
+            valueExpr = genOptionalBoxByElem(nestedInner, initExpr, isCoroutine, c);
     } else if (variantElem) {
         // 联合元素：值非 union（genUnionBoxingImpl idx 匹配失败返回空）时先
         // make_variant 装箱；值已是 union（如 some(u)，u: Iterator<int>|None）保持单层
-        std::string ubox = genUnionBoxingImpl(variantTypes, initExpr, isCoroutine);
-        valueExpr = ubox.empty() ? genExpr(initExpr, isCoroutine) : ubox;
+        std::string ubox = genUnionBoxingImpl(variantTypes, initExpr, isCoroutine, c);
+        valueExpr = ubox.empty() ? genExpr(initExpr, isCoroutine, c) : ubox;
     } else {
-        valueExpr = genExpr(initExpr, isCoroutine);
+        valueExpr = genExpr(initExpr, isCoroutine, c);
     }
 
     const int oid = unionBoxingCounter_++;
@@ -200,7 +201,7 @@ std::string CodeGenerator::genOptionalBoxIIFE(const std::string& elemCpp,
     // 容器元素：内层装箱结果必为 GC 堆指针（make_optional/make_variant 返回），外层
     // make_optional 内 alloc 可能触发 GC → 恒需 GcRootHandle；非容器沿用原
     // isHeapSemType(initExpr.inferredType) 判定
-    const bool heap = isContainer || isHeapSemType(initExpr.inferredType);
+    const bool heap = isContainer || isHeapSemType(initExpr.inferredType, &c.tParams);
     std::ostringstream oss;
     oss << "[&]() -> auto {\n";
     oss << "    auto " << ov << " = (" << valueExpr << ");\n";
@@ -248,15 +249,16 @@ std::string CodeGenerator::genRecordFieldValue(const SemType* recType,
                                                const ASTNode& fieldValue,
                                                const std::string& fieldName,
                                                bool isCoroutine,
+                                               FunctionGenContext& c,
                                                bool* outViewValue) {
     if (outViewValue) *outViewValue = false;
     const auto* rs = dynamic_cast<const RecordSemType*>(recType);
-    if (!rs) return genExpr(fieldValue, isCoroutine);
+    if (!rs) return genExpr(fieldValue, isCoroutine, c);
     const SemType* fldTy = nullptr;
     for (const auto& [name, type] : rs->fields) {
         if (name == fieldName) { fldTy = type.get(); break; }
     }
-    if (!fldTy) return genExpr(fieldValue, isCoroutine);
+    if (!fldTy) return genExpr(fieldValue, isCoroutine, c);
 
     // ============================================================
     // feature-21 P8 阶段 2 补批 2（T1，缺口 A）：记录字面量的 `Any` 字段值装箱。
@@ -277,27 +279,27 @@ std::string CodeGenerator::genRecordFieldValue(const SemType* recType,
     //   与接口视图字段（值类型）走同一旁路标志（既有语义即「值类型字段」）。
     // ============================================================
     if (auto* anyFld = dynamic_cast<const AnySemType*>(fldTy)) {
-        if (anyFld->inner) return genExpr(fieldValue, isCoroutine);
+        if (anyFld->inner) return genExpr(fieldValue, isCoroutine, c);
         const SemType* valueTy = fieldValue.inferredType;
-        if (!valueTy) return genExpr(fieldValue, isCoroutine);
+        if (!valueTy) return genExpr(fieldValue, isCoroutine, c);
         const SemType* inner = valueTy;
         if (dynamic_cast<const AnySemType*>(valueTy)) {
             inner = static_cast<const AnySemType*>(valueTy)->inner.get();
             while (auto* ai = dynamic_cast<const AnySemType*>(inner)) inner = ai->inner.get();
-            if (!inner) return genExpr(fieldValue, isCoroutine);
+            if (!inner) return genExpr(fieldValue, isCoroutine, c);
         }
         if (outViewValue) *outViewValue = true;
-        return genAnyBoxing(*inner, genExpr(fieldValue, isCoroutine));
+        return genAnyBoxing(*inner, genExpr(fieldValue, isCoroutine, c), c);
     }
 
     if (auto* os = dynamic_cast<const OptionalSemType*>(fldTy)) {
         if (const std::string elem = os->elementType ? mapSemType(*os->elementType) : ""; !elem.empty())
-            return genOptionalTargetInit(fieldValue, elem, isCoroutine);
+            return genOptionalTargetInit(fieldValue, elem, isCoroutine, c);
     } else if (auto* gs = dynamic_cast<const GenericSemType*>(fldTy)) {
         if (gs->name == "Optional") {
-            const std::string elem = optionalElemCppName(fldTy);
+            const std::string elem = optionalElemCppName(fldTy, c);
             if (!elem.empty())
-                return genOptionalTargetInit(fieldValue, elem, isCoroutine);
+                return genOptionalTargetInit(fieldValue, elem, isCoroutine, c);
         } else if (gs->name == "Iterator") {
             // #5：字段声明为 Iterator 视图 + 字段值为 record → record→view 转换
             //（与下方 InterfaceSemType 字段分支同族；视图是值类型，
@@ -307,25 +309,25 @@ std::string CodeGenerator::genRecordFieldValue(const SemType* recType,
                 rt && !rt->canonicalName.empty()) {
                 std::string viewCppType = mapSemType(*fldTy);
                 if (isIfaceViewTypeName(viewCppType))
-                    return genRecordToViewIIFE(genExpr(fieldValue, isCoroutine),
+                    return genRecordToViewIIFE(genExpr(fieldValue, isCoroutine, c),
                                                rt->canonicalName, viewCppType);
             }
-            return genExpr(fieldValue, isCoroutine);
+            return genExpr(fieldValue, isCoroutine, c);
         }
     } else if (auto* u = dynamic_cast<const UnionSemType*>(fldTy)) {
-        if (std::string boxed = genUnionBoxing(*u, fieldValue, isCoroutine); !boxed.empty()) return boxed;
+        if (std::string boxed = genUnionBoxing(*u, fieldValue, isCoroutine, c); !boxed.empty()) return boxed;
     } else if (dynamic_cast<const InterfaceSemType*>(fldTy)) {
         // #3：接口视图字段（值类型）→ 调用方跳过 GcRootHandle
         if (outViewValue) *outViewValue = true;
         if (auto* rt = dynamic_cast<const RecordSemType*>(fieldValue.inferredType);
             rt && !rt->canonicalName.empty()) {
             if (const std::string viewCppType = mapSemType(*fldTy); isIfaceViewTypeName(viewCppType))
-                return genRecordToViewIIFE(genExpr(fieldValue, isCoroutine),
+                return genRecordToViewIIFE(genExpr(fieldValue, isCoroutine, c),
                                            rt->canonicalName, viewCppType);
         }
-        return genExpr(fieldValue, isCoroutine);
+        return genExpr(fieldValue, isCoroutine, c);
     }
-    return genExpr(fieldValue, isCoroutine);
+    return genExpr(fieldValue, isCoroutine, c);
 }
 
 // #1：按元素 C++ 类型与值形态生成 make_optional<elemCpp>(值)：
@@ -336,19 +338,19 @@ std::string CodeGenerator::genRecordFieldValue(const SemType* recType,
 //     make_optional<elemCpp>(值)，堆值经 GcRootHandle 保护
 std::string CodeGenerator::genOptionalBoxByElem(const std::string& elemCpp,
                                                  const ASTNode& val,
-                                                 bool isCoroutine) {
+                                                 bool isCoroutine, FunctionGenContext& c) {
     if (elemCpp.empty()) return "";
     if (isIfaceViewTypeName(elemCpp)) {
         if (auto* rt = dynamic_cast<const RecordSemType*>(val.inferredType);
             rt && !rt->canonicalName.empty()) {
             return genOptionalViewValueBox(
                 elemCpp,
-                genRecordToViewIIFE(genExpr(val, isCoroutine), rt->canonicalName, elemCpp));
+                genRecordToViewIIFE(genExpr(val, isCoroutine, c), rt->canonicalName, elemCpp));
         }
         if (val.inferredType && isIfaceView(val.inferredType))
-            return genOptionalViewValueBox(elemCpp, genExpr(val, isCoroutine));
+            return genOptionalViewValueBox(elemCpp, genExpr(val, isCoroutine, c));
     }
-    return genOptionalBoxIIFE(elemCpp, val, isCoroutine);
+    return genOptionalBoxIIFE(elemCpp, val, isCoroutine, c);
 }
 
 // #1：显式 Optional<X> 目标的初始化器装箱（genLetStmt else 兜底 / genReturnStmt 共用）。
@@ -362,7 +364,7 @@ std::string CodeGenerator::genOptionalBoxByElem(const std::string& elemCpp,
 //   - 其余（裸值 / record 字面量）：genOptionalBoxByElem 装箱
 std::string CodeGenerator::genOptionalTargetInit(const ASTNode& init,
                                                   const std::string& elemCpp,
-                                                  bool isCoroutine) {
+                                                  bool isCoroutine, FunctionGenContext& c) {
     if (elemCpp.empty()) return "";
     const std::string savedElem = optionalTargetElem_;
     optionalTargetElem_ = elemCpp;   // 复合初始化器内嵌 some() 感知目标元素
@@ -375,10 +377,10 @@ std::string CodeGenerator::genOptionalTargetInit(const ASTNode& init,
     // 分支为 Optional 变量/函数返回时 isAlreadyOptionalValue 命中 → 直通不二次装箱。
     if (auto* cond = dynamic_cast<const ConditionalExpr*>(&init)) {
         const std::string t = cond->thenBranch
-            ? genOptionalTargetInit(*cond->thenBranch, elemCpp, isCoroutine) : "";
+            ? genOptionalTargetInit(*cond->thenBranch, elemCpp, isCoroutine, c) : "";
         const std::string el = cond->elseBranch
-            ? genOptionalTargetInit(*cond->elseBranch, elemCpp, isCoroutine) : "";
-        std::string result = "(" + genExpr(*cond->cond, isCoroutine) + " ? " + t + " : " + el + ")";
+            ? genOptionalTargetInit(*cond->elseBranch, elemCpp, isCoroutine, c) : "";
+        std::string result = "(" + genExpr(*cond->cond, isCoroutine, c) + " ? " + t + " : " + el + ")";
         optionalTargetElem_ = savedElem;
         return result;
     }
@@ -393,14 +395,14 @@ std::string CodeGenerator::genOptionalTargetInit(const ASTNode& init,
     }
     if (someArg) {
         optionalTargetElem_.clear();
-        result = genOptionalBoxByElem(elemCpp, *someArg, isCoroutine);
+        result = genOptionalBoxByElem(elemCpp, *someArg, isCoroutine, c);
     } else if (isNoneCallExpr(init)) {
         result = "aura_rt::make_none<" + elemCpp + ">()";
     } else if (isAlreadyOptionalValue(init)) {
         // 已是 Optional 值 → 直接裸引用（不装箱）
-        result = genExpr(init, isCoroutine);
+        result = genExpr(init, isCoroutine, c);
     } else {
-        result = genOptionalBoxByElem(elemCpp, init, isCoroutine);
+        result = genOptionalBoxByElem(elemCpp, init, isCoroutine, c);
     }
 
     optionalTargetElem_ = savedElem;
@@ -409,7 +411,7 @@ std::string CodeGenerator::genOptionalTargetInit(const ASTNode& init,
 
 std::string CodeGenerator::genUnionBoxingImpl(
     const std::vector<std::string>& cppTypes,
-    const ASTNode& init, const bool isCoroutine) {
+    const ASTNode& init, const bool isCoroutine, FunctionGenContext& c) {
     // 定位变体索引 I：初始值 C++ 类型 == 某变体 C++ 类型
     // （record 需 canonicalName 已传播，如 let 场景 checkLetDecl 的 propagateCanonicalName）
     int idx = -1;
@@ -472,14 +474,14 @@ std::string CodeGenerator::genUnionBoxingImpl(
     } else if (!viewCppType.empty()) {
         // 缺口 2：record→适配器 view() 预转换（先生成 record 指针表达式，再包 IIFE）
         auto* rt = dynamic_cast<const RecordSemType*>(init.inferredType);
-        expr = genRecordToViewIIFE(genExpr(init, isCoroutine), rt->canonicalName, viewCppType);
+        expr = genRecordToViewIIFE(genExpr(init, isCoroutine, c), rt->canonicalName, viewCppType);
     } else {
-        expr = genExpr(init, isCoroutine);
+        expr = genExpr(init, isCoroutine, c);
     }
 
     const int bid = unionBoxingCounter_++;
     // none() 的推断类型（NoneSemType）会误判堆；NoneType 是 POD 值，无需 GcRootHandle
-    bool initIsHeap = isHeapSemType(init.inferredType) && !isNoneCallExpr(init);
+    bool initIsHeap = isHeapSemType(init.inferredType, &c.tParams) && !isNoneCallExpr(init);
     // make_none<X>() 返回 Optional<X>* 堆指针（make_variant 内 alloc 可能触发 GC），需保护
     if (isNoneCallExpr(init) && idx >= 0 && cppTypes[idx] != "aura_rt::NoneType")
         initIsHeap = true;

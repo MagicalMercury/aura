@@ -396,10 +396,10 @@ std::string CodeGenerator::genCallableObjValueWrap(const ErasedWrapSpec& spec) {
     indentLevel_--;
     oss << indentStr() << "}()";
     // feature-07 Step 4（C6/C7 配合）：本函数产出的也是同形 [&]() -> CallableObj<…>*
-    // 值（initIsNewClosure 会命中）——回填 lastClosureCppBase_ 以保证消费端
-    // 取到的基类类型与当前 init 同源（防上一个闭包遗留的 stale 值）。
-    lastClosureCppBase_ = base;
-    lastClosureCppBaseIsCoro_ = false;   // 非协程值形态（保持旧路径的 auto/mapSemType 行为）
+    // 值（initIsNewClosure 会命中）。原「回填基类类型成员以防 stale 值」的信号族
+    // 已于 feature-15 S2-3 删除：该路径写入的 cppBase 恒配 cppBaseIsCoro=false，
+    // 而 StmtLet 的两个 cppBase 消费分支都以 cppBaseIsCoro==true 为前置 ⇒ 从未被消费
+    //（详见 change.md §5.3）。本函数是值包装（不返回 ClosureProps），无需补填。
     return oss.str();
 }
 
@@ -429,7 +429,8 @@ std::string CodeGenerator::genMonoWrap(const std::string& closureExpr,
 // resolvedName 是 Sema 侧已物化的具体形态（探针实测：let 变量形态下亦为具体）——
 // 从中剥 <...> 并经 finalizeCppElem 补内嵌 record 的 '*'。
 // 取不到（resolvedName 空 / 含裸泛型名 / 非 Iterator 形态）返回空串 → 调用点不包桥。
-std::string CodeGenerator::iteratorElemCppOf(const SemType* iteratorType) {
+std::string CodeGenerator::iteratorElemCppOf(const SemType* iteratorType,
+                                             FunctionGenContext& c) {
     if (!iteratorType) return {};
     const auto* g = dynamic_cast<const GenericSemType*>(iteratorType);
     if (!g || g->name != "Iterator" || g->resolvedName.empty()) return {};
@@ -440,7 +441,7 @@ std::string CodeGenerator::iteratorElemCppOf(const SemType* iteratorType) {
     if (elem.empty()) return {};
     // 裸泛型名（模板参数）不得固化进桥的模板实参——该形态下行内无法表达具体类型
     //（如 Iterator<T> 出现在泛型函数体内）→ 交由旧路径/报错兜底，不产出坏 C++。
-    for (const auto& tp : currentTParams_)
+    for (const auto& tp : c.tParams)
         if (elem == tp) return {};
     if (elem.find('<') == std::string::npos) {
         // 单词形态：裸泛型名单词（T/U/...）判据——C++ 内建/已知类型放行
@@ -532,7 +533,7 @@ std::string CodeGenerator::genErasedInvoke(
 // 方法值 / 构造器名）→ CallableObj<sig>* 值（第 2 层，let f = double 等）。
 // 非引用形态（闭包 IIFE / 函数工厂调用 / 值变量拷贝——init 自身已是 CallableObj 值
 // 或走其它路径）返回空串。
-std::string CodeGenerator::genFnRefCallableObjValue(const ASTNode& init) {
+std::string CodeGenerator::genFnRefCallableObjValue(const ASTNode& init, FunctionGenContext& c) {
     const SemType* it = init.inferredType;
     if (!it || !dynamic_cast<const FuncSemType*>(it)) return "";
     const auto* f = dynamic_cast<const FuncSemType*>(it);
@@ -551,7 +552,7 @@ std::string CodeGenerator::genFnRefCallableObjValue(const ASTNode& init) {
         if (const size_t lt = recKey.find('<'); lt != std::string::npos) recKey = recKey.substr(0, lt);
         if (const auto mIt = recordMethods_.find(recKey); mIt == recordMethods_.end() || !mIt->second.contains(ma->member)) return "";
         sp.kind = 3;
-        sp.expr = genExpr(*ma->object, false);
+        sp.expr = genExpr(*ma->object, false, c);
         sp.recvCppType = ro->canonicalName + "*";
         sp.member = ma->member;
     } else {
@@ -565,9 +566,9 @@ std::string CodeGenerator::genFnRefCallableObjValue(const ASTNode& init) {
 // functor record → kind4（sig 由调用方提供——origins 通道）；Callable 值拷贝透传。
 // sig 可空：仅 functor record 需要（其余从 init.inferredType FuncSemType 自取）。
 std::string CodeGenerator::genErasedInitValue(const ASTNode& init,
-                                              const FuncSemType* sig) {
+                                              const FuncSemType* sig, FunctionGenContext& c) {
     const SemType* it = init.inferredType;
-    if (!it) return genExpr(init, false);
+    if (!it) return genExpr(init, false, c);
     // feature-21 P8 收口（s6-fix3，方案 B）：签名含**自由泛型**（rank-2 多态，
     // 如 `fun([T], fun(T)->U) -> [U]` 的 T/U 不属于任何模板上下文）的函数值
     // 无法擦除进 `Callable` ⇒ 由 **Sema 编译期拒绝**（StmtChecker 的
@@ -593,7 +594,7 @@ std::string CodeGenerator::genErasedInitValue(const ASTNode& init,
                     if (rtIt != registeredTypes_.end() && rtIt->second) {
                         ErasedWrapSpec sp;
                         sp.kind = 4;
-                        sp.expr = genExpr(init, false);
+                        sp.expr = genExpr(init, false, c);
                         sp.fnCppName = cid->name;
                         sp.sig = sig;
                         return genErasedWrap(sp);
@@ -615,16 +616,16 @@ std::string CodeGenerator::genErasedInitValue(const ASTNode& init,
             ErasedWrapSpec sp;
             sp.kind = 0;
             sp.sig = sig;
-            sp.expr = genExpr(init, false);
+            sp.expr = genExpr(init, false, c);
             return genErasedWrap(sp);
         }
-        return genExpr(init, false);
+        return genExpr(init, false, c);
     }
     // functor record → kind4（target = record 指针；adapt 转发 rec->invoke）
     if (auto* rs = dynamic_cast<const RecordSemType*>(it)) {
         ErasedWrapSpec sp;
         sp.kind = 4;
-        sp.expr = genExpr(init, false);
+        sp.expr = genExpr(init, false, c);
         sp.fnCppName = rs->canonicalName;
         sp.sig = sig;
         if (!sp.sig) {
@@ -660,7 +661,7 @@ std::string CodeGenerator::genErasedInitValue(const ASTNode& init,
                 if (auto mIt = recordMethods_.find(recKey); mIt != recordMethods_.end() && mIt->second.contains(ma->member)) {
                     // 方法值：receiver 表达式 + 指针类型
                     sp.kind = 3;
-                    sp.expr = genExpr(*ma->object, false);
+                    sp.expr = genExpr(*ma->object, false, c);
                     sp.recvCppType = ro->canonicalName + "*";
                     sp.member = ma->member;
                     sp.expr = genCallableObjValueWrap(sp);
@@ -671,10 +672,10 @@ std::string CodeGenerator::genErasedInitValue(const ASTNode& init,
         }
         // 其余函数值（闭包 IIFE / 函数值变量 / 返回函数值的调用）→ 直包其 CallableObj 值
         sp.kind = 0;
-        sp.expr = genExpr(init, false);
+        sp.expr = genExpr(init, false, c);
         return genErasedWrap(sp);
     }
-    return genExpr(init, false);   // 非函数形态（Sema 已拦截）
+    return genExpr(init, false, c);   // 非函数形态（Sema 已拦截）
 }
 
 } // namespace Aura

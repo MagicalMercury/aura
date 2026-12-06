@@ -25,11 +25,11 @@ int stringChainLen(const BinaryExpr& e) {
 // 原为 genBinaryExpr `+` 分支的局部 lambda（行为逐字等价）；提为成员供
 // genMethodCall 的泛型 cmp/to_string 分发共用。
 // ============================================================
-bool CodeGenerator::isUnboundGenericInScope(const SemType* type) const {
+bool CodeGenerator::isUnboundGenericInScope(const SemType* type, FunctionGenContext& c) const {
     if (!type) return false;
     auto* g = dynamic_cast<const GenericSemType*>(type);
     if (!g || !g->resolvedName.empty()) return false;
-    return std::ranges::any_of(currentTParams_, [&](const auto& tp) { return tp == g->name; });
+    return std::ranges::any_of(c.tParams, [&](const auto& tp) { return tp == g->name; });
 }
 
 // ============================================================
@@ -37,13 +37,13 @@ bool CodeGenerator::isUnboundGenericInScope(const SemType* type) const {
 // ============================================================
 
 std::vector<std::string> CodeGenerator::collectStringChain(const BinaryExpr& e,
-                                                           const bool isCoroutine) {
+                                                           const bool isCoroutine, FunctionGenContext& c) {
     std::vector<std::string> parts;
 
     // 递归左子树：仅当左子是 BinaryExpr(+) 时继续收集
     if (auto* leftBin = dynamic_cast<const BinaryExpr*>(e.left.get())) {
         if (leftBin->op == "+") {
-            auto sub = collectStringChain(*leftBin, isCoroutine);
+            auto sub = collectStringChain(*leftBin, isCoroutine, c);
             if (sub.empty()) return {};
             parts.insert(parts.end(), sub.begin(), sub.end());
         } else {
@@ -51,12 +51,12 @@ std::vector<std::string> CodeGenerator::collectStringChain(const BinaryExpr& e,
         }
     } else {
         // 叶子节点：直接收集（不验证类型）
-        parts.push_back(genExpr(*e.left, isCoroutine));
+        parts.push_back(genExpr(*e.left, isCoroutine, c));
     }
 
     // 右子节点：直接收集（不验证类型）
     // 类型判定延迟到 genBinaryExpr 生成 concat_multi 时处理
-    parts.push_back(genExpr(*e.right, isCoroutine));
+    parts.push_back(genExpr(*e.right, isCoroutine, c));
     return parts;
 }
 
@@ -83,7 +83,8 @@ bool CodeGenerator::isStringExprInChain(const std::string& s) const {
 // 二元 / 一元
 // ============================================================
 
-std::string CodeGenerator::genBinaryExpr(const BinaryExpr& e, bool isCoroutine) {
+std::string CodeGenerator::genBinaryExpr(const BinaryExpr& e, bool isCoroutine,
+                                         FunctionGenContext& c) {
     // bug-121 双保险：`===` 是编译期专用运算符（主闸门在 Sema::inferBinaryExpr）。
     // 若 Sema 报错后调用方仍继续生成，这里报同义诊断并返回安全占位，
     // **绝不生成 `a === b`**（C++ 无该运算符）。
@@ -93,21 +94,21 @@ std::string CodeGenerator::genBinaryExpr(const BinaryExpr& e, bool isCoroutine) 
     }
 
     // bug-64：比较（==/!=）一侧为裸 none()，另一侧为 Optional<T>（元素可为模板期
-    // 未绑定泛型名）时，把对端元素 C++ 名临时注入 currentReturnElem_，使 genCallExpr
+    // 未绑定泛型名）时，把对端元素 C++ 名临时注入 ctx().ret.elem，使 genCallExpr
     // none() 分支生成 make_none<elem>()（elem 为模板参数名时由 g++ 实例化推导）。
     // 仿 genConditionalExpr save/restore；注入须在 genExpr(left/right) 之前完成。
-    std::string savedElem = currentReturnElem_;
+    std::string savedElem = c.ret.elem;
     if (e.op == "==" || e.op == "!=") {
         std::string injectElem;
         if (isNoneCallExpr(*e.left) && e.right->inferredType)
-            injectElem = optionalElemCppName(e.right->inferredType);
+            injectElem = optionalElemCppName(e.right->inferredType, c);
         else if (isNoneCallExpr(*e.right) && e.left->inferredType)
-            injectElem = optionalElemCppName(e.left->inferredType);
-        if (!injectElem.empty()) currentReturnElem_ = injectElem;
+            injectElem = optionalElemCppName(e.left->inferredType, c);
+        if (!injectElem.empty()) c.ret.elem = injectElem;
     }
-    std::string left  = genExpr(*e.left, isCoroutine);
-    std::string right = genExpr(*e.right, isCoroutine);
-    currentReturnElem_ = savedElem;   // 恢复（left/right 已生成）
+    std::string left  = genExpr(*e.left, isCoroutine, c);
+    std::string right = genExpr(*e.right, isCoroutine, c);
+    c.ret.elem = savedElem;   // 恢复（left/right 已生成）
 
     // C5b: 比较符号 → Comparable 接口分发
     // 判定"record 实现 Comparable"查组合收集 interfaceImplementations_（含 "Comparable"），
@@ -136,7 +137,7 @@ std::string CodeGenerator::genBinaryExpr(const BinaryExpr& e, bool isCoroutine) 
                 // view() 构造视图，第二个操作数直接传 record 指针（视图方法参数 T=record*）
                 std::string callExpr = adapter + "::view(aura_rt::gcConstruct<"
                     + adapter + ">(&" + adapter + "::desc(), {0}))." + method + "({1})";
-                return genGcRootedArgs(cmpArgs, callExpr, isCoroutine);
+                return genGcRootedArgs(cmpArgs, callExpr, isCoroutine, c);
             }
         }
     }
@@ -147,7 +148,7 @@ std::string CodeGenerator::genBinaryExpr(const BinaryExpr& e, bool isCoroutine) 
     if (e.op == "+") {
         // 泛型模板参数短路（bug-15/bug-23 统一修复点）：left/right 任一操作数 inferredType
         // 为裸 GenericSemType（resolvedName 空 = 未实例化模板参数）且 name 属于当前模板
-        // 上下文 currentTParams_（泛型函数 DeclFun.cpp:66-67 / 泛型方法 :411-412 / 泛型闭包
+        // 上下文 ctx().tParams（泛型函数 DeclFun.cpp:66-67 / 泛型方法 :411-412 / 泛型闭包
         // ExprClosure.cpp:576-577 均压栈）→ 模板实例化前无法静态区分 T=string（GcString*）
         // 还是数值 → 生成 aura_rt::plus_generic，由 runtime if constexpr 延迟判定
         // （任一侧 string → concat，否则原生 +），经 genGcRootedArgs 包装（未绑定泛型实参
@@ -155,12 +156,12 @@ std::string CodeGenerator::genBinaryExpr(const BinaryExpr& e, bool isCoroutine) 
         // 必须置于 substring 判定之前：否则 `x + "!"` 仍被右侧 intern_string 子串抢先判
         // rightIsStr（bug-23 过度判定残留）。
         // （S2b：原局部 lambda 已提为成员 CodeGenerator::isUnboundGenericInScope，本文件顶部）
-        if (isUnboundGenericInScope(e.left->inferredType)
-            || isUnboundGenericInScope(e.right->inferredType)) {
+        if (isUnboundGenericInScope(e.left->inferredType, c)
+            || isUnboundGenericInScope(e.right->inferredType, c)) {
             std::vector<std::pair<std::string, const SemType*>> gcArgs;
             gcArgs.emplace_back(left, e.left->inferredType);
             gcArgs.emplace_back(right, e.right->inferredType);
-            return genGcRootedArgs(gcArgs, "aura_rt::plus_generic({0}, {1})", isCoroutine);
+            return genGcRootedArgs(gcArgs, "aura_rt::plus_generic({0}, {1})", isCoroutine, c);
         }
 
         bool leftIsStr  = left.find("aura_rt::make_string") != std::string::npos
@@ -207,7 +208,7 @@ std::string CodeGenerator::genBinaryExpr(const BinaryExpr& e, bool isCoroutine) 
         //    链长 < 3 时这些产物被丢弃 ⇒ 同一协程调用被求值两次（副作用重复执行；实测
         //    `str(bump(a))` 生成两份 co_await，第二份是死值）。故先纯结构量链长。
         if ((leftIsStr || rightIsStr) && stringChainLen(e) >= 3) {
-            auto chain = collectStringChain(e, isCoroutine);
+            auto chain = collectStringChain(e, isCoroutine, c);
             if (chain.size() >= 3 && isStringExprInChain(chain[0])) {
                 // 用 IIFE + GcRootHandle 包裹每个参数，compact 移动对象后自动更新指针
                 int hid = argHandleCounter_++;
@@ -237,7 +238,7 @@ std::string CodeGenerator::genBinaryExpr(const BinaryExpr& e, bool isCoroutine) 
             std::vector<std::pair<std::string, const SemType*>> gcArgs2;
             gcArgs2.emplace_back(left, e.left->inferredType);
             gcArgs2.emplace_back(right, e.right->inferredType);
-            return genGcRootedArgs(gcArgs2, "aura_rt::concat({0}, {1})", isCoroutine);
+            return genGcRootedArgs(gcArgs2, "aura_rt::concat({0}, {1})", isCoroutine, c);
         }
     }
 
@@ -279,7 +280,7 @@ std::string CodeGenerator::genBinaryExpr(const BinaryExpr& e, bool isCoroutine) 
             std::vector<std::pair<std::string, const SemType*>> gcArgs;
             gcArgs.emplace_back(left, e.left->inferredType);
             gcArgs.emplace_back(right, e.right->inferredType);
-            std::string eq = genGcRootedArgs(gcArgs, "aura_rt::string_eq({0}, {1})", isCoroutine);
+            std::string eq = genGcRootedArgs(gcArgs, "aura_rt::string_eq({0}, {1})", isCoroutine, c);
             return e.op == "!=" ? ("!" + eq) : eq;
         }
     }
@@ -293,8 +294,8 @@ std::string CodeGenerator::genBinaryExpr(const BinaryExpr& e, bool isCoroutine) 
     return "(" + left + " " + op + " " + right + ")";
 }
 
-std::string CodeGenerator::genUnaryExpr(const UnaryExpr& e, bool isCoroutine) {
-    const std::string operand = genExpr(*e.operand, isCoroutine);
+std::string CodeGenerator::genUnaryExpr(const UnaryExpr& e, bool isCoroutine, FunctionGenContext& c) {
+    const std::string operand = genExpr(*e.operand, isCoroutine, c);
     if (e.op == "not") return "!(" + operand + ")";
     return "(" + e.op + operand + ")";
 }

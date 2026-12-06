@@ -168,17 +168,17 @@ int firstCallLineOfStmt(const Stmt& stmt, const std::map<std::string, bool>& fns
 // ============================================================
 
 void CodeGenerator::genBlock(std::ostream& cpp, const BlockStmt& block,
-                              bool isCoroutine, bool opensScope) {
+                              bool isCoroutine, FunctionGenContext& c, bool opensScope) {
     // feature-14 U5（change.md §3.5「U5 驱动语句生成」）：块作用域帧。
     //
-    // ⚠️ 为什么不复用 futureVars_：它只跟踪「此刻活跃的 future」（消费点即 clear），
+    // ⚠️ 为什么不复用 ctx().futureVars：它只跟踪「此刻活跃的 future」（消费点即 clear），
     //    而块尾驱动需要「本块声明过的全部」（驱动幂等，已消费的重复驱动无害）。
     //    二者语义不同，故并行维护。
     futureBlockStack_.push_back(FutureBlockFrame{});
     futureBlockStack_.back().opensScope = opensScope;
 
     for (auto& s : block.stmts) {
-        if (s) genStmt(cpp, *s, isCoroutine);
+        if (s) genStmt(cpp, *s, isCoroutine, c);
     }
 
     FutureBlockFrame frame = std::move(futureBlockStack_.back());
@@ -209,7 +209,7 @@ void CodeGenerator::genBlock(std::ostream& cpp, const BlockStmt& block,
 // ============================================================
 
 void CodeGenerator::genStmt(std::ostream& cpp, const Stmt& stmt,
-                             bool isCoroutine) {
+                             bool isCoroutine, FunctionGenContext& c) {
     // feature-21 Phase 6（§2.15）：`CodeSpliceStmt` 应在 AnnotatePass 中被原地铺开；
     // 走到代码生成即为未解析泄漏 ⇒ 兜底报内部错误且不写任何 C++ 文本。
     if (dynamic_cast<const CodeSpliceStmt*>(&stmt)) {
@@ -231,41 +231,41 @@ void CodeGenerator::genStmt(std::ostream& cpp, const Stmt& stmt,
             writeLine(cpp, "aura_rt::setFrameLine(" + std::to_string(callLine) + ");");
     }
     if (auto* b = dynamic_cast<const BlockStmt*>(&stmt))
-        { for (auto& s : b->stmts) if (s) genStmt(cpp, *s, isCoroutine); return; }
+        { for (auto& s : b->stmts) if (s) genStmt(cpp, *s, isCoroutine, c); return; }
     if (auto* l = dynamic_cast<const LetDecl*>(&stmt))
-        { genLetStmt(cpp, *l); return; }
+        { genLetStmt(cpp, *l, c); return; }
     if (auto* cn = dynamic_cast<const ConstDecl*>(&stmt))
-        { genConstStmt(cpp, *cn); return; }
+        { genConstStmt(cpp, *cn, c); return; }
     if (auto* r = dynamic_cast<const ReturnStmt*>(&stmt))
-        { genReturnStmt(cpp, *r, isCoroutine); return; }
+        { genReturnStmt(cpp, *r, isCoroutine, c); return; }
     if (auto* t = dynamic_cast<const ThrowStmt*>(&stmt))
-        { genThrowStmt(cpp, *t); return; }
+        { genThrowStmt(cpp, *t, c); return; }
     if (auto* i = dynamic_cast<const IfStmt*>(&stmt))
-        { genIfStmt(cpp, *i, isCoroutine); return; }
+        { genIfStmt(cpp, *i, isCoroutine, c); return; }
     if (auto* w = dynamic_cast<const WhileStmt*>(&stmt))
-        { genWhileStmt(cpp, *w, isCoroutine); return; }
+        { genWhileStmt(cpp, *w, isCoroutine, c); return; }
     if (auto* f = dynamic_cast<const ForStmt*>(&stmt))
-        { genForStmt(cpp, *f, isCoroutine); return; }
+        { genForStmt(cpp, *f, isCoroutine, c); return; }
     if (auto* o = dynamic_cast<const LoopStmt*>(&stmt))
-        { genLoopStmt(cpp, *o, isCoroutine); return; }
+        { genLoopStmt(cpp, *o, isCoroutine, c); return; }
     if (dynamic_cast<const BreakStmt*>(&stmt))
         { genBreakStmt(cpp); return; }
     if (dynamic_cast<const ContinueStmt*>(&stmt))
         { genContinueStmt(cpp); return; }
     if (auto* tc = dynamic_cast<const TryCatchStmt*>(&stmt))
-        { genTryCatchStmt(cpp, *tc, isCoroutine); return; }
+        { genTryCatchStmt(cpp, *tc, isCoroutine, c); return; }
     if (auto* s = dynamic_cast<const SyncStmt*>(&stmt))
-        { genSyncStmt(cpp, *s, isCoroutine); return; }
+        { genSyncStmt(cpp, *s, isCoroutine, c); return; }
     if (auto* sf = dynamic_cast<const SyncForStmt*>(&stmt))
-        { genSyncForStmt(cpp, *sf, isCoroutine); return; }
+        { genSyncForStmt(cpp, *sf, isCoroutine, c); return; }
     if (auto* sp = dynamic_cast<const SpawnStmt*>(&stmt))
-        { genSpawnStmt(cpp, *sp, isCoroutine); return; }
+        { genSpawnStmt(cpp, *sp, isCoroutine, c); return; }
     if (auto* l = dynamic_cast<const LockStmt*>(&stmt))
-        { genLockStmt(cpp, *l, isCoroutine); return; }
+        { genLockStmt(cpp, *l, isCoroutine, c); return; }
     if (auto* m = dynamic_cast<const MatchStmt*>(&stmt))
-        { genMatchStmt(cpp, *m, isCoroutine); return; }
+        { genMatchStmt(cpp, *m, isCoroutine, c); return; }
     if (auto* e = dynamic_cast<const ExprStmt*>(&stmt))
-        { genExprStmt(cpp, *e, isCoroutine); return; }
+        { genExprStmt(cpp, *e, isCoroutine, c); return; }
 }
 
 // ============================================================

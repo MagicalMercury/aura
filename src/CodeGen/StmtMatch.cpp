@@ -10,8 +10,8 @@ namespace Aura {
 // ============================================================
 
 void CodeGenerator::genMatchStmt(std::ostream& cpp, const MatchStmt& stmt,
-                                  bool isCoroutine) {
-    std::string expr = genExpr(*stmt.expr, isCoroutine);
+                                  bool isCoroutine, FunctionGenContext& c) {
+    std::string expr = genExpr(*stmt.expr, isCoroutine, c);
 
     // 匹配值类别（依据 Sema inferredType）：
     //   - UnionSemType 含堆变体 → aura_rt::Variant<T...>*（->is<I>() / ->get<I>()）
@@ -50,7 +50,7 @@ void CodeGenerator::genMatchStmt(std::ostream& cpp, const MatchStmt& stmt,
     } else if (auto* u = dynamic_cast<const UnionSemType*>(mt)) {
 
         for (auto& v : u->variants) {
-            if (v && isUnionHeapVariant(v.get())) isVariantPtr = true;
+            if (v && isUnionHeapVariant(v.get(), &c.tParams)) isVariantPtr = true;
             variantCppTypes.push_back(v ? mapSemType(*v) : "void");
         }
     } else if (auto* os = dynamic_cast<const OptionalSemType*>(mt)) {
@@ -58,7 +58,7 @@ void CodeGenerator::genMatchStmt(std::ostream& cpp, const MatchStmt& stmt,
         // 步骤 5：提取 Optional 元素堆判定（binding 保护用）
         // isHeapSemType 为成员函数：定义于 ExprGen.cpp L12，声明于 CodeGen.h L257（跨文件调用无障碍）
         elemCppType = mapSemType(*os->elementType);
-        elemIsHeap = isHeapSemType(os->elementType.get());
+        elemIsHeap = isHeapSemType(os->elementType.get(), &c.tParams);
         if (!elemIsHeap && !elemCppType.empty() && elemCppType.back() == '*')
             elemIsHeap = true;  // C++ 名以 * 结尾回退判定
     } else if (auto* gs = dynamic_cast<const GenericSemType*>(mt)) {
@@ -71,7 +71,7 @@ void CodeGenerator::genMatchStmt(std::ostream& cpp, const MatchStmt& stmt,
             // 元素 C++ 名经 optionalElemCppName 提取（TypeMap.cpp:245-284）：对堆 record
             // 自动补 *、对接口/Iterator 值视图不加 *；元素堆判定走 * 后缀回退（与
             // OptionalSemType 分支的指针后缀回退一致；接口视图值拷贝不包裹）
-            elemCppType = optionalElemCppName(mt);
+            elemCppType = optionalElemCppName(mt, c);
             if (!elemCppType.empty() && elemCppType.back() == '*')
                 elemIsHeap = true;
         }
@@ -113,7 +113,7 @@ void CodeGenerator::genMatchStmt(std::ostream& cpp, const MatchStmt& stmt,
             return "true";  // 非联合 None：值恒为 None，直接命中
         }
 
-        const std::string litExpr = genExpr(*lit, isCoroutine);
+        const std::string litExpr = genExpr(*lit, isCoroutine, c);
         // 定位字面量对应的变体 C++ 类型（联合 / Variant 路径）
         auto findVariantIdx = [&]() -> int {
             std::string want;
@@ -348,9 +348,9 @@ void CodeGenerator::genMatchStmt(std::ostream& cpp, const MatchStmt& stmt,
             if (auto* b = dynamic_cast<const BlockStmt*>(body.get())) {
                 // feature-14 U5：match 分支体生成了自己的 `{}`（上方 branchIntro `{`）
                 // → opensScope=true，块内声明的 future 在该分支块尾驱动。
-                genBlock(cpp, *b, isCoroutine, /*opensScope=*/true);
+                genBlock(cpp, *b, isCoroutine, c, /*opensScope=*/true);
             } else {
-                std::string bodyExpr = genExpr(*body, isCoroutine);
+                std::string bodyExpr = genExpr(*body, isCoroutine, c);
                 writeLine(cpp, bodyExpr + ";");
             }
         }
@@ -382,9 +382,9 @@ void CodeGenerator::genMatchStmt(std::ostream& cpp, const MatchStmt& stmt,
 // ============================================================
 
 void CodeGenerator::genExprStmt(std::ostream& cpp, const ExprStmt& stmt,
-                                 const bool isCoroutine) {
+                                 const bool isCoroutine, FunctionGenContext& c) {
     if (stmt.expr)
-        writeLine(cpp, genExpr(*stmt.expr, isCoroutine) + ";");
+        writeLine(cpp, genExpr(*stmt.expr, isCoroutine, c) + ";");
 }
 
 } // namespace Aura

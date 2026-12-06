@@ -116,7 +116,8 @@ bool CodeGenerator::isValueSemType(const SemType* t) {
     return false;
 }
 
-std::string CodeGenerator::genMethodCall(const MethodCallExpr& e, bool isCoroutine) {
+std::string CodeGenerator::genMethodCall(const MethodCallExpr& e, bool isCoroutine,
+                                         FunctionGenContext& c) {
 
     // 🔴 硬约束 (c)（A-1 撤销后两形态统一）：enum 接收者恒为【值语义】⇒ 成员访问运算符必须 `.`。
     //   形态 1（壳的静态单例 `Color::Red`）与形态 2（`static const ErrorCode not_found;`）
@@ -126,7 +127,7 @@ std::string CodeGenerator::genMethodCall(const MethodCallExpr& e, bool isCorouti
     // P4：联合接收者动态分派——receiver 是 UnionSemType 时生成运行时类型判定分派
     if (e.object && e.object->inferredType) {
         if (auto* u = dynamic_cast<const UnionSemType*>(e.object->inferredType))
-            return genUnionDispatch(e, *u, isCoroutine);
+            return genUnionDispatch(e, *u, isCoroutine, c);
     }
     // enum 接收者（§4.4-⑪）：**不做任何调用改写**（A-1 已撤销——方法挂在壳 struct 上，走
     // 既有成员函数通路），只把 access 钉成 `.`。
@@ -137,17 +138,17 @@ std::string CodeGenerator::genMethodCall(const MethodCallExpr& e, bool isCorouti
     if (enumReceiverOf(e)) enumValueReceiver = true;
 
     // feature-21 Phase 7（Q1-C′）：泛型 T 上的 cmp/to_string ⇒ runtime if constexpr 分派
-    if (e.object && isUnboundGenericInScope(e.object->inferredType)) {
+    if (e.object && isUnboundGenericInScope(e.object->inferredType, c)) {
         if (e.method == "cmp" && e.args.size() == 1) {
             std::vector<std::pair<std::string, const SemType*>> gcArgs;
-            gcArgs.emplace_back(genExpr(*e.object, isCoroutine), e.object->inferredType);
-            gcArgs.emplace_back(genExpr(*e.args[0], isCoroutine), e.args[0]->inferredType);
-            return genGcRootedArgs(gcArgs, "aura_rt::compare_any({0}, {1})", isCoroutine);
+            gcArgs.emplace_back(genExpr(*e.object, isCoroutine, c), e.object->inferredType);
+            gcArgs.emplace_back(genExpr(*e.args[0], isCoroutine, c), e.args[0]->inferredType);
+            return genGcRootedArgs(gcArgs, "aura_rt::compare_any({0}, {1})", isCoroutine, c);
         }
         if (e.method == "to_string" && e.args.empty()) {
             std::vector<std::pair<std::string, const SemType*>> gcArgs;
-            gcArgs.emplace_back(genExpr(*e.object, isCoroutine), e.object->inferredType);
-            return genGcRootedArgs(gcArgs, "aura_rt::to_string_any({0})", isCoroutine);
+            gcArgs.emplace_back(genExpr(*e.object, isCoroutine, c), e.object->inferredType);
+            return genGcRootedArgs(gcArgs, "aura_rt::to_string_any({0})", isCoroutine, c);
         }
     }
 
@@ -181,7 +182,7 @@ std::string CodeGenerator::genMethodCall(const MethodCallExpr& e, bool isCorouti
                 // sync.Channel<T>(cap) 带参构造
                 if (e.method == "Channel") {
                     std::string targ = expectedTemplateArgs_.empty() ? "int32_t" : expectedTemplateArgs_[0];
-                    std::string cap = genExpr(*e.args[0], isCoroutine);
+                    std::string cap = genExpr(*e.args[0], isCoroutine, c);
                     std::string result = "aura_rt::make_thread_channel<" + targ + ">(" + cap + ")";
                     // 跟踪为 channel 变量（for-in 展开用）
                     if (!currentLetName_.empty()) {
@@ -193,7 +194,7 @@ std::string CodeGenerator::genMethodCall(const MethodCallExpr& e, bool isCorouti
         }
     }
 
-    std::string obj = genExpr(*e.object, isCoroutine);
+    std::string obj = genExpr(*e.object, isCoroutine, c);
 
     // ============================================================
     // feature-21 P8 阶段 2 补批 2（T3 的 CodeGen 侧）：`Any` 接收者的方法调用
@@ -214,7 +215,7 @@ std::string CodeGenerator::genMethodCall(const MethodCallExpr& e, bool isCorouti
             const SemType* inner = anyT->inner.get();
             while (inner && dynamic_cast<const AnySemType*>(inner))
                 inner = static_cast<const AnySemType*>(inner)->inner.get();
-            if (inner) obj = genAnyBoxing(*inner, obj);
+            if (inner) obj = genAnyBoxing(*inner, obj, c);
         }
     }
     std::ostringstream oss;
@@ -240,7 +241,7 @@ std::string CodeGenerator::genMethodCall(const MethodCallExpr& e, bool isCorouti
         std::vector<std::string> iArgs;
         std::vector<const SemType*> iArgTypes;   // 包装后的实参类型标记（nullptr = 非堆）
         for (const auto & i : e.args) {
-            std::string arg = genExpr(*i, isCoroutine);
+            std::string arg = genExpr(*i, isCoroutine, c);
             const SemType* argTy = i->inferredType;
             // feature-06（D1）：runtime Iterator 新路径形态（MapFnIter/FilterFnIter/
             // FuncFnIter，iterator.h）直接以 CallableObj<...>* 指针槽装载（GC 堆回调，
@@ -269,8 +270,8 @@ std::string CodeGenerator::genMethodCall(const MethodCallExpr& e, bool isCorouti
         auto monoWrapArg = [&](size_t i, const std::string& expr) -> std::string {
             const SemType* at = typedArg(i);
             auto* fst = at ? dynamic_cast<const FuncSemType*>(at) : nullptr;
-            if (!fst || !funcTypeHasOwnUnboundGeneric(fst)) return expr;
-            std::string tCpp = iteratorElemCppOf(e.object->inferredType);
+            if (!fst || !funcTypeHasOwnUnboundGeneric(fst, &c.tParams)) return expr;
+            std::string tCpp = iteratorElemCppOf(e.object->inferredType, c);
             if (tCpp.empty()) return expr;
             std::string uCpp;
             if (auto* gt = dynamic_cast<const GenericSemType*>(fst->returnType.get())) {
@@ -288,7 +289,7 @@ std::string CodeGenerator::genMethodCall(const MethodCallExpr& e, bool isCorouti
                 if (isOwnParam && gt->resolvedName.empty()) uCpp = tCpp;
             } else if (fst->returnType) {
                 uCpp = mapSemType(*fst->returnType);
-                for (const auto& tp : currentTParams_)
+                for (const auto& tp : c.tParams)
                     if (uCpp == tp) { uCpp.clear(); break; }
             }
             if (uCpp.empty()) return expr;
@@ -309,7 +310,7 @@ std::string CodeGenerator::genMethodCall(const MethodCallExpr& e, bool isCorouti
                 retIsOptional = dynamic_cast<const OptionalSemType*>(rt)
                     || (dynamic_cast<const GenericSemType*>(rt)
                         && dynamic_cast<const GenericSemType*>(rt)->name == "Optional");
-                if (retIsOptional) elem = optionalElemCppName(rt);
+                if (retIsOptional) elem = optionalElemCppName(rt, c);
             }
             if (retIsOptional && elem.empty()) {
                 error(e, "cannot infer element type of closure return for 'Iterator.from'; "
@@ -327,7 +328,7 @@ std::string CodeGenerator::genMethodCall(const MethodCallExpr& e, bool isCorouti
             std::vector<std::pair<std::string, const SemType*>> gArgs;
             gArgs.emplace_back(obj, e.object->inferredType);
             gArgs.emplace_back(iArgs[0], typedArg(0));
-            return genGcRootedArgs(gArgs, call, isCoroutine);
+            return genGcRootedArgs(gArgs, call, isCoroutine, c);
         }
         if (e.method == "filter" && iArgs.size() == 1) {
             std::string call = "aura_rt::make_filter(" + obj + ", "
@@ -335,13 +336,13 @@ std::string CodeGenerator::genMethodCall(const MethodCallExpr& e, bool isCorouti
             std::vector<std::pair<std::string, const SemType*>> gArgs;
             gArgs.emplace_back(obj, e.object->inferredType);
             gArgs.emplace_back(iArgs[0], typedArg(0));
-            return genGcRootedArgs(gArgs, call, isCoroutine);
+            return genGcRootedArgs(gArgs, call, isCoroutine, c);
         }
         if (e.method == "collect" && iArgs.empty()) {
             std::string call = "aura_rt::collect_all(" + obj + ")";
             std::vector<std::pair<std::string, const SemType*>> gArgs;
             gArgs.emplace_back(obj, e.object->inferredType);
-            return genGcRootedArgs(gArgs, call, isCoroutine);
+            return genGcRootedArgs(gArgs, call, isCoroutine, c);
         }
         if (e.method == "next" && iArgs.empty()) {
             // 视图直接调用 next()：值视图 {nextFn, self} 的运行时方法（与 for-in
@@ -351,7 +352,7 @@ std::string CodeGenerator::genMethodCall(const MethodCallExpr& e, bool isCorouti
             std::string call = obj + ".next()";
             std::vector<std::pair<std::string, const SemType*>> gArgs;
             gArgs.emplace_back(obj, e.object->inferredType);
-            return genGcRootedArgs(gArgs, call, isCoroutine);
+            return genGcRootedArgs(gArgs, call, isCoroutine, c);
         }
     }
 
@@ -410,7 +411,7 @@ std::string CodeGenerator::genMethodCall(const MethodCallExpr& e, bool isCorouti
         std::vector<std::pair<std::string, const SemType*>> syncArgs;
         for (size_t i = 0; i < e.args.size(); ++i) {
             auto [wexpr, wtype] =
-                ioPathWrap(i, genExpr(*e.args[i], false), e.args[i]->inferredType);
+                ioPathWrap(i, genExpr(*e.args[i], false, c), e.args[i]->inferredType);
             syncArgExprs.push_back(wexpr);
             syncArgs.emplace_back(wexpr, wtype);
         }
@@ -421,7 +422,7 @@ std::string CodeGenerator::genMethodCall(const MethodCallExpr& e, bool isCorouti
             rawOss << "{" << i << "}";
         }
         rawOss << ")";
-        return genGcRootedArgs(syncArgs, rawOss.str(), false);
+        return genGcRootedArgs(syncArgs, rawOss.str(), false, c);
     }
 
     // io.* 调用需要 co_await（仅对有异步版本的方法）
@@ -499,7 +500,7 @@ std::string CodeGenerator::genMethodCall(const MethodCallExpr& e, bool isCorouti
     //    Io 异步方法与 channel 的 send/receive **不延迟**——它们不是「返回值被当值消费
     //    的协程调用」，而是内建挂起点（sync 块内若延迟就成了未消费的 task，语义错）。
     bool deferredBySyncBlock = false;
-    if (needAwait && isCoroutine && isDeferredCoroutineCall()) {
+    if (needAwait && isCoroutine && isDeferredCoroutineCall(c)) {
         bool isBuiltinAsync = isIoCall
             && BuiltinRegistry::get().methodHasAsync("Io", e.method);
         bool isCoroChannel = false;
@@ -562,7 +563,7 @@ std::string CodeGenerator::genMethodCall(const MethodCallExpr& e, bool isCorouti
                 access = "::";
             } else if (valueTypeVarNames_.contains(id->name)) {
                 access = ".";
-            } else if (id->name == currentReceiverName_ && receiverMapsToViewValue()) {
+            } else if (id->name == c.receiverName && receiverMapsToViewValue(c)) {
                 // feature-12 批次 3（5.1）：接口默认方法 receiver —— genIdentifier
                 // 产出的是 `_self_root.get()`（栈上视图【值】拷贝），成员访问用 `.`
                 //（视图是值类型，C++ 不允许 ->）。与 genIdentifier 同源判定
@@ -669,12 +670,12 @@ std::string CodeGenerator::genMethodCall(const MethodCallExpr& e, bool isCorouti
             if (cmPIt != crossModuleParamSemTypes_.end()) {
                 auto fnPIt = cmPIt->second.find(e.method);
                 if (fnPIt != cmPIt->second.end())
-                    collectDefaultArgGenericMapFromSemTypes(fnPIt->second, e.args, cmMat);
+                    collectDefaultArgGenericMapFromSemTypes(fnPIt->second, e.args, cmMat, c);
             }
         }
     }
     for (size_t i = 0; i < e.args.size(); ++i) {
-        std::string marg = genExpr(*e.args[i], isCoroutine);
+        std::string marg = genExpr(*e.args[i], isCoroutine, c);
         // G3：接口参数转换——record 实参直传接口视图形参 → genRecordToViewIIFE
         // （gcConstruct 适配器 + ::view，与 genCallExpr fnInterfaceParams_ 同构）。
         // 视图变量实参（InterfaceSemType）透传不二次包装；Optional/Union 形参
@@ -752,7 +753,7 @@ std::string CodeGenerator::genMethodCall(const MethodCallExpr& e, bool isCorouti
                                 // 装箱（genAnyBoxing 唯一通道，change.md §2.8 ①）。
                                 if (paramCpp == "aura_rt::reflect::Any") {
                                     std::string anyBoxed = genAnyParamBoxing(
-                                        paramCpp, *e.args[i], marg);
+                                        paramCpp, *e.args[i], marg, c);
                                     if (!anyBoxed.empty()) marg = anyBoxed;
                                     // 标量 Any 形参 ⇒ Any 值实参 ⇒ 非堆（mArgType → nullptr）
                                     if (!anyBoxed.empty()
@@ -765,7 +766,7 @@ std::string CodeGenerator::genMethodCall(const MethodCallExpr& e, bool isCorouti
                                 if (boxable
                                     && paramCpp == "aura_rt::Array<aura_rt::reflect::Any>*") {
                                     if (auto* listArg = dynamic_cast<const ListExpr*>(e.args[i].get())) {
-                                        std::string anyList = genAnyElemListExpr(*listArg, isCoroutine);
+                                        std::string anyList = genAnyElemListExpr(*listArg, isCoroutine, c);
                                         if (!anyList.empty()) marg = anyList;
                                     }
                                     boxable = false;
@@ -773,7 +774,7 @@ std::string CodeGenerator::genMethodCall(const MethodCallExpr& e, bool isCorouti
                             }
                             if (boxable) {
                                 std::string boxed = genParamBoxing(
-                                    paramCpp, *e.args[i], isCoroutine);
+                                    paramCpp, *e.args[i], isCoroutine, c);
                                 if (!boxed.empty()) marg = boxed;
                             }
                         }
@@ -792,7 +793,7 @@ std::string CodeGenerator::genMethodCall(const MethodCallExpr& e, bool isCorouti
                     const std::string& ptn = bfn->params[i].typeName;
                     if (ptn == "Any") {
                         std::string anyBoxed = genAnyParamBoxing(
-                            "aura_rt::reflect::Any", *e.args[i], marg);
+                            "aura_rt::reflect::Any", *e.args[i], marg, c);
                         if (!anyBoxed.empty()) marg = anyBoxed;
                         // 标量 Any 形参 ⇒ Any 值实参 ⇒ 非堆（mArgType → nullptr）
                         if (!anyBoxed.empty()
@@ -800,7 +801,7 @@ std::string CodeGenerator::genMethodCall(const MethodCallExpr& e, bool isCorouti
                             anyValueArgs.insert(i);
                     } else if (ptn == "[Any]") {
                         if (auto* listArg = dynamic_cast<const ListExpr*>(e.args[i].get())) {
-                            std::string anyList = genAnyElemListExpr(*listArg, isCoroutine);
+                            std::string anyList = genAnyElemListExpr(*listArg, isCoroutine, c);
                             if (!anyList.empty()) marg = anyList;
                         }
                     }
@@ -818,7 +819,7 @@ std::string CodeGenerator::genMethodCall(const MethodCallExpr& e, bool isCorouti
             // （`type Box { … fun put(x: Any) }` / `b.put(5)`）。方法形参 C++ 类型表
             // methodParamCppTypes_ 已存在（DeclFun.cpp:431-440 在 A 遍注册）⇒ 直接复用。
             if (pCpp == "aura_rt::reflect::Any") {
-                std::string anyBoxed = genAnyParamBoxing(pCpp, *e.args[i], marg);
+                std::string anyBoxed = genAnyParamBoxing(pCpp, *e.args[i], marg, c);
                 if (!anyBoxed.empty()) marg = anyBoxed;
                 // 形参是标量 Any ⇒ 实参求值结果是 Any **值**（装箱结果 / 透传的 Any 变量）
                 // ⇒ 登记为非堆（mArgType 对这些位返回 nullptr，防 GcRootHandle<Any> 坏根）
@@ -828,11 +829,11 @@ std::string CodeGenerator::genMethodCall(const MethodCallExpr& e, bool isCorouti
             } else if (pCpp == "aura_rt::Array<aura_rt::reflect::Any>*") {
                 // 方法形参 `[Any]` + 列表字面量 → 元素装箱（与 T1 同通道）
                 if (auto* listArg = dynamic_cast<const ListExpr*>(e.args[i].get())) {
-                    std::string anyList = genAnyElemListExpr(*listArg, isCoroutine);
+                    std::string anyList = genAnyElemListExpr(*listArg, isCoroutine, c);
                     if (!anyList.empty()) marg = anyList;
                 }
             } else {
-                std::string boxed = genParamBoxing(pCpp, *e.args[i], isCoroutine);
+                std::string boxed = genParamBoxing(pCpp, *e.args[i], isCoroutine, c);
                 if (!boxed.empty()) marg = boxed;
             }
         }
@@ -851,7 +852,7 @@ std::string CodeGenerator::genMethodCall(const MethodCallExpr& e, bool isCorouti
                     // ② 形参 C++ 类型（经 instantiateMethodParamCpp 在调用点实例化后）
                     //   以 "aura_rt::CallableObj<" 开头。二者同时满足才包。
                     // U/T 从该形参类型串剥出（"CallableObj<U, T>*" → "U"/"T"）。
-                    std::string de = genExpr(*mmIt->second[k], isCoroutine);
+                    std::string de = genExpr(*mmIt->second[k], isCoroutine, c);
                     if (bool isFProd = de.find("__GcUClosure_") != std::string::npos) {
                         // 形参 C++ 类型（键与装箱同源：原键优先，fallback 声明件）
                         auto kIt = methodParamCppTypes_.find(recvTypeKey + "." + e.method);
@@ -927,7 +928,7 @@ std::string CodeGenerator::genMethodCall(const MethodCallExpr& e, bool isCorouti
                         }
                     std::map<std::string, std::string> savedMat;
                     if (hasFunDefault && psts) {
-                        collectDefaultArgGenericMapFromSemTypes(*psts, e.args, materialized);
+                        collectDefaultArgGenericMapFromSemTypes(*psts, e.args, materialized, c);
                         if (!materialized.empty()) {
                             savedMat = defaultArgMaterializedTypes_;
                             defaultArgMaterializedTypes_ = materialized;
@@ -935,7 +936,7 @@ std::string CodeGenerator::genMethodCall(const MethodCallExpr& e, bool isCorouti
                     }
                     for (size_t k = e.args.size(); k < fnIt->second.size(); ++k) {
                         if (!fnIt->second[k]) continue;
-                        std::string marg = genExpr(*fnIt->second[k], isCoroutine);
+                        std::string marg = genExpr(*fnIt->second[k], isCoroutine, c);
                         if (!materialized.empty() && psts && k < psts->size()
                             && dynamic_cast<const FuncSemType*>((*psts)[k]))
                             marg = mapSemType(*(*psts)[k]) + "(" + marg + ")";
@@ -1005,7 +1006,7 @@ std::string CodeGenerator::genMethodCall(const MethodCallExpr& e, bool isCorouti
             auto [wexpr, wtype] = ioPathWrap(i, mArgExprs[i], mArgType(i));
             ioArgs.emplace_back(wexpr, wtype);
         }
-        return genGcRootedArgs(ioArgs, buildRawCall(), isCoroutine);
+        return genGcRootedArgs(ioArgs, buildRawCall(), isCoroutine, c);
     }
     // feature-21 P8 阶段 3：**VariantSpec** 接收者**不包 GC 根**——
     //   `aura_rt::reflect::VariantSpec` 是 8 字节 POD 句柄（{const VariantInfo*}），C++ 类型
@@ -1027,11 +1028,11 @@ std::string CodeGenerator::genMethodCall(const MethodCallExpr& e, bool isCorouti
     // 既有判据（阶段 2 之前）：静态类型非堆 ⇒ 不根（Any / enum / int/float/bool / Iterator）。
     if (recvNeedsNoRoot
         || (e.object.get() && e.object->inferredType
-            && !isHeapSemType(e.object->inferredType))) {
+            && !isHeapSemType(e.object->inferredType, &c.tParams))) {
         std::vector<std::pair<std::string, const SemType*>> valArgs;
         for (size_t i = 0; i < mArgExprs.size(); ++i)
             valArgs.emplace_back(mArgExprs[i], mArgType(i));
-        return genGcRootedArgs(valArgs, buildRawCall(), isCoroutine);
+        return genGcRootedArgs(valArgs, buildRawCall(), isCoroutine, c);
     }
 
     // 堆类型对象或参数 → GcRootHandle 保护
@@ -1055,7 +1056,7 @@ std::string CodeGenerator::genMethodCall(const MethodCallExpr& e, bool isCorouti
         }
         gcCall << ")";
     }
-    std::string callResult = genGcRootedArgs(gcArgs, gcCall.str(), isCoroutine);
+    std::string callResult = genGcRootedArgs(gcArgs, gcCall.str(), isCoroutine, c);
 
     return callResult;
 }

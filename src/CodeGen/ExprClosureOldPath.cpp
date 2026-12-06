@@ -23,7 +23,7 @@ namespace Aura {
 //     funcTypeHasOwnUnboundGeneric）逐域迁出。
 //   - 批次 3 · 5.2 收口（2026-09-16）：旧路径 `genOldPathLambda`（415 行模板 lambda
 //     生成器）**正式删除**。最后一个形态（函数式类型别名引入外层模板参数，
-//     如 `Mapper<A,U>`）由**方案 D「借用参数」**解决：被 currentTParams_ 剔除的
+//     如 `Mapper<A,U>`）由**方案 D「借用参数」**解决：被 ctx().tParams 剔除的
 //     泛型名提升为**类模板参数**——A 在文件作用域是形式参数（占位符，不引用外层），
 //     实例化点在方法体内（A 可见）完成绑定。
 //
@@ -34,7 +34,8 @@ namespace Aura {
 // 闭包是否属 F 域（genGcUClosure）——分流点（ExprClosure.cpp）与入口守卫
 // （下方 genGcUClosure）共调本函数，避免"两处判据拷贝、改动需双改"。
 bool CodeGenerator::isFClosureDomain(const ClosureGenericInfo& gen,
-                                     const FuncSemType* inferFst) const {
+                                     const FuncSemType* inferFst,
+                                     const std::vector<std::string>* tParams) const {
     // ① 闭包自身泛型非空
     if (!gen.genericParams.empty() || !gen.returnOnlyGenerics.empty())
         return true;
@@ -44,18 +45,19 @@ bool CodeGenerator::isFClosureDomain(const ClosureGenericInfo& gen,
         for (const size_t ci : gen.callableParamIndices) {
             if (ci >= inferFst->paramTypes.size()) continue;
             if (auto* pfs = dynamic_cast<const FuncSemType*>(inferFst->paramTypes[ci].get()))
-                if (funcTypeHasOwnUnboundGeneric(pfs)) return true;
+                if (funcTypeHasOwnUnboundGeneric(pfs, tParams)) return true;
         }
     }
     return false;
 }
 
-std::string CodeGenerator::genGcUClosure(const FunExpr& e,
+CodeGenerator::ClosureExprResult CodeGenerator::genGcUClosure(const FunExpr& e,
                                          const ClosureCaptureInfo& cap,
                                          const ClosureGenericInfo& gen,
                                          bool /*needsMutable*/,
                                          const std::set<std::string>& calledCaptures,
-                                         bool closureIsCoro) {    // 绑定只读别名。
+                                         bool closureIsCoro,
+                                         FunctionGenContext& c) {    // 绑定只读别名。
     const std::vector<std::string>& captures = cap.captures;
     bool needsThisCapture = cap.needsThisCapture;
     const std::set<std::string>& genericParams = gen.genericParams;
@@ -69,15 +71,15 @@ std::string CodeGenerator::genGcUClosure(const FunExpr& e,
     // 守卫判据改为共调 `isFClosureDomain`（与分流点同源），消除"两处拷贝、改动需双改"
     // 的隐患（实测漏改过一次，被本守卫拦下）。方案 D 扩展的「形参含未绑定泛型」
     // 也自动纳入两处。
-    if (!isFClosureDomain(gen, dynamic_cast<const FuncSemType*>(e.inferredType))) {
+    if (!isFClosureDomain(gen, dynamic_cast<const FuncSemType*>(e.inferredType), &c.tParams)) {
         error(e, "internal: genGcUClosure received a non-generic closure "
                  "(F path serves the generic domain only; "
                  "interface-receiver must route to CallableObj / view-slot path)");
     }
-    if (cap.needsThisCapture && currentReceiverCppType_.empty()) {
+    if (cap.needsThisCapture && c.receiverCppType.empty()) {
         error(e, "internal: genGcUClosure received an interface-default-method "
                  "receiver closure without a receiver C++ type "
-                 "(needs view-slot path: currentReceiverCppType_ must be set by "
+                 "(needs view-slot path: receiverCppType must be set by "
                  "DeclGen's default-method branch)");
     }
     // 唯一编号（确定性：按生成顺序递增，产物可逐字 diff）
@@ -122,7 +124,7 @@ std::string CodeGenerator::genGcUClosure(const FunExpr& e,
     // 语义同构：模板 lambda 对 A 是「名字借用」，D 实现为「类模板参数 + 实例化点绑定」。
     std::vector<std::string> borrowedGenerics;
     for (auto it = fGenericParams.begin(); it != fGenericParams.end(); ) {
-        if (std::ranges::find(currentTParams_, *it) != currentTParams_.end()) {
+        if (std::ranges::find(c.tParams, *it) != c.tParams.end()) {
             borrowedGenerics.push_back(*it);   // 方案 D：收集而非丢弃
             it = fGenericParams.erase(it);
         } else {
@@ -144,11 +146,11 @@ std::string CodeGenerator::genGcUClosure(const FunExpr& e,
     if (needsThisCapture) {
         // receiver 槽：类型 = receiver C++ 类型（接口默认方法形态下为空——
         // 分流已排除；此处兜底保持原行为不崩）。
-        slots.push_back({.auraKey = safeName(currentReceiverName_), .slotName = "cap_recv",
-                         .cppType = currentReceiverCppType_ + "*", .initExpr = receiverThisSourceExpr()});
+        slots.push_back({.auraKey = safeName(c.receiverName), .slotName = "cap_recv",
+                         .cppType = c.receiverCppType + "*", .initExpr = receiverThisSourceExpr(c)});
     }
     for (auto& cn : captures) {
-        if (needsThisCapture && cn == currentReceiverName_) continue;
+        if (needsThisCapture && cn == c.receiverName) continue;
         std::string sn = safeName(cn);
         const std::string nestedSrc = nestedSlotExpr(sn);
         // 递归自引用捕获（let 变量被自身闭包引用）→ 基类指针槽，IIFE 尾部自填
@@ -226,7 +228,7 @@ std::string CodeGenerator::genGcUClosure(const FunExpr& e,
     // ⚠️ 旧路径的 `-> auto`（invoke_result_t 兜底）在 F 下不可用（成员模板返回
     // auto 合法，但 returnOnlyGenerics 的 using 声明机制已随之消失）——改用
     // decltype(auto) 由闭包体自身推导。
-    currentCoroTaskRetCpp_ = closureIsCoro
+    c.ret.coroTaskRetCpp = closureIsCoro
         ? (e.returnType ? mapType(*e.returnType) : std::string("void"))
         : std::string();
     std::string retSig;
@@ -274,24 +276,19 @@ std::string CodeGenerator::genGcUClosure(const FunExpr& e,
     auto savedClosureRootTypes = gcRootTypes_;
     auto savedViewRootVars = viewRootVarNames_;
     auto savedViewRootTypes = viewRootTypes_;
-    auto savedReturnElem = currentReturnElem_;
-    auto savedReturnCppType = currentReturnCppType_;
-    auto savedRetVariantTypes = std::move(currentReturnVariantCppTypes_);
-    auto savedHasNoneVariant = currentReturnHasNoneVariant_;
-    auto savedCoroTaskRet = currentCoroTaskRetCpp_;
+    // feature-15 S3a-1：返回族整体快照（原 5 个散装 savedXxx）。
+    // ⚠️ 必须在下方覆盖 ctx().ret 之前存 —— makeClosureReturnCtx 要读父值。
+    auto savedRet = c.ret;
     auto savedClosureCallableVars = callableObjVars_;
     auto savedSlotTypes = std::move(currentClosureSlotTypes_);
-    auto savedClosureTParams = currentTParams_;
-    if (!closureIsCoro) currentCoroTaskRetCpp_.clear();
-    currentReturnVariantCppTypes_.clear();
-    currentReturnHasNoneVariant_ = false;
-    currentReturnElem_ = optionalElemOf(e.returnType.get());
-    currentReturnCppType_ = (retSig == "void" || retSig == "decltype(auto)")
-        ? std::string() : retSig;
-    if (currentReturnCppType_ == "decltype(auto)") currentReturnCppType_.clear();
+    auto savedClosureTParams = c.tParams;
+    // feature-15 S3a-1：6 行散装赋值 → 1 次整体替换。
+    // 末行原本还有 `if (cppType == "decltype(auto)") clear();` —— 第一步三元已把
+    // decltype(auto) 变成空串，第二步恒假，故被 makeClosureReturnCtx 直接吞并。
+    c.ret = makeClosureReturnCtx(e, retSig, closureIsCoro, savedRet);
 
     // 模板参数压栈（M4/M5：内层闭包引用外层泛型时复用外层模板参数）
-    for (auto& g : ownGenerics) currentTParams_.push_back(g);
+    for (auto& g : ownGenerics) c.tParams.push_back(g);
 
     int savedIndent = indentLevel_;
     indentLevel_ = 2;                     // struct 内成员函数体缩进
@@ -320,7 +317,7 @@ std::string CodeGenerator::genGcUClosure(const FunExpr& e,
             callableObjVars_.insert(safeName(e.params[pi].name));
     }
     for (auto& st : e.body->stmts) {
-        if (st) genStmt(hdr, *st, /*isCoroutine=*/closureIsCoro);
+        if (st) genStmt(hdr, *st, /*isCoroutine=*/closureIsCoro, c);
     }
     bool lastIsReturn = !e.body->stmts.empty()
         && dynamic_cast<const ReturnStmt*>(e.body->stmts.back().get());
@@ -438,14 +435,10 @@ std::string CodeGenerator::genGcUClosure(const FunExpr& e,
     gcRootTypes_ = savedClosureRootTypes;
     viewRootVarNames_ = savedViewRootVars;
     viewRootTypes_ = savedViewRootTypes;
-    currentReturnElem_ = savedReturnElem;
-    currentReturnCppType_ = savedReturnCppType;
-    currentReturnVariantCppTypes_ = std::move(savedRetVariantTypes);
-    currentReturnHasNoneVariant_ = savedHasNoneVariant;
-    currentCoroTaskRetCpp_ = savedCoroTaskRet;
+    c.ret = std::move(savedRet);   // feature-15 S3a-1：返回族整体恢复
     callableObjVars_ = savedClosureCallableVars;
     currentClosureSlotTypes_ = std::move(savedSlotTypes);
-    currentTParams_ = savedClosureTParams;
+    c.tParams = savedClosureTParams;
 
     // ============================================================
     // 第二段：impl 侧使用形态 —— gcConstruct<__GcUClosure_N<槽型...>>() + 填槽
@@ -518,12 +511,12 @@ std::string CodeGenerator::genGcUClosure(const FunExpr& e,
     indentLevel_--;
     oss << indentStr() << "}()";
 
-    // F 形态信号回填（StmtLet 根化 / ExprCall 调用形态用）
-    lastClosureIsCoro_ = false;          // F 路径恒非旧协程 lambda
-    lastClosureIsCoroTask_ = closureIsCoro;
-    lastClosureIsGcU_ = true;
-    lastClosureGcUBase_ = instType;
-    return oss.str();
+    // F 形态信号（StmtLet 根化 / ExprCall 调用形态用）。isCoro 恒 false——
+    // F 路径恒非旧协程 lambda。
+    // feature-15 S2-3：原「成员回填 + 结构体返回」双写已收敛为**只返回结构体**。
+    return {oss.str(),
+            ClosureProps{false, closureIsCoro, /*isGcU=*/true, instType,
+                         /*cppBaseIsCoro=*/false, std::string()}};
 }
 
 } // namespace Aura

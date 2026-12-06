@@ -134,11 +134,12 @@ static std::vector<std::string> splitCppTemplateArgs(const std::string& s) {
 // 非 Optional/Variant 形参或提取失败 → 返回 ""（不装箱）。
 std::string CodeGenerator::genParamBoxing(const std::string& paramCpp,
                                           const ASTNode& arg,
-                                          bool isCoroutine) {
+                                          bool isCoroutine,
+                                          FunctionGenContext& c) {
     if (paramCpp.rfind("aura_rt::Optional<", 0) == 0
         && !paramCpp.empty() && paramCpp.back() == '*') {
         if (const std::string elem = optionalElemFromParamCpp(paramCpp); !elem.empty())
-            return genOptionalTargetInit(arg, elem, isCoroutine);
+            return genOptionalTargetInit(arg, elem, isCoroutine, c);
         return "";
     }
     if (paramCpp.rfind("aura_rt::Variant<", 0) == 0
@@ -149,7 +150,7 @@ std::string CodeGenerator::genParamBoxing(const std::string& paramCpp,
                                             paramCpp.size() - prefix.size() - 2);
         const std::vector<std::string> cppTypes = splitCppTemplateArgs(inner);
         if (!cppTypes.empty() && !cppTypes[0].empty())
-            return genUnionBoxingImpl(cppTypes, arg, isCoroutine);
+            return genUnionBoxingImpl(cppTypes, arg, isCoroutine, c);
     }
     return "";
 }
@@ -264,7 +265,8 @@ std::unique_ptr<InterfaceSemType> CodeGenerator::makeIfaceViewMarker(const std::
 // 调用
 // ============================================================
 
-std::string CodeGenerator::genCallExpr(const CallExpr& e, bool isCoroutine) {
+std::string CodeGenerator::genCallExpr(const CallExpr& e, bool isCoroutine,
+                                       FunctionGenContext& c) {
     std::string calleeName;
     if (auto* id = dynamic_cast<const Identifier*>(e.callee.get()))
         calleeName = id->name;
@@ -293,7 +295,7 @@ std::string CodeGenerator::genCallExpr(const CallExpr& e, bool isCoroutine) {
     }
     if (erasedCallee) {
         (void)erasedCalleeTy;
-        std::string calleeExpr = genExpr(*e.callee, isCoroutine);
+        std::string calleeExpr = genExpr(*e.callee, isCoroutine, c);
         // feature-20 批 8（bug-108）：载荷携带实参 SemType（`ErasedCallArg::sem`）——
         // genErasedInvoke 的装/拆箱判据（isEnumValueSemType）由它驱动，不看 C++ 名。
         std::vector<CodeGenerator::ErasedCallArg> a;
@@ -301,7 +303,7 @@ std::string CodeGenerator::genCallExpr(const CallExpr& e, bool isCoroutine) {
             std::string cppTy = (arg && arg->inferredType)
                 ? mapSemType(*arg->inferredType) : "";
             if (cppTy == "auto" || cppTy == "/* unknown_semtype */") cppTy = "";
-            a.push_back(ErasedCallArg{ arg ? genExpr(*arg, isCoroutine) : "???",
+            a.push_back(ErasedCallArg{ arg ? genExpr(*arg, isCoroutine, c) : "???",
                                        cppTy, arg ? arg->inferredType : nullptr });
         }
         return genErasedInvoke(calleeExpr, a, e.inferredType);
@@ -310,7 +312,7 @@ std::string CodeGenerator::genCallExpr(const CallExpr& e, bool isCoroutine) {
     // channel 构造函数特殊处理：channel(cap) → new Channel<T>(cap)
     if (calleeName == "channel") {
         std::string targ = expectedTemplateArgs_.empty() ? "int32_t" : expectedTemplateArgs_[0];
-        std::string cap = e.args.empty() ? "0" : genExpr(*e.args[0], isCoroutine);
+        std::string cap = e.args.empty() ? "0" : genExpr(*e.args[0], isCoroutine, c);
         return "(new aura_rt::Channel<" + targ + ">(" + cap + "))";
     }
 
@@ -324,22 +326,22 @@ std::string CodeGenerator::genCallExpr(const CallExpr& e, bool isCoroutine) {
         if (!optionalTargetElem_.empty()) {
             std::string elem = optionalTargetElem_;
             optionalTargetElem_.clear();   // 实参内再嵌套 some() → 恢复 CTAD
-            std::string result = genOptionalBoxByElem(elem, *e.args[0], isCoroutine);
+            std::string result = genOptionalBoxByElem(elem, *e.args[0], isCoroutine, c);
             optionalTargetElem_ = elem;
             return result;
         }
-        return "aura_rt::make_optional(" + genExpr(*e.args[0], isCoroutine) + ")";
+        return "aura_rt::make_optional(" + genExpr(*e.args[0], isCoroutine, c) + ")";
     }
     if (calleeName == "none" && e.args.empty()) {
         // none() 元素类型取用优先级（P1-1/A1）：
         //   1. none() 调用自身的 inferredType —— Sema 在期望上下文（let 注解 / 赋值目标 /
         //      传参形参）已把正确元素反推并挂上（见 ExprInfer none() 分支），覆盖
         //      `let x: Optional<T> = none()` 等形态；元素为 Error（真未知）时不取
-        //   2. currentReturnElem_ —— 函数/闭包返回 Optional<T> 上下文填充（return 形态）
+        //   2. ctx().ret.elem —— 函数/闭包返回 Optional<T> 上下文填充（return 形态）
         //   3. 都不可得 → 防御性报错（真未知已被 Sema containsErrorElement 拦截，
         //      若仍可达说明回归，报干净错误而非静默伪装成 int32_t）
-        std::string elem = optionalElemCppName(e.inferredType);
-        if (elem.empty()) elem = currentReturnElem_;
+        std::string elem = optionalElemCppName(e.inferredType, c);
+        if (elem.empty()) elem = c.ret.elem;
         if (elem.empty()) {
             error(e, "cannot infer element type for none(); add an explicit type annotation");
             elem = "int32_t";  // 占位；driver 检测到 codegen 错误后不会调用 g++
@@ -350,7 +352,7 @@ std::string CodeGenerator::genCallExpr(const CallExpr& e, bool isCoroutine) {
     // range(...) → make_range（iota_view）；for-in 的 range 仍走 iota 特判（性能路径）
     if (calleeName == "range") {
         std::vector<std::string> a;
-        for (auto& arg : e.args) a.push_back(genExpr(*arg, isCoroutine));
+        for (auto& arg : e.args) a.push_back(genExpr(*arg, isCoroutine, c));
         if (a.size() == 1) return "aura_rt::make_range<int32_t>(0, " + a[0] + ")";
         if (a.size() == 2) return "aura_rt::make_range<int32_t>(" + a[0] + ", " + a[1] + ")";
         if (a.size() == 3) return "aura_rt::make_range<int32_t>(" + a[0] + ", " + a[1] + ", " + a[2] + ")";
@@ -374,7 +376,7 @@ std::string CodeGenerator::genCallExpr(const CallExpr& e, bool isCoroutine) {
     if (auto gmap = kGlobalFnMap.find(calleeName); gmap != kGlobalFnMap.end()) {
         std::vector<std::string> argExprs;
         for (const auto & arg : e.args)
-            argExprs.push_back(genExpr(*arg, isCoroutine));
+            argExprs.push_back(genExpr(*arg, isCoroutine, c));
         // C5.6: str(obj) 衔接 Stringer：实参 record 实现 Stringer → obj->to_string()
         // 判定用组合收集集合 interfaceImplementations_（与 C3.2 同一数据源）
         if (calleeName == "str" && e.args.size() == 1 && e.args[0]->inferredType) {
@@ -389,7 +391,7 @@ std::string CodeGenerator::genCallExpr(const CallExpr& e, bool isCoroutine) {
                     // view().to_string() 转发到 owner->to_string()
                     std::string callExpr = adName + "::view(aura_rt::gcConstruct<"
                         + adName + ">(&" + adName + "::desc(), {0})).to_string()";
-                    return genGcRootedArgs(stArgs, callExpr, isCoroutine);
+                    return genGcRootedArgs(stArgs, callExpr, isCoroutine, c);
                 }
             }
         }
@@ -405,7 +407,7 @@ std::string CodeGenerator::genCallExpr(const CallExpr& e, bool isCoroutine) {
         std::vector<std::pair<std::string, const SemType*>> gcArgs;
         for (size_t i = 0; i < argExprs.size(); ++i)
             gcArgs.emplace_back(argExprs[i], i < e.args.size() ? e.args[i]->inferredType : nullptr);
-        return genGcRootedArgs(gcArgs, callExpr, isCoroutine);
+        return genGcRootedArgs(gcArgs, callExpr, isCoroutine, c);
     }
 
     bool isCtor = false;
@@ -424,7 +426,7 @@ std::string CodeGenerator::genCallExpr(const CallExpr& e, bool isCoroutine) {
         (void)hasUserCtor;
     }
 
-    std::string calleeExpr = isCtor ? (calleeName + "_ctor") : genExpr(*e.callee, isCoroutine);
+    std::string calleeExpr = isCtor ? (calleeName + "_ctor") : genExpr(*e.callee, isCoroutine, c);
 
     // 泛型构造函数模板参数：
     // ① N2 调用点显式类型实参 B<int>(...) 最优先（targs 来源=显式实参，mapType 映射
@@ -433,9 +435,9 @@ std::string CodeGenerator::genCallExpr(const CallExpr& e, bool isCoroutine) {
     //    从 `let b: B<int>` 填充）——覆盖"构造形参不含 receiver 泛型 T"的有参/零参
     //    构造（B_ctor<int32_t>(closure)）：collectMethodTParams 使 B_ctor 模板化
     //    （T 来自 receiverTypeArgs），T 不出现在 C++ 形参时 g++ 无法推导，必须显式给出；
-    // ③ 无标注时零参构造退回 currentTParams_（当前模板上下文，如泛型函数内 Stack()）；
+    // ③ 无标注时零参构造退回 ctx().tParams（当前模板上下文，如泛型函数内 Stack()）；
     //    有参构造让 CTAD 从形参推导（如 Pair(p.second, p.first) → Pair_ctor(B, A)）
-    //    ——不能对有参构造用 currentTParams_（是外层函数模板参数，非 receiver 泛型）。
+    //    ——不能对有参构造用 ctx().tParams（是外层函数模板参数，非 receiver 泛型）。
     std::string targs;
     // bug-18：targValues 为 targs 的「值列表」（Aura 级 receiver 泛型的 C++ 名，如
     // int → "int32_t"），供 instantiateCtorParamCpp 替换形参 C++ 类型中的裸泛型名
@@ -457,11 +459,11 @@ std::string CodeGenerator::genCallExpr(const CallExpr& e, bool isCoroutine) {
             targs += targValues.back();
         }
         targs += '>';
-    } else if (isCtor && e.args.empty() && !currentTParams_.empty()) {
+    } else if (isCtor && e.args.empty() && !c.tParams.empty()) {
         targs = "<";
-        for (size_t i = 0; i < currentTParams_.size(); ++i) {
+        for (size_t i = 0; i < c.tParams.size(); ++i) {
             if (i > 0) targs += ", ";
-            targValues.push_back(currentTParams_[i]);
+            targValues.push_back(c.tParams[i]);
             targs += targValues.back();
         }
         targs += '>';
@@ -492,14 +494,14 @@ std::string CodeGenerator::genCallExpr(const CallExpr& e, bool isCoroutine) {
             // 兑现。块外保持现状（change.md §8.3 约束 1：f14 与 feature-17 的分界线）。
             // ⚠️ 范围：本判据只关掉「等待」，不关掉「调用」——实参与 callee 物化路径
             //    （genGcRootedArgs / IIFE 包装）照旧生成。
-            needAwait = isCoroCall && !isDeferredCoroutineCall();
+            needAwait = isCoroCall && !isDeferredCoroutineCall(c);
         } else {
             // bug-104（B7）：**非协程上下文**（典型 = `sync thread { spawn {...} }` 的
             // 线程 body：普通 lambda，禁止 co_await；submit 的 std::function<void()>
             // 又会擦掉 task 求值）里调用协程函数 ⇒ 之前生成裸调用，`let r = worker(io,i)`
             // 变成 `int32_t r = task<int>` 坏 C++。与调用形态 spawn 同款
             // （StmtSpawn.cpp:443）：在当前线程显式驱动至完成再取 T。
-            needSyncDrive = isCoroCall && !suppressSyncDriveCoroCall_;
+            needSyncDrive = isCoroCall && !c.suppressSyncDriveCoroCall;
         }
     }
 
@@ -524,10 +526,10 @@ std::string CodeGenerator::genCallExpr(const CallExpr& e, bool isCoroutine) {
     // 只能从实参推断，故此处统一惰性收集一次）。
     std::map<std::string, std::string> fnCallMat;
     if (!isCtor && !calleeName.empty())
-        collectDefaultArgGenericMap(calleeName, e.args, fnCallMat);
+        collectDefaultArgGenericMap(calleeName, e.args, fnCallMat, c);
     // 先收集实参（保持参数顺序：前面的实参 + 尾部的默认参数）
     for (size_t i = 0; i < e.args.size(); ++i) {
-        std::string arg = genExpr(*e.args[i], isCoroutine);
+        std::string arg = genExpr(*e.args[i], isCoroutine, c);
         if (ipIt != fnInterfaceParams_.end()) {
             for (auto& [idx, ifaceName] : ipIt->second) {
                 if (idx == i) {
@@ -617,14 +619,14 @@ std::string CodeGenerator::genCallExpr(const CallExpr& e, bool isCoroutine) {
             if (boxable && pCpp == "aura_rt::CallableErased*") {
                 if (e.args[i] && e.args[i]->inferredType
                     && !dynamic_cast<const CallableSemType*>(e.args[i]->inferredType))
-                    arg = genErasedInitValue(*e.args[i], nullptr);
+                    arg = genErasedInitValue(*e.args[i], nullptr, c);
                 boxable = false;   // 已包装为 Erased 值，跳过 Optional/Union 装箱
             }
             // feature-21 P8 补批（s2-fix1 T1）：标量 Any 形参（`fun f(x: Any)` / ctor 的
             // Any 形参）→ 实参位装箱（复用 genAnyBoxing，change.md §2.8 ①）。既有
             // genParamBoxing 只认 Optional/Variant ⇒ 此前 take(5) 直传裸值 → 坏 C++。
             if (boxable && pCpp == "aura_rt::reflect::Any") {
-                std::string anyBoxed = genAnyParamBoxing(pCpp, *e.args[i], arg);
+                std::string anyBoxed = genAnyParamBoxing(pCpp, *e.args[i], arg, c);
                 if (!anyBoxed.empty()) arg = anyBoxed;
                 // 形参是标量 Any ⇒ 实参求值结果是 Any **值**（装箱结果，或透传的运行期
                 // Any 变量）⇒ 一律按非堆处理（见下方 gcArgs；否则 GcRootHandle<Any> 坏根）
@@ -636,13 +638,13 @@ std::string CodeGenerator::genCallExpr(const CallExpr& e, bool isCoroutine) {
             // feature-21 P8 补批（s2-fix1 T3）：`[Any]` 形参 + 列表字面量 → 元素装箱
             if (boxable && pCpp == "aura_rt::Array<aura_rt::reflect::Any>*") {
                 if (auto* listArg = dynamic_cast<const ListExpr*>(e.args[i].get())) {
-                    std::string anyList = genAnyElemListExpr(*listArg, isCoroutine);
+                    std::string anyList = genAnyElemListExpr(*listArg, isCoroutine, c);
                     if (!anyList.empty()) arg = anyList;
                 }
                 boxable = false;
             }
             if (boxable) {
-                std::string boxed = genParamBoxing(pCpp, *e.args[i], isCoroutine);
+                std::string boxed = genParamBoxing(pCpp, *e.args[i], isCoroutine, c);
                 if (!boxed.empty()) arg = boxed;
             }
         }
@@ -652,7 +654,7 @@ std::string CodeGenerator::genCallExpr(const CallExpr& e, bool isCoroutine) {
     if (isCtor) {
         if (auto ctIt = methodDefaultArgs_.find(calleeName); ctIt != methodDefaultArgs_.end())
             for (size_t k = e.args.size(); k < ctIt->second.size(); ++k)
-                if (ctIt->second[k]) argExprs.push_back(genExpr(*ctIt->second[k], isCoroutine));
+                if (ctIt->second[k]) argExprs.push_back(genExpr(*ctIt->second[k], isCoroutine, c));
     } else if (auto fit = fnDefaultArgs_.find(calleeName); fit != fnDefaultArgs_.end()) {
         // M3：泛型函数默认参数闭包引用函数模板 T 时，调用点需将闭包参数/返回类型中
         // 的 T 物化为调用点实参推导的具体类型（生成普通 lambda），并包装为显式
@@ -672,7 +674,7 @@ std::string CodeGenerator::genCallExpr(const CallExpr& e, bool isCoroutine) {
         // 旧 std::function<...>(lambda) 包装删除（B2d 单路径）。
         std::map<std::string, std::string> savedMat;
         if (hasFunDefault) {
-            collectDefaultArgGenericMap(calleeName, e.args, materialized);
+            collectDefaultArgGenericMap(calleeName, e.args, materialized, c);
             if (!materialized.empty()) {
                 savedMat = defaultArgMaterializedTypes_;
                 defaultArgMaterializedTypes_ = materialized;
@@ -680,7 +682,7 @@ std::string CodeGenerator::genCallExpr(const CallExpr& e, bool isCoroutine) {
         }
         for (size_t k = e.args.size(); k < fit->second.size(); ++k) {
             if (!fit->second[k]) continue;
-            argExprs.push_back(genExpr(*fit->second[k], isCoroutine));
+            argExprs.push_back(genExpr(*fit->second[k], isCoroutine, c));
         }
         if (!materialized.empty()) defaultArgMaterializedTypes_ = savedMat;
     }
@@ -707,7 +709,7 @@ std::string CodeGenerator::genCallExpr(const CallExpr& e, bool isCoroutine) {
         && e.callee->inferredType
         && dynamic_cast<const FuncSemType*>(e.callee->inferredType) != nullptr
         && !funcTypeHasOwnUnboundGeneric(
-               static_cast<const FuncSemType*>(e.callee->inferredType));
+               static_cast<const FuncSemType*>(e.callee->inferredType), &c.tParams);
     bool isFunValueCall = !isCtor && !calleeName.empty()
         && !declaredFunNames_.contains(calleeName)
         && !BuiltinRegistry::get().hasFunctionName(calleeName)
@@ -810,7 +812,7 @@ std::string CodeGenerator::genCallExpr(const CallExpr& e, bool isCoroutine) {
             const SemType* ty = nullptr;
             if (auto vit = viewArgTypes.find(i); vit != viewArgTypes.end()) ty = vit->second.get();
             else if (i < e.args.size()) ty = e.args[i]->inferredType;
-            if (isHeapSemType(ty) && !isIfaceView(ty)) { anyHeapArg = true; break; }
+            if (isHeapSemType(ty, &c.tParams) && !isIfaceView(ty)) { anyHeapArg = true; break; }
         }
         if (!anyHeapArg || forceCalleeGuard) {
             const int hid = calleeGuardCounter_++;
@@ -903,7 +905,7 @@ std::string CodeGenerator::genCallExpr(const CallExpr& e, bool isCoroutine) {
             if (anyValueArgs.contains(i)) ty = nullptr;
             gcArgs.emplace_back(argExprs[i], ty);
         }
-        return wrapSyncDrive(genGcRootedArgs(gcArgs, callExpr, isCoroutine));
+        return wrapSyncDrive(genGcRootedArgs(gcArgs, callExpr, isCoroutine, c));
     }
 
     // 无堆类型参数 → 直接生成

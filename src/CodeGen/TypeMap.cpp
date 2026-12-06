@@ -333,7 +333,8 @@ std::string CodeGenerator::optionalElemOf(const TypeExpr* retType) {
     return "";
 }
 
-std::string CodeGenerator::optionalElemCppName(const SemType* optType) {
+std::string CodeGenerator::optionalElemCppName(const SemType* optType,
+                                               FunctionGenContext& c) {
     // P1-1/A1/A2：从"Optional 语义类型"提取元素 C++ 名。
     // 显式 `Optional<T>` 注解经 DeclChecker 物化为 GenericSemType{name=="Optional",
     // resolvedName="aura_rt::Optional<T>"}（非 OptionalSemType）；mapSemType 对
@@ -354,9 +355,9 @@ std::string CodeGenerator::optionalElemCppName(const SemType* optType) {
             if (auto* ge = dynamic_cast<const GenericSemType*>(os->elementType.get())) {
                 if (!ge->resolvedName.empty()) return finalizeCppElem(ge->resolvedName);
                 // bug-64 配套：模板期裸泛型元素（OptionalSemType{GenericSemType{T}}，
-                // T 为当前 C++ 模板参数）→ 返回模板参数名；不在 currentTParams_ 中则
+                // T 为当前 C++ 模板参数）→ 返回模板参数名；不在 ctx().tParams 中则
                 // 维持空（防御报错，不伪装具体类型）
-                for (const auto& tp : currentTParams_)
+                for (const auto& tp : c.tParams)
                     if (tp == ge->name) return ge->name;
                 return "";
             }

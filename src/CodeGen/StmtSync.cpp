@@ -75,17 +75,17 @@ void CodeGenerator::genU5ErrRethrow(std::ostream& cpp, const std::string& suffix
 }
 
 void CodeGenerator::genSyncStmt(std::ostream& cpp, const SyncStmt& stmt,
-                                 bool /*isCoroutine*/) {
+                                 bool /*isCoroutine*/, FunctionGenContext& c) {
     // sync thread 分支：多线程模式
     if (stmt.isThread) {
-        genSyncThreadStmt(cpp, stmt);
+        genSyncThreadStmt(cpp, stmt, c);
         return;
     }
 
-    // feature-14 P2：块体生成前置 insideSyncBlock_（隐式 future 的块内判据），
+    // feature-14 P2：块体生成前置 ctx().insideSyncBlock（隐式 future 的块内判据），
     // 两个分支都要覆盖，故在分支外统一 save/restore。
-    const bool savedInsideSyncBlock = insideSyncBlock_;
-    insideSyncBlock_ = true;
+    const bool savedInsideSyncBlock = c.insideSyncBlock;
+    c.insideSyncBlock = true;
     const std::string savedU5 = u5ErrSuffix_;   // 嵌套 sync 的外层后缀
 
     cpp << indentStr() << "{\n";
@@ -101,12 +101,12 @@ void CodeGenerator::genSyncStmt(std::ostream& cpp, const SyncStmt& stmt,
         // spawn 经 requireSync() 命中它（域栈 push 在下方 _scope）。
         // ⚠️ 声明顺序：_sync → _scope（_scope 后声明 → 先析构 → 先 pop，
         //    再析构 _sync，满足 owner 生命周期不变量）。
-        std::string maxN = genExpr(*stmt.maxExpr, false);
+        std::string maxN = genExpr(*stmt.maxExpr, false, c);
         writeLine(cpp, "aura_rt::bounded_sync _sync(" + maxN + ");");
         writeLine(cpp, "aura_rt::SyncContextScope _scope(_sync.ctx_);");
         sfx = genU5ErrDecls(cpp);
         bool hasDrive = false;
-        body = genSyncBodyBuffered(*stmt.body, true, hasDrive);
+        body = genSyncBodyBuffered(*stmt.body, true, hasDrive, c);
         if (!hasDrive) sfx.clear();
         emitU5ErrDecls(cpp, sfx);   // 块首声明（仅在本块确有驱动时写出）
         cpp << body;
@@ -119,7 +119,7 @@ void CodeGenerator::genSyncStmt(std::ostream& cpp, const SyncStmt& stmt,
         writeLine(cpp, "aura_rt::SyncContextScope _scope(_ctx);");
         sfx = genU5ErrDecls(cpp);
         bool hasDrive = false;
-        body = genSyncBodyBuffered(*stmt.body, true, hasDrive);
+        body = genSyncBodyBuffered(*stmt.body, true, hasDrive, c);
         if (!hasDrive) sfx.clear();
         emitU5ErrDecls(cpp, sfx);
         cpp << body;
@@ -132,7 +132,7 @@ void CodeGenerator::genSyncStmt(std::ostream& cpp, const SyncStmt& stmt,
     cpp << indentStr() << "}\n";
 
     u5ErrSuffix_ = savedU5;
-    insideSyncBlock_ = savedInsideSyncBlock;
+    c.insideSyncBlock = savedInsideSyncBlock;
 }
 
 // ============================================================
@@ -144,10 +144,10 @@ void CodeGenerator::genSyncStmt(std::ostream& cpp, const SyncStmt& stmt,
 // ostringstream 探测，再按结果落盘。
 // ============================================================
 std::string CodeGenerator::genSyncBodyBuffered(const BlockStmt& body,
-                                               bool isCoroutine, bool& hasDrive) {
+                                               bool isCoroutine, bool& hasDrive, FunctionGenContext& c) {
     std::ostringstream buf;
     const std::string outerSuffix = u5ErrSuffix_;
-    genBlock(buf, body, isCoroutine, /*opensScope=*/true);
+    genBlock(buf, body, isCoroutine, c, /*opensScope=*/true);
     // genBlock 内若遇到嵌套 sync，会改动 u5ErrSuffix_（那是内层块的上下文）；
     // 本层块尾重抛需要本层的后缀 → 恢复。
     u5ErrSuffix_ = outerSuffix;
@@ -171,12 +171,12 @@ std::string CodeGenerator::genSyncBodyBuffered(const BlockStmt& body,
 //       // 析构时 waitGroup 阻塞至所有任务完成
 //   }
 // ============================================================
-void CodeGenerator::genSyncThreadStmt(std::ostream& cpp, const SyncStmt& stmt) {
+void CodeGenerator::genSyncThreadStmt(std::ostream& cpp, const SyncStmt& stmt, FunctionGenContext& c) {
     cpp << indentStr() << "{\n";
     indentLevel_++;
 
     // 无界保护：maxExpr=0 表示无界（默认上限 = hardware_concurrency）
-    const std::string maxArg = stmt.maxExpr ? genExpr(*stmt.maxExpr, false) : "0";
+    const std::string maxArg = stmt.maxExpr ? genExpr(*stmt.maxExpr, false, c) : "0";
     writeLine(cpp, "aura_rt::sync_thread_context _stx(" + maxArg + ");");
     // 懒启动线程池（首次调用时初始化）
     writeLine(cpp, "aura_rt::ThreadPool::instance().ensureStarted();");
@@ -184,10 +184,10 @@ void CodeGenerator::genSyncThreadStmt(std::ostream& cpp, const SyncStmt& stmt) {
     // 生成块体：spawn 会被分派到 genSpawnAsThread
     // 注意：sync thread 块体以非协程模式生成（isCoroutine=false），
     // 因为内部不能有 co_await，且 spawn body 是普通 lambda
-    const bool oldInSyncThread = inSyncThreadBlock_;
-    inSyncThreadBlock_ = true;
-    if (stmt.body) genBlock(cpp, *stmt.body, false);
-    inSyncThreadBlock_ = oldInSyncThread;
+    const bool oldInSyncThread = c.inSyncThreadBlock;
+    c.inSyncThreadBlock = true;
+    if (stmt.body) genBlock(cpp, *stmt.body, false, c);
+    c.inSyncThreadBlock = oldInSyncThread;
 
     // 块结束前触发 safepoint（可能执行延迟的 GC）
     writeLine(cpp, "aura_rt::gc_safepoint();");
@@ -199,7 +199,7 @@ void CodeGenerator::genSyncThreadStmt(std::ostream& cpp, const SyncStmt& stmt) {
     cpp << indentStr() << "}\n";
 }
 
-void CodeGenerator::genSyncForStmt(std::ostream& cpp, const SyncForStmt& stmt, bool) {
+void CodeGenerator::genSyncForStmt(std::ostream& cpp, const SyncForStmt& stmt, bool, FunctionGenContext& c) {
     std::string var = safeName(stmt.itemName);
     bool hasMax = stmt.maxExpr != nullptr;
 
@@ -207,7 +207,7 @@ void CodeGenerator::genSyncForStmt(std::ostream& cpp, const SyncForStmt& stmt, b
     if (stmt.isThread) {
         cpp << indentStr() << "{\n";
         indentLevel_++;
-        std::string maxArg = hasMax ? genExpr(*stmt.maxExpr, false) : "0";
+        std::string maxArg = hasMax ? genExpr(*stmt.maxExpr, false, c) : "0";
         writeLine(cpp, "aura_rt::sync_thread_context _stx(" + maxArg + ");");
         writeLine(cpp, "aura_rt::ThreadPool::instance().ensureStarted();");
 
@@ -217,19 +217,19 @@ void CodeGenerator::genSyncForStmt(std::ostream& cpp, const SyncForStmt& stmt, b
             if (auto* id = dynamic_cast<const Identifier*>(call->callee.get()); id && id->name == "range") {
                 isRangeCall = true;
                 if (call->args.size() == 1) {
-                    std::string end = genExpr(*call->args[0], false);
+                    std::string end = genExpr(*call->args[0], false, c);
                     cpp << indentStr() << "for (auto " << var
                         << " : std::views::iota(0, " << end << ")) {\n";
                 } else if (call->args.size() == 2) {
-                    std::string start = genExpr(*call->args[0], false);
-                    std::string end   = genExpr(*call->args[1], false);
+                    std::string start = genExpr(*call->args[0], false, c);
+                    std::string end   = genExpr(*call->args[1], false, c);
                     cpp << indentStr() << "for (auto " << var
                         << " : std::views::iota(" << start << ", " << end << ")) {\n";
                 }
             }
         }
         if (!isRangeCall) {
-            std::string iter = genExpr(*stmt.iterable, false);
+            std::string iter = genExpr(*stmt.iterable, false, c);
             cpp << indentStr() << "for (auto " << var
                 << " : *" << iter << ") {\n";
         }
@@ -249,7 +249,7 @@ void CodeGenerator::genSyncForStmt(std::ostream& cpp, const SyncForStmt& stmt, b
         bool needsThisCapture = false;
         for (auto& name : allRefs) {
             if (name == stmt.itemName) continue;    // 迭代变量已值捕获
-            if (!currentReceiverName_.empty() && name == currentReceiverName_) {
+            if (!c.receiverName.empty() && name == c.receiverName) {
                 needsThisCapture = true;
                 continue;
             }
@@ -274,17 +274,17 @@ void CodeGenerator::genSyncForStmt(std::ostream& cpp, const SyncForStmt& stmt, b
         // 注：外部变量在主线程作用域仍存活（如 let ch27 的 GcRootHandle），
         //     worker 线程执行期间对象不会被回收，与闭包形态线程版语义一致
         bool oldIoSync = ioSync_;
-        bool oldCoroutine = currentFunctionIsCoroutine_;
+        const bool savedCoroFlag = c.isCoroutine;
         ioSync_ = true;                       // 强制 io 方法 _sync 版本
-        currentFunctionIsCoroutine_ = false;  // 普通 lambda，禁止 co_await
+        c.isCoroutine = false;  // 普通 lambda，禁止 co_await
         cpp << indentStr() << "_stx.submit([";
         bool firstCapture = true;
         // #56 §1.8：sync thread lambda 引用 receiver → init-capture 专属句柄 _sp_this
         //（Global 根跨线程逃逸；capture-init 源同 spawn——缺口 3 取外层句柄 .get() /
         // 入口句柄 .get()，不写裸 this）
         if (needsThisCapture) {
-            cpp << "_sp_this = aura_rt::GcRootHandle<" << currentReceiverCppType_
-                << "*>(" << receiverThisSourceExpr() << ", aura_rt::GcRootScope::Global)";
+            cpp << "_sp_this = aura_rt::GcRootHandle<" << c.receiverCppType
+                << "*>(" << receiverThisSourceExpr(c) << ", aura_rt::GcRootScope::Global)";
             firstCapture = false;
         }
         if (!firstCapture) cpp << ", ";
@@ -295,19 +295,17 @@ void CodeGenerator::genSyncForStmt(std::ostream& cpp, const SyncForStmt& stmt, b
         if (ioUsed) cpp << ", &io";
         cpp << "]() mutable {\n";
         indentLevel_++;
-        insideSpawn_ = true;
         // #56 §1.8：lambda 体生成期间隔离外层闭包/方法句柄映射；体后恢复
         std::string savedClosureHandle = currentClosureThisHandle_;
-        std::string savedMethodHandle = currentMethodThisHandle_;
+        std::string savedMethodHandle = c.methodThisHandle;
         if (needsThisCapture) currentClosureThisHandle_ = "_sp_this";
-        if (stmt.body) genBlock(cpp, *stmt.body, false);   // 非协程！
-        insideSpawn_ = false;
+        if (stmt.body) genBlock(cpp, *stmt.body, false, c);   // 非协程！
         currentClosureThisHandle_ = savedClosureHandle;
-        currentMethodThisHandle_ = savedMethodHandle;
+        c.methodThisHandle = savedMethodHandle;
         indentLevel_--;
         writeLine(cpp, "});");
         ioSync_ = oldIoSync;
-        currentFunctionIsCoroutine_ = oldCoroutine;
+        c.isCoroutine = savedCoroFlag;
 
         // 回边 safepoint
         writeLine(cpp, "aura_rt::gc_safepoint();");
@@ -324,16 +322,16 @@ void CodeGenerator::genSyncForStmt(std::ostream& cpp, const SyncForStmt& stmt, b
     // === 协程版（现有逻辑 + 自由变量捕获修复） ===
     // 1. Open sync block
     //
-    // feature-14 P2：块体生成前置 insideSyncBlock_（与 genSyncStmt 同款；
+    // feature-14 P2：块体生成前置 ctx().insideSyncBlock（与 genSyncStmt 同款；
     // sync for 的协程版属 sync 系，隐式 future 的块内判据在此生效）。
-    bool savedInsideSyncBlockFor = insideSyncBlock_;
-    insideSyncBlock_ = true;
+    bool savedInsideSyncBlockFor = c.insideSyncBlock;
+    c.insideSyncBlock = true;
     std::string savedU5For = u5ErrSuffix_;   // feature-14 U5：外层后缀
 
     std::string u5sfxFor;
     std::string u5spawnBody;   // 缓冲 spawn 体的产物（用于探测是否有块尾驱动）
     if (hasMax) {
-        std::string maxN = genExpr(*stmt.maxExpr, false);
+        std::string maxN = genExpr(*stmt.maxExpr, false, c);
         cpp << indentStr() << "{\n";
         indentLevel_++;
         writeLine(cpp, "aura_rt::bounded_sync _sync(" + maxN + ");");
@@ -372,19 +370,19 @@ void CodeGenerator::genSyncForStmt(std::ostream& cpp, const SyncForStmt& stmt, b
         if (auto* id = dynamic_cast<const Identifier*>(call->callee.get()); id && id->name == "range") {
             isRangeCall = true;
             if (call->args.size() == 1) {
-                std::string end = genExpr(*call->args[0], true);
+                std::string end = genExpr(*call->args[0], true, c);
                 forBuf << indentStr() << "for (auto " << var
                        << " : std::views::iota(0, " << end << ")) {\n";
             } else if (call->args.size() == 2) {
-                std::string start = genExpr(*call->args[0], true);
-                std::string end   = genExpr(*call->args[1], true);
+                std::string start = genExpr(*call->args[0], true, c);
+                std::string end   = genExpr(*call->args[1], true, c);
                 forBuf << indentStr() << "for (auto " << var
                        << " : std::views::iota(" << start << ", " << end << ")) {\n";
             }
         }
     }
     if (!isRangeCall) {
-        std::string iter = genExpr(*stmt.iterable, true);
+        std::string iter = genExpr(*stmt.iterable, true, c);
         forBuf << indentStr() << "for (auto " << var
                << " : *" << iter << ") {\n";
     }
@@ -406,7 +404,7 @@ void CodeGenerator::genSyncForStmt(std::ostream& cpp, const SyncForStmt& stmt, b
     bool needsThisCapture = false;
     for (auto& name : allRefs) {
         if (name == stmt.itemName) continue;   // 迭代变量已有参数
-        if (!currentReceiverName_.empty() && name == currentReceiverName_) {
+        if (!c.receiverName.empty() && name == c.receiverName) {
             needsThisCapture = true;
             continue;
         }
@@ -440,8 +438,8 @@ void CodeGenerator::genSyncForStmt(std::ostream& cpp, const SyncForStmt& stmt, b
     //    若直写 forBuf，探测为「无驱动」（→ 声明被省掉）时捕获名就指向未声明变量。
     std::string forCap;
     if (needsThisCapture) {
-        forCap = "_sp_this = aura_rt::GcRootHandle<" + currentReceiverCppType_
-               + "*>(" + receiverThisSourceExpr() + ", aura_rt::GcRootScope::Global)";
+        forCap = "_sp_this = aura_rt::GcRootHandle<" + c.receiverCppType
+               + "*>(" + receiverThisSourceExpr(c) + ", aura_rt::GcRootScope::Global)";
     }
     forBuf << indentStr() << "aura_rt::requireSync()->addTask([";
     forBuf << "](auto " << var;
@@ -455,15 +453,14 @@ void CodeGenerator::genSyncForStmt(std::ostream& cpp, const SyncForStmt& stmt, b
     //      本文件唯一的协程上下文 lambda 就在这里（与 change.md CP4 的 `:448` 锚点一致）。
     emitAnonFrame(forBuf, "sync", static_cast<uint32_t>(stmt.line), stmt);
     indentLevel_++;
-    insideSpawn_ = true;
     // 缺口 1：task body 首语句物化 frame-local 句柄（协程 lambda init-capture 存在
     // g++ 暂存窗口 → 首段 GC 后不重定位；物化句柄先于任何 GC 注册、地址固定 → GC
     // 可重定位），body 内 self 恒映射物化句柄；体生成期间隔离外层闭包/方法句柄映射
     std::string savedClosureHandle = currentClosureThisHandle_;
-    std::string savedMethodHandle = currentMethodThisHandle_;
+    std::string savedMethodHandle = c.methodThisHandle;
     if (needsThisCapture) {
         currentClosureThisHandle_ = "_sp_this_f";
-        writeLine(forBuf, "aura_rt::GcRootHandle<" + currentReceiverCppType_
+        writeLine(forBuf, "aura_rt::GcRootHandle<" + c.receiverCppType
                           + "*> _sp_this_f(_sp_this.get(), aura_rt::GcRootScope::Global);");
     }
     // #46：spawn lambda 签名含 io（body 实际引用 io）→ body 生成期间 io 参数在
@@ -476,18 +473,17 @@ void CodeGenerator::genSyncForStmt(std::ostream& cpp, const SyncForStmt& stmt, b
     //    协程版走这里 → 驱动落点正确（简报 T4 的「已知坑」已核实）。
     ioInScope_ = savedIoInScope;
     // ---- feature-14 U5: run the probe HERE, with the spawn-lambda context live
-    //      (currentClosureThisHandle_ == "_sp_this_f", insideSpawn_ == true),
+    //      (currentClosureThisHandle_ == "_sp_this_f"),
     //      so the probed body resolves `self` to `_sp_this_f` exactly like the
     //      real body would. Then restore everything.
     if (stmt.body) {
-        u5forProbe = genSyncBodyBuffered(*stmt.body, true, u5forDriven);
+        u5forProbe = genSyncBodyBuffered(*stmt.body, true, u5forDriven, c);
     }
     // 循环体入缓冲（for 头已在 §2 写入 forBuf；此处接上体，使 forBuf 成为
     // 「for 头 + 循环体」的完整文本，再由下方统一决定是否在前面插声明）。
     forBuf << u5forProbe;
-    insideSpawn_ = false;
     currentClosureThisHandle_ = savedClosureHandle;
-    currentMethodThisHandle_ = savedMethodHandle;
+    c.methodThisHandle = savedMethodHandle;
     // ⚠️ feature-14 U5：u5ErrSuffix_ 必须在循环体生成后恢复为本层后缀再 flush。
     //    genSyncBodyBuffered 已自行恢复（它内部 genBlock 遇嵌套 sync 会改写），此处
     //    再显式恢复一次，保证「本层块尾重抛」与「声明」同后缀。
@@ -560,7 +556,7 @@ void CodeGenerator::genSyncForStmt(std::ostream& cpp, const SyncForStmt& stmt, b
     cpp << indentStr() << "}\n";   // close sync block
 
     u5ErrSuffix_ = savedU5For;
-    insideSyncBlock_ = savedInsideSyncBlockFor;
+    c.insideSyncBlock = savedInsideSyncBlockFor;
 }
 
 } // namespace Aura

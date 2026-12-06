@@ -29,7 +29,7 @@ namespace Aura {
 
 void CodeGenerator::genTryCatchStmt(std::ostream& cpp,
                                      const TryCatchStmt& stmt,
-                                     const bool isCoroutine) {
+                                     const bool isCoroutine, FunctionGenContext& c) {
     // P2：isCoroutine 只用于透传给 try 体/ catchBody（co_await 由下游判定）
     const std::string cv = safeName(stmt.catchVar);
 
@@ -54,7 +54,7 @@ void CodeGenerator::genTryCatchStmt(std::ostream& cpp,
     writeLine(cpp, "try {");
     indentLevel_++;
     // feature-14 U5：try 体在 `try {` 之内 → opensScope=true。
-    if (stmt.tryBody) genBlock(cpp, *stmt.tryBody, isCoroutine, /*opensScope=*/true);
+    if (stmt.tryBody) genBlock(cpp, *stmt.tryBody, isCoroutine, c, /*opensScope=*/true);
     indentLevel_--;
 
     // ③ catch handler：只做值拷贝 + 置标志（**禁止**在此生成 co_await）
@@ -71,7 +71,7 @@ void CodeGenerator::genTryCatchStmt(std::ostream& cpp,
     indentLevel_++;
     writeLine(cpp, "auto& " + cv + " = _tk_hold;");
     valueTypeVarNames_.insert(cv);
-    if (stmt.catchBody) genBlock(cpp, *stmt.catchBody, isCoroutine, /*opensScope=*/true);
+    if (stmt.catchBody) genBlock(cpp, *stmt.catchBody, isCoroutine, c, /*opensScope=*/true);
     valueTypeVarNames_.erase(cv);
     indentLevel_--;
     cpp << indentStr() << "}\n";

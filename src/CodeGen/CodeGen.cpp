@@ -33,20 +33,20 @@ CodeGenerator::CodeGenerator(DiagnosticEngine& diag) : diag_(diag) {
 // 见 change.md §3.5 与 §8.3 约束 1（块外保持现状）。
 // ============================================================
 
-void CodeGenerator::registerFutureVar(const std::string& name) {
+void CodeGenerator::registerFutureVar(const std::string& name, FunctionGenContext& c) {
     if (name.empty()) return;
     // 重新登记同一名字 → 抹掉旧的别名边（避免 t2 仍指向已换值的源头）
-    clearFutureVar(name);
-    futureVars_.insert(name);
+    clearFutureVar(name, c);
+    c.futureVars.insert(name);
 }
 
-void CodeGenerator::clearFutureVar(const std::string& name) {
+void CodeGenerator::clearFutureVar(const std::string& name, FunctionGenContext& c) {
     if (name.empty()) return;
     // `name = <新值>` 覆盖同名变量 → 该名字不再是 future（load-store 值语义，
     // 与 map 的 key-only set 语义一致；GC-2 下析构已完成的帧无副作用）。
-    futureAliasOf_.erase(name);
-    for (auto it = futureAliasOf_.begin(); it != futureAliasOf_.end(); ) {
-        if (it->second == name) it = futureAliasOf_.erase(it);
+    c.futureAliasOf.erase(name);
+    for (auto it = c.futureAliasOf.begin(); it != c.futureAliasOf.end(); ) {
+        if (it->second == name) it = c.futureAliasOf.erase(it);
         else ++it;
     }
 }
@@ -55,7 +55,7 @@ void CodeGenerator::clearFutureVar(const std::string& name) {
 // feature-14 U5（change.md §3.5「U5 驱动语句生成」）
 //
 // 登记 / 块尾驱动生成。与 registerFutureVar 的关系见 CodeGen.h 的注释：
-//   futureVars_         = 此刻活跃（消费点即 clear）
+//   ctx().futureVars         = 此刻活跃（消费点即 clear）
 //   futureBlockStack_   = 本块声明过的全部（块尾驱动用）
 // ============================================================
 
@@ -117,14 +117,14 @@ void CodeGenerator::genFutureDrive(std::ostream& cpp,
     }
 }
 
-std::string CodeGenerator::resolveFutureVar(const std::string& name) const {
-    if (name.empty() || !futureVars_.contains(name)) return {};
+std::string CodeGenerator::resolveFutureVar(const std::string& name, FunctionGenContext& c) const {
+    if (name.empty() || !c.futureVars.contains(name)) return {};
     // 沿别名链走到源头；带步数上限防环（正常登记不会成环，防御性）
     std::string cur = name;
     for (int guard = 0; guard < 64; ++guard) {
-        auto it = futureAliasOf_.find(cur);
-        if (it == futureAliasOf_.end()) break;
-        if (!futureVars_.contains(it->second)) break;   // 链尾已被注销
+        auto it = c.futureAliasOf.find(cur);
+        if (it == c.futureAliasOf.end()) break;
+        if (!c.futureVars.contains(it->second)) break;   // 链尾已被注销
         if (it->second == cur) break;
         cur = it->second;
     }
@@ -607,6 +607,7 @@ CompileUnit CodeGenerator::generate(const Program& program,
         };
 
         // 🔴 O1：遍历**本地 collector**（线程私有）—— 不遍历共享容器、不依赖全局 index。
+        FunctionGenContext metaCtx;   // 终态 A：meta 发射阶段的上下文（仅透传，无词法状态）
         for (const MetaSymbolRec& rec : metaCollector_->symbols()) {   // 🔴 O6：引用（非指针）
             // ---- 反查该记录对应的 AST 声明（取 C++ 侧信息：函数名 / 接收者类型 / 方法名）----
             const FunDecl*    fd = nullptr;
@@ -652,13 +653,14 @@ CompileUnit CodeGenerator::generate(const Program& program,
             if (!sigOk) continue;   // 签名不可静态构造 ⇒ 跳过（详见回报 §6）
 
             // ---- ① save（§9-V3-a 权威清单）----
-            //  · **必须** save/restore：`lastClosureCppBase_` / `lastClosureCppBaseIsCoro_`
-            //    （`ExprClosureArgs.cpp:371-372` **无条件覆写、从不还原**；消费点 `StmtLet.cpp:698`
-            //     缺 `initIsNewClosure` 守卫 ⇒ 会污染后续 `let f = <fun 值>` 的类型推导）。
+            //  · feature-15 S2-3：原 save/restore 的「闭包基类」信号（cppBase / cppBaseIsCoro）
+            //    已随信号族成员一并删除。**历史理由（保留）**：该信号的写点（`ExprClosureArgs.cpp`
+            //    的值包装）**无条件覆写、从不还原**，而消费点 `StmtLet.cpp:698` 缺
+            //    `initIsNewClosure` 守卫 ⇒ 曾污染后续 `let f = <fun 值>` 的类型推导，
+            //    故当年必须在此 save/restore 抑制副作用外溢。
+            //    S2-3 起消费端只读 `ClosureProps`（初值表达式局部量），不再有跨调用的成员外溢。
             //  · ⚠️⚠️ **绝不能** restore：`erasedCounter_`（V3 实测**非幂等**：两次调用产物文本不同）
             //    —— restore 会让同一 thunk 体内两次调用产出**同名函数局部类 ⇒ 重定义**。必须保持单调。
-            const std::string savedCppBase       = lastClosureCppBase_;
-            const bool        savedCppBaseIsCoro = lastClosureCppBaseIsCoro_;
 
             // ⚠️ 实测差异（见回报 §6）：change.md §3.5(d) 的代码块写 `cpp <<` —— 但**本函数
             //   （`generate()`）里 impl 流叫 `impl`**（`std::ostringstream header, impl;`），
@@ -686,7 +688,7 @@ CompileUnit CodeGenerator::generate(const Program& program,
                 Identifier id;                        // 合成「函数名引用」节点（genFnRefCallableObjValue 的入参形态）
                 id.name = fd->name;
                 id.inferredType = sig.get();
-                prod = genFnRefCallableObjValue(id);  // ExprClosureArgs.cpp:493
+                prod = genFnRefCallableObjValue(id, metaCtx);  // ExprClosureArgs.cpp:493
             }
             if (!prod.empty()) {
                 impl << indentStr() << "auto* __o = " << prod << ";\n";
@@ -706,8 +708,7 @@ CompileUnit CodeGenerator::generate(const Program& program,
             impl << "}\n";
 
             // ---- ② restore（**不含** `erasedCounter_` —— 见上方禁令）----
-            lastClosureCppBase_       = savedCppBase;
-            lastClosureCppBaseIsCoro_ = savedCppBaseIsCoro;
+            // feature-15 S2-3：闭包基类信号的 restore 已删除（理由见上方 ① 注释）。
         }
 
         // ============================================================

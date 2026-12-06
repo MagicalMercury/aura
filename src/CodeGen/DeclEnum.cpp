@@ -219,7 +219,7 @@ static void emitVariantValueGetter(std::ostream& h, std::ostream& cpp,
 //   record）一律生成期 error，绝不把 `/* unknown_… */` 或擦除后的 `GcObject*` 写进产物。
 // ============================================================
 void CodeGenerator::emitBoundValueAccessors(std::ostream& h, std::ostream& cpp,
-                                            const TypeDecl& decl, const EnumSemType& en) {
+                                            const TypeDecl& decl, const EnumSemType& en, FunctionGenContext& c) {
     const std::string shell = safeName(en.canonicalName.empty() ? en.name : en.canonicalName);
     for (auto& v : en.variants) {
         const std::string accName = "_val_" + safeName(v.name);
@@ -302,7 +302,7 @@ void CodeGenerator::emitBoundValueAccessors(std::ostream& h, std::ostream& cpp,
         if (cppTy.back() != '*') {
             // 第 (ii) 档：值语义（另一 enum 壳的裸壳名 / aura_rt::NoneType）
             //   ⇒ 直接返回值表达式：无 GcRootHandle、无 GcRootScope::Global（判别力用例守护）
-            cpp << "    return " << genExpr(*ve, false) << ";\n";
+            cpp << "    return " << genExpr(*ve, false, c) << ";\n";
         } else {
             // 第 (iii) 档：形式 B。模板 ①/② 按 §4.8 选择条件**静态**判定
             //   （等价于分配点计数：record 本体 1 次，每个堆字段再 ≥1 次）：
@@ -319,16 +319,16 @@ void CodeGenerator::emitBoundValueAccessors(std::ostream& h, std::ostream& cpp,
                 if (!rs->isTuple) {
                     multiAlloc = false;                   // 具名 record：按字段堆性判定
                     for (auto& f : rs->fields) {
-                        if (isHeapSemType(f.type.get())) { multiAlloc = true; break; }
+                        if (isHeapSemType(f.type.get(), &c.tParams)) { multiAlloc = true; break; }
                     }
                 }
             }
             if (multiAlloc) {
                 cpp << "    static aura_rt::GcRootHandle<" << cppTy << "> _h{nullptr, aura_rt::GcRootScope::Global};\n"
-                    << "    _h.set(" << genExpr(*ve, false) << ");\n"
+                    << "    _h.set(" << genExpr(*ve, false, c) << ");\n"
                     << "    return _h.get();\n";
             } else {
-                cpp << "    static aura_rt::GcRootHandle<" << cppTy << "> _h{" << genExpr(*ve, false)
+                cpp << "    static aura_rt::GcRootHandle<" << cppTy << "> _h{" << genExpr(*ve, false, c)
                     << ", aura_rt::GcRootScope::Global};\n"
                     << "    return _h.get();\n";
             }
@@ -398,6 +398,8 @@ void CodeGenerator::checkShellMemberNameConflicts(const TypeDecl& decl, const En
 // ============================================================
 void CodeGenerator::genEnumDecl(std::ostream& h, std::ostream& cpp,
                                 const TypeDecl& decl, const EnumTypeExpr& body) {
+    FunctionGenContext enumCtx;   // 终态 A：本入口的上下文引用（emitBoundValueAccessors 透传）
+    FunctionGenContext& c = enumCtx;
     // enum 类型真源（§4.4-⑨「SemType 获取约定」）：variant 表（含 intValue / 底层宽度 /
     //   形态 2 的值）**取自 Sema 写入的 EnumSemType**，而不是重新遍历 AST 复算
     //   （复算会与 Sema 的约束校验分叉 ⇒ 两处真源）。
@@ -447,7 +449,7 @@ void CodeGenerator::genEnumDecl(std::ostream& h, std::ostream& cpp,
     // ---- 3. 形态 2 专属：关联值访问器（批 A 形式 A + 批 B 形式 B / 零根直返）----
     if (!en->plainInt) {
         h << "\n";
-        emitBoundValueAccessors(h, cpp, decl, *en);
+        emitBoundValueAccessors(h, cpp, decl, *en, c);
     }
 
     // ---- 4. operator== / !=（比 _tag；裁定 7「按 variant 身份」）----

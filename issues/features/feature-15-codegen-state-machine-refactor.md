@@ -366,3 +366,164 @@ _rf_<id>.slot(1) = (GcObject**)&x;
    - **过程教训**：S1-4/S1-5 两批的「1945/1945」来自**未重建的 stale `aura_tests.exe`**
      （只跑 exe、没跑 `cmake --build test/build`）⇒ 该数字对这两批的 src 改动**没有判别力**；
      S1-6 重建后（1953 例）才暴露此回归。以后每批 src 改动后**必须先重建 `test/build`**再报单测数字。
+
+---
+
+## S2 实施记录（2026-12-06）
+
+> 实施：`f15-impl`（feature-15 固定实现 teammate），四批串行（S2-1 骨架 → S2-2 读源切换 → S2-3 删信号族 → S2-4 收尾 + bug-132/133）；
+> 每批由主 Agent 独立复跑验收。**S2 线四批全绿**，并顺带修掉 2 个既有缺陷（bug-132 / bug-133）。
+
+### 1. 四批落地清单
+
+| 批 | 范围 | 改动 | 判据结果 |
+|---|---|---|---|
+| S2-1 | `ClosureProps` / `ClosureExprResult` 骨架 + `genExpr` 出参（**只加骨架、不改行为**） | `CodeGen.h`：两结构体 + `genExpr(..., ClosureProps* = nullptr)` + 三生成器返回类型；`ExprGen.cpp` / `ExprClosure.cpp` / `ExprClosureCallableObj.cpp` / `ExprClosureOldPath.cpp` 返回体；`StmtLet.cpp` 的 `cp` 声明 + 4 个生成点传 `&cp` | md5 **12/12 一字不差**；1954/1954 |
+| S2-2 | `StmtLet` **7 处消费**改读 `cp`（唯一允许产物漂移的步） | `StmtLet.cpp` +57/−30（`:432-440` / `:666-670` / `:734` / `:739-745` / `:760-763` / `:907` 整段 / `:1009-1014`） | md5 **12/12 PASS、零 DRIFT**（预期外，已归因，见 §2）；1954/1954；verify exit 0；`used/1..6` 6/6 |
+| S2-3 | **删除信号族**（5 组 + 1 处补充） | `CodeGen.h` 6 成员 + Guard 6 组三元组 + 6 私有字段；三生成器回填 10 行；`CodeGen.cpp` save/restore 4 行；`DeclFun.cpp:267-268` 2 行；全部注释去旧标识符 | `rg -n 'lastClosure\|oldCls\|savedCppBase' src/` **零命中**；md5 **12/12 零漂移**；1954/1954；verify exit 0 |
+| S2-4 | 6 条 S2 单测 + **bug-132/133 修复** + 本节记录 | `test/codegen/test_codegen_f15_ctx_guard.cpp` 追加 6 条（不动已有 9 条）；`StmtLet.cpp` +10 行（两处补偿/登记） | **1960/1960 passed**；md5 12/12（零漂移）；verify exit 0；`used/1..6` 6/6；`test.aura` md5 未变 |
+
+> 删除量：**46 行代码**（6 成员 + 24 Guard + 10 回填 + 4 save/restore + 2 出口重置）；消费端 `StmtLet` 的 `cp.` 读点 **14 行 / 22 次**保持不变。
+
+### 2. 关键实证：S2-2 为何**零 DRIFT**（§13 R3「可能漂移」的根因）
+
+原判据预期「`lastClosure*` → `cp` 的读源切换必然带来产物漂移」。实测 **12/12 零漂移**，机制有两层（读码 + 探针双证）：
+
+1. **字面量闭包 init ⇒ 数值必然等价**：`cp` 与成员是**同一次 `genExpr` 调用**写入的同一组值（`genFunExprCallableObj` / `genGcUClosure` 回填成员的同时，把同样的值装进 `ClosureExprResult`）⇒ 读 `cp` 与读成员取到的是同一份数据。
+2. **内含闭包的调用 init ⇒ 早被 feature-12 收窄**：`StmtLet.cpp` 的「init **本身**必须是 `FunExpr` 字面量」守卫（feature-12 批次 2，2026-09-15 桥落地期事故后加的）早已把「内含闭包的信号残留」这一污染面挡住 ⇒ 旧代码在这种形态下也**不读**成员；新代码 `cp` 保持默认值 ⇒ 两边同走 `mapSemType(decl.inferredType)`。
+3. **探针证据**（当前 `aurac`）：
+   ```aura
+   fun cb(f: fun(int) -> int, x: int) -> int { return f(x) }
+   fun main(io: Io) {
+       let r1 = cb(fun(v: int) -> int { return v + 1 }, 5)
+   }
+   ```
+   产物 `int32_t r1 = [&]() -> auto {`（**不是** `__GcUClosure_N*`）⇒ 污染场景定型正确。
+
+**结论**：S2-2 是「读源重构 + 数值等价」，不是行为变更。§13 R3 的「可能漂移」**已实证未发生**（保守预期）。
+
+### 3. S2-3 的额外交付（原 `change.md` §5.3 清单遗漏）
+
+`DeclFun.cpp:267-268` 的两行 `lastClosureIsGcU_ = false; lastClosureGcUBase_.clear();`（`genFunDecl` 出口的手写重置）**不在** §5.3 的「6 处代码」清单里，但它是**真代码**：
+
+- 依据：`StmtLet.cpp` 的注释原文即写「只在**函数入口**清零（`DeclFun.cpp`）」，说明它是信号族生命周期的一部分；`DeclFun.cpp:88-89` 也写明「S1 起职责由 `FunctionCtxGuard` 接管，不再手写」——S1 当时只清了 IsCoro 一支，这两行随信号族遗留。
+- 不删则**必然编译失败**（成员已删）。
+- → 主 Agent 已回填 `change.md`：§5.3 清单 **6 处 → 7 处**；并顺带修正 §1.9「S3a-0 的 Guard 起点是 **11 项**（18 − 6 − `insideSpawn_`）不是 17 项」，在代码块标注「〔S2-3 已删，勿抄〕」。
+
+### 4. S2-4 的 6 条单测与判别力
+
+| 用例 | 锚定产物 | 判别力（`cp` 某字段坏掉为何红） |
+|---|---|---|
+| `S2_NestedClosureInInitDoesNotPollute` | `int32_t r1 = ` / 无 `__GcUClosure_` | `cp` 被内含闭包污染 ⇒ r1 定型成 `__GcUClosure_N*`（feature-12 真实事故形态） |
+| `S2_CoroClosureLetRooted` | `GcRootHandle<CallableObj<task<GcString*>, int32_t>*> make(` | `cp.cppBaseIsCoro/cppBase` 没传 ⇒ 退化内层签名 ⇒ 坏 C++ |
+| `S2_GcUClosureLetTyped` | `__GcUClosure_0* h_raw = ` / `GcRootHandle<__GcUClosure_0*> h(` | `cp.isGcU/gcUBase` 没传 ⇒ 退化 `auto h_raw`（decltype 路） |
+| `S2_ConstClosureForm` | `const CallableObj<task<GcString*>, int32_t>* make_raw = ` | 无标注 const 的 `cp.cppBase` 消费（`!decl.type` 推导块内） |
+| `S2_FnRefCallableObjLetTyped` | `CallableObj<int32_t, int32_t>* g_raw = ` / 无 `task<` | `cp` 默认值跑偏（isGcU/cppBaseIsCoro 被污染成 true）⇒ 误定型成 F/协程基类 |
+| `S2_AnnotatedConstCoroClosure` | `const CallableObj<task<...>>* make_raw = ` + `task<GcString*> t = ` | bug-132 补偿缺失 ⇒ 声明退化内层签名；bug-133 登记缺失 ⇒ 调用点无 task 包装 |
+
+**判别力消融自证**（S2-4 实测）：把 `S2_GcUClosureLetTyped` 的类型标注去掉（`let h = ...`），三条断言**同时红**、产物退化为 `auto h_raw = [&]() -> __GcUClosure_0*`；还原标注后回绿。证明该条确实在检查 `cp.gcUBase` 定型而非恒真。
+
+**实证副产物（S3b 需注意）**：`cp.isGcU/gcUBase` 的两个消费点中，`:739`（`initIsNewClosure && cp.isGcU`）对 F 产物不可达——F 的 IIFE 前缀是 `[&]() -> __GcUClosure_`，与 `initIsNewClosure` 要求的 `[&]() -> aura_rt::CallableObj<` 不匹配；`:666` 只在**带类型标注**时可达（无标注会先命中 `gcULetVarNames_` 的 Sema 判据 → decltype 第 6 路）。故 F 域定型实际有两条并行通路，S3b 参数化时两者都要保留入口。
+
+### 5. S2-4 顺带修掉的两个既有缺陷
+
+| 缺陷 | 现象（修前） | 根因 | 修法 |
+|---|---|---|---|
+| **bug-132** | 带标注 const 协程闭包的声明类型 = 内层签名 `CallableObj<GcString*, int32_t>*`，而 IIFE 返回 `CallableObj<task<GcString*>, int32_t>*` ⇒ `cannot convert` | `genConstStmt` 的 cp 消费块被 `!decl.type` 包裹；`genLetStmt` 有**独立补偿**（`:760-763`，无 `!decl.type` 守卫），const 侧缺 | `StmtLet.cpp` 在 `!decl.type` 块收尾后加 6 行同款 `cp.cppBase` 补偿 |
+| **bug-133** | 同一形态的**调用点**也坏：`GcString* t_raw = ...->invoke(...)`（invoke 实返 `task<R>`） | `closureTaskVars_`（needAwait 信号源）只有 `genLetStmt:439` 一个写点，`genConstStmt` 从不登记 | `StmtLet.cpp` 在 `genConstStmt` 的 genExpr 后加 `if (cp.isCoroTask) closureTaskVars_.insert(...)` |
+
+- 两者均为**既有缺陷**（S2-2 之前同样存在：当时 const 读的是成员信号，同样在 `!decl.type` 内；needAwait 登记也同样只在 let），登记见 `issues/bugs/bug-132-*` / `bug-133-*`。
+- **修复硬证据**：`const make: fun(int) -> string = fun(n) { io.println(...) }` 的产物
+  `const CallableObj<task<GcString*>, int32_t>* make_raw = [&]() -> CallableObj<task<GcString*>, int32_t>* {...}()` +
+  `task<GcString*> t = [&](auto&&...) -> auto { ...invoke... }(1);`
+  该产物经 `g++ -std=gnu++20 -fsyntax-only -I runtime` 验证 **rc=0（无 cannot convert）**；修前同命令报 2 类 cannot convert。
+- md5 12 键与原有 1953 条单测均不覆盖该形态 ⇒ **修复后 md5 仍 12/12 零漂移**（无样本命中 ⇒ 预期修复不改变基线）。
+
+### 6. 闭环判据（全部实测）
+
+| 判据 | 结果 |
+|---|---|
+| `rg -n 'lastClosure\|oldCls\|savedCppBase' src/` | **零命中** |
+| md5 基线 | **12/12 PASS**（S2-1 一字不差；S2-2/S2-3 零 DRIFT；S2-4 不变） |
+| `aura_tests` | **1960 / 1960 passed / 0 failed** |
+| `verify.ps1` | exit 0（H1/H2/H6/H7/H10 GREEN，H3/H4/H5 review-green） |
+| `example/test.aura` md5 | `5f1760a5a360f4139d176434775abddd` 未变 |
+| `used/1..6.aura` | 6/6（compile=0 run=0，标记齐全） |
+
+### 7. S2 的已知遗留
+
+1. bug-117（`{PFunc::…Fn, o} → P`）仍在，S1 起既有，与 S2 无关。
+2. `closureTaskVars_` / `coroClosureNames_` **无函数级清理**（写点见 `StmtLet.cpp`，无 erase/clear）：跨函数同名变量理论上可误判。S2-4 的 const 登记沿用同一机制（与 let 一致），未扩大风险面；属既有设计，未在本批改动。
+3. `genConstStmt` 的 `cp` 消费块仍带 `!decl.type` 守卫（bug-132 用块外补偿绕过，未重构该块结构）——S3b 参数化时可考虑与 let 侧统一。
+
+---
+
+## S3 实施记录（2026-12-06）—— 三原则全部落地，`ctx()` 彻底退出
+
+### 1. S3a：22 个隐式状态成员 → `FunctionGenContext` 显式载体
+
+| 步 | 收编内容 → 载体 |
+|---|---|
+| S3a-0 | 过渡层：`ctxStack_` + `ctx()` 双重重载（const/非 const）+ `FunctionCtxGuard`（压栈/出栈） |
+| S3a-1 | return 上下文 5 项 → `ReturnGenCtx`；新增 `makeClosureReturnCtx`；`ClosureProps`／`ClosureExprResult` |
+| S3a-2 | `currentFunctionIsCoroutine_` → `FunctionGenContext::isCoroutine` |
+| S3a-3 | `suppressSyncDriveCoroCall_`／`inSyncThreadBlock_`／`insideSyncBlock_` |
+| S3a-4 | `futureVars_`／`futureAliasOf_`（含 `registerFutureVar`／`clearFutureVar`／`resolveFutureVar` 显式传参） |
+| S3a-5 | receiver 三件套 `receiverName`／`receiverCppType`／`methodThisHandle` |
+| S3a-6 | `currentTParams_` → `tParams` |
+
+**验收判据**：`rg 'lastClosure|insideSpawn_|currentTParams_|currentReceiver*|currentMethodThisHandle_|currentFunctionIsCoroutine_|currentReturn*|futureVars_|futureAliasOf_|suppressSyncDriveCoroCall_|inSyncThreadBlock_|insideSyncBlock_' src/CodeGen` → **0 命中**（22 个成员全部消失）。
+
+### 2. S3b：全参数化（终态 A）—— 函数不再读任何隐式帧
+
+**根签名（终态）**：
+
+```cpp
+std::string genExpr(const ASTNode&, bool isCoroutine,
+                    FunctionGenContext& c, ClosureProps* outClosure = nullptr);
+void genStmt(std::ostream&, const Stmt&, bool isCoroutine, FunctionGenContext& c);
+void genBlock(std::ostream&, const BlockStmt&, bool isCoroutine,
+              FunctionGenContext& c, bool opensScope = false);
+```
+
+**落地路径**（11 批，每批全量回归）：
+
+1. 叶子函数迁移（`iteratorElemCppOf`／`optionalElemCppName`／`collectClosureCaptures`／`isUnboundGenericInScope` 等）
+2. `genFunDecl`／`genMethodDecl`／`genConstructor` 用局部 `fctx`／`mctx`／`cctx`
+3. `genLetStmt`／`genConstStmt`／`genReturnStmt`／`genForStmt`／`genSync*`／`genSpawn*`
+4. 终态签名切换 + 29 个中间层函数加形参
+5. 27 处 `ctx()` 实参形态 → `c`
+6. **删除** `ctxStack_`／`ctx()` 两个重载／`FunctionCtxGuard` 类与 4 个构造点
+
+**最后一道坎的解法**：`funcTypeHasOwnUnboundGeneric` 曾用 `ctx().tParams` 剔除外层模板参数。改为**显式可选参数**，4 个函数同签名：
+
+```cpp
+isHeapSemType(const SemType*, const std::vector<std::string>* tParams = nullptr)
+funcTypeHasOwnUnboundGeneric(const FuncSemType*, const std::vector<std::string>* tParams = nullptr)
+isDeferredGcRoot(const SemType*, const std::vector<std::string>* tParams = nullptr)
+isUnionHeapVariant(const SemType*, const std::vector<std::string>* tParams = nullptr)
+```
+
+38 处调用点传 `&c.tParams`；`TypeMap.cpp` 4 处保持 `nullptr`（`mapType` 系列签名禁改，`nullptr` = 不做外层剔除，保守方向）。
+
+### 3. 闭环判据（**Lead 独立复跑，非子 Agent 自报**）
+
+| 判据 | 结果 |
+|---|---|
+| `cmake --build build` | 零错误 |
+| `cmake --build test/build` | 111 目标全链接 |
+| `aura_tests` | **1960 / 1960 passed / 0 failed** |
+| md5 基线 12 键 | **12/12 PASS** |
+| `verify.ps1` | 8 样本全 GREEN，**EXIT=0** |
+| `example/test.aura` md5 | `5f1760a5a360f4139d176434775abddd` **未变** |
+| `used/1..6.aura` | **6/6**（手动 aurac→g++→run，EXIT 全 0） |
+| BOM 扫描 | 31 个改动文件 **NONE** |
+| `grep -rnE 'ctx\(' src/CodeGen`（滤注释/函数名） | **真实代码命中 0** |
+
+**关键实证**：`TypeMap.cpp` 4 处 `nullptr` 的语义松动经 md5 12/12 + 1960 单测 + `used/1..6` 三重判定为**零影响** ⇒ 无需给 `mapType` 系列加参数，`ctx()` 可安全删除。
+
+### 4. S3 的已知遗留
+
+1. `TypeMap.cpp` 4 处堆判定不剔除外层模板参数（见上，实测不可达）。若未来出现「函数类型作 union 变体且含外层泛型」的语料，需回补 `tParams` 传递。
+2. `scripts/` 为 gitignore 目录，本特性的批次简报与进度锚点仅存于本机。
+3. `closureTaskVars_`／`coroClosureNames_` 仍无函数级清理（S2 遗留，未扩大）。

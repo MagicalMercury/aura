@@ -37,7 +37,7 @@ bool CodeGenerator::semTypeIsConcrete(const SemType* t) {
 //（ExprGen.cpp 定义，见 CodeGen.h 声明），调用点 genGcRootedArgs 直接复用。
 std::string CodeGenerator::genGcRootedArgs(
     const std::vector<std::pair<std::string, const SemType*>>& args,
-    const std::string& callExpr, bool /*isCoroutine*/)
+    const std::string& callExpr, bool /*isCoroutine*/, FunctionGenContext& c)
 {
     // co_await 不能放在 auto 返回类型 lambda 内部（C++20 限制）
     // 将 co_await 前缀移到 IIFE 外部：co_await [&]()->auto{ ... return expr; }()
@@ -55,7 +55,7 @@ std::string CodeGenerator::genGcRootedArgs(
     // 无法静态决定是否包装，生成 if constexpr 延迟判定（方案 A）。
     std::vector<bool> deferred(args.size(), false);
     for (size_t i = 0; i < args.size(); ++i) {
-        if (const SemType* type = args[i].second; isHeapSemType(type) && !isIfaceView(type)) {
+        if (const SemType* type = args[i].second; isHeapSemType(type, &c.tParams) && !isIfaceView(type)) {
             hasHeap = true;
             deferred[i] = isUnboundGenericSemType(type);
         }
@@ -89,7 +89,7 @@ std::string CodeGenerator::genGcRootedArgs(
     for (size_t i = 0; i < args.size(); ++i) {
         auto& [argExpr, type] = args[i];
         std::string vi = "_a" + std::to_string(hid) + "_" + std::to_string(i);
-        bool isHeap = isHeapSemType(type) && !isIfaceView(type);
+        bool isHeap = isHeapSemType(type, &c.tParams) && !isIfaceView(type);
         // Bug 2-C: 参数顶层 co_await 不能出现在推导返回类型 lambda（IIFE）内，
         // 绑定移到 IIFE 外（外层是协程函数体，co_await 合法）
         bool argIsAwait = argExpr.compare(0, coAwaitKw.size(), coAwaitKw) == 0;
@@ -166,7 +166,7 @@ std::string CodeGenerator::genGcRootedArgs(
                 repl = prot[i]
                     ? "_h" + std::to_string(hid) + "_" + std::to_string(i) + ".get()"
                     : "_a" + std::to_string(hid) + "_" + std::to_string(i);
-            } else if (isHeapSemType(args[i].second) && !isIfaceView(args[i].second)) {
+            } else if (isHeapSemType(args[i].second, &c.tParams) && !isIfaceView(args[i].second)) {
                 repl = "_h" + std::to_string(hid) + "_" + std::to_string(i) + ".get()";
             } else if (isIfaceView(args[i].second)
                        && (!awaitPrefix.empty()
@@ -233,14 +233,14 @@ std::string CodeGenerator::genGcRootedArgs(
 // M3：从「形参类型表达式 + 调用点实参 SemType」递归推导泛型绑定（泛型名 → 具体
 // C++ 类型）。调用点 useT(5,10) 缺默认实参 cb 时，cb 默认闭包 fun(x:T)->T 中的 T
 // 需按调用点实参物化为 int32_t，否则生成模板 lambda []<typename T>(T x)->T 无法向
-// 具体 std::function<int(int)> 函数模板形参推导匹配。currentTParams_ 中的外层模板
+// 具体 std::function<int(int)> 函数模板形参推导匹配。ctx().tParams 中的外层模板
 // 参数名不物化（由外层声明提供，闭包直接引用即可）。
 void CodeGenerator::collectMaterializedFromType(
     const TypeExpr& formal, const SemType& arg,
-    std::map<std::string, std::string>& out)
+    std::map<std::string, std::string>& out, FunctionGenContext& c)
 {
-    auto notInOuter = [this](const std::string& name) -> bool {
-        return std::ranges::none_of(currentTParams_, [&](const auto& tp) {
+    auto notInOuter = [this, &c](const std::string& name) -> bool {
+        return std::ranges::none_of(c.tParams, [&](const auto& tp) {
             return tp == name;
         });
     };
@@ -260,11 +260,11 @@ void CodeGenerator::collectMaterializedFromType(
     // 实参 → 可物化的 C++ 类型串；返回空表示不可物化（Error / 未绑定泛型且非外层
     // 模板参数）。未绑定泛型实参仅当它是外层模板参数（如泛型函数体内调用
     // useT2(inc,v) 的 U）时有 C++ 名（其模板参数名），否则 mapSemType 会兜底 "auto"。
-    auto argCpp = [this](const SemType& a) -> std::string {
+    auto argCpp = [this, &c](const SemType& a) -> std::string {
         if (dynamic_cast<const ErrorSemType*>(&a)) return "";
         if (auto* gs = dynamic_cast<const GenericSemType*>(&a)) {
             if (gs->resolvedName.empty()) {
-                for (auto& tp : currentTParams_)
+                for (auto& tp : c.tParams)
                     if (tp == gs->name) return gs->name;
                 return "";
             }
@@ -321,23 +321,23 @@ void CodeGenerator::collectMaterializedFromType(
         if (auto* fst = dynamic_cast<const FuncSemType*>(&arg)) {
             for (size_t k = 0; k < n->typeArgs.size(); ++k)
                 if (n->typeArgs[k] && k < fst->paramTypes.size() && fst->paramTypes[k])
-                    collectMaterializedFromType(*n->typeArgs[k], *fst->paramTypes[k], out);
+                    collectMaterializedFromType(*n->typeArgs[k], *fst->paramTypes[k], out, c);
         }
         return;
     }
     if (auto* l = dynamic_cast<const ListType*>(&formal)) {
         if (auto* ls = dynamic_cast<const ListSemType*>(&arg))
             if (l->elementType && ls->elementType)
-                collectMaterializedFromType(*l->elementType, *ls->elementType, out);
+                collectMaterializedFromType(*l->elementType, *ls->elementType, out, c);
         return;
     }
     if (auto* fn = dynamic_cast<const FunctionType*>(&formal)) {
         if (auto* fst = dynamic_cast<const FuncSemType*>(&arg)) {
             for (size_t k = 0; k < fn->paramTypes.size() && k < fst->paramTypes.size(); ++k)
                 if (fn->paramTypes[k] && fst->paramTypes[k])
-                    collectMaterializedFromType(*fn->paramTypes[k], *fst->paramTypes[k], out);
+                    collectMaterializedFromType(*fn->paramTypes[k], *fst->paramTypes[k], out, c);
             if (fn->returnType && fst->returnType)
-                collectMaterializedFromType(*fn->returnType, *fst->returnType, out);
+                collectMaterializedFromType(*fn->returnType, *fst->returnType, out, c);
         }
         return;
     }
@@ -346,14 +346,14 @@ void CodeGenerator::collectMaterializedFromType(
 void CodeGenerator::collectDefaultArgGenericMap(
     const std::string& calleeName,
     const std::vector<std::unique_ptr<ASTNode>>& args,
-    std::map<std::string, std::string>& out)
+    std::map<std::string, std::string>& out, FunctionGenContext& c)
 {
     const auto pIt = fnParamTypeExprs_.find(calleeName);
     if (pIt == fnParamTypeExprs_.end()) return;
     for (size_t i = 0; i < args.size() && i < pIt->second.size(); ++i) {
         const TypeExpr* ft = pIt->second[i];
         if (!ft || !args[i] || !args[i]->inferredType) continue;
-        collectMaterializedFromType(*ft, *args[i]->inferredType, out);
+        collectMaterializedFromType(*ft, *args[i]->inferredType, out, c);
     }
 }
 
@@ -361,23 +361,23 @@ void CodeGenerator::collectDefaultArgGenericMap(
 // （跨模块函数只有 SymParam.type（SemType），无 TypeExpr 可用；fnParamTypeExprs_/
 // fnCallbackParams_ 仅注册本模块函数）。从「形参 SemType + 调用点实参 SemType」递归
 // 推导泛型绑定（泛型名 → 具体 C++ 类型），供 genMethodCall isNs 分支的默认参数补全。
-// currentTParams_ 中的外层模板参数名不物化（由外层声明提供，闭包直接引用即可）。
+// ctx().tParams 中的外层模板参数名不物化（由外层声明提供，闭包直接引用即可）。
 void CodeGenerator::collectMaterializedFromSemType(
     const SemType& formal, const SemType& arg,
-    std::map<std::string, std::string>& out)
+    std::map<std::string, std::string>& out, FunctionGenContext& c)
 {
-    auto notInOuter = [this](const std::string& name) -> bool {
-        return std::ranges::none_of(currentTParams_, [&](const auto& tp) {
+    auto notInOuter = [this, &c](const std::string& name) -> bool {
+        return std::ranges::none_of(c.tParams, [&](const auto& tp) {
             return tp == name;
         });
     };
     // 实参 → 可物化的 C++ 类型串；返回空表示不可物化（Error / 未绑定泛型且非外层
     // 模板参数）。未绑定泛型实参仅当它是外层模板参数时有 C++ 名（其模板参数名）。
-    auto argCpp = [this](const SemType& a) -> std::string {
+    auto argCpp = [this, &c](const SemType& a) -> std::string {
         if (dynamic_cast<const ErrorSemType*>(&a)) return "";
         if (auto* gs = dynamic_cast<const GenericSemType*>(&a)) {
             if (gs->resolvedName.empty()) {
-                for (auto& tp : currentTParams_)
+                for (auto& tp : c.tParams)
                     if (tp == gs->name) return gs->name;
                 return "";
             }
@@ -451,9 +451,9 @@ void CodeGenerator::collectMaterializedFromSemType(
         if (auto* fst = dynamic_cast<const FuncSemType*>(&arg)) {
             for (size_t k = 0; k < f->paramTypes.size() && k < fst->paramTypes.size(); ++k)
                 if (f->paramTypes[k] && fst->paramTypes[k])
-                    collectMaterializedFromSemType(*f->paramTypes[k], *fst->paramTypes[k], out);
+                    collectMaterializedFromSemType(*f->paramTypes[k], *fst->paramTypes[k], out, c);
             if (f->returnType && fst->returnType)
-                collectMaterializedFromSemType(*f->returnType, *fst->returnType, out);
+                collectMaterializedFromSemType(*f->returnType, *fst->returnType, out, c);
         }
         return;
     }
@@ -462,20 +462,20 @@ void CodeGenerator::collectMaterializedFromSemType(
     if (auto* l = dynamic_cast<const ListSemType*>(&formal)) {
         if (auto* ls = dynamic_cast<const ListSemType*>(&arg))
             if (l->elementType && ls->elementType)
-                collectMaterializedFromSemType(*l->elementType, *ls->elementType, out);
+                collectMaterializedFromSemType(*l->elementType, *ls->elementType, out, c);
         return;
     }
     if (auto* o = dynamic_cast<const OptionalSemType*>(&formal)) {
         if (auto* os = dynamic_cast<const OptionalSemType*>(&arg))
             if (o->elementType && os->elementType)
-                collectMaterializedFromSemType(*o->elementType, *os->elementType, out);
+                collectMaterializedFromSemType(*o->elementType, *os->elementType, out, c);
         return;
     }
     if (auto* u = dynamic_cast<const UnionSemType*>(&formal)) {
         if (auto* us = dynamic_cast<const UnionSemType*>(&arg)) {
             for (size_t k = 0; k < u->variants.size() && k < us->variants.size(); ++k)
                 if (u->variants[k] && us->variants[k])
-                    collectMaterializedFromSemType(*u->variants[k], *us->variants[k], out);
+                    collectMaterializedFromSemType(*u->variants[k], *us->variants[k], out, c);
         }
         return;
     }
@@ -483,7 +483,7 @@ void CodeGenerator::collectMaterializedFromSemType(
         if (auto* iarg = dynamic_cast<const InterfaceSemType*>(&arg)) {
             for (size_t k = 0; k < is->typeArgs.size() && k < iarg->typeArgs.size(); ++k)
                 if (is->typeArgs[k] && iarg->typeArgs[k])
-                    collectMaterializedFromSemType(*is->typeArgs[k], *iarg->typeArgs[k], out);
+                    collectMaterializedFromSemType(*is->typeArgs[k], *iarg->typeArgs[k], out, c);
         }
         return;
     }
@@ -494,12 +494,12 @@ void CodeGenerator::collectMaterializedFromSemType(
 void CodeGenerator::collectDefaultArgGenericMapFromSemTypes(
     const std::vector<const SemType*>& paramSemTypes,
     const std::vector<std::unique_ptr<ASTNode>>& args,
-    std::map<std::string, std::string>& out)
+    std::map<std::string, std::string>& out, FunctionGenContext& c)
 {
     for (size_t i = 0; i < args.size() && i < paramSemTypes.size(); ++i) {
         const SemType* ft = paramSemTypes[i];
         if (!ft || !args[i] || !args[i]->inferredType) continue;
-        collectMaterializedFromSemType(*ft, *args[i]->inferredType, out);
+        collectMaterializedFromSemType(*ft, *args[i]->inferredType, out, c);
     }
 }
 
@@ -537,14 +537,41 @@ std::string CodeGenerator::mapSemTypeKeepGeneric(const SemType& semType) {
     return mapSemType(semType);
 }
 
-std::string CodeGenerator::genFunExpr(const FunExpr& e, bool isCoroutine) {
-    if (!e.body) return "[]{}";
+// feature-15 S3a-1：闭包体返回上下文推导（唯一来源）。
+//   原实现散落在 genFunExprCallableObj（:291-309/:479-483）与
+//   genGcUClosure（:277-291/:441-445）—— 各 5 个 savedXxx + 5 行赋值 + 5 行恢复。
+//   语义逐条继承（md5 12/12 为证）：
+//     · elem             = 闭包自身 returnType 的 Optional 元素
+//     · variantCppTypes  = 清空（闭包体返回形态由自身推导，不继承父帧的联合表）
+//     · hasNoneVariant   = false（同上）
+//     · cppType          = void / decltype(auto) ⇒ ""（无固定返回类型）
+//     · coroTaskRetCpp   = 协程闭包**保留父值**（B3：co_return 特判需内层返回类型）；
+//                          非协程闭包清空
+// ⚠️ 返回类型必须写限定的 CodeGenerator::ReturnGenCtx —— 嵌套类型用作 out-of-line
+//    定义的 leading return type 时，类作用域不在查找范围内（S2-1 的同类坑）。
+CodeGenerator::ReturnGenCtx CodeGenerator::makeClosureReturnCtx(const FunExpr& e,
+                                                 const std::string& retCppType,
+                                                 bool closureIsCoro,
+                                                 const ReturnGenCtx& parent) {
+    ReturnGenCtx r;
+    r.elem = optionalElemOf(e.returnType.get());
+    r.variantCppTypes.clear();
+    r.hasNoneVariant = false;
+    r.cppType = (retCppType == "void" || retCppType == "decltype(auto)")
+                    ? std::string() : retCppType;
+    r.coroTaskRetCpp = closureIsCoro ? parent.coroTaskRetCpp : std::string();
+    return r;
+}
+
+CodeGenerator::ClosureExprResult CodeGenerator::genFunExpr(const FunExpr& e, bool isCoroutine, FunctionGenContext& c) {
+    if (!e.body) return {"[]{}", {}};
 
     // 检测闭包体内是否包含 io.xxx 调用 — 若有则在协程上下文中生成协程 lambda
     // Bug 2-A: 外层函数返回 std::function<...>（fun 类型）时，闭包必须是普通 lambda
     // （协程闭包返回 task<T>，与 std::function<T()> 不兼容），不能协程化。
-    // currentReturnCppType_ 在 funSignature/methodSignature 中已赋值。
-    const bool outerRetIsFunction = currentReturnCppType_.find("std::function<") != std::string::npos;
+    // 返回族：ctx().ret.cppType 由 funSignature/methodSignature 经入口 Guard 建立。
+    // feature-15 S3a-1：读点由成员改为 ctx().ret。
+    const bool outerRetIsFunction = c.ret.cppType.find("std::function<") != std::string::npos;
     // bug-78：改用 closureBodyIsCoro（CoroScanner 同源判据 + 闭包信号集），替代原
     // IoDetector::scan 的「仅 io.xxx 语句」启发式——后者漏判「调用其它协程闭包」与
     // 「纯挂起表达式（无 io.xxx）」两类形态，导致 __invoke 非 task 但 body 含 co_await。
@@ -552,12 +579,12 @@ std::string CodeGenerator::genFunExpr(const FunExpr& e, bool isCoroutine) {
                          && closureBodyIsCoro(*e.body);
 
     // === 1. 捕获分析（提取到 collectClosureCaptures） ===
-    const ClosureCaptureInfo capInfo = collectClosureCaptures(e);
+    const ClosureCaptureInfo capInfo = collectClosureCaptures(e, c);
     const std::vector<std::string>& captures = capInfo.captures;
     const bool needsThisCapture = capInfo.needsThisCapture;
 
     // === 2. 泛型分析（提取到 analyzeClosureGenerics） ===
-    const ClosureGenericInfo genInfo = analyzeClosureGenerics(e);
+    const ClosureGenericInfo genInfo = analyzeClosureGenerics(e, c);
 
     // === 3. 检测是否修改捕获变量（决定 mutable 关键字） ===
     bool needsMutable = !captures.empty() && AssignTargetCollector::anyMatch(*e.body, captures);
@@ -576,7 +603,7 @@ std::string CodeGenerator::genFunExpr(const FunExpr& e, bool isCoroutine) {
     // 以下形态原样保留旧 lambda 路径（v1 范围排除，change.md §2.1）：
     //   泛型闭包（genericParams/returnOnlyGenerics 非空，Step 3）/ 协程闭包
     //   （closureIsCoro，Step 4）/ 接口默认方法 receiver
-    //   （currentReceiverCppType_ 空，无法定槽类型）/ 闭包自身泛型残留（未绑定泛型
+    //   （ctx().receiverCppType 空，无法定槽类型）/ 闭包自身泛型残留（未绑定泛型
     //   非外层模板提供——inferredType 兜底形态）。
     {
         // feature-07 Step 2：ViewRoot 捕获（接口/迭代器视图值）不再排除——走 CallableObj
@@ -590,8 +617,8 @@ std::string CodeGenerator::genFunExpr(const FunExpr& e, bool isCoroutine) {
         // DeclGen.cpp 默认方法分支把 "self" 注册进 viewRootVarNames_/viewRootTypes_，
         // 但 receiver 不在 captures（needsThisCapture 单独承载），此处按需补入
         // viewCaptures，使 cap_recv 槽走视图值槽分支（ExprClosureCallableObj.cpp）。
-        if (needsThisCapture && viewRootVarNames_.contains(currentReceiverName_))
-            viewCaptures.insert(currentReceiverName_);
+        if (needsThisCapture && viewRootVarNames_.contains(c.receiverName))
+            viewCaptures.insert(c.receiverName);
         const bool hasRecursiveCapture = !currentLetName_.empty()
             && std::ranges::find(captures, currentLetName_) != captures.end();
         const auto* inferFst = dynamic_cast<const FuncSemType*>(e.inferredType);
@@ -646,23 +673,23 @@ std::string CodeGenerator::genFunExpr(const FunExpr& e, bool isCoroutine) {
 
                 // 2. 类型转换与条件判断：原代码里的嵌套 if 等价于这里的 && 短路求值
                 auto* pfs = dynamic_cast<const FuncSemType*>(inferFst->paramTypes[ci].get());
-                return pfs != nullptr && funcTypeHasOwnUnboundGeneric(pfs);
+                return pfs != nullptr && funcTypeHasOwnUnboundGeneric(pfs, &c.tParams);
             });
         };
-        // feature-12 批次 3（5.1）：条件 3（`needsThisCapture && currentReceiverCppType_
+        // feature-12 批次 3（5.1）：条件 3（`needsThisCapture && ctx().receiverCppType
         // .empty()` 否决）已移除——接口默认方法分支（DeclGen.cpp）现已设
-        // currentReceiverCppType_（接口视图裸名）+ currentMethodThisHandle_（_self_root），
+        // ctx().receiverCppType（接口视图裸名）+ ctx().methodThisHandle（_self_root），
         // receiver 捕获走【视图值槽】，逃逸安全（含 compact 压实）。仍保留形态：
         // sigMappable（签名需静态可映射）+ 未绑定泛型形参/闭包自身泛型（F 域）。
         const bool useCallableObj = sigMappable
             && !hasUnboundGenericCallableParam()
-            && !(inferFst && funcTypeHasOwnUnboundGeneric(inferFst));
+            && !(inferFst && funcTypeHasOwnUnboundGeneric(inferFst, &c.tParams));
         // feature-07 Step 1：递归自引用捕获不再排除——hasRecursiveCapture 传入新路径
         // （cap_self 槽 + IIFE 尾部自填），消灭 `&f` 按引用捕获（栈帧绑定/不可逃逸/
         // GC 无保护）。StmtLet 零改动（IIFE 内即可完成自引用，无需 let 两段式）。
         if (useCallableObj)
             return genFunExprCallableObj({e, captures, needsThisCapture,
-                                          hasRecursiveCapture, viewCaptures, closureIsCoro});
+                                          hasRecursiveCapture, viewCaptures, closureIsCoro}, c);
     }
 
     // === 4. 生成 C++ 闭包（feature-12 批次 1 修复：双分支）===
@@ -675,8 +702,8 @@ std::string CodeGenerator::genFunExpr(const FunExpr& e, bool isCoroutine) {
     // 该单点现含【形参含未绑定泛型】（方案 D 扩展）——这类签名无法由 CallableObj
     // 静态承载，改由 F 的成员函数模板表达；若签名引用了外层模板参数（如
     // `fun (self Box<A>)` 的 A），F 通过「借用参数」（类模板参数）处理，见 genGcUClosure。
-    if (isFClosureDomain(genInfo, dynamic_cast<const FuncSemType*>(e.inferredType)))
-        return genGcUClosure(e, capInfo, genInfo, needsMutable, calledCaptures, closureIsCoro);
+    if (isFClosureDomain(genInfo, dynamic_cast<const FuncSemType*>(e.inferredType), &c.tParams))
+        return genGcUClosure(e, capInfo, genInfo, needsMutable, calledCaptures, closureIsCoro, c);
     // ============================================================
     // feature-12 批次 3 · 5.2 收口完成（2026-09-16）：旧路径 `genOldPathLambda`
     // 已**正式删除**（415 行）。此处为**永久防御性断言**：若未来有形态落到这里，
@@ -698,10 +725,10 @@ std::string CodeGenerator::genFunExpr(const FunExpr& e, bool isCoroutine) {
             for (const size_t ci : genInfo.callableParamIndices) {
                 if (ci >= dbgFst->paramTypes.size()) continue;
                 if (auto* pfs = dynamic_cast<const FuncSemType*>(dbgFst->paramTypes[ci].get()))
-                    if (funcTypeHasOwnUnboundGeneric(pfs)) cpiGen = true;
+                    if (funcTypeHasOwnUnboundGeneric(pfs, &c.tParams)) cpiGen = true;
             }
             if (cpiGen) why = "callableParamIndices with unbound generic";
-            else if (funcTypeHasOwnUnboundGeneric(dbgFst)) why = "closure own unbound generic";
+            else if (funcTypeHasOwnUnboundGeneric(dbgFst, &c.tParams)) why = "closure own unbound generic";
             else why = "signature not statically mappable (auto fallback)";
         }
         error(e, "internal: closure reached the removed old-path generator "
@@ -709,6 +736,6 @@ std::string CodeGenerator::genFunExpr(const FunExpr& e, bool isCoroutine) {
                  ". Please report this .aura source — it should be routed to "
                  "CallableObj (useCallableObj) or GcUClosure (isFClosureDomain).");
     }
-    return "";   // 不可达（error 已记录）；返回空串防未定义行为
+    return {"", {}};   // 不可达（error 已记录）；返回空串防未定义行为
 }
 } // namespace Aura
