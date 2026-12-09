@@ -9,7 +9,8 @@
 //   · 形参：      `auto* x = x_raw;` + `_rf_<id>.add((aura_rt::GcObject**)&x);`
 //   · 方法接收者：`auto* _this = this;` + `_rf_<id>.add((aura_rt::GcObject**)&_this);`
 //   · ctor self： `auto* self = self_raw;` + 同上
-// 目标：锁住「新形态确实长这样」+「默认轨逐字不变」，防止 S7–S9 回归。
+// 目标：锁住「新形态确实长这样」+「默认轨 = G1 轨（S7-A）」+「显式 --no-frame-roots 仍逐字回旧轨」，
+//   防止 S7–S9 回归。
 // ============================================================
 #include "framework/test_framework.h"
 #include "framework/test_helpers.h"
@@ -61,16 +62,38 @@ TEST(CodeGenG1Track, GcParamBareCopyWithFrameSlot) {
 }
 
 // ------------------------------------------------------------
-// G1-3 默认轨对照（rootGroups=0）：仍是旧句柄形态，且**不得**发射任何 `_rf_`
-//   —— 这条锁的是「双轨并存」：新参数不给 ⇒ 产物逐字回到基线（md5 12/12 的代码级对照）。
+// G1-3 **显式旧轨**（cfg.frameRoots = false，等价 CLI `--no-frame-roots`）：
+//   仍是旧句柄形态，且**不得**发射任何 `_rf_`。
+//   ⚠️ S7-A：默认轨已切 G1（`CodeGenConfig::rootGroups` 默认 = G1），故「旧轨」必须
+//   **显式**表达（原 `DefaultTrackStillEmitsHandles` 断言默认轨是旧形态，S7-A 起必然
+//   不成立——那是**设计如此**，不是回退）。改名以免后来人误读。
+//   **断言强度不变**：`--no-frame-roots` 是 S9 才删的逃生门，必须继续逐字回旧形态。
 // ------------------------------------------------------------
-TEST(CodeGenG1Track, DefaultTrackStillEmitsHandles) {
+TEST(CodeGenG1Track, ExplicitOldTrackStillEmitsHandles) {
     Aura::DiagnosticEngine diag;
-    auto unit = compileSource(kSrc, diag, "main", {});   // 默认轨：rootGroups = 0
+    Aura::CodeGenConfig legacyCfg;
+    legacyCfg.frameRoots = false;                        // = CLI --no-frame-roots
+    auto unit = compileSource(kSrc, diag, "main", legacyCfg);
     ASSERT_FALSE(diag.hasErrors());
 
     EXPECT_CONTAINS(unit.impl, "GcRootHandle<decltype(p_raw)> p(p_raw)");
     EXPECT_CONTAINS(unit.impl, "_this.get()");
     EXPECT_NOT_CONTAINS(unit.impl, "auto* _this = this;");
     EXPECT_NOT_CONTAINS(unit.impl, "_rf_");
+}
+
+// ------------------------------------------------------------
+// G1-4 **默认轨 = G1 帧根轨**（S7-A 的默认值契约本身）
+//   锁住「默认切 G1」不被后续批次悄悄改回，并保证两个 G1 形态在默认配置下同时在场。
+//   与 G1-3 成对：默认走新轨、显式关开关走旧轨 —— 双轨并存的完整闭环。
+// ------------------------------------------------------------
+TEST(CodeGenG1Track, DefaultTrackIsG1FrameRoots) {
+    Aura::DiagnosticEngine diag;
+    auto unit = compileSource(kSrc, diag, "main", {});   // 默认：frameRoots=true, rootGroups=G1
+    ASSERT_FALSE(diag.hasErrors());
+
+    EXPECT_CONTAINS(unit.impl, "aura_rt::RootFrame _rf_");   // 帧声明确实发射
+    EXPECT_CONTAINS(unit.impl, "auto* p = p_raw;");
+    EXPECT_CONTAINS(unit.impl, "auto* _this = this;");
+    EXPECT_NOT_CONTAINS(unit.impl, "GcRootHandle<decltype(p_raw)> p(p_raw)");
 }

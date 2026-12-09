@@ -1254,8 +1254,9 @@ void CodeGenerator::emitAnonFrame(std::ostream& out, const std::string& kindName
 // feature-15 S6：帧级根表（双轨地基）
 //
 // 开关语义（主人 2026-12-09 定）：frameRoots_ 默认 **true**（默认使用帧根表），
-//   --no-frame-roots 关闭。但 rootGroups_ 默认 0 ⇒ 不切任何组 ⇒ 本阶段
-//   emitRootFrame 恒不发声明、genBlock 守卫恒不触发 ⇒ 产物逐字不变。
+//   --no-frame-roots 关闭。S7-A 起 rootGroups_ 默认 **G1** ⇒ 默认产物就是 G1 帧根轨
+//   （md5 基线整体 DRIFT 属预期，见 change.md §8.0）。未选组 / 总开关关闭时
+//   emitRootFrame 不发声明、genBlock 守卫不触发 ⇒ 回落到旧轨形态。
 // ============================================================
 
 void CodeGenerator::emitRootFrame(std::ostream& out) {

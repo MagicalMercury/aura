@@ -107,10 +107,14 @@ struct CodeGenConfig {
     std::vector<AnnotSerialized> annotations;
     bool reflectUsed = false;
 
-    // ---- feature-15 S6：帧级根表（双轨开关，主人 2026-12-09 定：默认使用）----
-    bool     frameRoots = true;   // 默认使用帧根表；--no-frame-roots 可关闭
-    uint32_t rootGroups = 0;      // --root-groups 位掩码：G1=1<<0, G2=1<<1, G5=1<<2,
-                                  //   G4=1<<3, G3=1<<4（预留，无发射点）。默认 0 ⇒ 不切任何组
+    // ---- feature-15 S6/S7：帧级根表（双轨开关，主人 2026-12-09 定：默认使用）----
+    bool     frameRoots = true;   // 默认使用帧根表；--no-frame-roots 关闭（整体回旧轨）
+    // S7-A：逐组切换的第一步 —— G1（形参 / 接收者）**默认生效**。
+    //   `frameRoots=true` + `rootGroups=G1` ⇒ 默认产物即 G1 帧根轨；md5 基线自本批起
+    //   整体 DRIFT 属**预期**（change.md §8.0：S6 起判据改为差分 harness + used/1..6）。
+    //   `--root-groups=...` 覆盖本值；`--no-frame-roots` 仍可整体关闭（S9 才删该开关）。
+    uint32_t rootGroups = RootGroup::G1;   // 位掩码：G1=1<<0, G2=1<<1, G5=1<<2,
+                                           //   G4=1<<3, G3=1<<4（预留，无发射点）
 
     // 从 SemAnalyzer 中提取所有 #config 配置项（对外唯一入口）
     void setConfig(const SemAnalyzer& sema);
@@ -1724,7 +1728,7 @@ private:
 
     // ---- feature-15 S6：帧级根表（逐字段拷贝自 CodeGenConfig，同 ioSync_ 模式）----
     bool                     frameRoots_ = true;    // 整程序总开关（默认使用；--no-frame-roots 关闭）
-    uint32_t                 rootGroups_ = 0;       // 组级位掩码
+    uint32_t                 rootGroups_ = RootGroup::G1;  // 组级位掩码（默认与 CodeGenConfig 同值 = G1）
     uint32_t                 nextBlockId_ = 0;      // 块级守卫变量命名序号（仅命名用）
     uint32_t                 currentFrameId_ = 0;   // 当前帧 id（= emitRootFrame 分配的序号）
     bool                     frameEmitted_ = false; // 当前函数体是否已发 `_rf_<id>`（守卫前提）

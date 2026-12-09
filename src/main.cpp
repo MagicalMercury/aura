@@ -62,9 +62,11 @@ struct CliOptions {
     int         gLevel       = 0;     // -G0（默认 debug）或 -G1（release）
     bool        sizeOptimize = false; // -s：-Os 体积优化
     int         jobs         = 0;     // -j N：并行任务数（0 = 自动）
-    // feature-15 S6：帧级根表双轨开关（主人 2026-12-09 定：默认使用帧根表）
+    // feature-15 S6/S7：帧级根表双轨开关（主人 2026-12-09 定：默认使用帧根表）
     bool        noFrameRoots = false; // --no-frame-roots：关闭帧根表（回到旧轨）
-    uint32_t    rootGroups   = 0;     // --root-groups=G1,G2,G5,G4（默认 0 ⇒ 不切任何组）
+    // ⚠️ S7-A：本默认值**必须**与 CodeGenConfig::rootGroups 同值（= G1）。下方两处
+    //   `cfg.rootGroups = opts.rootGroups;` **无条件**赋回，故这里写 0 会把配置默认值覆盖掉。
+    uint32_t    rootGroups   = Aura::RootGroup::G1;  // --root-groups=G1,G2,G5,G4 覆盖
 };
 
 // feature-15 S6：解析 `--root-groups` 的组列表（"G1,G2,G5,G4"，大小写敏感、允许空格）。
@@ -317,7 +319,8 @@ int compileSingleFile(const CliOptions& opts, Aura::DiagnosticEngine& diag) {
         Aura::CodeGenerator cg(diag);
         Aura::CodeGenConfig cfg;
         cfg.setConfig(sema);
-        // feature-15 S6：帧级根表双轨开关（默认使用；--no-frame-roots 关闭；组掩码默认 0 ⇒ 不切任何组）
+        // feature-15 S6/S7：帧级根表双轨开关（默认使用；--no-frame-roots 关闭；
+        //   组掩码默认 G1 ⇒ 默认产物即 G1 帧根轨，见 CodeGenConfig::rootGroups 注释）
         cfg.frameRoots = !opts.noFrameRoots;
         cfg.rootGroups = opts.rootGroups;
         // ---- 🔵 feature-21 Phase 5（P5-6，change.md §10）：注解通道 + 运行期表 gate ----
@@ -737,7 +740,7 @@ int compileMultiFile(const CliOptions& opts, bool keepIntermediate, Aura::Diagno
         // feature-18 P3 §3.6(b)/B16：**不能**再用临时默认对象 —— 需显式构造并置 External
         Aura::CodeGenConfig cfg;
         cfg.metaMode = Aura::CodeGenConfig::MetaMode::External;
-        // feature-15 S6：帧级根表双轨开关（多文件同样按模块应用；默认使用）
+        // feature-15 S6/S7：帧级根表双轨开关（多文件同样按模块应用；默认使用，组掩码默认 G1）
         cfg.frameRoots = !opts.noFrameRoots;
         cfg.rootGroups = opts.rootGroups;
         // ---- 🔵 feature-21 Phase 5（P5-6，change.md §10）：注解通道（按模块裁剪）+ gate ----
