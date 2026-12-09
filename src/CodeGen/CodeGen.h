@@ -79,6 +79,18 @@ struct CompileUnit {
 // ============================================================
 // CodeGenConfig — 编译器配置（来自 SemAnalyzer 的 #config 指令）
 // ============================================================
+// ============================================================
+// feature-15 S6：根化组（与 plan §4.3.3 的 G 组一一对应）
+//   G3 是 S9 的「名字集合删除面」，**不是发射组** ⇒ 位预留，置位不产生任何切换。
+// ============================================================
+namespace RootGroup {
+    inline constexpr uint32_t G1 = 1u << 0;   // 形参 / 接收者
+    inline constexpr uint32_t G2 = 1u << 1;   // 表达式临时根
+    inline constexpr uint32_t G5 = 1u << 2;   // sync/try 的 5 槽
+    inline constexpr uint32_t G4 = 1u << 3;   // 跨线程 Global
+    inline constexpr uint32_t G3 = 1u << 4;   // 预留（S9 删除面，非发射组）
+}
+
 struct CodeGenConfig {
     bool ioSync = false;  // #io.sync = true → 同步模式
 
@@ -94,6 +106,11 @@ struct CodeGenConfig {
     //   产物逐字节不变（B6'）。多文件 = 任一模块 import reflect（§10）。
     std::vector<AnnotSerialized> annotations;
     bool reflectUsed = false;
+
+    // ---- feature-15 S6：帧级根表（双轨开关，主人 2026-12-09 定：默认使用）----
+    bool     frameRoots = true;   // 默认使用帧根表；--no-frame-roots 可关闭
+    uint32_t rootGroups = 0;      // --root-groups 位掩码：G1=1<<0, G2=1<<1, G5=1<<2,
+                                  //   G4=1<<3, G3=1<<4（预留，无发射点）。默认 0 ⇒ 不切任何组
 
     // 从 SemAnalyzer 中提取所有 #config 配置项（对外唯一入口）
     void setConfig(const SemAnalyzer& sema);
@@ -1704,6 +1721,36 @@ private:
     //   （用于调用泛型构造函数时传递类型参数；入口在 DeclFun 的 fun/method/ctor 三处写入）。
     std::string              currentLetName_;    // 当前 let 声明的变量名
     bool                     ioSync_ = false;    // 来自 CodeGenConfig
+
+    // ---- feature-15 S6：帧级根表（逐字段拷贝自 CodeGenConfig，同 ioSync_ 模式）----
+    bool                     frameRoots_ = true;    // 整程序总开关（默认使用；--no-frame-roots 关闭）
+    uint32_t                 rootGroups_ = 0;       // 组级位掩码
+    uint32_t                 nextBlockId_ = 0;      // 块级守卫变量命名序号（仅命名用）
+    uint32_t                 currentFrameId_ = 0;   // 当前帧 id（= emitRootFrame 分配的序号）
+    bool                     frameEmitted_ = false; // 当前函数体是否已发 `_rf_<id>`（守卫前提）
+    uint32_t                 nextFrameSeq_ = 0;     // 帧 id 分配序号（**单调递增，永不复原**）
+    std::vector<uint32_t>    frameIdStack_;         // 帧上下文栈（P0-2：闭包体生成前后保存/恢复）
+    std::vector<uint8_t>     frameEmittedStack_;    // 同上（emitted 标志）
+
+    // 唯一判定点：某组的发射点是否走 RootFrame。true/false 互斥 ⇒ 同一变量不会双形态。
+    bool useFrameRoot(uint32_t group) const {
+        return frameRoots_ && (rootGroups_ & group) != 0;
+    }
+
+    // 帧声明发射：开关关闭 / 未选组时只把 frameEmitted_ 置 false（不发任何声明）。
+    void emitRootFrame(std::ostream& out);
+
+    // P0-2：帧上下文 RAII 守卫（构造 push + 发帧声明，析构 pop 恢复外层帧上下文）。
+    //   作为**嵌套类**定义 ⇒ 自动可访问 CodeGenerator 的私有成员，无需 friend。
+    class FrameIdGuard {
+    public:
+        FrameIdGuard(CodeGenerator& g, std::ostream& out);
+        ~FrameIdGuard();
+        FrameIdGuard(const FrameIdGuard&)            = delete;
+        FrameIdGuard& operator=(const FrameIdGuard&) = delete;
+    private:
+        CodeGenerator& g_;
+    };
 
     // M4：当前嵌套闭包链中已由 returnOnlyGenerics 机制声明 `using <名>` 的泛型名集合。
     // genFunExpr 生成 `using U = decltype(...)` 前查此集合：若 U 已由外层闭包声明（内层

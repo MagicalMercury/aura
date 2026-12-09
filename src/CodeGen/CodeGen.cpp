@@ -147,6 +147,9 @@ CompileUnit CodeGenerator::generate(const Program& program,
     metaMode_        = config.metaMode;  // 🔴 O5：CodeGenerator 逐字段拷贝配置，**没有** config_ 成员
     reflectUsed_     = config.reflectUsed;   // 🔵 feature-21 P5-6（§10）：运行期注解表 gate（显式成员，M13）
     ioSync_ = config.ioSync;
+    // feature-15 S6：帧级根表双轨开关（逐字段拷贝，同 ioSync_；O5：无 config_ 成员）
+    frameRoots_ = config.frameRoots;
+    rootGroups_ = config.rootGroups;
     crossDefaults_ = crossDefaults;   // C5.4: 跨模块函数默认参数表
     crossModuleParamSemTypes_ = crossParamSemTypes;  // bug-06: 跨模块函数形参 SemType 表
     CompileUnit unit;
@@ -1245,6 +1248,36 @@ void CodeGenerator::emitAnonFrame(std::ostream& out, const std::string& kindName
     out << indentStr() << "aura_rt::FrameGuard _lsga_" << defLine << "_" << seq
         << "(aura_rt::meta::anonFrameIndexAt(" << throwSiteModuleIdx_ << "u, "
         << seq << "u), " << defLine << "u);\n";
+}
+
+// ============================================================
+// feature-15 S6：帧级根表（双轨地基）
+//
+// 开关语义（主人 2026-12-09 定）：frameRoots_ 默认 **true**（默认使用帧根表），
+//   --no-frame-roots 关闭。但 rootGroups_ 默认 0 ⇒ 不切任何组 ⇒ 本阶段
+//   emitRootFrame 恒不发声明、genBlock 守卫恒不触发 ⇒ 产物逐字不变。
+// ============================================================
+
+void CodeGenerator::emitRootFrame(std::ostream& out) {
+    if (!frameRoots_ || rootGroups_ == 0) { frameEmitted_ = false; return; }
+    currentFrameId_ = nextFrameSeq_++;     // 分配新 id（由 FrameIdGuard 的析构负责恢复外层）
+    frameEmitted_   = true;
+    out << "  aura_rt::RootFrame _rf_" << currentFrameId_ << ";\n";
+}
+
+CodeGenerator::FrameIdGuard::FrameIdGuard(CodeGenerator& g, std::ostream& out) : g_(g) {
+    // ① 保存外层帧上下文
+    g_.frameIdStack_.push_back(g_.currentFrameId_);
+    g_.frameEmittedStack_.push_back(g_.frameEmitted_ ? 1u : 0u);
+    // ② 进入本帧：分配新 id 并发射声明（开关关闭 / 未选组时 emitRootFrame 置 frameEmitted_=false）
+    g_.emitRootFrame(out);
+}
+
+CodeGenerator::FrameIdGuard::~FrameIdGuard() {
+    // ③ 恢复外层帧上下文（**必须**；否则外层后续 genBlock 会引用闭包内的 _rf_）
+    g_.currentFrameId_ = g_.frameIdStack_.back();           g_.frameIdStack_.pop_back();
+    g_.frameEmitted_   = g_.frameEmittedStack_.back() != 0; g_.frameEmittedStack_.pop_back();
+    // ⚠️ nextBlockId_ 与 nextFrameSeq_ **不复原**：全局唯一，便于读产物（P2-1）
 }
 
 } // namespace Aura

@@ -177,6 +177,21 @@ void CodeGenerator::genBlock(std::ostream& cpp, const BlockStmt& block,
     futureBlockStack_.push_back(FutureBlockFrame{});
     futureBlockStack_.back().opensScope = opensScope;
 
+    // feature-15 S6（plan §4.4.2.2 / P0-1）：块级根表守卫。
+    //   · 必须在块内任何语句**之前**构造 ⇒ 保证它在块内变量**之后**析构；
+    //   · break / continue / return / 内层 catch / 异常展开都会析构它 ⇒ 槽一定被清；
+    //   · 只有「本帧已发 `_rf_<id>`」且组开关打开时才生成（否则编不过 / 产物变）。
+    //   · 守卫不需要块尾语句配合，块尾**不生成任何清理代码**；
+    //   · 守卫析构走 `f_.truncate(mark_)`（**缩容**，P0-1）——不是只置空，否则
+    //     `while` 循环每轮 add 都会让 slots_ 单调增长。
+    //   · 判据传**完整掩码**（不是某一组）：只要有任一组开启，块内就可能出现 add。
+    //   ⚠️ S6-A 阶段：rootGroups_ 默认 0 ⇒ needGuard 恒 false ⇒ 产物逐字不变。
+    const bool needGuard = opensScope && frameEmitted_ && useFrameRoot(rootGroups_);
+    if (needGuard) {
+        cpp << indentStr() << "aura_rt::RootFrame::Scope _rfScope_" << nextBlockId_++
+            << "(_rf_" << currentFrameId_ << ");\n";
+    }
+
     for (auto& s : block.stmts) {
         if (s) genStmt(cpp, *s, isCoroutine, c);
     }

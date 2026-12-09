@@ -62,7 +62,38 @@ struct CliOptions {
     int         gLevel       = 0;     // -G0（默认 debug）或 -G1（release）
     bool        sizeOptimize = false; // -s：-Os 体积优化
     int         jobs         = 0;     // -j N：并行任务数（0 = 自动）
+    // feature-15 S6：帧级根表双轨开关（主人 2026-12-09 定：默认使用帧根表）
+    bool        noFrameRoots = false; // --no-frame-roots：关闭帧根表（回到旧轨）
+    uint32_t    rootGroups   = 0;     // --root-groups=G1,G2,G5,G4（默认 0 ⇒ 不切任何组）
 };
+
+// feature-15 S6：解析 `--root-groups` 的组列表（"G1,G2,G5,G4"，大小写敏感、允许空格）。
+//   G3 是 S9 的删除面（非发射组）⇒ 置位合法但无效果，不报错。
+//   未知组 ⇒ 报错退出 1（配置错误应尽早暴露，不静默降级）。
+static uint32_t parseRootGroups(std::string_view list) {
+    uint32_t mask = 0;
+    size_t pos = 0;
+    while (pos <= list.size()) {
+        size_t comma = list.find(',', pos);
+        if (comma == std::string_view::npos) comma = list.size();
+        std::string_view tok = list.substr(pos, comma - pos);
+        // 去空白
+        while (!tok.empty() && (tok.front() == ' ' || tok.front() == '\t')) tok.remove_prefix(1);
+        while (!tok.empty() && (tok.back() == ' ' || tok.back() == '\t')) tok.remove_suffix(1);
+        if (tok == "G1")      mask |= Aura::RootGroup::G1;
+        else if (tok == "G2") mask |= Aura::RootGroup::G2;
+        else if (tok == "G5") mask |= Aura::RootGroup::G5;
+        else if (tok == "G4") mask |= Aura::RootGroup::G4;
+        else if (tok == "G3") mask |= Aura::RootGroup::G3;   // 预留位：置位无效果，不报错
+        else if (!tok.empty()) {
+            std::cerr << "error: unknown root group '" << tok << "' (expected G1/G2/G5/G4)\n";
+            std::exit(1);
+        }
+        if (comma == list.size()) break;
+        pos = comma + 1;
+    }
+    return mask;
+}
 
 CliOptions parseArgs(const std::vector<std::string_view>& args) {
     CliOptions opts;
@@ -74,6 +105,13 @@ CliOptions parseArgs(const std::vector<std::string_view>& args) {
             // opts.astOutput = args[++i];  // DEPRECATED
         } else if (arg == "--cpp" && i + 1 < args.size()) {
             opts.cppOutput = args[++i];
+        } else if (arg == "--no-frame-roots") {
+            // feature-15 S6（主人 2026-12-09 语义反转）：默认使用帧根表，本开关关闭。
+            opts.noFrameRoots = true;
+        } else if (arg.rfind("--root-groups=", 0) == 0) {
+            opts.rootGroups = parseRootGroups(arg.substr(14));   // len("--root-groups=")==14
+        } else if (arg == "--root-groups" && i + 1 < args.size()) {
+            opts.rootGroups = parseRootGroups(args[++i]);
         } else if (arg == "-S") {
             opts.stopAfterCpp = true;
         } else if (arg == "-G0") {
@@ -279,6 +317,9 @@ int compileSingleFile(const CliOptions& opts, Aura::DiagnosticEngine& diag) {
         Aura::CodeGenerator cg(diag);
         Aura::CodeGenConfig cfg;
         cfg.setConfig(sema);
+        // feature-15 S6：帧级根表双轨开关（默认使用；--no-frame-roots 关闭；组掩码默认 0 ⇒ 不切任何组）
+        cfg.frameRoots = !opts.noFrameRoots;
+        cfg.rootGroups = opts.rootGroups;
         // ---- 🔵 feature-21 Phase 5（P5-6，change.md §10）：注解通道 + 运行期表 gate ----
         // M8：`serializeMounts(mounts, modulePath)` 是**唯一签名**：单文件传 `opts.inputPath`
         //   （与 `MetaRegistry::addModule` / `MountRecord.modulePath` 同键）。
@@ -696,6 +737,9 @@ int compileMultiFile(const CliOptions& opts, bool keepIntermediate, Aura::Diagno
         // feature-18 P3 §3.6(b)/B16：**不能**再用临时默认对象 —— 需显式构造并置 External
         Aura::CodeGenConfig cfg;
         cfg.metaMode = Aura::CodeGenConfig::MetaMode::External;
+        // feature-15 S6：帧级根表双轨开关（多文件同样按模块应用；默认使用）
+        cfg.frameRoots = !opts.noFrameRoots;
+        cfg.rootGroups = opts.rootGroups;
         // ---- 🔵 feature-21 Phase 5（P5-6，change.md §10）：注解通道（按模块裁剪）+ gate ----
         // M8：`serializeMounts(mounts, modulePath)` —— 多文件**按模块循环、各传该模块的 path**；
         //   下游 `collectAnnotations` 只按「本模块已入表的 name」配对（§8.3）。
