@@ -3,7 +3,7 @@ type: bug_report
 module: src/CodeGen（协程闭包信号集合的生命周期）
 sub_module: `closureTaskVars_` / `coroClosureNames_` 无函数级清理
 status:
-  - pending_fix
+  - fixed
 severity:
   - medium
 discover_date: 2026-12-09
@@ -19,7 +19,7 @@ tags:
   - need-await
 ---
 
-# [ ] bug-134 —— `closureTaskVars_` / `coroClosureNames_` 无函数级清理（跨函数同名可误判）
+# [x] bug-134 —— `closureTaskVars_` / `coroClosureNames_` 无函数级清理（跨函数同名可误判）
 
 > **一句话摘要**：`closureTaskVars_`（task 形态协程闭包名）与 `coroClosureNames_`（旧路径协程闭包名）
 > 只增不删，且**不在 `clearVarTrackingState()` 里清空**。函数 A 里 `let d = <协程闭包>` 后，
@@ -124,3 +124,89 @@ fn b() -> int {
 - **定性：真风险，登记 bug，本批不修**（S4 原则上不改行为）。
 - **可容忍度**：现有样本全绿，且后果是编译期失败而非静默错误 ⇒ 不阻塞 S1–S4 收官。
 - **清理时机建议**：与「块级作用域帧化」一并做（若走方案 2），或在下一轮 feature-15 延伸段处理。
+
+---
+
+## 8. 修复记录（2026-12-09）
+
+### 8.1 修法（方案 1，最小改动）
+
+`src/CodeGen/DeclFun.cpp` 的 `clearVarTrackingState()` 末尾补两行：
+
+```cpp
+    anyValueVarNames_.clear();   // D13：Any 变量名集合（函数级隔离）
+    // bug-134：这两个集合同样是「当前函数体」作用域的类型身份信号
+    // （needAwait 判定 / isFunValueCall 排除 / 挂起点扫描都只作用于当前函数），
+    // 函数级隔离必须与上面 7 个集合一致，否则跨函数同名会误判形态。
+    closureTaskVars_.clear();
+    coroClosureNames_.clear();
+```
+
+**调用点澄清（实测，与派工单 1.1 的描述略有差异，以实测为准）**：
+`clearVarTrackingState()` 的 5 个调用点是 `DeclFun.cpp:274`（`genFunDecl` 末尾）、`:677`（`genMethodDecl` 的**入口**清理，在方法体生成前）、
+`:881`（`genMethodDecl` 末尾）、`:994`（`genConstructor` 末尾）、`DeclGen.cpp:368`（`genInterfaceDecl` 默认方法体末尾）。
+**4 处是函数出口清理、1 处（`:677`）是入口清理**；`genFunExpr` / 闭包体生成路径**不调用**本函数
+（`grep -rn 'clearVarTrackingState' src/` ⇒ 定义 1 + 声明 1 + 调用 5，无其它调用点）⇒ 补两行不会提前清掉
+外层函数体内闭包体中登记的协程闭包。
+
+**关于 `DeclFun.cpp:994`（ctor，派工单特别点名）**：该调用在 `genBlock`（`:991`）**之后**，是出口清理。
+ctor 体内 `let d = 协程闭包` 的登记发生在 `genBlock` 期间，`clear` 在其后执行 ⇒ **登记不丢**；
+补 clear 只是让 ctor 结束后不再残留，与其它入口行为一致。
+
+### 8.2 探针与消融证据
+
+探针：`example/used/_repro/bug-134/repro.aura`（保留作负例）
+
+```aura
+fun d(n: int) -> int { return n + 1; }
+fun a(io: Io) -> int {
+    let d = fun(n: int) -> int { io.println("x"); return n; };   // 登记协程闭包 d
+    return 1;
+}
+fun b() -> int { return d(1); }          // 同名普通函数调用
+fun main(io: Io) throws { io.println(str(b())); io.println(str(a(io))); }
+```
+
+**缺陷态（注释掉修复两行）**：产物 `int32_t b()` 体内
+```cpp
+return aura_rt::run_to_completion_value(d(1));
+```
+⇒ `aurac` 退出码 1（g++：`no matching function for call to 'run_to_completion_value(int32_t)'`）。
+
+**修复态**：同一探针产物
+```cpp
+int32_t b() {
+  aura_rt::FrameGuard _lsg_12(aura_rt::meta::symbolIndexAt(0u, 2u), 12u);
+  return d(1);
+}
+```
+grep 三判据：`run_to_completion_value(d(` = 0、`co_await d(` = 0、`d.get()` = 0；`g++ -fsyntax-only` ⇒ rc=0；
+`aurac` 退出码 0。
+
+> 注：`a()` 体内合法的 `d.get()` 形态不受影响（本轮只清理跨函数残留）。
+
+### 8.3 单测转正
+
+`test/codegen/test_codegen_closure.cpp` 末尾新增 **1 条 TEST**：
+
+- `CodeGen.Bug134SameNameCoroClosureSignalDoesNotLeakAcrossFunctions`
+- 断言：定位产物中 `int32_t b()` 起 300 字符片段，正向 `EXPECT_CONTAINS "return d(1);"`，
+  反向 `EXPECT_NOT_CONTAINS` 三种误判形态（`run_to_completion_value(d(` / `co_await d(` / `d.get()`）。
+- 只针对 b() 片段断言的原因：a() 体内合法的 `d.get()` 不应被误判为缺陷。
+
+### 8.4 全量回归（原始输出）
+
+| 步骤 | 原始结果 |
+|---|---|
+| `cmake --build build` | 零错误（`[1/3] Building DeclFun.cpp.obj` → `[2/3] Linking aurac.exe`） |
+| `cmake --build test/build` | 零错误（`[13/14] Linking aura_tests.exe`） |
+| `aura_tests` | `1961 tests, 1961 passed, 0 failed`（新增用例 `PASSED`） |
+| `f15_md5_baseline.ps1` | **`12/12 PASS`**（无 DRIFT ⇒ 现有样本不依赖泄漏行为） |
+| `verify.ps1` | H1/H2/H3/H4/H5/H6/H7/H10 八样本全 `VERDICT: GREEN`，`VERIFY_EXIT=0` |
+| `example/used/1..6` | **6/6**：`used/1..6 : aurac=0 gpp=0 run=0`；产物 `*_gen.*` 已清理（无残留） |
+
+### 8.5 结论
+
+修复已闭环。`closureTaskVars_` / `coroClosureNames_` 现与其它 7 个集合同批函数级隔离，
+跨函数同名不再误判形态。severity 保持 `medium`（后果是编译期坏 C++，非静默错误）。
+

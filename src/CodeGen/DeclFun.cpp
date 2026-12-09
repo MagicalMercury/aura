@@ -19,6 +19,11 @@ void CodeGenerator::clearVarTrackingState() {
     viewRootVarNames_.clear();
     viewRootTypes_.clear();
     anyValueVarNames_.clear();   // D13：Any 变量名集合（函数级隔离）
+    // bug-134：这两个集合同样是「当前函数体」作用域的类型身份信号
+    // （needAwait 判定 / isFunValueCall 排除 / 挂起点扫描都只作用于当前函数），
+    // 函数级隔离必须与上面 7 个集合一致，否则跨函数同名会误判形态。
+    closureTaskVars_.clear();
+    coroClosureNames_.clear();
 }
 
 void CodeGenerator::registerParamTracking(const Param& p) {

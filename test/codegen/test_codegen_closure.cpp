@@ -1574,3 +1574,31 @@ TEST(CodeGen, Bug74ElementFunValueEscapesToVar) {
     EXPECT_CONTAINS(all, "auto* _cb0 = (g.get()); return _cb0->invoke(_cb0,");
     EXPECT_NOT_CONTAINS(all, "auto g = (*arr.get())[0];");
 }
+
+// bug-134：`closureTaskVars_` / `coroClosureNames_` 缺函数级清理。
+// 函数 a 里 `let d = <协程闭包>` 后，函数 b 里对**同名普通函数** d 的调用不得被误判为
+// 协程闭包调用（缺陷态产物：`return aura_rt::run_to_completion_value(d(1));` ⇒ g++ 链接/编译失败）。
+// 注：a() 体内合法的 `d.get()` 是正确形态，故断言只针对 b() 的产物片段。
+TEST(CodeGen, Bug134SameNameCoroClosureSignalDoesNotLeakAcrossFunctions) {
+    Aura::DiagnosticEngine diag;
+    auto unit = compileSource(
+        "fun d(n: int) -> int { return n + 1 }\n"
+        "fun a(io: Io) -> int {\n"
+        "    let d = fun(n: int) -> int { io.println(\"x\"); return n };\n"
+        "    return 1;\n"
+        "}\n"
+        "fun b() -> int { return d(1) }\n"
+        "fun main(io: Io) throws { io.println(str(b())) }\n",
+        diag);
+    EXPECT_FALSE(diag.hasErrors());
+    const std::string& all = unit.impl;
+    const size_t bPos = all.find("int32_t b()");
+    EXPECT_TRUE(bPos != std::string::npos);
+    const std::string bBody = all.substr(bPos, 300);   // b() 体很短，300 字符足够覆盖
+    // 正向锚点：b() 内是直接调用
+    EXPECT_CONTAINS(bBody, "return d(1);");
+    // 三种误判形态都不得出现在 b() 体内
+    EXPECT_NOT_CONTAINS(bBody, "run_to_completion_value(d(");
+    EXPECT_NOT_CONTAINS(bBody, "co_await d(");
+    EXPECT_NOT_CONTAINS(bBody, "d.get()");
+}
