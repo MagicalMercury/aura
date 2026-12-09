@@ -294,6 +294,8 @@ CodeGenerator::ClosureExprResult CodeGenerator::genGcUClosure(const FunExpr& e,
     indentLevel_ = 2;                     // struct 内成员函数体缩进
     closureBodyDepth_++;
 
+    // feature-15 S6-B1（change.md §6.6）：闭包体**必须**用 guard（四审 P0-2：帧 id 不得串到外层）。
+    FrameIdGuard _fg(*this, hdr);
     // 捕获映射注册（body 内 genIdentifier：捕获变量 → "this->cap_x"）
     currentClosureCaptures_.clear();
     for (auto& s : slots) {

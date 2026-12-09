@@ -721,8 +721,12 @@ void CodeGenerator::genSpawnAsThread(std::ostream& cpp, const SpawnStmt& stmt, F
             callableObjVars_.insert(safeName(spT2.name));
     if (needsThisCapture) currentClosureThisHandle_ = "_sp_this";
     // 显式参数已在 Sema 中注册为只读符号，此处直接生成体
-    for (auto& s : stmt.body) {
-        if (s) genStmt(cpp, *s, false, c);  // 非协程！
+    // feature-15 S6-B1：spawn 线程体是**逃逸** lambda（提交线程池）⇒ 必须有自己的帧。
+    {
+        FrameIdGuard _fg(*this, cpp);
+        for (auto& s : stmt.body) {
+            if (s) genStmt(cpp, *s, false, c);  // 非协程！
+        }
     }
     callableObjVars_ = savedSpawnCallableVarsT2;   // bug-75: 恢复外层集合
     currentClosureThisHandle_ = savedClosureHandle;

@@ -373,8 +373,13 @@ std::string CodeGenerator::genIdentifier(const Identifier& e, FunctionGenContext
         // feature-12 批次 3（5.1）：接口默认方法现也设 ctx().methodThisHandle
         //（"_self_root"），取值为视图值（视图恒定 {fnPtr, self}；self 由 ViewRoot
         // 内部 GcRootHandle 保活/重定位）。
-        if (!c.methodThisHandle.empty())
+        if (!c.methodThisHandle.empty()) {
+            // feature-15 S6-B1（G1）：`_this` 在新形态下是裸指针副本 ⇒ 直出（不再 .get()）；
+            //   `_self_root`（接口默认方法的 ViewRoot）不在 G1 切换范围 ⇒ 仍走 .get()。
+            if (useFrameRoot(RootGroup::G1) && c.methodThisHandle == "_this")
+                return c.methodThisHandle;
             return c.methodThisHandle + ".get()";
+        }
         return "this";
     }
 
@@ -411,8 +416,12 @@ std::string CodeGenerator::receiverThisSourceExpr(const FunctionGenContext& c) c
     // 方法体直引：裸 this 可能已因方法体内前置 GC compact 悬垂（#56 主修复动机），
     // 取方法入口句柄（GC 会更新其内部值）为源——顺带消除「spawn/闭包定义前已 GC」
     // 的捕获悬垂隐患
-    if (!c.methodThisHandle.empty())
+    if (!c.methodThisHandle.empty()) {
+        // feature-15 S6-B1（G1）：同 genIdentifier —— `_this` 裸指针直出。
+        if (useFrameRoot(RootGroup::G1) && c.methodThisHandle == "_this")
+            return c.methodThisHandle;
         return c.methodThisHandle + ".get()";
+    }
     // 无句柄上下文（接口默认方法 / 视图 this）：C++ 成员函数内 this 直接可见
     return "this";
 }

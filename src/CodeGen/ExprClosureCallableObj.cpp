@@ -268,6 +268,9 @@ CodeGenerator::ClosureExprResult CodeGenerator::genFunExprCallableObj(const Clos
     // 「Ref 模式 ptr_ref_ 指向编译器临时槽（*_raw）→ 槽复用即悬垂根」缺陷族（bug-79 D1）。
     // body 内捕获访问一律经 __c_h.get()->cap_x（见下方 currentClosureCaptures_ 注册）——
     // 任何 GC/compact 之后恒指向搬运后新址，语义与旧 Ref 原位重写 __c 等价。
+    // feature-15 S6-B1（change.md §6.6）：闭包体**必须**用 guard（四审 P0-2：帧 id 不得串到外层）。
+    //   构造 push 外层帧上下文 + 发本闭包帧声明，析构恢复外层。
+    FrameIdGuard _fg(*this, oss);
     oss << indentStr() << "auto* __c = static_cast<" << cls << "*>(__self);\n";
     oss << indentStr() << "aura_rt::GcRootHandle<" << cls << "*> __c_h(__c, aura_rt::GcRootScope::ThreadLocal);\n";
     // GC 指针参数 → 入口 GcRootHandle 包裹（先于体内任何 GC 触发点）

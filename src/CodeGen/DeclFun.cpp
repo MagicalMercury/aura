@@ -57,7 +57,10 @@ void CodeGenerator::registerRawParamTracking(const Param& p) {
     }
     if (isGcPointerType(ptype)) {
         const std::string varName = safeName(p.name);
-        gcRootVarNames_.insert(varName);
+        // feature-15 S6-B1（G1）：新形态是「裸指针副本 + 帧槽」⇒ 不再是 GcRootHandle
+        //   ⇒ 不登记 gcRootVarNames_（否则 genIdentifier 对裸指针输出 .get() ⇒ 编译失败）。
+        if (!useFrameRoot(RootGroup::G1))
+            gcRootVarNames_.insert(varName);
         gcRootTypes_[varName] = "decltype(" + varName + "_raw)";
     }
 }
@@ -212,6 +215,9 @@ void CodeGenerator::genFunDecl(std::ostream& h, std::ostream& cpp,
         : static_cast<std::ostream&>(cpp);
 
     out << tprefix << sig << " {\n";
+    // feature-15 S6-B1（change.md §6.6）：进入本函数帧 —— 必须在**形参根化之前**构造，
+    //   使 G1 新形态的 `_rf_<id>` 已声明（构造时 push 外层上下文 + 发声明，析构恢复）。
+    FrameIdGuard _fg(*this, out);
     // C3.2 的「Optional 元素类型」（ret.elem）现由 fillReturnCtx 在 funSignature 内统一设置
     // Bug B 修复：函数体入口为堆类型参数生成 GcRootHandle 包装
     // 签名形如 `Tree<T>* node_raw`，此处生成 `GcRootHandle<decltype(node_raw)> node(node_raw);`
@@ -223,8 +229,15 @@ void CodeGenerator::genFunDecl(std::ostream& h, std::ostream& cpp,
         std::string ptype = mapParamType(*p.type);
         std::string varName = safeName(p.name);
         if (isGcPointerType(ptype)) {
-            out << "  aura_rt::GcRootHandle<decltype(" << varName << "_raw)> "
-                << varName << "(" << varName << "_raw);\n";
+            if (useFrameRoot(RootGroup::G1)) {
+                // feature-15 S6-B1（G1）：裸指针副本 + 帧槽（genIdentifier 不再输出 .get()）
+                out << "  auto* " << varName << " = " << varName << "_raw;\n";
+                out << "  _rf_" << currentFrameId_
+                    << ".add((aura_rt::GcObject**)&" << varName << ");\n";
+            } else {
+                out << "  aura_rt::GcRootHandle<decltype(" << varName << "_raw)> "
+                    << varName << "(" << varName << "_raw);\n";
+            }
         } else if (isIfaceViewTypeName(ptype)) {
             out << "  aura_rt::ViewRoot<decltype(" << varName << "_raw)> "
                 << varName << "(" << varName << "_raw);\n";
@@ -808,6 +821,8 @@ void CodeGenerator::genMethodDecl(std::ostream& h, std::ostream& cpp,
         : static_cast<std::ostream&>(cpp);
 
     out << tprefix << sig << " {\n";
+    // feature-15 S6-B1（change.md §6.6）：进入本方法帧（必须早于 `_this` / 形参根化）。
+    FrameIdGuard _fg(*this, out);
     mctx.receiverCppType = recvFullType;   // bug-24：**两路都保留**——值接收者的嵌套闭包捕获仍走
                                               //  cap_recv 槽（槽值取 receiverThisSourceExpr()；无句柄
                                               //  上下文时它返回 "this" = 壳对象地址，语义正确）。
@@ -828,8 +843,15 @@ void CodeGenerator::genMethodDecl(std::ostream& h, std::ostream& cpp,
         // co_await 挂起、恢复线程可能切换，对齐闭包 _this_root 先例）。体内 self 经
         // ctx().methodThisHandle 映射 "_this.get()"（genIdentifier）。
         mctx.methodThisHandle = "_this";
-        out << "  aura_rt::GcRootHandle<" << recvFullType << "*> _this(this, aura_rt::GcRootScope::"
-            << (isCoro ? "Global" : "ThreadLocal") << ");\n";
+        if (useFrameRoot(RootGroup::G1)) {
+            // feature-15 S6-B1（G1）：接收者 = 裸指针副本 + 帧槽。
+            //   帧链是全局侵入链（与线程无关）⇒ 不再需要 Global/ThreadLocal 区分。
+            out << "  auto* _this = this;\n";
+            out << "  _rf_" << currentFrameId_ << ".add((aura_rt::GcObject**)&_this);\n";
+        } else {
+            out << "  aura_rt::GcRootHandle<" << recvFullType << "*> _this(this, aura_rt::GcRootScope::"
+                << (isCoro ? "Global" : "ThreadLocal") << ");\n";
+        }
     }
     // Bug B 同步修复：方法体入口为堆类型参数生成 GcRootHandle 包装
     // 签名形如 `Tree<T>::map(Tree<U>* node_raw)`，此处生成 `GcRootHandle<decltype(node_raw)> node(node_raw);`
@@ -841,8 +863,15 @@ void CodeGenerator::genMethodDecl(std::ostream& h, std::ostream& cpp,
         std::string ptype = mapParamType(*p.type);
         std::string varName = safeName(p.name);
         if (isGcPointerType(ptype)) {
-            out << "  aura_rt::GcRootHandle<decltype(" << varName << "_raw)> "
-                << varName << "(" << varName << "_raw);\n";
+            if (useFrameRoot(RootGroup::G1)) {
+                // feature-15 S6-B1（G1）：裸指针副本 + 帧槽（genIdentifier 不再输出 .get()）
+                out << "  auto* " << varName << " = " << varName << "_raw;\n";
+                out << "  _rf_" << currentFrameId_
+                    << ".add((aura_rt::GcObject**)&" << varName << ");\n";
+            } else {
+                out << "  aura_rt::GcRootHandle<decltype(" << varName << "_raw)> "
+                    << varName << "(" << varName << "_raw);\n";
+            }
         } else if (isIfaceViewTypeName(ptype)) {
             out << "  aura_rt::ViewRoot<decltype(" << varName << "_raw)> "
                 << varName << "(" << varName << "_raw);\n";
@@ -936,6 +965,8 @@ void CodeGenerator::genConstructor(std::ostream& cpp, const MethodDecl& decl) {
         : *headerStream_;
 
     out << tprefix << sig << " {\n";
+    // feature-15 S6-B1（change.md §6.6）：进入本构造函数帧（必须早于 self/形参根化）。
+    FrameIdGuard _fg(*this, out);
     // #52：ctor receiver self 包装为 GcRootHandle + gcRootVarNames_ 注册——
     // (a) ctor 体字段赋值经 self.get()（字段初始化 alloc 触发 GC 不悬垂）；
     // (b) 闭包捕获 self 自动走 init-capture 分支（GcRootHandle<fullType*>(self.get(),
@@ -947,10 +978,16 @@ void CodeGenerator::genConstructor(std::ostream& cpp, const MethodDecl& decl) {
     std::string recvName = safeName(decl.receiverName);
     out << "  " << fullType << "* " << recvName << "_raw = aura_rt::gc_alloc<"
         << fullType << ">(&" << fullType << "::_desc);\n";
-    out << "  aura_rt::GcRootHandle<" << fullType << "*> " << recvName
-        << "(" << recvName << "_raw, aura_rt::GcRootScope::ThreadLocal);\n";
-    gcRootVarNames_.insert(recvName);
-    gcRootTypes_[recvName] = fullType + "*";
+    if (useFrameRoot(RootGroup::G1)) {
+        // feature-15 S6-B1（G1）：ctor self = 裸指针副本 + 帧槽（不再登记名字集合 / 类型表）。
+        out << "  auto* " << recvName << " = " << recvName << "_raw;\n";
+        out << "  _rf_" << currentFrameId_ << ".add((aura_rt::GcObject**)&" << recvName << ");\n";
+    } else {
+        out << "  aura_rt::GcRootHandle<" << fullType << "*> " << recvName
+            << "(" << recvName << "_raw, aura_rt::GcRootScope::ThreadLocal);\n";
+        gcRootVarNames_.insert(recvName);
+        gcRootTypes_[recvName] = fullType + "*";
+    }
     // #46：ctor 形参含 io（record 构造带 Io 形参）→ 体生成期间 ioInScope_ = true
     ioInScope_ = false;
     // feature-15 S1：ctor 函数体上下文（修 H1/H2）—— 不接管 ioInScope_（:973/:1001/:1016 自管）
@@ -967,8 +1004,15 @@ void CodeGenerator::genConstructor(std::ostream& cpp, const MethodDecl& decl) {
         std::string ptype = mapParamType(*p.type);
         std::string varName = safeName(p.name);
         if (isGcPointerType(ptype)) {
-            out << "  aura_rt::GcRootHandle<decltype(" << varName << "_raw)> "
-                << varName << "(" << varName << "_raw);\n";
+            if (useFrameRoot(RootGroup::G1)) {
+                // feature-15 S6-B1（G1）：裸指针副本 + 帧槽（genIdentifier 不再输出 .get()）
+                out << "  auto* " << varName << " = " << varName << "_raw;\n";
+                out << "  _rf_" << currentFrameId_
+                    << ".add((aura_rt::GcObject**)&" << varName << ");\n";
+            } else {
+                out << "  aura_rt::GcRootHandle<decltype(" << varName << "_raw)> "
+                    << varName << "(" << varName << "_raw);\n";
+            }
         } else if (isIfaceViewTypeName(ptype)) {
             out << "  aura_rt::ViewRoot<decltype(" << varName << "_raw)> "
                 << varName << "(" << varName << "_raw);\n";
@@ -994,7 +1038,11 @@ void CodeGenerator::genConstructor(std::ostream& cpp, const MethodDecl& decl) {
         registerRawParamTracking(p);
     }
     if (decl.body) genBlock(out, *decl.body, false, c);
-    out << "  return " << recvName << ".get();\n";
+    // feature-15 S6-B1（G1）：self 是裸指针副本 ⇒ 直出；旧形态（GcRootHandle）走 .get()
+    if (useFrameRoot(RootGroup::G1))
+        out << "  return " << recvName << ";\n";
+    else
+        out << "  return " << recvName << ".get();\n";
     out << "}\n\n";
     clearVarTrackingState();   // 清 gcRootVarNames_（既有调用，防 "self" 名泄漏到后续函数）
     callableObjVars_ = savedCtorCallableObjVars;   // feature-06：ctor 级恢复

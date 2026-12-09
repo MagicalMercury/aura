@@ -303,6 +303,8 @@ void CodeGenerator::genInterfaceDecl(std::ostream& h,
         std::string retType = m.returnType ? mapType(*m.returnType) : "void";
         if (retType == "aura_rt::NoneType") retType = "void";   // #33：接口方法 None→void（对齐 genMethodDecl M1）
         if (m.defaultBody) {
+            // feature-15 S6-B1（change.md §6.6）：接口默认方法体的帧（必须早于形参/视图根化）。
+            FrameIdGuard _fg(*this, h);
             // 默认方法：体内 Aura 代码（self.xxx(...)）经 genBlock 翻译为 this->xxx(...)
             // feature-12 批次 3 · 5.1b（2026-09-16）：**接口默认方法体内 sync 合法化**。
             // 接口默认方法在视图 struct 内是普通成员函数（非协程），但 `sync` 的产物含

@@ -147,6 +147,9 @@ std::string CodeGenerator::genSyncBodyBuffered(const BlockStmt& body,
                                                bool isCoroutine, bool& hasDrive, FunctionGenContext& c) {
     std::ostringstream buf;
     const std::string outerSuffix = u5ErrSuffix_;
+    // feature-15 S6-B1：本函数生成的 body 最终被包进 addTask([...]{...}) 协程 lambda
+    //   ⇒ 逃逸作用域，必须有自己的帧声明（不能引用外层 `_rf_N`）。
+    FrameIdGuard _fg(*this, buf);
     genBlock(buf, body, isCoroutine, c, /*opensScope=*/true);
     // genBlock 内若遇到嵌套 sync，会改动 u5ErrSuffix_（那是内层块的上下文）；
     // 本层块尾重抛需要本层的后缀 → 恢复。
@@ -186,6 +189,9 @@ void CodeGenerator::genSyncThreadStmt(std::ostream& cpp, const SyncStmt& stmt, F
     // 因为内部不能有 co_await，且 spawn body 是普通 lambda
     const bool oldInSyncThread = c.inSyncThreadBlock;
     c.inSyncThreadBlock = true;
+    // feature-15 S6-B1：线程 lambda 体是**逃逸**作用域（提交线程池，非立即调用）
+    //   ⇒ 必须有自己的帧声明，不能复用外层 `_rf_N`（否则 `_rf_N` 未捕获 ⇒ 编译失败）。
+    FrameIdGuard _fg(*this, cpp);
     if (stmt.body) genBlock(cpp, *stmt.body, false, c);
     c.inSyncThreadBlock = oldInSyncThread;
 
@@ -299,6 +305,8 @@ void CodeGenerator::genSyncForStmt(std::ostream& cpp, const SyncForStmt& stmt, b
         std::string savedClosureHandle = currentClosureThisHandle_;
         std::string savedMethodHandle = c.methodThisHandle;
         if (needsThisCapture) currentClosureThisHandle_ = "_sp_this";
+        // feature-15 S6-B1：同 genSyncThreadStmt —— 逃逸 lambda 体必须有自己的帧。
+        FrameIdGuard _fg(*this, cpp);
         if (stmt.body) genBlock(cpp, *stmt.body, false, c);   // 非协程！
         currentClosureThisHandle_ = savedClosureHandle;
         c.methodThisHandle = savedMethodHandle;
