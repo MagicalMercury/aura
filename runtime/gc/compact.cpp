@@ -402,6 +402,29 @@ void GcHeap::updateAllReferences(CompactScope scope) {
             }
         }
     }
+
+    // 1.5 feature-15 S5：帧级根表写回（精确槽）
+    //   · 与步骤 1 同款 isGCAddress 防御（并存期；S9 后可去掉）
+    //   · 与步骤 3（globalRoots_）的锁相互独立（无嵌套）⇒ 无锁序问题
+    //   · ⚠️ 读与写都必须 memcpy（与 :414/:420 的既定标准一致）
+    {
+        std::lock_guard<std::mutex> lk(frameRootsM_);
+        for (RootFrame* f = frameRootsHead_; f; f = f->next_) {
+            const uint32_t n = f->count();
+            for (uint32_t i = 0; i < n; ++i) {
+                GcObject** slot = f->slot(i);
+                if (!slot) continue;
+                GcObject* obj = nullptr;
+                std::memcpy(&obj, slot, sizeof(GcObject*));
+                if (!obj) continue;
+                if (isGCAddress(obj) && obj->forwarded()) {
+                    GcObject* fwd = obj->forwardingPtr();
+                    std::memcpy(slot, &fwd, sizeof(GcObject*));   // 不直接写 *slot
+                }
+            }
+        }
+    }
+
     // 2. 跳过 stackRoots_ 保守扫描
     //    协程帧内的 GC 指针已通过 GcRootHandle 注册到 roots_（步骤 1 已更新）
 

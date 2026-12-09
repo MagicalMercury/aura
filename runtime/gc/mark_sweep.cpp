@@ -10,6 +10,7 @@
 #include "gc.h"
 #include "../builtin/string.h"
 #include "../builtin/reflect.h"   // feature-21 P8（D13）：Any 槽的 kind-aware 扫描
+#include <cstring>                 // feature-15 S5：std::memcpy 读帧根槽（显式依赖）
 #include <map>
 #include <unordered_map>
 
@@ -95,6 +96,26 @@ void GcHeap::scanRootsOnly(bool youngOnly) {
                     }
                 }
             });
+    }
+
+    // 1.5 feature-15 S5：帧级根表（RootFrame 槽）
+    //   · 与步骤 1 同款持锁遍历（STW 期间链稳定；持锁防停靠窗口新注册帧，
+    //     与 :76-78 注释同理由）
+    //   · 并存期保留 isGCAddress 防御（与 :94 一致）；S9 删旧链后可去掉
+    //   · ⚠️ 必须 memcpy 读槽：槽里存的是变量地址，变量静态类型是 GcString* /
+    //     T* 等派生类型，经 GcObject** 直接解引用是 strict-aliasing UB
+    {
+        std::lock_guard<std::mutex> lk(frameRootsM_);
+        for (RootFrame* f = frameRootsHead_; f; f = f->next_) {
+            const uint32_t n = f->count();
+            for (uint32_t i = 0; i < n; ++i) {
+                GcObject** slot = f->slot(i);
+                if (!slot) continue;
+                GcObject* obj = nullptr;
+                std::memcpy(&obj, slot, sizeof(GcObject*));   // 与 :89-91 同款
+                if (obj && isGCAddress(obj)) markRootEnqueue(obj);
+            }
+        }
     }
 
     // 2. 从栈帧根出发标记（保守扫描栈中的指针）

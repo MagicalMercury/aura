@@ -45,6 +45,8 @@ namespace aura_rt {
 
 // 前向声明（GcRootHandle 的构造/析构需要 GcHeap）
 class GcHeap;
+// feature-15 S5：帧级根表（完整定义见 root_frame.h，由本文件末尾 include）
+class RootFrame;
 
 // 根持有模式（GcRootHandle 统一三模式）：
 // - Ref：引用外部变量（栈变量包装，线程局部根）
@@ -279,6 +281,11 @@ public:
     void moveRootNode(GcRootHandleBase* newNode, GcRootHandleBase* oldNode);
     ThreadRootList* ensureThreadRootList();   // registerThread 时分配（懒分配）
     void            releaseThreadRootList();  // unregisterThread 时释放
+
+    // feature-15 S5：帧级根表的登记/注销（只由 RootFrame 的 ctor/dtor 调用；
+    // 生成代码不直接调用 ⇒ 属内部 API 公开化，不构成用户面契约）
+    void registerFrameRoot(RootFrame* f);
+    void unregisterFrameRoot(RootFrame* f);
 
     // 栈帧根注册：将内存范围 [begin, end) 中的 GC 指针注册为根
     // 用于协程帧等不便于逐个包装 GcRootHandle 的场景
@@ -560,6 +567,12 @@ public:
     // 根集合：线程局部侵入式链表的数据成员（ThreadRootList 定义见上方 public 区）
     std::vector<ThreadRootList*> threadRootLists_;
     std::mutex                   threadRootLists_m_;
+
+    // ---- feature-15 S5：帧级根表（RootFrame 全局侵入链）----
+    // 与 globalRoots_ 同构（单链 + mutex）：注册/析构线程无关 ⇒ 跨线程 / 协程恢复 /
+    // fiber 迁移均无需 migrate。遍历只发生在 STW 停靠窗口（scanRootsOnly 注释）。
+    RootFrame*                frameRootsHead_ = nullptr;
+    std::mutex                frameRootsM_;
     // 每线程的链表头指针（与 tlab_ 同生命周期管理，避免 thread_local 析构顺序问题）
     static thread_local ThreadRootList* tl_roots_;
 
@@ -778,3 +791,8 @@ inline void gc_force_major() { GcHeap::instance().forceGc(); }
 // 注：必须在 namespace aura_rt 外 include，handles.h 内部自带 namespace
 // ============================================================
 #include "handles.h"
+// ============================================================
+// feature-15 S5：帧级根表（RootFrame + Scope）
+// 同样必须在 GcHeap 完整定义之后（其 inline ctor/dtor 调用 GcHeap::instance()）
+// ============================================================
+#include "root_frame.h"

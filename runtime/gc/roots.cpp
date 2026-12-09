@@ -168,4 +168,28 @@ void GcHeap::unregisterWeak(GcWeakHandleBase* wh) {
     }
 }
 
+// ============================================================
+// feature-15 S5：帧级根表（全局侵入链）
+// ============================================================
+
+void GcHeap::registerFrameRoot(RootFrame* f) {
+    if (!f) return;
+    std::lock_guard<std::mutex> lk(frameRootsM_);
+    f->next_ = frameRootsHead_;
+    f->prev_ = nullptr;
+    if (frameRootsHead_) frameRootsHead_->prev_ = f;
+    frameRootsHead_ = f;
+}
+
+void GcHeap::unregisterFrameRoot(RootFrame* f) {
+    if (!f) return;
+    std::lock_guard<std::mutex> lk(frameRootsM_);
+    // 防御：f 不在链上（未注册 / 已摘除）时直接返回，避免破坏链
+    if (!f->prev_ && frameRootsHead_ != f) return;
+    if (f->prev_) f->prev_->next_ = f->next_;
+    else          frameRootsHead_ = f->next_;
+    if (f->next_) f->next_->prev_ = f->prev_;
+    f->next_ = f->prev_ = nullptr;
+}
+
 } // namespace aura_rt
