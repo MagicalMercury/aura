@@ -112,14 +112,20 @@ void SemAnalyzer::checkFunBody(const FunDecl& decl) {
     // G4：同时从解析后的参数类型收集"裸泛型变量"名（含类型别名实例化泄漏的 T，
     // 如 Transform<T>），用于构建当前函数的泛型参数集合
     std::vector<std::string> fnGenerics;
+    // bug-35：main 参数形态校验要复用本循环的解析结果（避免 resolveType 二次解析把
+    //   「undefined type」之类的诊断重复报两遍）。无类型标注时留 nullptr 以示区别。
+    std::unique_ptr<SemType> mainParam0Type;
+    size_t paramIdx = 0;
     for (auto& p : decl.params) {
         auto resolved = p.type ? resolveType(*p.type) : ErrorSemType::make();
+        if (decl.name == "main" && paramIdx == 0 && p.type) mainParam0Type = resolved->clone();
         collectGenericNames(resolved.get(), fnGenerics);
         Symbol sym;
         sym.kind = SymKind::Parameter;
         sym.name = p.name;
         sym.type = std::move(resolved);
         symtab_.define(std::move(sym));
+        ++paramIdx;
     }
 
     // 3. 解析返回类型（泛型已注册，T 可正确解析为 GenericSemType）
@@ -133,6 +139,28 @@ void SemAnalyzer::checkFunBody(const FunDecl& decl) {
         && !dynamic_cast<const NoneSemType*>(retType.get())
         && !dynamic_cast<const ErrorSemType*>(retType.get())) {
         error(decl, "entry function 'main' must not declare a return type (expected None)");
+    }
+    // bug-35：main 入口**参数形态**校验（与上面 bug-28 的返回类型判定同位点）。
+    //   genMainEntry（DeclFun.cpp）恒生成 `::aura_main(io)` 单实参调用，而 funSignature
+    //   按**实际形参**生成 aura_main 签名 ⇒ 无参 / 多参 / 非 Io 单参都会拼出参数不匹配的
+    //   坏 C++（bug-28 只锁了返回类型，参数侧一直空缺）。本处只做 Sema 拦截，不改 CodeGen。
+    //   放行条件：恰好 1 个参数且其类型解析为 Io —— semTypeFromAuraName 对内置类型给
+    //   `GenericSemType{name="Io"}`（见 SemTypeUtils.cpp:114-118），类型别名 `type MyIo = Io`
+    //   解析后拿到的仍是同一个 name，故按 SemType 判定即可覆盖别名。
+    //   无类型标注（mainParam0Type == nullptr）⇒ 报错（CodeGen 无从补一个 io 实参）；
+    //   类型解析失败（ErrorSemType，resolveType 已报过 undefined type）⇒ 不重复报，防级联双诊断。
+    if (decl.name == "main") {
+        const bool oneParam = (decl.params.size() == 1);
+        bool isIo = false;
+        bool unresolved = false;
+        if (oneParam && mainParam0Type) {
+            if (auto* g = dynamic_cast<const GenericSemType*>(mainParam0Type.get()))
+                isIo = (g->name == "Io");
+            unresolved = dynamic_cast<const ErrorSemType*>(mainParam0Type.get()) != nullptr;
+        }
+        if (!oneParam || (!isIo && !unresolved)) {
+            error(decl, "entry function 'main' must take a single 'io: Io' parameter");
+        }
     }
     // P1-2：保存解析后的返回类型到 returnType->inferredType（typeStore_ 保活），
     // 供 CodeGen funSignature 读取（currentReturnVariantCppTypes_ / HasNoneVariant_ 装箱）

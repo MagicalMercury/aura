@@ -3,7 +3,7 @@ type: bug_report
 module: Sema / CodeGen
 sub_module: checkFunBody（BodyChecker.cpp）/ genMainEntry（DeclFun.cpp:649-669）
 status:
-  - researching
+  - fixed
 severity:
   - medium
 discover_date: 2026-08-30
@@ -17,7 +17,7 @@ tags:
 ---
 
 # 【main 参数形态校验缺失】`fun main()` 无参 / `fun main(a: int)` 非 Io 参数 → genMainEntry 生成 `::aura_main(io)` 参数不匹配 → g++ 坏 C++
-[ ] **主标题：Sema 对 main 参数形态完全无校验 → CodeGen 恒生成单参数 `::aura_main(io)` → 无参/非 Io 参数 main 全部 g++ 坏 C++**
+[x] **主标题：Sema 对 main 参数形态完全无校验 → CodeGen 恒生成单参数 `::aura_main(io)` → 无参/非 Io 参数 main 全部 g++ 坏 C++**
 
 > **一句话摘要**：`fun main()`（无参）或 `fun main(a: int)`（非 Io 参数）时，genMainEntry（DeclFun.cpp:656/663/659）恒生成 `::aura_main(io)`，而 aura_main 签名与之一致 → 参数个数/类型不匹配 → g++ 坏 C++；Sema 侧（BodyChecker.cpp checkFunBody）对 main 参数形态无任何校验。与 bug-28 同属「main 签名约束缺失」族。
 
@@ -83,3 +83,45 @@ tags:
   ```
 - `g++ -std=gnu++20 -fsyntax-only` ⇒ `error: too many arguments to function 'void aura_main()'`。
 - 结论：本缺陷仍可复现，优先级维持 high；Phase 2 无关联。
+
+---
+
+## 9. 修复记录（2026-12-09，S7-A 之后批次）
+
+- **修法**：`src/Sema/Checker/BodyChecker.cpp` 的 `checkFunBody`，紧接 bug-28 的「main 返回类型」判定
+  之后新增 **main 参数形态**校验（**纯 Sema 拦截，CodeGen 一行未改**）：
+  - 参数解析结果在「2. 注册参数」循环里顺带收集到 `mainParam0Type`（复用同一次 `resolveType`，
+    避免二次解析把 `undefined type` 等诊断重复报两遍）；
+  - `decl.params.size() != 1` ⇒ 报错；
+  - 单参但类型不是 `Io` ⇒ 报错（`semTypeFromAuraName` 对内置类型给 `GenericSemType{name="Io"}`；
+    类型别名 `type MyIo = Io` 解析后同名 ⇒ 别名亦可识别）；
+  - 单参且**无类型标注**（`mainParam0Type == nullptr`）⇒ 报错；
+  - 单参但类型解析失败（`ErrorSemType`，`resolveType` 已报 undefined type）⇒ **不重复报**（防级联双诊断）；
+  - 消息：`entry function 'main' must take a single 'io: Io' parameter`（风格对齐 bug-28），
+    位置指向 main 声明（`error(decl, ...)`，实测 `1:1`）。
+- **单测**（`test/sema/test_sema_functions.cpp`，紧跟 bug-28 三条之后）：
+  - `SemaFunctions.MainNoParamRejected`（`fun main() { }` ⇒ 有错且含消息）
+  - `SemaFunctions.MainNonIoParamRejected`（`fun main(a: int) { }` ⇒ 同上）
+  - `SemaFunctions.MainIoParamAccepted`（`fun main(io: Io)` ⇒ 无错，防误伤）
+- **影响面处置**：
+  - `test/compile_time/test_annotator.cpp:658`（`fun main() { }`）与
+    `test/module/test_module_scan.cpp:676`（`#fun main() { }`）：全量跑后**均未变红**
+    （前者只走注解器阶段、后者是 `#fun` 元数据体，均不触发 `checkFunBody`）⇒ 按「红才改」原则**不动**。
+  - `scripts/f21_p6_b2_probe_io_closure_baseline.aura` / `scripts/f21_p7_q3_implicit_tparam.aura` /
+    `scripts/f21_p6_b2_multi/main.aura`：`fun main()` → `fun main(io: Io)`（3 个基线样本）。
+  - `example/used/1..6.aura` 全部已是 `fun main(io: Io)`，未动。
+  - 附带修 harness：多文件样本原先只链接入口 cpp，而 `kModuleBase`/`kFrameTable`/`kSymbolTable`
+    定义在 `aura.meta.cpp` ⇒ `undefined reference to aura_rt::meta::kModuleBase`（**与编译器改动无关**）；
+    改为链接生成目录下**全部** `*.cpp`（`scripts/f15_diff_baseline.ps1`，`scripts/` 为 gitignore）。
+- **回归原始数字**（2026-12-09）：
+  - `cmake --build build` / `cmake --build test/build`：OK
+  - `aura_tests`：**1979 / 1979 passed, 0 failed**（1976 + 3 条新单测）
+  - 差分 harness（`--root-groups=G1` 由默认值生效）：`PASS=8（全部 behavior-equal, cpp-diff）`、
+    `DIFF=0`、`COMPILE_FAIL=0`、`UNRESOLVED=4`（修前 8：`b2_io_closure` / `p7_q3_implicit` /
+    `p6_b2_multi` / `p7_s4_w16` 转为 PASS；余 H4–H7 为接口相关预存不可链接样本，**旧轨同样编不过**）
+  - `scripts/_f15_hazards/verify.ps1`：**exit 0，8/8 GREEN**
+  - `used/1..6`：**6/6**（aurac=0 gpp=0 run=0）
+  - md5：S7 起已退役（旧轨基线保留、**未 `-Save`** 覆盖）
+- **备注**：§7 登记的复现目录 `example\used\leakcheck\_repro\main_ret_nonvoid\` 已不在盘上
+  （`_repro` 下无该目录），本次用等价源码实测：无参 / `a: int` 均 `rc=1` 并输出上述消息，
+  `fun main(io: Io)` `rc=0`。

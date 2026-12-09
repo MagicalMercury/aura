@@ -231,6 +231,35 @@ TEST(SemaFunctions, MainExplicitNoneAccepted) {
 }
 
 // ============================================================
+// bug-35（2026-12-09）：main **参数形态** → Sema 干净报错
+//  genMainEntry（DeclFun.cpp）恒生成 `::aura_main(io)`，而 funSignature 按实际形参生成
+//  aura_main 签名 ⇒ main 必须恰好一个 `io: Io` 参数（bug-28 只锁返回类型）。
+//  修复前：`fun main() { }` 生成 `void aura_main() { ::aura_main(io); }` → g++ 坏 C++。
+// ============================================================
+TEST(SemaFunctions, MainNoParamRejected) {
+    Aura::DiagnosticEngine diag;
+    analyzeSource("fun main() { }", diag);
+    EXPECT_TRUE(diag.hasErrors());
+    EXPECT_TRUE(hasErrorContaining(diag,
+        "entry function 'main' must take a single 'io: Io' parameter"));
+}
+
+TEST(SemaFunctions, MainNonIoParamRejected) {
+    Aura::DiagnosticEngine diag;
+    analyzeSource("fun main(a: int) { }", diag);
+    EXPECT_TRUE(diag.hasErrors());
+    EXPECT_TRUE(hasErrorContaining(diag,
+        "entry function 'main' must take a single 'io: Io' parameter"));
+}
+
+TEST(SemaFunctions, MainIoParamAccepted) {
+    // 对照组（防误伤）：正常 `fun main(io: Io)` 必须无错
+    Aura::DiagnosticEngine diag;
+    analyzeSource("fun main(io: Io) { io.println(\"x\") }", diag);
+    EXPECT_FALSE(diag.hasErrors());
+}
+
+// ============================================================
 // bug-33 配套（2026-09-04 批次 13）：值上下文 None 绑定拒绝——
 // checkLetDecl/checkConstDecl 无标注且推断为纯 None → 干净报错（引导 int | None
 // 联合标注）。修复 #33 接口侧 None→void 后，void 值绑定坏 C++（record 直调同源，
