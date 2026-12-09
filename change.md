@@ -1,6 +1,8 @@
 # feature-15 S2 + S3 实施文档（CodeGen 状态机显式化）
 
 > **状态：✅ 已全部实施完成（2026-12-06）。** S2（闭包 props 外化）与 S3a/S3b（22 个状态成员 → `FunctionGenContext`，终态 A 全参数化，`ctx()`／`ctxStack_`／`FunctionCtxGuard` 全部删除）均已落地并通过全量验收：`aura_tests` **1960/1960**、md5 基线 **12/12**、`verify.ps1` **EXIT=0**、`used/1..6` **6/6**、`example/test.aura` md5 未变。实施记录见 `issues/features/feature-15-codegen-state-machine-refactor.md` §S3（S1/S2 见 §S1/§S2），批次进度见 `scripts/f15_s3b_progress.md`。
+>
+> **S4 收尾完成（2026-12-09）**：判据单点复查（32 个形态判据定义去重 = 32，无重复）+ 注册表/计数「不动」复审（9 个成员逐个定性，`closureTaskVars_`/`coroClosureNames_` 无函数级清理定为真风险 → 登记 `bug-134`）+ 散落复查（状态成员 0 / `ctx(` 真实代码 0 / `FunctionGenContext` 11 顶层字段）+ 全量复验（1960/1960、md5 12/12、verify EXIT=0、used 6/6）+ 文档收口。**feature-15 主线 S1–S4 完成**；§9 延伸段（S5–S9）未启动、待评审。
 
 > 来源：`plan/f15-s2-s3-state-externalization.md` v3 + 取证 `scripts/f15_s2_s3_recon.md`
 > 版本：**v2（修 change.md 审查：4 P0 + 6 P1 + 7 P2）**

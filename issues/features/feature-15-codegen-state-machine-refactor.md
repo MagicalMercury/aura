@@ -157,10 +157,10 @@ S4 判据/散落收敛 + 计数/注册表「不动」复审 + 全量复验 + 文
 
 ### 8.4 验收（规范级，收敛自 §6）
 
-- [ ] S1 后：泄漏用例（无 RAII 时的跨函数错位）负例转正；产物 md5 逐字一致；
-- [ ] S2 后：`rg "lastClosureIsCoro_|lastClosureIsGcU_|lastClosureGcUBase_" src/CodeGen` 零命中；
-- [ ] S3 后：上下文族成员归零（仅注册表/计数保留）；每期全量回归 + used/1-6 + GC 压测绿；
-- [ ] S4 后：判据单点复查（`isFClosureDomain`/`funcTypeHasOwnUnboundGeneric` 全仓唯一实现）。
+- [x] S1 后：泄漏用例（无 RAII 时的跨函数错位）负例转正；产物 md5 逐字一致；
+- [x] S2 后：`rg "lastClosureIsCoro_|lastClosureIsGcU_|lastClosureGcUBase_" src/CodeGen` 零命中；
+- [x] S3 后：上下文族成员归零（仅注册表/计数保留）；每期全量回归 + used/1-6 + GC 压测绿；
+- [x] S4 后：判据单点复查（`isFClosureDomain`/`funcTypeHasOwnUnboundGeneric` 全仓唯一实现）。
 
 ### 8.5 风险（补充 §7 视角）
 
@@ -527,3 +527,102 @@ isUnionHeapVariant(const SemType*, const std::vector<std::string>* tParams = nul
 1. `TypeMap.cpp` 4 处堆判定不剔除外层模板参数（见上，实测不可达）。若未来出现「函数类型作 union 变体且含外层泛型」的语料，需回补 `tParams` 传递。
 2. `scripts/` 为 gitignore 目录，本特性的批次简报与进度锚点仅存于本机。
 3. `closureTaskVars_`／`coroClosureNames_` 仍无函数级清理（S2 遗留，未扩大）。
+
+---
+
+## S4 实施记录（2026-12-09）—— 判据单点复查 + 注册表「不动」复审 + 全量复验 + 文档
+
+> 基线 `HEAD = 18c66ad`（S3 收官），工作区干净。本批性质：**验证 + 复审 + 文档，不改行为**。
+
+### 1. A 项：形态判据单点复查
+
+**判据**：`grep -rn 'bool CodeGenerator::<name>' src/CodeGen` 每个名字恰好 1 行。
+
+全仓清点：`bool CodeGenerator::` 定义共 **32 个**，去重后 **32 个 ⇒ 无重复定义**。
+
+| 判据 | 定义位置 | 定义数 | 内联重复 |
+|---|---|---|---|
+| `isFClosureDomain` | `ExprClosureOldPath.cpp:36` | 1 | 无 |
+| `funcTypeHasOwnUnboundGeneric` | `ExprGen.cpp:133` | 1 | 见下注 ① |
+| `isHeapSemType` | `ExprGen.cpp:37` | 1 | 无（判据体转发 `funcTypeHasOwnUnboundGeneric`，非复制） |
+| `isUnboundGenericSemType` | `ExprGen.cpp:117` | 1 | **判据体复制 2 处**（注 ①） |
+| `isDeferredGcRoot` | `ExprGen.cpp:123` | 1 | 无（组合调用） |
+| `isUnionHeapVariant` | `ExprGen.cpp:218` | 1 | 无（组合调用） |
+| `isEnumValueSemType` | `ExprGen.cpp:106` | 1 | 无（其余 `dynamic_cast<const EnumSemType*>` 均用于取变体表，非判据） |
+| `isIfaceView` | `ExprGen.cpp:197` | 1 | **Iterator 分支复制 1 处**（注 ②） |
+| `receiverMapsToViewValue` | `ExprGen.cpp:353` | 1 | 无 |
+| `isDeferredCoroutineCall` | `CodeGen.h:1646`（**inline**） | 1 | 无（唯一的 .h 内联判据） |
+| `isValueType` / `isHeapType` / `isGcPointerType` / `isIfaceViewTypeName` | `TypeMap.cpp:15/24/33/46` | 各 1 | 无 |
+| `isCoroClosureValue` 类 | —— | —— | **不存在**（协程闭包信号现由 `ClosureProps` 承载，无独立判据函数） |
+| `needsThisCapture` 相关 | —— | —— | 不是函数，是 `ClosureCaptureInfo` 字段（`CodeGen.h:1086`），无复制 |
+
+**注 ①：`isUnboundGenericSemType` 判据体（`g->resolvedName.empty() && g->name != "Iterator"`）3 处出现**
+- `ExprGen.cpp:119` = 本体
+- `ExprGen.cpp:143` = `funcTypeHasOwnUnboundGeneric` 内（**内联复制**）
+- `ExprGen.cpp:186` = `listContainsUnboundGeneric` 内（**内联复制**）
+
+> **建议（本批不改）**：`listContainsUnboundGeneric`（:186）可直接改调 `isUnboundGenericSemType(ls->elementType.get())`（零风险）；
+> `funcTypeHasOwnUnboundGeneric`（:143）因后续还有 `BuiltinRegistry` / `defaultArgMaterializedTypes_` 两道检查，改造需重排，建议留到延伸段做。
+
+**注 ②：`isIfaceView` 的 Iterator 分支（`g->name == "Iterator"`）复制 1 处**
+- `ExprGen.cpp:200` = 本体
+- `ExprMethodCall.cpp:112`（`isValueSemType` 内）⇒ **内联复制**
+
+> **建议（本批不改）**：`isValueSemType` 与 `isIfaceView` 语义不同（前者判「值类型」，后者判「视图」），
+> 若要收敛应先确认二者在 Iterator 上的语义严格等价；本批不动。
+
+### 2. B 项：注册表 / 计数成员「不动」复审
+
+| 成员 | 行号 | 用途 | 为何不随 S3 删除 | 清理时机 |
+|---|---|---|---|---|
+| `enumTypes_` | `CodeGen.h:1263` | 声明级 enum 名（含模块限定）→ `EnumSemType` 真源映射 | **注册表**（数据流），模块级共享，跨模块键保留 | **永不清理**（`emplace` 幂等，防跨模块覆盖） |
+| `declaredEnumNames_` | `CodeGen.h:1268` | 已声明 enum 名集合，**唯一用途** = `genMethodDecl` 的生成期硬失败判据（声明的 enum 查不到 `enumTypes_` ⇒ 装填时序错） | 声明级真源，不参与生成决策 | **永不清理**（模块级） |
+| `valueTypeVarNames_` | `CodeGen.h:1271` | 当前作用域值类型变量名（决定 `.` vs `->`） | 词法作用域状态，**已是显式成员**（S3 未收编，因 Guard 不含它，见 §S1-4） | **函数级** `clearVarTrackingState()`（`DeclFun.cpp:15`）+ 块级 `erase`（`StmtControl.cpp:592`/`StmtMatch.cpp:362`/`StmtTry.cpp:75`）共 5 处 |
+| `coroClosureNames_` | `CodeGen.h:1325` | 旧 lambda 路径协程闭包名（needAwait / `isFunValueCall` 排除 / 挂起点扫描） | 跨函数「类型身份信号」，非词法状态 ⇒ S3 未收编进 `FunctionGenContext` | ⚠️ **无清理**（见 bug-134） |
+| `closureTaskVars_` | `CodeGen.h:1387` | CallableObj 新路径协程闭包（`__invoke` 返回 `task<R>`）名（needAwait 信号源） | 同上 | ⚠️ **无清理**（见 bug-134） |
+| `gcRootVarNames_` | `CodeGen.h:1732` | 当前函数内已注册 `GcRootHandle` 的变量名（`genIdentifier` 生成 `.get()`） | 词法作用域状态 | **函数级** 2 处 clear（`DeclFun.cpp:17/173`）+ 块级 erase（`StmtMatch.cpp:366`/`StmtSpawn.cpp:735`） |
+| `gcRootTypes_` | `CodeGen.h:1753` | 变量名 → C++ 类型（`genFunExpr` 的 init-capture 需要类型生成 `GcSharedRoot<T>`） | 同上（与 `gcRootVarNames_` 一一对应） | **函数级** 2 处 clear + 块级 erase（4 处，与上同步） |
+| `defaultArgMaterializedTypes_` | `CodeGen.h:1817` | 调用点补默认参数闭包时「泛型名 → 物化后的 C++ 具体类型」 | **作用域化临时态**（不是注册表）：`ExprCall.cpp:679-687` / `ExprMethodCall.cpp:933-945` 做 save→set→restore | **作用域化 save/restore**（非函数级清空） |
+| `fnGenericStack_` | —— | —— | **不存在**（全仓 0 命中） | —— |
+
+**`closureTaskVars_` / `coroClosureNames_` 结论：真风险 ⇒ 已登记 `bug-134`（本批不修）**
+
+- **定性依据**：两集合写入点各 1-2 处（`StmtLet.cpp:433/439/954`），**清理点 0**；
+  `clearVarTrackingState()`（`DeclFun.cpp:14-22`）只清 7 个集合，**不含这两个**。
+- **误判触发条件**：函数 A 里 `let d = <协程闭包>` 后，函数 B 里同名 `d` 是非协程形态（普通函数/委托值/变量）。
+- **影响面**：`ExprCall.cpp:490`（误生成 `co_await d(...)`）、`:716/:786`（`isFunValueCall` 误排除 ⇒ `(*d.get())(...)`）、
+  `StmtSpawn.cpp:342`、`CoroDecide.cpp:235-236`。
+- **后果性质**：**编译期坏 C++ 报错**（非静默错误程序）⇒ 严重度 medium。
+- **为何不阻塞 S4 收官**：S1→S3 全线 md5 12/12 + 1960 单测 + `used/1..6` 全绿，现有样本库无此组合。
+- 详见 `issues/bugs/bug-134-coro-closure-signal-sets-no-function-scope-cleanup.md`。
+
+### 3. C 项：散落状态复查（S3 完成证据复核）
+
+| 判据 | 结果 |
+|---|---|
+| 状态成员 `rg 'lastClosure\|insideSpawn_\|currentTParams_\|currentReceiverName_\|currentReceiverCppType_\|currentMethodThisHandle_\|currentFunctionIsCoroutine_\|currentReturn\|futureVars_\|futureAliasOf_\|suppressSyncDriveCoroCall_\|inSyncThreadBlock_\|insideSyncBlock_\|ctxStack_\|FunctionCtxGuard'` | **0 命中** |
+| `ctx(` 真实代码（滤注释/`*` 块注释） | **0 命中** |
+| `FunctionGenContext` 字段数 | **11 个顶层字段**（`isCoroutine` / `ret` / `futureVars` / `futureAliasOf` / `receiverName` / `receiverCppType` / `methodThisHandle` / `tParams` / `suppressSyncDriveCoroCall` / `inSyncThreadBlock` / `insideSyncBlock`）+ `ret` 内 5 项 `ReturnGenCtx` ⇒ 与 §S3 记录（顶层 11 / 语义 16）**一致** |
+
+### 4. D 项：全量复验（原始输出）
+
+| 步骤 | 原始结果 |
+|---|---|
+| `cmake --build build` | `ninja: no work to do.`（零错误） |
+| `cmake --build test/build` | `ninja: no work to do.`（零错误） |
+| `aura_tests` | `[==========] 1960 tests, 1960 passed, 0 failed` |
+| `f15_md5_baseline.ps1` | `12/12 PASS`（12 键逐条 PASS：b2_io_closure / p7_q3_implicit / p7_s4_w16 / p6_b2_multi / H1 / H2 / H3 / H4 / H5 / H6 / H7 / H10） |
+| `verify.ps1` | 8 样本（H1/H2/H3/H4/H5/H6/H7/H10）全 OK，**`VERIFY_EXIT=0`** |
+| `example/used/1..6.aura` | **6/6**：`used/1 aurac=0 gpp=0 run=0` … `used/6 aurac=0 gpp=0 run=0`（手动 aurac→g++→run 三步，产物 `*_gen.*` 已清理，无残留） |
+
+### 5. E 项：文档
+
+- 本节（`## S4 实施记录`）新增；
+- §8.4 四条验收 `[ ]` → **`[x]`**（S1/S2/S3/S4 全部勾选）；
+- `change.md` 顶部状态行补「S4 收尾完成」。
+
+### 6. 收官声明
+
+**feature-15 主线 S1–S4 已完成。** §9 延伸段（S5–S9：GC 根表化与 CodeGen 根化机制收敛）**仍未启动，待评审**。
+
+唯一未闭环项：`bug-134`（`closureTaskVars_`/`coroClosureNames_` 无函数级清理），已登记 `pending_fix`，不阻塞主线收官。

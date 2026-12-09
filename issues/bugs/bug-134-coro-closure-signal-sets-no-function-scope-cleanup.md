@@ -1,0 +1,126 @@
+---
+type: bug_report
+module: src/CodeGen（协程闭包信号集合的生命周期）
+sub_module: `closureTaskVars_` / `coroClosureNames_` 无函数级清理
+status:
+  - pending_fix
+severity:
+  - medium
+discover_date: 2026-12-09
+discovered_by: feature-15 S4「注册表/计数成员不动复审」（B 项）
+related_issues:
+  - feature-15（S2 记录「已知遗留 2」曾登记此现象，S4 复审给出定性结论）
+  - bug-133（同一对集合的**登记缺失**缺陷；本条是**清理缺失**，方向相反）
+tags:
+  - codegen
+  - closure
+  - coroutine
+  - cross-function-state-leak
+  - need-await
+---
+
+# [ ] bug-134 —— `closureTaskVars_` / `coroClosureNames_` 无函数级清理（跨函数同名可误判）
+
+> **一句话摘要**：`closureTaskVars_`（task 形态协程闭包名）与 `coroClosureNames_`（旧路径协程闭包名）
+> 只增不删，且**不在 `clearVarTrackingState()` 里清空**。函数 A 里 `let d = <协程闭包>` 后，
+> 函数 B 里同名的**普通变量/函数** `d` 会被误判为协程闭包 ⇒ 调用点错误生成 `co_await`/闭包值调用形态。
+
+## 1. 调研背景与发现
+
+- **发现时间**：2026-12-09，feature-15 **S4** 收尾批「B. 注册表/计数成员『不动』复审」。
+- **历史痕迹**：feature-15 `§S2 已知遗留 2` 已记录「无函数级清理，跨函数同名变量理论上可误判」，
+  但当时未定性（容忍 / 真风险）。S4 复审要求给出结论。
+- **实测证据**（`grep` 全仓）：
+
+  | 成员 | 写入点 | 清理点 |
+  |---|---|---|
+  | `closureTaskVars_`（`CodeGen.h:1387`） | `StmtLet.cpp:439`（`genLetStmt`）、`StmtLet.cpp:954`（`genConstStmt`） | **0** |
+  | `coroClosureNames_`（`CodeGen.h:1325`） | `StmtLet.cpp:433`（`genLetStmt`） | **0** |
+
+  `clearVarTrackingState()`（`DeclFun.cpp:14-22`）清 7 个集合
+  （`valueTypeVarNames_` / `stringVarNames_` / `gcRootVarNames_` / `gcRootTypes_` /
+  `viewRootVarNames_` / `viewRootTypes_` / `anyValueVarNames_`），**不含这两个**。
+
+## 2. 根因分析
+
+### 2.1 两个集合的语义
+
+它们不是「当前作用域变量表」，而是**跨作用域的类型身份信号**：
+
+| 成员 | 语义 | 消费点 |
+|---|---|---|
+| `closureTaskVars_` | `let/const` 绑定的 **CallableObj 新路径**协程闭包（`__invoke` 返回 `task<R>`） | `ExprCall.cpp:490`（needAwait）、`StmtLet.cpp:497`、`CoroDecide.cpp:235`、`StmtSpawn.cpp:342` |
+| `coroClosureNames_` | **旧 lambda 路径**协程闭包名 | `ExprCall.cpp:489/716/786`（needAwait + `isFunValueCall` 排除）、`StmtLet.cpp:496`、`CoroDecide.cpp:236`、`StmtSpawn.cpp:342` |
+
+### 2.2 为什么没有清理
+
+`StmtLet.cpp:433-439` 的登记发生在「`let` 绑定的初始化器是闭包」时，其生命周期本应是**该 let 的作用域**。
+但集合是 `CodeGenerator` 成员、按名字（`safeName(decl.name)`）索引，**没有配对 erase**——
+块退出、函数结束都不清。设计上默认「同名变量在 Aura 里不会跨函数混淆形态」，这个假设**不成立**。
+
+## 3. 触发条件与影响面
+
+### 3.1 触发条件（两个都要满足）
+
+1. **函数 A** 中有 `let d = <协程闭包>`（`d` 被登记进集合）；
+2. **函数 B** 中也有名为 `d` 的标识符，且 `d` 在 B 里是**非协程**形态（普通函数名 / 普通委托值 / 普通变量）。
+
+### 3.2 具体误判路径
+
+| 消费点 | 误判后果 |
+|---|---|
+| `ExprCall.cpp:490`（`needAwait = isCoroCall && ...`） | 对 B 里的普通 `d(...)` 调用生成 `co_await d(...)`。**若 B 是协程** ⇒ g++ `'d' is not awaitable` 编译失败（**不静默**）；**若 B 非协程** ⇒ 走 bug-104 的 sync-drive 分支，生成非法 `_sync` 调用或坏 C++ |
+| `ExprCall.cpp:716/786`（`isFunValueCall` 排除） | 普通函数 `d(...)` 被当成「闭包值调用」⇒ 生成 `(*d.get())(...)` 形态 ⇒ 坏 C++ |
+| `StmtSpawn.cpp:342`（spawn 目标判定） | `spawn d(...)` 走「协程闭包」分支 ⇒ 产物形态错误 |
+| `CoroDecide.cpp:235-236`（挂起点扫描） | 把 B 的整体判定成「含挂起点」⇒ 不该协程化的闭包被协程化 |
+
+### 3.3 影响面评估
+
+- **后果是编译期错误（坏 C++）**，不是静默错误码——用户会看到 g++ 报错，不会得到错误程序。
+- **现有样本库未触发**：feature-15 S1→S3 全线 `md5 12/12` + `aura_tests 1960/1960` +
+  `example/used/1..6` 全绿，说明现有单测/用例里没有「跨函数同名 + 形态不同」的组合。
+- **真实代码里同名常见**（`f` / `g` / `d` / `handler`），因此这是**真实可触发的潜在缺陷**，
+  只是缺少覆盖样本 ⇒ 归类为 **pending_fix / medium**（非 high：不会生成错误程序，且触发需特定组合）。
+
+## 4. 建议修法（本批不修）
+
+**方案 1（推荐，最小改动）**：在 `clearVarTrackingState()` 里补两行
+```cpp
+closureTaskVars_.clear();
+coroClosureNames_.clear();
+```
+依据：这两个信号只在**当前函数体生成期**有意义（`needAwait` 判定、`isFunValueCall` 排除、
+`CoroDecide` 的挂起点扫描都只作用于当前函数）；四个入口（`genFunDecl`/`genMethodDecl`/
+`genConstructor`/`genInterfaceDecl`）在 `genBlock` 之前都有 `clearVarTrackingState()` 的调用点
+或等价清理。
+
+> ⚠️ 落地前须用**消融探针**验证：确认「函数 A 登记 → 函数 B 同名」确实能复现坏 C++，
+> 而不是被其它守卫（如 `calleeName` 与 `declaredFunNames_` 的交叉判定）挡掉。
+> `ExprCall.cpp:490` 的条件是 `!calleeName.empty() && closureTaskVars_.contains(calleeName)`，
+> 而 `ExprCall.cpp:489` 的 `coroClosureNames_.contains(calleeExpr)` 用的是**表达式串**——
+> 两者都是纯名字匹配，没有「该名字是否在当前函数声明过」的校验。
+
+**方案 2（更彻底）**：把两个集合改成按作用域帧管理（`std::vector<std::set<...>>`，块进/出压弹）。
+代价：4 个入口 + 块级 `genBlock` 都要改，超出「S4 不改行为」范围。
+
+## 5. 复现草案（供后续修复批使用）
+
+```aura
+// 函数 A：登记 d 为协程闭包
+fn a(io: Io) -> int {
+    let d = fun(n: int) -> int { io.println("x"); return n; }   // 协程闭包（含 io）
+    return 1;
+}
+// 函数 B：同名 d 是普通函数
+fn d(n: int) -> int { return n + 1; }
+fn b() -> int {
+    return d(1);   // 期望：直接调用；可能误判为协程闭包 ⇒ co_await d(1) / (*d.get())(1)
+}
+```
+判据：`aurac --cpp` 后 grep 产物中 `b()` 体内是否出现 `co_await d(` 或 `d.get()`。
+
+## 6. 处置结论（S4 复审定性）
+
+- **定性：真风险，登记 bug，本批不修**（S4 原则上不改行为）。
+- **可容忍度**：现有样本全绿，且后果是编译期失败而非静默错误 ⇒ 不阻塞 S1–S4 收官。
+- **清理时机建议**：与「块级作用域帧化」一并做（若走方案 2），或在下一轮 feature-15 延伸段处理。
