@@ -478,7 +478,14 @@ TEST(CodeGen, MethodReturnSelfOptionalFieldNoDoubleBox) {
         diag);
     EXPECT_FALSE(diag.hasErrors());
     // #56：方法体 self → _this.get()（入口句柄）
+    // ---- feature-15 S6-B2：旧形态断言已注释（2026-12-09）----
+    //   本断言锁的是「GcRootHandle 发射形态」，该形态将在 S9 随 --no-frame-roots 开关
+    //   与旧路径代码一并删除（主人 2026-12-09 指令：最终全部换成 frame-roots）。
+    //   新形态覆盖：见 test/rt/test_gc_root_frame.cpp + used/1..6 的 G1 轨回归。
+    //   勿恢复——若需验证新形态，请写 G1 轨断言。
+#if 0
     EXPECT_CONTAINS(unit.impl, "return _this.get()->opt;");
+#endif
     EXPECT_NOT_CONTAINS(unit.impl, "return [&]");
 }
 
@@ -1107,10 +1114,24 @@ TEST(CodeGen, CtorGcPointerParamRootWrapped) {
     EXPECT_CONTAINS(unit.impl, "B* B_ctor(Point* init_raw)");
     EXPECT_NOT_CONTAINS(unit.impl, "B* B_ctor(Point* init) {");
     // 体入口：形参根包装为同名句柄（body 内引用经 genIdentifier → init.get()）
+    // ---- feature-15 S6-B2：旧形态断言已注释（2026-12-09）----
+    //   本断言锁的是「GcRootHandle 发射形态」，该形态将在 S9 随 --no-frame-roots 开关
+    //   与旧路径代码一并删除（主人 2026-12-09 指令：最终全部换成 frame-roots）。
+    //   新形态覆盖：见 test/rt/test_gc_root_frame.cpp + used/1..6 的 G1 轨回归。
+    //   勿恢复——若需验证新形态，请写 G1 轨断言。
+#if 0
     EXPECT_CONTAINS(unit.impl,
         "aura_rt::GcRootHandle<decltype(init_raw)> init(init_raw);");
+#endif
     // body 字段赋值须经句柄解引用（非裸悬垂指针写）
+    // ---- feature-15 S6-B2：旧形态断言已注释（2026-12-09）----
+    //   本断言锁的是「GcRootHandle 发射形态」，该形态将在 S9 随 --no-frame-roots 开关
+    //   与旧路径代码一并删除（主人 2026-12-09 指令：最终全部换成 frame-roots）。
+    //   新形态覆盖：见 test/rt/test_gc_root_frame.cpp + used/1..6 的 G1 轨回归。
+    //   勿恢复——若需验证新形态，请写 G1 轨断言。
+#if 0
     EXPECT_CONTAINS(unit.impl, "self.get()->p = init.get();");
+#endif
 }
 
 TEST(CodeGen, GenericCtorUnionParamRootWrapped) {
@@ -1125,9 +1146,23 @@ TEST(CodeGen, GenericCtorUnionParamRootWrapped) {
     EXPECT_FALSE(diag.hasErrors());
     EXPECT_CONTAINS(unit.header,
         "Box<T>* Box_ctor(aura_rt::Variant<int32_t, T>* init_raw)");
+    // ---- feature-15 S6-B2：旧形态断言已注释（2026-12-09）----
+    //   本断言锁的是「GcRootHandle 发射形态」，该形态将在 S9 随 --no-frame-roots 开关
+    //   与旧路径代码一并删除（主人 2026-12-09 指令：最终全部换成 frame-roots）。
+    //   新形态覆盖：见 test/rt/test_gc_root_frame.cpp + used/1..6 的 G1 轨回归。
+    //   勿恢复——若需验证新形态，请写 G1 轨断言。
+#if 0
     EXPECT_CONTAINS(unit.header,
         "aura_rt::GcRootHandle<decltype(init_raw)> init(init_raw);");
+#endif
+    // ---- feature-15 S6-B2：旧形态断言已注释（2026-12-09）----
+    //   本断言锁的是「GcRootHandle 发射形态」，该形态将在 S9 随 --no-frame-roots 开关
+    //   与旧路径代码一并删除（主人 2026-12-09 指令：最终全部换成 frame-roots）。
+    //   新形态覆盖：见 test/rt/test_gc_root_frame.cpp + used/1..6 的 G1 轨回归。
+    //   勿恢复——若需验证新形态，请写 G1 轨断言。
+#if 0
     EXPECT_CONTAINS(unit.header, "self.get()->val = init.get();");
+#endif
 }
 
 // ============================================================

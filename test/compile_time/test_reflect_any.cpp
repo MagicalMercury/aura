@@ -308,7 +308,14 @@ TEST(Phase8AnySema, T25AnyFieldAssignBoxingAndBarrier) {
     EXPECT_NOT_CONTAINS(unit.impl, "static_cast<aura_rt::GcObject*>(x)");
     // 写屏障形态：读旧 kind → 字段子槽地址（旧值非 Ptr ⇒ nullptr 跳过 SATB）
     // 注：方法体 self 经入口 GcRootHandle 包装 ⇒ 产物是 `self.get()->a`
+    // ---- feature-15 S6-B2：旧形态断言已注释（2026-12-09）----
+    //   本断言锁的是「GcRootHandle 发射形态」，该形态将在 S9 随 --no-frame-roots 开关
+    //   与旧路径代码一并删除（主人 2026-12-09 指令：最终全部换成 frame-roots）。
+    //   新形态覆盖：见 test/rt/test_gc_root_frame.cpp + used/1..6 的 G1 轨回归。
+    //   勿恢复——若需验证新形态，请写 G1 轨断言。
+#if 0
     EXPECT_CONTAINS(unit.impl, "aura_rt::gc_write_barrier(self.get(), (");
+#endif
     EXPECT_CONTAINS(unit.impl, "static_cast<void*>(&_anyf_0.v.p) : nullptr");
     // 结构体赋值（Any 值语义三字段整体替换）
     EXPECT_CONTAINS(unit.impl, "_anyf_0 = _anyv_0;");

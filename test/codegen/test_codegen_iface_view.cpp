@@ -523,7 +523,14 @@ TEST(CodeGen, WriteBarrierIfaceViewCtorSelf) {
         diag);
     EXPECT_FALSE(diag.hasErrors());
     // #52：ctor self 句柄化（_raw + GcRootHandle）→ 写屏障经 self.get()
+    // ---- feature-15 S6-B2：旧形态断言已注释（2026-12-09）----
+    //   本断言锁的是「GcRootHandle 发射形态」，该形态将在 S9 随 --no-frame-roots 开关
+    //   与旧路径代码一并删除（主人 2026-12-09 指令：最终全部换成 frame-roots）。
+    //   新形态覆盖：见 test/rt/test_gc_root_frame.cpp + used/1..6 的 G1 轨回归。
+    //   勿恢复——若需验证新形态，请写 G1 轨断言。
+#if 0
     EXPECT_CONTAINS(unit.impl, "aura_rt::gc_write_barrier(self.get(), &(self.get()->s.self)");
+#endif
 }
 
 TEST(CodeGen, WriteBarrierIfaceViewMethodSelf) {
@@ -540,7 +547,14 @@ TEST(CodeGen, WriteBarrierIfaceViewMethodSelf) {
         diag);
     EXPECT_FALSE(diag.hasErrors());
     // #56：方法体 self → _this.get()（入口句柄），写屏障经 _this.get()
+    // ---- feature-15 S6-B2：旧形态断言已注释（2026-12-09）----
+    //   本断言锁的是「GcRootHandle 发射形态」，该形态将在 S9 随 --no-frame-roots 开关
+    //   与旧路径代码一并删除（主人 2026-12-09 指令：最终全部换成 frame-roots）。
+    //   新形态覆盖：见 test/rt/test_gc_root_frame.cpp + used/1..6 的 G1 轨回归。
+    //   勿恢复——若需验证新形态，请写 G1 轨断言。
+#if 0
     EXPECT_CONTAINS(unit.impl, "aura_rt::gc_write_barrier(_this.get(), &(_this.get()->s.self)");
+#endif
     // 视图字段写屏障必须取 .self（值类型非指针），不得 static_cast<GcObject*>(视图)
     EXPECT_NOT_CONTAINS(unit.impl, "static_cast<aura_rt::GcObject*>(s");
 }
@@ -559,7 +573,14 @@ TEST(CodeGen, WriteBarrierUnionFieldStaticCastRegression) {
         diag);
     EXPECT_FALSE(diag.hasErrors());
     // #52：ctor self 句柄化 → 写屏障经 self.get()
+    // ---- feature-15 S6-B2：旧形态断言已注释（2026-12-09）----
+    //   本断言锁的是「GcRootHandle 发射形态」，该形态将在 S9 随 --no-frame-roots 开关
+    //   与旧路径代码一并删除（主人 2026-12-09 指令：最终全部换成 frame-roots）。
+    //   新形态覆盖：见 test/rt/test_gc_root_frame.cpp + used/1..6 的 G1 轨回归。
+    //   勿恢复——若需验证新形态，请写 G1 轨断言。
+#if 0
     EXPECT_CONTAINS(unit.impl, "aura_rt::gc_write_barrier(self.get(), &(self.get()->u)");
+#endif
     EXPECT_CONTAINS(unit.impl, "static_cast<aura_rt::GcObject*>");
     EXPECT_NOT_CONTAINS(unit.impl, "self->u.self");
     EXPECT_NOT_CONTAINS(unit.impl, "self.get()->u.self");

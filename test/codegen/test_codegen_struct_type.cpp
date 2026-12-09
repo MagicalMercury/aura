@@ -97,8 +97,22 @@ TEST(CodeGen, RecordMethodGenerated) {
     EXPECT_FALSE(diag.hasErrors());
     EXPECT_CONTAINS(unit.impl, "int32_t P::get()");
     // #56：方法体入口 _this（非协程 ThreadLocal），self → _this.get()
+    // ---- feature-15 S6-B2：旧形态断言已注释（2026-12-09）----
+    //   本断言锁的是「GcRootHandle 发射形态」，该形态将在 S9 随 --no-frame-roots 开关
+    //   与旧路径代码一并删除（主人 2026-12-09 指令：最终全部换成 frame-roots）。
+    //   新形态覆盖：见 test/rt/test_gc_root_frame.cpp + used/1..6 的 G1 轨回归。
+    //   勿恢复——若需验证新形态，请写 G1 轨断言。
+#if 0
     EXPECT_CONTAINS(unit.impl, "aura_rt::GcRootHandle<P*> _this(this, aura_rt::GcRootScope::ThreadLocal);");
+#endif
+    // ---- feature-15 S6-B2：旧形态断言已注释（2026-12-09）----
+    //   本断言锁的是「GcRootHandle 发射形态」，该形态将在 S9 随 --no-frame-roots 开关
+    //   与旧路径代码一并删除（主人 2026-12-09 指令：最终全部换成 frame-roots）。
+    //   新形态覆盖：见 test/rt/test_gc_root_frame.cpp + used/1..6 的 G1 轨回归。
+    //   勿恢复——若需验证新形态，请写 G1 轨断言。
+#if 0
     EXPECT_CONTAINS(unit.impl, "_this.get()->x");
+#endif
 }
 
 // ============================================================

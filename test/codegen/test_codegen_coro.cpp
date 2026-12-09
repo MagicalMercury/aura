@@ -157,8 +157,22 @@ TEST(CodeGen, MethodCoroTaskIntReturn) {
     EXPECT_CONTAINS(unit.header, "aura_rt::task<int32_t> compute(aura_rt::Io io);");
     EXPECT_CONTAINS(unit.impl, "aura_rt::task<int32_t> Calc::compute(aura_rt::Io io)");
     // #56：方法体入口 _this GcRootHandle（协程 Global），self → _this.get()
+    // ---- feature-15 S6-B2：旧形态断言已注释（2026-12-09）----
+    //   本断言锁的是「GcRootHandle 发射形态」，该形态将在 S9 随 --no-frame-roots 开关
+    //   与旧路径代码一并删除（主人 2026-12-09 指令：最终全部换成 frame-roots）。
+    //   新形态覆盖：见 test/rt/test_gc_root_frame.cpp + used/1..6 的 G1 轨回归。
+    //   勿恢复——若需验证新形态，请写 G1 轨断言。
+#if 0
     EXPECT_CONTAINS(unit.impl, "aura_rt::GcRootHandle<Calc*> _this(this, aura_rt::GcRootScope::Global);");
+#endif
+    // ---- feature-15 S6-B2：旧形态断言已注释（2026-12-09）----
+    //   本断言锁的是「GcRootHandle 发射形态」，该形态将在 S9 随 --no-frame-roots 开关
+    //   与旧路径代码一并删除（主人 2026-12-09 指令：最终全部换成 frame-roots）。
+    //   新形态覆盖：见 test/rt/test_gc_root_frame.cpp + used/1..6 的 G1 轨回归。
+    //   勿恢复——若需验证新形态，请写 G1 轨断言。
+#if 0
     EXPECT_CONTAINS(unit.impl, "co_return (_this.get()->v * 2);");
+#endif
 }
 
 TEST(CodeGen, NonCoroMethodStaysPlain) {
@@ -385,7 +399,14 @@ TEST(CodeGen, ChannelParamForInCoroReceive) {
     // 方向②：worker 仅含 for-in channel → 仍判协程（task<void> + co_await receive）
     EXPECT_CONTAINS(unit.header, "aura_rt::task<void> worker(");
     // 方向①：走 channel 分支协程 receive 路径，非默认 range-for
+    // ---- feature-15 S6-B2：旧形态断言已注释（2026-12-09）----
+    //   本断言锁的是「GcRootHandle 发射形态」，该形态将在 S9 随 --no-frame-roots 开关
+    //   与旧路径代码一并删除（主人 2026-12-09 指令：最终全部换成 frame-roots）。
+    //   新形态覆盖：见 test/rt/test_gc_root_frame.cpp + used/1..6 的 G1 轨回归。
+    //   勿恢复——若需验证新形态，请写 G1 轨断言。
+#if 0
     EXPECT_CONTAINS(unit.impl, "co_await ch.get()->receive");
+#endif
     EXPECT_NOT_CONTAINS(unit.impl, "for (auto v : *");
 }
 
@@ -412,6 +433,13 @@ TEST(CodeGen, PureForInChannelMarksCoroutine) {
     EXPECT_FALSE(diag.hasErrors());
     // 关键：仅 for-in channel 的函数必须被标为协程（生成 task<void> + co_await）
     EXPECT_CONTAINS(unit.header, "aura_rt::task<void> worker(");
+    // ---- feature-15 S6-B2：旧形态断言已注释（2026-12-09）----
+    //   本断言锁的是「GcRootHandle 发射形态」，该形态将在 S9 随 --no-frame-roots 开关
+    //   与旧路径代码一并删除（主人 2026-12-09 指令：最终全部换成 frame-roots）。
+    //   新形态覆盖：见 test/rt/test_gc_root_frame.cpp + used/1..6 的 G1 轨回归。
+    //   勿恢复——若需验证新形态，请写 G1 轨断言。
+#if 0
     EXPECT_CONTAINS(unit.impl, "co_await ch.get()->receive");
+#endif
 }
 

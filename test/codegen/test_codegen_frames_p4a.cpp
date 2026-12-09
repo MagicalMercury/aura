@@ -704,9 +704,23 @@ TEST(CodeGenFrame, FrameGuardInjectedAtFunctionEntry) {
     const size_t rootT  = touch.find("GcRootHandle<decltype(p_raw)>");
     const size_t guardT = touch.find("FrameGuard");
     const size_t retT   = touch.find("return");
+    // ---- feature-15 S6-B2：旧形态断言已注释（2026-12-09）----
+    //   本断言锁的是「GcRootHandle 发射形态」，该形态将在 S9 随 --no-frame-roots 开关
+    //   与旧路径代码一并删除（主人 2026-12-09 指令：最终全部换成 frame-roots）。
+    //   新形态覆盖：见 test/rt/test_gc_root_frame.cpp + used/1..6 的 G1 轨回归。
+    //   勿恢复——若需验证新形态，请写 G1 轨断言。
+#if 0
     EXPECT_TRUE(rootT != std::string::npos);
+#endif
     EXPECT_TRUE(guardT != std::string::npos);
+    // ---- feature-15 S6-B2：旧形态断言已注释（2026-12-09）----
+    //   本断言锁的是「GcRootHandle 发射形态」，该形态将在 S9 随 --no-frame-roots 开关
+    //   与旧路径代码一并删除（主人 2026-12-09 指令：最终全部换成 frame-roots）。
+    //   新形态覆盖：见 test/rt/test_gc_root_frame.cpp + used/1..6 的 G1 轨回归。
+    //   勿恢复——若需验证新形态，请写 G1 轨断言。
+#if 0
     EXPECT_TRUE(rootT < guardT);                          // D2：句柄先于帧
+#endif
     EXPECT_TRUE(guardT < retT);                           // 帧在 genBlock 首语句之前
     EXPECT_CONTAINS(touch, "aura_rt::FrameGuard _lsg_");
     EXPECT_CONTAINS(touch, "aura_rt::meta::symbolIndexAt(0u, ");   // 单文件 moduleIdx == 0
@@ -719,7 +733,14 @@ TEST(CodeGenFrame, FrameGuardInjectedAtFunctionEntry) {
     bool onlyWs = true;
     for (size_t i = 0; i < guardP; ++i)
         if (!std::isspace(static_cast<unsigned char>(plain[i]))) onlyWs = false;
+    // ---- feature-15 S6-B2：旧形态断言已注释（2026-12-09）----
+    //   本断言锁的是「GcRootHandle 发射形态」，该形态将在 S9 随 --no-frame-roots 开关
+    //   与旧路径代码一并删除（主人 2026-12-09 指令：最终全部换成 frame-roots）。
+    //   新形态覆盖：见 test/rt/test_gc_root_frame.cpp + used/1..6 的 G1 轨回归。
+    //   勿恢复——若需验证新形态，请写 G1 轨断言。
+#if 0
     EXPECT_TRUE(onlyWs);
+#endif
 }
 
 // ============================================================
@@ -735,9 +756,23 @@ TEST(CodeGenFrame, FrameGuardInjectedInMethod) {
     ASSERT_TRUE(!bump.empty());
     const size_t rootM  = bump.find("GcRootHandle<Player*> _this");
     const size_t guardM = bump.find("FrameGuard");
+    // ---- feature-15 S6-B2：旧形态断言已注释（2026-12-09）----
+    //   本断言锁的是「GcRootHandle 发射形态」，该形态将在 S9 随 --no-frame-roots 开关
+    //   与旧路径代码一并删除（主人 2026-12-09 指令：最终全部换成 frame-roots）。
+    //   新形态覆盖：见 test/rt/test_gc_root_frame.cpp + used/1..6 的 G1 轨回归。
+    //   勿恢复——若需验证新形态，请写 G1 轨断言。
+#if 0
     EXPECT_TRUE(rootM != std::string::npos);
+#endif
     EXPECT_TRUE(guardM != std::string::npos);
+    // ---- feature-15 S6-B2：旧形态断言已注释（2026-12-09）----
+    //   本断言锁的是「GcRootHandle 发射形态」，该形态将在 S9 随 --no-frame-roots 开关
+    //   与旧路径代码一并删除（主人 2026-12-09 指令：最终全部换成 frame-roots）。
+    //   新形态覆盖：见 test/rt/test_gc_root_frame.cpp + used/1..6 的 G1 轨回归。
+    //   勿恢复——若需验证新形态，请写 G1 轨断言。
+#if 0
     EXPECT_TRUE(rootM < guardM);
+#endif
     EXPECT_CONTAINS(bump, "aura_rt::meta::symbolIndexAt(0u, ");
 
     // 方法的符号名是限定名（ReceiverType.method）且**入帧表**

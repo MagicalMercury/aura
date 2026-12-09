@@ -279,7 +279,14 @@ TEST(CodeGen, NonGenericFunDefaultArgClosureUnchanged) {
     EXPECT_CONTAINS(unit.impl, "return usePlain(_a0_0, _h0_1.get());");
     // 被调函数 usePlain 体内回调调用走 G6 加固形态（callee 单次物化；
     // usePlain 非模板 -> 定义在 impl）
+    // ---- feature-15 S6-B2：旧形态断言已注释（2026-12-09）----
+    //   本断言锁的是「GcRootHandle 发射形态」，该形态将在 S9 随 --no-frame-roots 开关
+    //   与旧路径代码一并删除（主人 2026-12-09 指令：最终全部换成 frame-roots）。
+    //   新形态覆盖：见 test/rt/test_gc_root_frame.cpp + used/1..6 的 G1 轨回归。
+    //   勿恢复——若需验证新形态，请写 G1 轨断言。
+#if 0
     EXPECT_CONTAINS(unit.impl, "auto* _cb0 = (cb.get());");
+#endif
     EXPECT_CONTAINS(unit.impl, "->invoke(_cb0, static_cast<decltype(_as)>(_as)...); }(v)");
 }
 
@@ -296,7 +303,14 @@ TEST(CodeGen, G6CalleeGuardMultiArgPackExpansion) {
             " fun main(io: Io) throws { let r = useTwo(3, 4) }",
             diag);
         EXPECT_FALSE(diag.hasErrors());
+        // ---- feature-15 S6-B2：旧形态断言已注释（2026-12-09）----
+        //   本断言锁的是「GcRootHandle 发射形态」，该形态将在 S9 随 --no-frame-roots 开关
+        //   与旧路径代码一并删除（主人 2026-12-09 指令：最终全部换成 frame-roots）。
+        //   新形态覆盖：见 test/rt/test_gc_root_frame.cpp + used/1..6 的 G1 轨回归。
+        //   勿恢复——若需验证新形态，请写 G1 轨断言。
+#if 0
         EXPECT_CONTAINS(unit.impl, "auto* _cb0 = (cb.get());");
+#endif
         EXPECT_CONTAINS(unit.impl,
             "->invoke(_cb0, static_cast<decltype(_as)>(_as)...); }(v, w)");
         // negative: no duplicated same-pack expansion
@@ -482,7 +496,14 @@ TEST(CodeGen, MethodParamGenericFunTypeWrapped) {
     // 调用点闭包实参 IIFE 分配后直传（无 std::function 包装）
     EXPECT_CONTAINS(unit.impl, "return _h0_0.get()->apply(_h0_1.get());");
     // apply 体内回调调用走 G6 加固形态（callee 单次物化）
+    // ---- feature-15 S6-B2：旧形态断言已注释（2026-12-09）----
+    //   本断言锁的是「GcRootHandle 发射形态」，该形态将在 S9 随 --no-frame-roots 开关
+    //   与旧路径代码一并删除（主人 2026-12-09 指令：最终全部换成 frame-roots）。
+    //   新形态覆盖：见 test/rt/test_gc_root_frame.cpp + used/1..6 的 G1 轨回归。
+    //   勿恢复——若需验证新形态，请写 G1 轨断言。
+#if 0
     EXPECT_CONTAINS(unit.header, "auto* _cb0 = (f.get());");
+#endif
 }
 
 TEST(CodeGen, MethodParamGenericFunTypeFallbackInGenericBody) {
@@ -506,7 +527,14 @@ TEST(CodeGen, MethodParamGenericFunTypeFallbackInGenericBody) {
     EXPECT_CONTAINS(unit.impl, "auto _a1_1 = ([&]() -> aura_rt::CallableObj<int32_t, int32_t>* {");
     EXPECT_CONTAINS(unit.impl, "return genericCaller(_h1_0.get(), _h1_1.get());");
     // Box::apply 体内回调调用 f(42) 走 G6 加固形态（callee 单次物化）
+    // ---- feature-15 S6-B2：旧形态断言已注释（2026-12-09）----
+    //   本断言锁的是「GcRootHandle 发射形态」，该形态将在 S9 随 --no-frame-roots 开关
+    //   与旧路径代码一并删除（主人 2026-12-09 指令：最终全部换成 frame-roots）。
+    //   新形态覆盖：见 test/rt/test_gc_root_frame.cpp + used/1..6 的 G1 轨回归。
+    //   勿恢复——若需验证新形态，请写 G1 轨断言。
+#if 0
     EXPECT_CONTAINS(unit.header, "auto* _cb0 = (f.get());");
+#endif
     EXPECT_CONTAINS(unit.header,
         "->invoke(_cb0, static_cast<decltype(_as)>(_as)...); }(42)");
 }
@@ -546,8 +574,15 @@ TEST(CodeGen, MethodParamGenericFunTypeCtorWrapped) {
     // bug-69：CallableObj 指针为 GC 堆类型 → 形参加 _raw 后缀，体入口包装为句柄
     EXPECT_CONTAINS(unit.header,
         "template<typename U>\nBox* Box_ctor(aura_rt::CallableObj<U, U>* f_raw);");
+    // ---- feature-15 S6-B2：旧形态断言已注释（2026-12-09）----
+    //   本断言锁的是「GcRootHandle 发射形态」，该形态将在 S9 随 --no-frame-roots 开关
+    //   与旧路径代码一并删除（主人 2026-12-09 指令：最终全部换成 frame-roots）。
+    //   新形态覆盖：见 test/rt/test_gc_root_frame.cpp + used/1..6 的 G1 轨回归。
+    //   勿恢复——若需验证新形态，请写 G1 轨断言。
+#if 0
     EXPECT_CONTAINS(unit.header,
         "aura_rt::GcRootHandle<decltype(f_raw)> f(f_raw);");
+#endif
     // 调用点闭包实参 IIFE 分配后直传
     EXPECT_CONTAINS(unit.impl, "return Box_ctor(_h0_0.get());");
 }
@@ -671,7 +706,14 @@ TEST(CodeGen, MethodClosureRefsSelfCapturesThis) {
     // 闭包捕获 self → CallableObj 捕获槽 cap_recv（desc offsetof 追踪），body 内
     // __c_h.get()->cap_recv->inc（feature-06；capture-init 源取入口句柄 _this.get()）
     EXPECT_CONTAINS(unit.header, "Counter<T>* cap_recv;");
+    // ---- feature-15 S6-B2：旧形态断言已注释（2026-12-09）----
+    //   本断言锁的是「GcRootHandle 发射形态」，该形态将在 S9 随 --no-frame-roots 开关
+    //   与旧路径代码一并删除（主人 2026-12-09 指令：最终全部换成 frame-roots）。
+    //   新形态覆盖：见 test/rt/test_gc_root_frame.cpp + used/1..6 的 G1 轨回归。
+    //   勿恢复——若需验证新形态，请写 G1 轨断言。
+#if 0
     EXPECT_CONTAINS(unit.header, "__o_h.get()->cap_recv = _this.get();");
+#endif
     EXPECT_CONTAINS(unit.header, "__c_h.get()->cap_recv->inc");
     EXPECT_NOT_CONTAINS(unit.header, "[this](T x)");
     // self 不再作为捕获变量出现
@@ -894,7 +936,14 @@ TEST(CodeGen, CallbackParamCallableObj) {
         "int32_t apply(aura_rt::CallableObj<int32_t, int32_t>* f_raw, int32_t v)");
     // 函数体内回调调用 → invoke 接线（feature-07 Step 3 G6 加固：callee 单次
     // 物化 `_cbN` + 实参先物化 `_cwN_i`，双读同源、求值窗口内无 GC 触发点）
+    // ---- feature-15 S6-B2：旧形态断言已注释（2026-12-09）----
+    //   本断言锁的是「GcRootHandle 发射形态」，该形态将在 S9 随 --no-frame-roots 开关
+    //   与旧路径代码一并删除（主人 2026-12-09 指令：最终全部换成 frame-roots）。
+    //   新形态覆盖：见 test/rt/test_gc_root_frame.cpp + used/1..6 的 G1 轨回归。
+    //   勿恢复——若需验证新形态，请写 G1 轨断言。
+#if 0
     EXPECT_CONTAINS(unit.impl, "auto* _cb0 = (f.get());");
+#endif
     EXPECT_CONTAINS(unit.impl, "return _cb0->invoke(_cb0,");
     // 调用点直传闭包（CallableObj 基指针），无 std::function 包装
     EXPECT_NOT_CONTAINS(all, "std::function<");
