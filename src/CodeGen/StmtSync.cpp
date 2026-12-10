@@ -289,8 +289,8 @@ void CodeGenerator::genSyncForStmt(std::ostream& cpp, const SyncForStmt& stmt, b
         //（Global 根跨线程逃逸；capture-init 源同 spawn——缺口 3 取外层句柄 .get() /
         // 入口句柄 .get()，不写裸 this）
         if (needsThisCapture) {
-            cpp << "_sp_this = aura_rt::GcRootHandle<" << c.receiverCppType
-                << "*>(" << receiverThisSourceExpr(c) << ", aura_rt::GcRootScope::Global)";
+            // feature-15 S8（G4）：源有根时改裸值 init-capture `_sp_this_raw`（体内首行物化）
+            cpp << spawnThisCaptureItem(c);
             firstCapture = false;
         }
         if (!firstCapture) cpp << ", ";
@@ -304,9 +304,16 @@ void CodeGenerator::genSyncForStmt(std::ostream& cpp, const SyncForStmt& stmt, b
         // #56 §1.8：lambda 体生成期间隔离外层闭包/方法句柄映射；体后恢复
         std::string savedClosureHandle = currentClosureThisHandle_;
         std::string savedMethodHandle = c.methodThisHandle;
-        if (needsThisCapture) currentClosureThisHandle_ = "_sp_this";
+        if (needsThisCapture) currentClosureThisHandle_ = spawnThisHandleName(c);
         // feature-15 S6-B1：同 genSyncThreadStmt —— 逃逸 lambda 体必须有自己的帧。
         FrameIdGuard _fg(*this, cpp);
+        // feature-15 S8（G4 新轨）：body 首行物化 `_sp_this_f` + 自由变量帧槽化
+        //   （栈局部复制 + add，在任何 GC 触发点之前）。旧轨两者皆空 ⇒ 产物逐字不变。
+        if (needsThisCapture) writeLine(cpp, spawnThisSlotDecl(c));
+        if (!freeVars.empty()) {
+            const std::string g4Decls = crossThreadSlotDecls(freeVars);
+            if (!g4Decls.empty()) cpp << g4Decls;
+        }
         if (stmt.body) genBlock(cpp, *stmt.body, false, c);   // 非协程！
         currentClosureThisHandle_ = savedClosureHandle;
         c.methodThisHandle = savedMethodHandle;
@@ -446,12 +453,14 @@ void CodeGenerator::genSyncForStmt(std::ostream& cpp, const SyncForStmt& stmt, b
     //    若直写 forBuf，探测为「无驱动」（→ 声明被省掉）时捕获名就指向未声明变量。
     std::string forCap;
     if (needsThisCapture) {
-        forCap = "_sp_this = aura_rt::GcRootHandle<" + c.receiverCppType
-               + "*>(" + receiverThisSourceExpr(c) + ", aura_rt::GcRootScope::Global)";
+        // feature-15 S8（G4）：源有根时改裸值 init-capture `_sp_this_raw`（体内首行物化）
+        forCap = spawnThisCaptureItem(c);
     }
     forBuf << indentStr() << "aura_rt::requireSync()->addTask([";
     forBuf << "](auto " << var;
-    for (auto& v : freeVars) forBuf << ", auto " << safeName(v);
+    // feature-15 S8（G4）：真 GC 根自由变量 → 形参改名 `_sp_cap_<name>`（承载裸值），
+    //   body 首行帧槽化回原名 ⇒ 体内 `.get()` 用法不变。
+    for (auto& v : freeVars) forBuf << ", auto " << (g4SlotVar(v) ? crossThreadCapName(v) : safeName(v));
     if (refsIo) forBuf << ", aura_rt::Io& io";   // #46：body 实际引用 io 才追加
     // feature-14 P2：_tasks 形参已移除（本行原同时收尾 ")"，无需额外配对调整）
     forBuf << ") -> aura_rt::task<void> {\n";
@@ -473,8 +482,13 @@ void CodeGenerator::genSyncForStmt(std::ostream& cpp, const SyncForStmt& stmt, b
     std::string savedMethodHandle = c.methodThisHandle;
     if (needsThisCapture) {
         currentClosureThisHandle_ = "_sp_this_f";
-        writeLine(forBuf, "aura_rt::GcRootHandle<" + c.receiverCppType
-                          + "*> _sp_this_f(_sp_this.get(), aura_rt::GcRootScope::Global);");
+        // feature-15 S8（G4 新轨）：`FrameSlot<decltype(_sp_this_raw)> _sp_this_f(_rf_N, _sp_this_raw);`
+        writeLine(forBuf, spawnThisSlotDecl(c));
+    }
+    // feature-15 S8（G4 新轨）：自由变量帧槽化（栈局部复制 + add，首行、任何 GC 之前）
+    if (!freeVars.empty()) {
+        const std::string g4Decls = crossThreadSlotDecls(freeVars);
+        if (!g4Decls.empty()) forBuf << g4Decls;
     }
     // #46：spawn lambda 签名含 io（body 实际引用 io）→ body 生成期间 io 参数在
     // lambda 作用域内可见，置 ioInScope_（save/restore）供嵌套 spawn 判定。

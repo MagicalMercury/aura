@@ -1229,6 +1229,36 @@ private:
     [[nodiscard]] std::string crossThreadCaptureItem(const std::string& rawName) const;
     [[nodiscard]] std::string crossThreadGlobalArg(const std::string& rawName) const;
 
+    // ============================================================
+    // feature-15 S8（G4 跨线程，帧级 Global）：把「每变量一个 Global 句柄」降为
+    // 「每 lambda 一帧 + 每变量一个帧槽」。
+    //
+    // 形态（新轨，仅 `useFrameRoot(RootGroup::G4)` 开启时）：
+    //   捕获项/形参改**内部名**存**裸值**：  `_sp_cap_x = x.get()` / `auto _sp_cap_x`
+    //   lambda 体首行帧槽化回**原名**：       `FrameSlot<decltype(_sp_cap_x)> x(_rf_N, _sp_cap_x);`
+    // ⚠️ **绝不能** `add(&this->cap_x)`：捕获值在 lambda 对象 / GC 堆闭包里，地址会被
+    //   compact 搬移。必须复制到 lambda 体**栈局部**后再登记（本 helper 生成的正是这条）。
+    // ⚠️ 类型串用 `decltype(<捕获项>)`（体内可见）；**不能**用 `gcRootTypes_` 的
+    //   `decltype(<raw>)` —— `<raw>` 是外层变量，lambda 体内不可见 ⇒ 坏 C++。
+    // ⚠️ 只在捕获源**确为 GC 根**时生效（R1 确认表见 scripts/f15_s9_s8_step1_survey.md）：
+    //   · 自由变量：`gcRootVarNames_` 命中 ⇒ 外层 FrameSlot/GcRootHandle 持根；
+    //   · receiver：`receiverSourceIsRooted()`（裸 `this` 上下文不帧槽化，保留 Global）；
+    //   · viewRoot / 显式堆实参：**保留 Global**（复合偏移语义 / 无外层变量持有临时值）。
+    // ============================================================
+    [[nodiscard]] bool g4Enabled() const;              // frameEmitted_ && useFrameRoot(G4)
+    [[nodiscard]] std::string crossThreadCapName(const std::string& name) const;
+    // 该名为真 GC 根且 G4 开启 ⇒ 帧槽化（形参/捕获项改名 + 首行声明回原名）
+    [[nodiscard]] bool g4SlotVar(const std::string& name) const;
+    // body 首行声明块（对 names 中命中 gcRootVarNames_ 的变量逐个生成帧槽声明）
+    [[nodiscard]] std::string crossThreadSlotDecls(const std::vector<std::string>& names) const;
+    // receiver 捕获源是否有根（裸 this 的接口默认方法/视图上下文返回 false）
+    [[nodiscard]] bool receiverSourceIsRooted(const FunctionGenContext& c) const;
+    // `_sp_this` init-capture 项文本 / body 首行 `_sp_this_f` 声明（G4 新轨与旧轨二选一）
+    [[nodiscard]] std::string spawnThisCaptureItem(const FunctionGenContext& c) const;
+    [[nodiscard]] std::string spawnThisSlotDecl(const FunctionGenContext& c) const;
+    // 体内 self 映射用的句柄名（G4 新轨 = 物化后的 `_sp_this_f`，旧轨沿用调用方给的值）
+    [[nodiscard]] std::string spawnThisHandleName(const FunctionGenContext& c) const;
+
     // 错误记录
     void error(const ASTNode& node, const std::string& msg) const;
 

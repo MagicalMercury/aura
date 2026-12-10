@@ -642,6 +642,34 @@ fiber：     同协程；RootFrame 在 fiber 栈/AuraContext 内，fiber 迁移�
   - 这比现状（Global 句柄，每变量一次全局根）多一次复制；收益 = 全局根从「每变量」降到「每帧」。
 - **验收**：`scripts/f15_diff_baseline.ps1 -Group G4` + spawn/sync 样本；ASAN 模式跑 `example/used/1-6`（S1 的教训：ASAN 能抓 UAF）。
 
+##### 4.4.4.1 S8 落地记录（2026-12-10）
+
+**已切（G4 开启时）**：6 处 `_sp_this` init-capture + 3 处 `_sp_this_f` 物化 +
+`crossThreadCaptureItem`/`crossThreadGlobalArg` 的 gcRoot 分支 + 调用形态自由变量实参。
+形态：捕获项/形参改**内部名裸值**（`_sp_cap_<name>` / `_sp_this_raw`），lambda 体**首行**
+`aura_rt::FrameSlot<decltype(<捕获项>)> <原名>(_rf_<id>, <捕获项>);` ⇒ 体内 `.get()` 消费零改动。
+单点收口：`CodeGenerator::{g4Enabled, g4SlotVar, crossThreadCapName, crossThreadSlotDecls,
+receiverSourceIsRooted, spawnThisCaptureItem, spawnThisSlotDecl, spawnThisHandleName}`（`CodeGen.cpp`）。
+
+**前置条件（R1，逐点确认表见 `scripts/f15_s9_s8_step1_survey.md` §2.1）**：捕获源必须是
+**外层活变量 / 外层入口句柄**（外层 `FrameSlot`/`GcRootHandle`/`ViewRoot` 持根）；且 spawn/sync 必在
+sync 域内（线程形态编译期依赖 sync 块局部 `_stx`；协程形态 `requireSync()` 无域即 panic），
+块尾 `wait_all` ⇒ 外层帧活到任务完成 ⇒ 「lambda 构造 → 体首行 add」窗口内有根。
+
+**已知例外（保留 Global 句柄，不在 S8 覆盖）**：
+- 🔴 **显式堆实参**（`StmtSpawn.cpp:685`，仅线程块形态 `spawn (ps) {...}` + 用户显式传堆类型实参）：
+  实参是**任意表达式**（如 `spawn worker(mkThing())`），新对象只被该 Global 句柄持有 ——
+  改「裸值 + 首行 add」会让窗口内**完全无根**，任何线程的 GC 都能回收 ⇒ 首行读 dead pointer。
+  **正确性优先于覆盖率**，保留 Global；S9 或后续若引入「入队前外层临时根」再评估。
+- **viewRoot 分支**（`crossThreadCaptureItem`/`crossThreadGlobalArg` 的 ViewRoot 路径）：
+  视图是 `{fnPtr, self}` 复合值，`FrameSlot<T>` 只支持单指针槽（会把 fnPtr 当对象指针扫）⇒
+  复合偏移追踪只能由 ViewRoot 承担，与 C 类 8 点保留 ViewRoot 一致。
+- **裸 `this` 上下文**（`receiverSourceIsRooted()==false`，接口默认方法 / 视图 this）：
+  `this` 无句柄/帧槽持有 ⇒ 窗口内无根 ⇒ 自动退回 Global。当前未找到可达 spawn 形态（防御性分支）。
+
+**实测收益**（`example/used/5.aura`，G4 单开）：`GcRootScope::Global` 出现次数 **15 → 0**，
+`_sp_cap_*` = 31、`FrameSlot<decltype(_sp_cap_*)>` = 16。
+
 #### 4.4.5 S9：G3 名字集合删除 + 旧路径删除
 
 ##### 4.4.5.1 G3 删除面
