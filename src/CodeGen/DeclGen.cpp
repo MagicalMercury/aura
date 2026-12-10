@@ -212,6 +212,24 @@ bool CodeGenerator::ifaceMethodHasFreeGeneric(const InterfaceDecl& iface,
     });
 }
 
+// bug-117（D2）：单点判据 —— 该接口是否会生成「闭包适配器」`<Iface>Func`（含 `view()`）。
+//   `view()` 的函数体是 `return { &<Iface>Func::<m>Fn, o };`，其正确性**要求**接口视图的
+//   前两个成员恒为 `{ 该方法的 Fn 字段, self }`。只有**纯虚单方法**满足：
+//     · 默认方法（`defaultBody`）不占 Fn 字段（DeclGen.cpp 生成布局时的 `continue`）⇒
+//       `self` 反而成了第一个成员 ⇒ 聚合初始化必然 `could not convert`；
+//     · `CppBridge` 方法根本不生成成员函数（类型无法在 C++ 表达）⇒ 无 Fn 字段；
+//     · 含自由裸泛型签名 ⇒ view 的返回类型无法用 C++ 表达。
+//   泛型接口整体不生成（`Func` 无类型参数可绑定）。
+bool CodeGenerator::ifaceHasClosureAdapter(const InterfaceDecl& decl) const {
+    if (!decl.typeParams.empty()) return false;
+    if (decl.methods.size() != 1) return false;
+    const InterfaceMethodSig& m = decl.methods[0];
+    if (m.defaultBody) return false;                                             // 默认方法：无 Fn 字段
+    if (m.bodyKind == InterfaceMethodSig::BodyKind::CppBridge) return false;     // 桥接：不生成成员
+    if (ifaceMethodHasFreeGeneric(decl, m)) return false;                        // 自由裸泛型：无法表达
+    return true;
+}
+
 void CodeGenerator::genInterfaceDecl(std::ostream& h,
                                       const InterfaceDecl& decl) {
     std::string name = decl.name;
@@ -303,8 +321,12 @@ void CodeGenerator::genInterfaceDecl(std::ostream& h,
         std::string retType = m.returnType ? mapType(*m.returnType) : "void";
         if (retType == "aura_rt::NoneType") retType = "void";   // #33：接口方法 None→void（对齐 genMethodDecl M1）
         if (m.defaultBody) {
-            // feature-15 S6-B1（change.md §6.6）：接口默认方法体的帧（必须早于形参/视图根化）。
-            FrameIdGuard _fg(*this, h);
+            // bug-117（D1）：帧守卫**必须**在成员函数体 `{` 之后构造（见下方 `) {` 后）。
+            //   原位置就在这里（签名之前）⇒ `aura_rt::RootFrame _rf_0;` 被写进 **struct
+            //   成员区** ⇒ 接口视图含不可拷贝的 RootFrame 成员 ⇒ 默认方法体内
+            //   `I self_view = *this;` 报 `use of deleted function 'I::I(const I&)'`，
+            //   且 `{Fn..., self}` 聚合初始化对不上（`could not convert '{&Fn, o}'`）。
+            //   与 DeclFun.cpp:217-220 的既有契约同源：先写签名 + `{`，再 FrameIdGuard。
             // 默认方法：体内 Aura 代码（self.xxx(...)）经 genBlock 翻译为 this->xxx(...)
             // feature-12 批次 3 · 5.1b（2026-09-16）：**接口默认方法体内 sync 合法化**。
             // 接口默认方法在视图 struct 内是普通成员函数（非协程），但 `sync` 的产物含
@@ -321,6 +343,9 @@ void CodeGenerator::genInterfaceDecl(std::ostream& h,
                   << " " << safeName(m.params[i].name);
             }
             h << ") {\n";
+            // bug-117（D1）：帧守卫在**函数体 `{` 之后**构造 ⇒ `_rf_<id>` 是方法体局部变量，
+            //   接口视图 struct 不再含 RootFrame 成员（恢复可复制 + 布局回到 `{Fn..., self}`）。
+            FrameIdGuard _fg(*this, h);
             // feature-12 批次 3（5.1）：接口默认方法 receiver 迁移。
             // 接口视图 this 是【栈上值类型】{fnPtr, self}，不能作 `T*` 指针槽
             //（闭包逃逸即悬垂）。故：
@@ -386,15 +411,18 @@ void CodeGenerator::genInterfaceDecl(std::ostream& h,
     }
     h << "};\n\n";
 
-    // 2. 闭包适配器（XFunc）——仅非泛型单方法接口（泛型接口无类型参数可绑定）
+    // 2. 闭包适配器（XFunc）——仅**纯虚单方法**接口（泛型接口无类型参数可绑定）
+    // bug-117（D2）：条件由 `ifaceHasClosureAdapter()` 单点给出（含「默认方法不收」）。
+    //   默认方法接口的 `view()` 返回 `{ &fFn, o }` 与 `{ self }` 布局错配 ⇒ 整个 TU 编不过。
+    //   ⚠️ 残留缺口：「默认方法接口 + 闭包实参」形态仍会发 `<Iface>Func::view(...)`
+    //   （ExprCall.cpp:570），修复后变成「`<Iface>Func` 未声明」—— 见 issues/bugs/bug-139。
     // feature-06（阶段 B，B3b）：收敛为 CallableObj 派生接线。闭包实参（GC 堆
     // CallableObj 派生，捕获槽 desc 追踪）直接作视图 self——适配器仅需静态转发：
     //   <iface>Fn(GcObject* self, args) → static_cast<CallableObj<Ret,Params...>*>
     //     (self)->invoke(self, args...)
     // 捕获 GC 可见性由闭包自身 desc 保证（替代旧 std::function 成员 + desc 0 追踪
     // 盲区——feature-06 §1 痛点 3）。view() 从基指针构造视图，调用点零额外分配。
-    if (decl.typeParams.empty() && decl.methods.size() == 1
-        && !ifaceMethodHasFreeGeneric(decl, decl.methods[0])) {
+    if (ifaceHasClosureAdapter(decl)) {
         auto& m = decl.methods[0];
         std::string retType = m.returnType ? mapType(*m.returnType) : "void";
         if (retType == "aura_rt::NoneType") retType = "void";   // #33：接口方法 None→void（对齐 genMethodDecl M1）

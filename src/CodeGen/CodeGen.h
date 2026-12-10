@@ -847,6 +847,11 @@ private:
     // 视图 Fn 字段/成员函数/适配器 Fn/XFunc 生成（record 直调不受影响）。
     bool ifaceMethodHasFreeGeneric(const InterfaceDecl& iface,
                                    const InterfaceMethodSig& m) const;
+    // bug-117（D2）：单点判据 —— 该接口是否会生成「闭包适配器」`<Iface>Func`（含 `view()`）。
+    //   只有**纯虚单方法**满足：默认方法不占 Fn 字段（`self` 变第一成员）、`CppBridge`
+    //   不生成成员、自由裸泛型无法表达；泛型接口整体不生成 ⇒ `view` 的
+    //   `{ &Fn, o }` 聚合初始化只在纯虚单方法布局 `{ Fn, self }` 下成立。
+    bool ifaceHasClosureAdapter(const InterfaceDecl& decl) const;
     // 生成接口视图结构体引用的用户 record C++ 前向声明（接口视图结构体在 record
     // struct 完整定义（第三遍 B）之前生成，引用后置 record 时需先前向声明）
     void emitIfaceRecordForwardDecls(std::ostream& h, const InterfaceDecl& decl);

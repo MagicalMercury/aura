@@ -606,4 +606,83 @@ TEST(CodeGen, MethodArgViewPassthroughNoDoubleBox) {
     EXPECT_CONTAINS(unit.impl, "->useStr(_a");
 }
 
+// ============================================================
+// bug-117：接口默认方法体产物不可编译（`<I>Func::view` 布局错配 + 帧守卫位置错误）
+//
+// 两个缺陷在同一个 TU 内各自产生一个 g++ 错误：
+//   D2  `IFunc::view` 的 `return { &fFn, o };` 与默认方法接口布局 `{ self }` 错配
+//       ⇒ `could not convert '{IFunc::fFn, o}' ... to 'I'`
+//   D1  `FrameIdGuard` 在成员函数签名**之前**构造 ⇒ `RootFrame _rf_0;` 落进 struct
+//       成员区 ⇒ 接口视图不可复制 ⇒ `use of deleted function 'I::I(const I&)'`
+//       本用例锁 D2（不生成 XFunc），`IfaceViewRootFrameIsMethodLocal` 锁 D1（布局）。
+// ⚠️ 接口视图 struct 是**声明** ⇒ 在 `unit.header`（不在 `impl`），断言必须查 header+impl。
+// ============================================================
+TEST(CodeGen, IfaceDefaultBodySingleMethodCompiles) {
+    Aura::DiagnosticEngine diag;
+    auto unit = compileSource(
+        "interface I { f() -> int { return 7 } }"
+        " fun main(io: Io) { }",
+        diag);
+    EXPECT_FALSE(diag.hasErrors());
+    std::string all = unit.header + "\n" + unit.impl;
+    // 默认方法不占 Fn 字段 ⇒ 不生成闭包适配器（否则 `return { &IFunc::fFn, o }` 错配）
+    EXPECT_NOT_CONTAINS(all, "IFunc");
+    EXPECT_NOT_CONTAINS(all, "return { &");
+    // 视图布局：self 是唯一成员，紧接默认方法体
+    EXPECT_CONTAINS(all, "aura_rt::GcObject* self = nullptr;");
+    EXPECT_CONTAINS(all, "int32_t f() {");
+}
+
+// 判别力：纯虚单方法接口**必须**仍生成 `JFunc` + `view()`（防过度收紧）
+TEST(CodeGen, IfacePureVirtualStillHasClosureAdapter) {
+    Aura::DiagnosticEngine diag;
+    auto unit = compileSource(
+        "interface J { j() -> int }"
+        " fun main(io: Io) { }",
+        diag);
+    EXPECT_FALSE(diag.hasErrors());
+    std::string all = unit.header + "\n" + unit.impl;
+    EXPECT_CONTAINS(all, "struct JFunc final : aura_rt::CallableObj<int32_t> {");
+    EXPECT_CONTAINS(all, "static J view(aura_rt::CallableObj<int32_t>* o)");
+    EXPECT_CONTAINS(all, "return { &JFunc::jFn, o };");
+}
+
+// 混合接口（纯虚 + 默认）：只有纯虚占 Fn 字段；不生成 XFunc（方法数 2）
+TEST(CodeGen, IfaceDefaultPlusPureVirtualMixed) {
+    Aura::DiagnosticEngine diag;
+    auto unit = compileSource(
+        "interface M { v() -> int c() -> int { return 9 } }"
+        " fun main(io: Io) { }",
+        diag);
+    EXPECT_FALSE(diag.hasErrors());
+    std::string all = unit.header + "\n" + unit.impl;
+    EXPECT_CONTAINS(all, "(*vFn)(aura_rt::GcObject* self)");
+    EXPECT_NOT_CONTAINS(all, "(*cFn)");      // 默认方法不占 Fn 字段
+    EXPECT_NOT_CONTAINS(all, "MFunc");
+    EXPECT_CONTAINS(all, "int32_t c() {");   // 默认方法体仍在视图内
+}
+
+// D1 直测锁：接口视图 struct **不得**含 `RootFrame` 成员；帧必须是方法体局部变量
+//   （`RootFrame` 不可复制 ⇒ 成员化会让 `I self_view = *this;` / 值传递全部编不过）
+TEST(CodeGen, IfaceViewRootFrameIsMethodLocal) {
+    Aura::DiagnosticEngine diag;
+    auto unit = compileSource(
+        "interface I { f() -> int { return 7 } }"
+        " fun main(io: Io) { }",
+        diag);
+    EXPECT_FALSE(diag.hasErrors());
+    std::string all = unit.header + "\n" + unit.impl;
+    // 取「struct I {」到「int32_t f(」之间的成员声明区，断言其中无帧声明
+    const std::string begin = "struct I {";
+    const std::string end   = "int32_t f(";
+    const size_t p = all.find(begin);
+    const size_t q = (p == std::string::npos) ? std::string::npos : all.find(end, p);
+    ASSERT_TRUE(p != std::string::npos && q != std::string::npos);
+    EXPECT_TRUE(all.substr(p, q - p).find("RootFrame") == std::string::npos);
+    // 帧确实存在，且位于方法体首行（`int32_t f() {` 之后的正文里）
+    const size_t fp = all.find("int32_t f() {");
+    ASSERT_TRUE(fp != std::string::npos);
+    EXPECT_TRUE(all.substr(fp).find("aura_rt::RootFrame") != std::string::npos);
+}
+
 

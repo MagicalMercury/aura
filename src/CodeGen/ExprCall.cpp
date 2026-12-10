@@ -566,6 +566,12 @@ std::string CodeGenerator::genCallExpr(const CallExpr& e, bool isCoroutine,
                         // invoke 槽转发；视图 self 即闭包对象，捕获 GC 可见）。旧
                         // std::function 值拷贝 + gcConstruct 分配适配器路径退役
                         //（旧 XFunc desc 0 捕获盲区机制性消除）。
+                        // ⚠️ bug-117（D2）：`<iface>Func` 只在**纯虚单方法**接口生成
+                        //   （`ifaceHasClosureAdapter()`）；默认方法接口**不生成** ⇒ 本行会
+                        //   变成「`<iface>Func` 未声明」。该形态本身缺功能（接口视图布局
+                        //   无法承载闭包覆盖默认方法）⇒ **保持发 view 不改**，由 bug-139
+                        //   跟踪（修 D1+D2 后错误从 `use of deleted function 'I::I(const I&)'`
+                        //   变成 `'IFunc' was not declared`，仍是坏 C++）。
                         arg = "[&]() -> auto { return " + ifaceName
                               + "Func::view((" + arg + ")); }()";
                         viewArgTypes[i] = makeIfaceViewMarker(ifaceName);
