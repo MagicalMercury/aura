@@ -292,9 +292,11 @@ std::string CodeGenerator::genErasedWrap(const ErasedWrapSpec& spec) {
 
     // ---- 4. make_erased ----
     std::string targetExpr;
+    // A9（bugprone-branch-clone）：kind 0（Callable 值拷贝）与 kind 4（functor record）
+    // 都是「直接取目标值句柄」；原来的 `else if (kind == 0) X; else X;` 两支完全等价
+    // ⇒ 合并为单一 else（kind 1-3 才用 wrapperHandle 派生的包装对象）。
     if (spec.kind >= 1 && spec.kind <= 3) targetExpr = wrapperHandle + ".get()";
-    else if (spec.kind == 0) targetExpr = targetHandle + ".get()";
-    else targetExpr = targetHandle + ".get()";
+    else targetExpr = targetHandle + ".get()";   // kind 0 / 4
     std::string sigId = "aura_rt::callable_sig_id(\"" + sigText + "\")";
     std::string uint64_t_cast = "static_cast<aura_rt::CallableObj<int64_t>*>("
         "static_cast<aura_rt::GcObject*>(" + targetExpr + "))";
@@ -580,7 +582,9 @@ std::string CodeGenerator::genErasedInitValue(const ASTNode& init,
     // 特例：functor record 构造调用（Adder(10)）在目标带 origins（sig）时 Sema 的
     // initializer 推断可能已折叠为 CallableSemType（origins 写回路径），但 C++ 值是
     // record 指针 → 须按 functor（kind4）包装，不能按 Erased 值透传。
-    if (auto* ct = dynamic_cast<const CallableSemType*>(it)) {
+    // A2（unused-but-set-variable）：`ct` 仅作类型判定，if 体内从不使用其指向对象
+    // ⇒ 去掉变量名（语义逐字等价：dynamic_cast 到指针只为真值判定）。
+    if (dynamic_cast<const CallableSemType*>(it)) {
         if (sig) {
             if (auto* ce = dynamic_cast<const CallExpr*>(&init)) {
                 if (auto* cid = dynamic_cast<const Identifier*>(ce->callee.get())) {

@@ -811,7 +811,12 @@ std::string CodeGenerator::genCallExpr(const CallExpr& e, bool isCoroutine,
     // （实参局部先定义、callee 在 return 中求值）；实参全非堆类型时 genGcRootedArgs
     // 不生成 IIFE（直接字符串替换），故此处就地生成守卫 IIFE。
     bool calleeGuardEmitted = false;
-    const std::string coAwaitKw = "co_await ";
+    // A3（bugprone-unused-local-non-trivial-variable）：删 `coAwaitKw = "co_await "`。
+    // 「本该被使用」判定：**否**。co_await 前缀的唯一真源是上方 :787 按 needAwait 决定
+    // 的三目前缀变量（调用点拼接一律用它）；本文件其余 "co_await " 出现均在注释里。
+    // 该常量是「前缀由常量改为按需变量」那次改造后的残留。
+    // ⚠️ 本条注释刻意不复述 :787 那行赋值文本：test/codegen/test_codegen_frames_p4a.cpp
+    //   的 C10 会按**源文本**计数该赋值（期望恰 1 处），在此复述会把它数成 2。
     std::ostringstream oss;
     // bug-74：元素取出的函数值（`(*arr.get())[i]`）表达式含下标运算，若沿用下方
     // 「calleeExpr 代入两次」的 invoke 形态会**求值两次**（一次算下标、一次再算），

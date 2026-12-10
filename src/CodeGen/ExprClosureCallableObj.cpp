@@ -6,71 +6,17 @@
 #include <sstream>
 
 namespace Aura {
-namespace {
-
-// 参数/返回值 C++ 类型 → CallArg 形态判定与装拆箱转换（erased 边界专用）
-//
-// 🔴 feature-20 批 8（bug-108）：与 `ExprClosureArgs.cpp` 的同一组助手**逐字同步**
-//   （两处曾各持一份旧判据 ⇒ 同族的「判据分叉」风险）。本 TU 当前**未调用**这些助手
-//   （死代码，仅保持两份不漂移；如需清理请单独批处理），但一旦被启用，`isEnum` 必须由
-//   调用点用 `isEnumValueSemType(sem)`（CodeGen.h / ExprGen.cpp 的判据同源入口）算出。
-//   值语义枚举经 **I64 槽** 承载 `_tag`（零 runtime 改动；`CallArg` 无值类型槽）。
-bool erasedIsPtrCpp(const std::string& t) {
-    if (t == "int32_t" || t == "double" || t == "bool") return false;
-    if (t == "void" || t == "aura_rt::NoneType") return false;
-    return true;   // 其余一律 GC 指针（T*/Optional*/Variant*/CallableObj*/auto 保守为指针）
-}
-std::string erasedKindName(const std::string& t, bool isEnum) {
-    if (isEnum) return "aura_rt::CallArg::Kind::I64";
-    if (t == "double") return "aura_rt::CallArg::Kind::F64";
-    if (!erasedIsPtrCpp(t)) return "aura_rt::CallArg::Kind::I64";
-    return "aura_rt::CallArg::Kind::Ptr";
-}
-// 实参表达式 → CallArg::of 参数（值提升 / GC 指针上转 GcObject* / enum 取 _tag）
-std::string erasedArgToCallArg(const std::string& cppTy, const std::string& expr, bool isEnum) {
-    if (isEnum) return "(int64_t)((" + expr + ")._tag)";
-    if (!erasedIsPtrCpp(cppTy))
-        return cppTy == "double" ? "(double)(" + expr + ")" : "(int64_t)(" + expr + ")";
-    return "static_cast<aura_rt::GcObject*>(" + expr + ")";
-}
-// 适配函数内：CallArg 槽值 → 目标形参 C++ 值
-std::string erasedSlotToParam(const std::string& cppTy, const std::string& slot, bool isEnum) {
-    if (isEnum) return cppTy + "{static_cast<" + cppTy + "::_Tag>(" + slot + ".v.i)}";
-    if (!erasedIsPtrCpp(cppTy)) {
-        if (cppTy == "double") return "(" + slot + ".v.f)";
-        const std::string castTy = cppTy == "bool" ? "bool" : "int32_t";
-        return "(" + castTy + ")(" + slot + ".v.i)";
-    }
-    return "static_cast<" + cppTy + ">(" + slot + ".v.p)";
-}
-// 适配函数内：invoke 返回值 → CallArg（void/None 先执行调用后返回 none）
-std::string erasedRetToCallArg(const std::string& retCpp, const std::string& call, bool isEnum) {
-    if (retCpp == "void" || retCpp == "aura_rt::NoneType")
-        return call + ";\n" + std::string(10, ' ') + "return aura_rt::CallArg::none();";
-    if (isEnum) return "return aura_rt::CallArg::of((int64_t)((" + call + ")._tag));";
-    const std::string cast = !erasedIsPtrCpp(retCpp)
-        ? (retCpp == "double" ? "(double)(" + call + ")"
-                              : "(int64_t)(" + call + ")")
-        : "static_cast<aura_rt::GcObject*>(" + call + ")";
-    return "return aura_rt::CallArg::of(" + cast + ");";
-}
-// 调用端：invokeErased 返回 CallArg → 期望 C++ 返回类型
-std::string erasedResultUnpack(const std::string& retCpp, const std::string& var, bool isEnum) {
-    if (isEnum) return retCpp + "{static_cast<" + retCpp + "::_Tag>(" + var + ".v.i)}";
-    if (retCpp == "int32_t") return "(int32_t)(" + var + ".v.i)";
-    if (retCpp == "bool")    return "(bool)(" + var + ".v.i)";
-    if (retCpp == "double")  return "(" + var + ".v.f)";
-    return "static_cast<" + retCpp + ">(" + var + ".v.p)";
-}
-// 向量连接（小列表辅助）
-std::string erasedJoin(const std::vector<std::string>& v, const std::string& sep) {
-    std::string s;
-    for (size_t i = 0; i < v.size(); ++i)
-        s += (i ? sep : "") + v[i];
-    return s;
-}
-
-} // namespace
+// （clang-tidy A4 清理）本 TU 原有的匿名命名空间助手组已整组删除：
+//   erasedIsPtrCpp / erasedKindName / erasedArgToCallArg / erasedSlotToParam /
+//   erasedRetToCallArg / erasedResultUnpack / erasedJoin
+// 依据：全仓 grep 确认这 6 个助手在本 TU 内**零调用**（判据真源是 ExprClosureArgs.cpp
+//   的同名组，那边 6 个全部在用，未动）；原注释本已写明「本 TU 当前未调用这些助手
+//   （死代码，仅保持两份不漂移；如需清理请单独批处理）」⇒ 本批即该清理。
+//   一并删除 erasedIsPtrCpp：它只被上面 6 个助手消费，单独留下会变成新的
+//   -Wunused-function。
+// 若将来本 TU 需要这组判据，请**直接复用** ExprClosureArgs.cpp 的真源（或抽到头文件），
+//   不要再复制一份（bug-108 记录的「判据分叉」教训）：值语义枚举经 I64 槽承载 `_tag`，
+//   `isEnum` 必须由调用点用 `isEnumValueSemType(sem)`（CodeGen.h / ExprGen.cpp 同源入口）算出。
 
 
 // ============================================================
@@ -413,7 +359,7 @@ CodeGenerator::ClosureExprResult CodeGenerator::genFunExprCallableObj(const Clos
             // GcObject*(视图)；偏移 = GC 指针槽取槽偏移 / 视图槽取槽偏移 + sizeof(void*)
             // （G5 常量；视图布局 {fnPtr, self}）。嵌套条件表达式保证有效槽稳定排前。
             oss << indentStr() << "  " << genDeferredSelectExpr(
-                cls, ptrSlotDescs, /*idx=*/0, /*kth=*/k + 1, /*viewSlots=*/viewSlotNames) << ",\n";
+                cls, ptrSlotDescs, /*idx=*/0, /*k=*/k + 1, /*viewSlots=*/viewSlotNames) << ",\n";
         }
         oss << indentStr() << "};\n";
         oss << indentStr() << "static constexpr size_t _cnt = 0";

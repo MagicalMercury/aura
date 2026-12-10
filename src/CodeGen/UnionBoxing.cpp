@@ -1,6 +1,7 @@
 #include "CodeGen.h"
 #include "../Sema/BuiltinRegistry.h"
 #include "../Sema/SemType.h"
+#include <cassert>
 #include <sstream>
 
 namespace Aura {
@@ -488,7 +489,17 @@ std::string CodeGenerator::genUnionBoxingImpl(
         }
     } else if (!viewCppType.empty()) {
         // 缺口 2：record→适配器 view() 预转换（先生成 record 指针表达式，再包 IIFE）
+        // A1（clang-analyzer-core.NonNullParamChecker，:492 `rt->canonicalName`）：下方解引用 rt。
+        // 空可达性：**不可达**。viewCppType 只在 :468-477 的
+        //   `idx<0 && init.inferredType && dynamic_cast<const RecordSemType*> 非空` 分支内被赋值，
+        //   而进入本分支的条件正是 viewCppType 非空 ⇒ 该谓词当时为真；同一函数内
+        //   init.inferredType 在两步之间无任何写入（唯一别名是 init 本身，未被改）。
+        // fallback 语义：assert 守该不变式（NDEBUG 下消失）+ release 兜底返回 ""——
+        //   与 :478「未匹配 ⇒ 返回空串（联合值直接赋值）」同一退路，最坏只是产物缺一次
+        //   view() 预转换（C++ 编译期可见错误），不会崩、不会 UB、不会静默生成错值。
         auto* rt = dynamic_cast<const RecordSemType*>(init.inferredType);
+        assert(rt && "viewCppType 非空 ⇒ init.inferredType 必为 RecordSemType（见上不变式）");
+        if (!rt) return "";
         expr = genRecordToViewIIFE(genExpr(init, isCoroutine, c), rt->canonicalName, viewCppType);
     } else {
         expr = genExpr(init, isCoroutine, c);

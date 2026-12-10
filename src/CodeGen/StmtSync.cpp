@@ -344,7 +344,11 @@ void CodeGenerator::genSyncForStmt(std::ostream& cpp, const SyncForStmt& stmt, b
     std::string savedU5For = u5ErrSuffix_;   // feature-14 U5：外层后缀
 
     std::string u5sfxFor;
-    std::string u5spawnBody;   // 缓冲 spawn 体的产物（用于探测是否有块尾驱动）
+    // A3（bugprone-unused-local-non-trivial-variable）：删 `std::string u5spawnBody;`
+    //（原注释「缓冲 spawn 体的产物（用于探测是否有块尾驱动）」）。
+    // 「本该被使用」判定：**否**。探测职责已由 :373 `u5forProbe` + :374 `u5forDriven`
+    // （由 genSyncBodyBuffered 出参给出）承担，spawn 体本身直接拼进 :382 `forBuf`；
+    // 该变量自声明起全文件零引用，是缓冲方案定稿（forBuf 方案）后的残留。
     if (hasMax) {
         std::string maxN = genExpr(*stmt.maxExpr, false, c);
         cpp << indentStr() << "{\n";

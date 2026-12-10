@@ -13,6 +13,7 @@
 #include <cstdint>
 #include <set>
 #include <string>
+#include <string_view>
 #include <unordered_map>
 #include <vector>
 
@@ -25,8 +26,17 @@ namespace Aura {
 enum class BuiltinPrim : uint8_t { Int, Float, Bool, String, None_, Other };
 
 // Io 方法白名单：同步方法（不产生 hasAsync），其余 Io 方法默认异步
-// 注：std::set 在 C++23 前非 constexpr 字面类型，故用 inline const 而非 static constexpr
-inline const std::set<std::string_view> kSyncIoMethods = {"file_exists", "cwd"};
+// A6（bugprone-throwing-static-initialization）：原形态是
+//   `inline const std::set<std::string_view> kSyncIoMethods = {"file_exists", "cwd"};`
+//   std::set 构造要分配内存，而静态初始化期抛出的异常无法被捕获 ⇒ 直接 std::terminate。
+//   元素只有 2 个 ⇒ 改为**零分配**的 constexpr 数组 + 线性查找（无动态初始化，
+//   也不再有静态析构顺序问题）。语义词表不变，元素集逐字相同。
+inline constexpr std::string_view kSyncIoMethods[] = {"file_exists", "cwd"};
+inline bool isSyncIoMethod(std::string_view name) {
+    for (const std::string_view m : kSyncIoMethods)
+        if (m == name) return true;
+    return false;
+}
 
 struct BuiltinTypeInfo {
     std::string name;           // Aura 类型名
@@ -232,7 +242,7 @@ private:
                 }
                 bm.returns = extractReturnType(md->returnType.get());
                 // Io 方法根据名称判断 hasAsync（白名单方法为同步）
-                if (bm.typeName == "Io" && !kSyncIoMethods.count(md->name))
+                if (bm.typeName == "Io" && !isSyncIoMethod(md->name))
                     bm.hasAsync = true;
                 methods_.push_back(std::move(bm));
             } else if (auto* fn = dynamic_cast<const FunDecl*>(d.get())) {

@@ -90,7 +90,7 @@ public:
     void set(T v) { value_ = v; }
 
     // 调试/断言用：帧槽号（不参与生成代码）
-    uint32_t slotIndex() const noexcept { return idx_; }
+    [[nodiscard]] uint32_t slotIndex() const noexcept { return idx_; }
 
 private:
     RootFrame* frame_;    // 非拥有；帧先于本对象构造、后于本对象析构

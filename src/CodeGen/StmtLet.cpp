@@ -417,6 +417,12 @@ void CodeGenerator::genLetStmt(std::ostream& cpp, const LetDecl& decl, FunctionG
                     || dynamic_cast<const MethodCallExpr*>(decl.initializer.get())
                     || dynamic_cast<const IndexExpr*>(decl.initializer.get())
                     || dynamic_cast<const MemberAccessExpr*>(decl.initializer.get());
+                // A9（bugprone-branch-clone）**有意保留**：本 if/else-if 链的 :422 支与末尾
+                //   else 支都是 `init = genExpr(*decl.initializer, c.isCoroutine, c, &cp);`。
+                //   不合并的理由：两者语义位置不同——:422 支是「初始值已是 Optional 值 ⇒
+                //   **直接引用避免二次装箱**」，末尾 else 是「无需任何装箱的兜底」；中间夹着
+                //   ConditionalExpr 逐分支装箱与 `!elemCpp.empty()` 装箱两支，合并必须把
+                //   这两支下沉成嵌套 if，反而更难读。
                 if (isNoneCallExpr(*decl.initializer)) {
                     init = "aura_rt::make_none<" + elemCpp + ">()";
                 } else if (initIsOptionalValue

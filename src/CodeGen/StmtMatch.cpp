@@ -103,6 +103,15 @@ void CodeGenerator::genMatchStmt(std::ostream& cpp, const MatchStmt& stmt,
 
     // P5：常量匹配条件生成（联合/含堆 Variant/Optional 路径先判定变体再比值；非联合直接比较）
     auto genConstCond = [&](const ASTNode* lit) -> std::string {
+        // A1（clang-analyzer-core.NonNullParamChecker，:124 `genExpr(*lit, ...)`）：下方解引用 lit。
+        // 空可达性：**上游已保证非空**。唯一调用点 :349 的入参 lits[k] 由 :338-345 逐个
+        //   `if (cp->value)` / `if (ap->value)` 过滤后才 push，空指针进不了这个 lambda；
+        //   ConstantPattern::value 由 Parser 解析字面量填充，Sema 侧无清空动作。
+        // fallback 语义：assert 守不变式（NDEBUG 下消失）+ release 兜底 "false"——
+        //   常量模式没有值 ⇒ 不可能命中任何值 ⇒ 条件恒假是本场景唯一自洽语义，
+        //   与 :351「空分组 ⇒ cond = "false"」同一口径；不崩、也不会误命中。
+        assert(lit && "genConstCond: ConstantPattern 必带 value（见 lits 过滤 :338-345）");
+        if (!lit) return "false";
         // None 常量：匹配 None 变体（Variant/ValueVariant is<I> / Optional is_none）
         if (dynamic_cast<const NoneLiteral*>(lit)) {
             if (isVariantPtr) {

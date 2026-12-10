@@ -278,7 +278,8 @@ void CodeGenerator::collectMaterializedFromType(
     const TypeExpr& formal, const SemType& arg,
     std::map<std::string, std::string>& out, FunctionGenContext& c)
 {
-    auto notInOuter = [this, &c](const std::string& name) -> bool {
+    // A8（unused-lambda-capture）：原捕获 `[this, &c]`，lambda 体只读 c.tParams ⇒ 去掉 `this`。
+    auto notInOuter = [&c](const std::string& name) -> bool {
         return std::ranges::none_of(c.tParams, [&](const auto& tp) {
             return tp == name;
         });
@@ -405,7 +406,8 @@ void CodeGenerator::collectMaterializedFromSemType(
     const SemType& formal, const SemType& arg,
     std::map<std::string, std::string>& out, FunctionGenContext& c)
 {
-    auto notInOuter = [this, &c](const std::string& name) -> bool {
+    // A8（unused-lambda-capture）：原捕获 `[this, &c]`，lambda 体只读 c.tParams ⇒ 去掉 `this`。
+    auto notInOuter = [&c](const std::string& name) -> bool {
         return std::ranges::none_of(c.tParams, [&](const auto& tp) {
             return tp == name;
         });

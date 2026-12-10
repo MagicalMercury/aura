@@ -524,10 +524,10 @@ std::string CodeGenerator::genMethodCall(const MethodCallExpr& e, bool isCorouti
     if (auto* id = dynamic_cast<const Identifier*>(e.object.get())) {
         if (importNsNames_.contains(id->name)) {
             isNs = true;
-            if (registeredTypes_.contains(e.method) && registeredTypes_[e.method]) {
-                isNsCtor = true;
-            } else if (!e.method.empty() && std::isupper(static_cast<unsigned char>(e.method[0]))) {
-                // 跨模块类型：导入命名空间下的 PascalCase 调用视为构造函数
+            // A9（bugprone-branch-clone）：两个判据都只做 `isNsCtor = true` ⇒ 合并为 `||`。
+            //   ① 本地注册的堆类型构造；② 跨模块类型：导入命名空间下的 PascalCase 调用视为构造函数。
+            if ((registeredTypes_.contains(e.method) && registeredTypes_[e.method])
+                || (!e.method.empty() && std::isupper(static_cast<unsigned char>(e.method[0])))) {
                 isNsCtor = true;
             }
         }
@@ -553,6 +553,12 @@ std::string CodeGenerator::genMethodCall(const MethodCallExpr& e, bool isCorouti
         //   的 object 是 `MemberAccessExpr` ⇒ 落到兜底 `access = "->"`；② `Color.Red.hex()` 同理
         //   ⇒ 生成 `…->describe()` / `Color::Red->hex()` ⇒ 坏 C++。
         //   窄守卫 = `enumValueReceiver`（由 `enumReceiverOf` 置位，**仅 enum**；不放宽到所有 object）。
+        // A9（bugprone-branch-clone）**有意保留**：下面有 6 个分支都写 `access = "."`，告警点名
+        //   :556 / :564 两处。不合并的理由：每个分支对应一种**独立的语言形态**，注释要逐条挂在
+        //   自己的判据上（enum 值 / Any 值 / 值类型变量 / 接口默认方法 receiver 的视图值拷贝 /
+        //   视图字段 / 值类型链式表达式）。合并成 `a || b || …` 后注释只能堆在一起，且
+        //   `::`/`.`/`->` 三种访问符会混在一条巨型条件里 —— 为消告警牺牲可读性不值。
+        //   （行为等价性：全部是「同一赋值」的并列判定，顺序无关。）
         if (enumValueReceiver) {
             access = ".";
         } else if (anyValueReceiver) {
@@ -720,11 +726,13 @@ std::string CodeGenerator::genMethodCall(const MethodCallExpr& e, bool isCorouti
                     auto fnPIt = cmPIt->second.find(e.method);
                     if (fnPIt != cmPIt->second.end() && i < fnPIt->second.size()) {
                         const SemType* formal = fnPIt->second[i];
-                        if (!formal) {
-                            // 防御：形参 SemType 缺失（正常不会发生）
-                        } else if (dynamic_cast<const FuncSemType*>(formal)) {
-                            // 直传（实参 CallableObj 基指针/旧路径 lambda——lambda 值
-                            // 无法向 CallableObj 形参推导，属旧路径残留，阶段 C 评估）
+                        // A9（bugprone-branch-clone）：下面两支原本都是「只写注释、不动 marg」
+                        // 的空体 ⇒ 合并为一次判定（声明侧语义仍各自保留在注释里）。
+                        if (!formal || dynamic_cast<const FuncSemType*>(formal)) {
+                            // 不动 marg：① 形参 SemType 缺失（防御，正常不会发生）；
+                            // ② FunctionType 形参 = 直传（实参 CallableObj 基指针/旧路径
+                            //   lambda——lambda 值无法向 CallableObj 形参推导，属旧路径残留，
+                            //   阶段 C 评估）
                         } else if (semTypeIsConcrete(formal) || !cmMat.empty()) {
                             // bug-06 附注 3：跨模块 Optional/Union 形参装箱（mArgExprs 装箱
                             // 的 mpIt 查 methodParamCppTypes_ 对 isNs 调用不命中 → 跨模块函数
@@ -853,7 +861,8 @@ std::string CodeGenerator::genMethodCall(const MethodCallExpr& e, bool isCorouti
                     //   以 "aura_rt::CallableObj<" 开头。二者同时满足才包。
                     // U/T 从该形参类型串剥出（"CallableObj<U, T>*" → "U"/"T"）。
                     std::string de = genExpr(*mmIt->second[k], isCoroutine, c);
-                    if (bool isFProd = de.find("__GcUClosure_") != std::string::npos) {
+                    // A2（unused-but-set-variable）：isFProd 仅作判据，不落变量名。
+                    if (de.find("__GcUClosure_") != std::string::npos) {
                         // 形参 C++ 类型（键与装箱同源：原键优先，fallback 声明件）
                         auto kIt = methodParamCppTypes_.find(recvTypeKey + "." + e.method);
                         bool kFb = false;
@@ -975,7 +984,18 @@ std::string CodeGenerator::genMethodCall(const MethodCallExpr& e, bool isCorouti
         oss << "{" << (i + 1) << "}";  // {0} = obj, {1..} = args
     }
     oss << ")";
-    std::string callExpr = oss.str();
+    // A3（bugprone-unused-local-non-trivial-variable）：此处原有
+    //     `std::string callExpr = oss.str();`
+    // 「本该被返回」判定：**否，不是漏 return**。证据（本函数四条 return 全查）：
+    //   ① :1010 / :1036 两处 genGcRootedArgs 用 `buildRawCall()`——obj **文本内联**、
+    //      实参占位符**从 {0} 起**（与 valArgs[0..] 同基）；
+    //   ② :1060 用本地 `gcCall`——`{0}` = obj、实参 `{1..}`（与 gcArgs[0]=obj 同基）。
+    //   本 oss 模板是 obj 文本内联 + 实参从 **{1}** 起（:976）——既非 ① 的 {0} 基，
+    //   也非 ② 的「obj 也占位」形态，喂给任一消费方都会**整体错位一位**，且 obj
+    //   永远不被根化（正是 gcArgs 加 {0}=obj 要修的那个悬垂 bug）。
+    //   ⇒ 它是「obj 由内联改为 {0} 根化」那次重构前的**旧模板残留**，不可恢复使用；
+    //     保留 oss 拼接链本身（`isNsCtor` 分支只有这些语句，删链需重排 ~50 行缩进，
+    //     违背本批「最小化改动」），且它不在报告的任何告警类别内。
 
     // Io 调用、值类型对象、命名空间调用：obj 本身无需 GcRootHandle，但参数需要保护
     // （参数可能是返回 GC 指针的临时表达式，方法内部可能触发 GC 回收）

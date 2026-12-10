@@ -20,7 +20,7 @@
 namespace aura_rt {
 
 class GcHeap;      // 前向（gc.h 已定义本类时才 include 本文件）
-class GcObject;
+struct GcObject;
 
 class RootFrame {
 public:
@@ -39,7 +39,7 @@ public:
     uint32_t add(GcObject** slotAddr);
 
     // 调试 / 断言用：取槽地址（未登记或已清 = nullptr）
-    GcObject** slot(uint32_t idx) const noexcept;
+    [[nodiscard]] GcObject** slot(uint32_t idx) const noexcept;
 
     // 单槽置空（防悬垂地址；GC 遍历跳过空槽）
     void clear(uint32_t idx) noexcept;
@@ -53,7 +53,7 @@ public:
     //   出块时缩回 mark ⇒ 同一批栈槽被下一轮迭代复用。
     void truncate(uint32_t n) noexcept;
 
-    uint32_t count() const noexcept { return static_cast<uint32_t>(slots_.size()); }
+    [[nodiscard]] uint32_t count() const noexcept { return static_cast<uint32_t>(slots_.size()); }
 
     // 块级槽区间守卫：构造记 mark = count()，析构**截断回 mark**。
     //   · 任何退出路径（正常结束 / break / continue / return / 内层 catch /

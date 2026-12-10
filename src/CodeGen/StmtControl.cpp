@@ -597,7 +597,8 @@ void CodeGenerator::genForStmt(std::ostream& cpp, const ForStmt& stmt,
         // bug-22：isSyncChannel 主判定改查 iterable inferredType（Sema 填充不受
         // IterVarGuard 屏蔽）；gcRootTypes_ 查 "ThreadChannel" 仅作兜底（inferredType
         // 缺失时）——与 ExprMethodCall.cpp genMethodCall 共享 isSyncChannelType。
-        if (bool isSyncChannel = isSyncChannelType(stmt.iterable->inferredType, varName)) {
+        // A2（unused-but-set-variable）：isSyncChannel 仅作判据，不落变量名。
+        if (isSyncChannelType(stmt.iterable->inferredType, varName)) {
             cpp << indentStr() << "while (true) {\n";
             indentLevel_++;
             writeLine(cpp, "auto _opt = " + chName + "->receive();");

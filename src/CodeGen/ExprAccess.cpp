@@ -561,13 +561,14 @@ std::string CodeGenerator::genAssignExpr(const AssignExpr& e, bool isCoroutine, 
         if (isIfaceView(e.value->inferredType)) {
             bool boxedToPointer = false;
             if (e.target && e.target->inferredType) {
-                if (dynamic_cast<const UnionSemType*>(e.target->inferredType))
-                    boxedToPointer = true;
-                else if (dynamic_cast<const OptionalSemType*>(e.target->inferredType))
-                    boxedToPointer = true;
-                else if (auto* gs = dynamic_cast<const GenericSemType*>(e.target->inferredType);
-                         gs && gs->name == "Optional")
-                    boxedToPointer = true;
+                // A9（bugprone-branch-clone）：union / Optional / 泛型 Optional 三个判据
+                // 落到同一个动作（「目标已装箱成指针 ⇒ 不取 .self」）⇒ 一次性求值成一条
+                // 布尔式（原为三个同体分支）。`gs` 先绑定仅为少一次 dynamic_cast。
+                const SemType* tt = e.target->inferredType;
+                auto* gs = dynamic_cast<const GenericSemType*>(tt);
+                boxedToPointer = dynamic_cast<const UnionSemType*>(tt)
+                              || dynamic_cast<const OptionalSemType*>(tt)
+                              || (gs && gs->name == "Optional");
             }
             if (!boxedToPointer) {
                 return target + " = " + value + ";\n" + indentStr()

@@ -567,6 +567,16 @@ std::string CodeGenerator::genListExpr(const ListExpr& e, bool isCoroutine, Func
     // 供嵌套泛型列表（[[T]]）的元素类型推导使用
     std::function<std::string(const SemType*)> listElemCppOf;
     listElemCppOf = [&](const SemType* t) -> std::string {
+        // A1（clang-analyzer-core.NonNullParamChecker，:574 `mapSemType(*t)`）：下方解引用 t。
+        // 空可达性：**理论可达**。入参只来自 `elementType.get()`（:571 递归、:602 外层），
+        //   而类型系统承认「列表元素类型未知」这一状态——SemType.cpp:183 ListSemType::clone()
+        //   在源 elementType 为空时**保留 nullptr**，ListSemType::toString() 也用
+        //   `elementType ? ... : "?"` 兜底。故不假设 t 非空（Sema 错误恢复路径本就容忍它）。
+        // fallback 语义：与同函数下方 `std::string elemType = "int32_t";  // 默认 int`
+        //   的既有退化口径一致——元素类型未知 ⇒ 按 int 处理，产出 Array<int32_t>*
+        //   （可编译的降级产物，与「从第一个元素推断失败」同一退路），不崩、不 UB。
+        //   正常路径（elementType 非空）逐字不变 ⇒ 产物零变化。
+        if (!t) return "int32_t";
         if (auto* ls = dynamic_cast<const ListSemType*>(t))
             return "aura_rt::Array<" + listElemCppOf(ls->elementType.get()) + ">*";
         if (auto* g = dynamic_cast<const GenericSemType*>(t))

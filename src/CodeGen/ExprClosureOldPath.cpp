@@ -55,13 +55,17 @@ CodeGenerator::ClosureExprResult CodeGenerator::genGcUClosure(const FunExpr& e,
                                          const ClosureCaptureInfo& cap,
                                          const ClosureGenericInfo& gen,
                                          bool /*needsMutable*/,
-                                         const std::set<std::string>& calledCaptures,
+                                         const std::set<std::string>& /*calledCaptures*/,
                                          bool closureIsCoro,
                                          FunctionGenContext& c) {    // 绑定只读别名。
     const std::vector<std::string>& captures = cap.captures;
     bool needsThisCapture = cap.needsThisCapture;
-    const std::set<std::string>& genericParams = gen.genericParams;
-    const std::set<std::string>& returnOnlyGenerics = gen.returnOnlyGenerics;
+    // A8：原来此处还绑定了 `genericParams` / `returnOnlyGenerics` 两个别名，全函数零引用
+    //（仅注释里提到这两个概念；真源 `gen.genericParams` / `gen.returnOnlyGenerics` 在
+    // :40 的域判据里直接使用）⇒ 删除这两个死别名。
+    // A8：`calledCaptures` 是分流点（ExprClosure.cpp:636 算出）传下来的既有接口参数，
+    // 本函数不用它（调用方 ExprClosure.cpp:758 亦有 `(void)calledCaptures;`）⇒ 与同签名
+    // 的 `needsMutable` 一致，注释掉参数名而不改签名。
 
     // F 形态下闭包自身泛型恒非空（分流保证）。
     // ⚠️ feature-12 批次 1（GLM5.3 指令 ③）：**永久范围守卫**——F 只服务泛型域。

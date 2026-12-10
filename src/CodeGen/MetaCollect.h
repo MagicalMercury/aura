@@ -10,7 +10,7 @@
 namespace Aura {
 
 struct Decl;            // 前向（AST/Stmt.h）
-class  SemType;         // 前向
+struct SemType;         // 前向（SemType.h 定义为 struct；A5：避免 mismatched-tags）
 namespace ct { class MountTable; }   // feature-21 P5-6：serializeMounts 入参（完整定义在 MountTable.h）
 
 // ============================================================
