@@ -290,6 +290,11 @@ void CodeGenerator::genLetStmt(std::ostream& cpp, const LetDecl& decl, FunctionG
                     gcRootVarNames_.insert(var);
                     gcRootTypes_[var] = type;
                     int recIdx = recordAllocCounter_++;
+                    // feature-15 S7-B4（G2 点 #35/#36）：record 字段值的根化改走帧槽。
+                    //   ⚠️ 本路径**不在 IIFE 内**（`let x: Rec = {…}` 是 gc_alloc + 字段直写，
+                    //   writeLine 直发到所在块）⇒ 位置=语句级，由所在 genBlock 的 Scope /
+                    //   函数级 RootFrame 兜底清槽（与 S7-B2 #18 同款先例）。
+                    const bool g2Rec = useFrameRoot(RootGroup::G2);
                     // #10：字段声明类型来源（RecordSemType.fields 按字段名查声明类型装箱）；
                     // 优先 let 声明推断类型，否则 record 字面量自身推断类型
                     const SemType* fieldRecType = decl.inferredType;
@@ -313,20 +318,36 @@ void CodeGenerator::genLetStmt(std::ostream& cpp, const LetDecl& decl, FunctionG
                             std::string fv = "_fv_" + std::to_string(recIdx) + "_" + safeName(f.name);
                             std::string fh = "_fh_" + std::to_string(recIdx) + "_" + safeName(f.name);
                             writeLine(cpp, "auto " + fv + " = (" + fval + ");");
-                            writeLine(cpp, "aura_rt::GcRootHandle<decltype(" + fv
-                                      + ")> " + fh + "(" + fv + ");");
-                            writeLine(cpp, var + ".get()->" + safeName(f.name)
-                                      + " = " + fh + ".get();");
+                            // #35 新分支：帧槽 + 裸名消费（不声明 `_fh_`）；旧轨逐字保留。
+                            if (g2Rec) {
+                                writeLine(cpp, "_rf_" + std::to_string(currentFrameId_)
+                                          + ".add((aura_rt::GcObject**)&" + fv + ");");
+                                writeLine(cpp, var + ".get()->" + safeName(f.name)
+                                          + " = " + fv + ";");
+                            } else {
+                                writeLine(cpp, "aura_rt::GcRootHandle<decltype(" + fv
+                                          + ")> " + fh + "(" + fv + ");");
+                                writeLine(cpp, var + ".get()->" + safeName(f.name)
+                                          + " = " + fh + ".get();");
+                            }
                         } else if (deferredF) {
                             std::string fv = "_fv_" + std::to_string(recIdx) + "_" + safeName(f.name);
                             std::string fh = "_fh_" + std::to_string(recIdx) + "_" + safeName(f.name);
                             writeLine(cpp, "auto " + fv + " = (" + fval + ");");
                             writeLine(cpp, "if constexpr (std::is_convertible_v<decltype(" + fv
                                       + "), aura_rt::GcObject*>) {");
-                            writeLine(cpp, "    aura_rt::GcRootHandle<decltype(" + fv + ")> "
-                                      + fh + "(" + fv + ");");
-                            writeLine(cpp, "    " + var + ".get()->" + safeName(f.name)
-                                      + " = " + fh + ".get();");
+                            // #36 新分支：保护分支内帧槽；`else` 不登记（消除假根）。
+                            if (g2Rec) {
+                                writeLine(cpp, "    _rf_" + std::to_string(currentFrameId_)
+                                          + ".add((aura_rt::GcObject**)&" + fv + ");");
+                                writeLine(cpp, "    " + var + ".get()->" + safeName(f.name)
+                                          + " = " + fv + ";");
+                            } else {
+                                writeLine(cpp, "    aura_rt::GcRootHandle<decltype(" + fv + ")> "
+                                          + fh + "(" + fv + ");");
+                                writeLine(cpp, "    " + var + ".get()->" + safeName(f.name)
+                                          + " = " + fh + ".get();");
+                            }
                             writeLine(cpp, "} else {");
                             writeLine(cpp, "    " + var + ".get()->" + safeName(f.name)
                                       + " = " + fv + ";");

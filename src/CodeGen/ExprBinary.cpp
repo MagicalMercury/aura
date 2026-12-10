@@ -212,6 +212,11 @@ std::string CodeGenerator::genBinaryExpr(const BinaryExpr& e, bool isCoroutine,
             if (chain.size() >= 3 && isStringExprInChain(chain[0])) {
                 // 用 IIFE + GcRootHandle 包裹每个参数，compact 移动对象后自动更新指针
                 int hid = argHandleCounter_++;
+                // feature-15 S7-B4（G2 点 #5）：concat 多参实参的根化改走帧槽
+                //   （IIFE 自带 Scope；`chain` 长度是生成期展开 ⇒ 产物直线代码，
+                //   运行期每个实参只 add 一次）。消费点 `_h{hid}_{i}.get()` ↔ 裸名同源收口。
+                //   旧轨 g2=false ⇒ 原句柄与 `.get()` 逐字保留。
+                const bool g2 = useFrameRoot(RootGroup::G2);
                 std::string result = "[&](){";
                 // S7-B0：concat 多参 IIFE 的清理守卫（紧凑单行 lambda；旧轨空串 ⇒ 产物逐字不变）
                 result += iifeScopeGuardStmt("");
@@ -221,14 +226,21 @@ std::string CodeGenerator::genBinaryExpr(const BinaryExpr& e, bool isCoroutine,
                                        : "aura_rt::GcString::from(" + chain[i] + ")";
                     result += "auto _a" + std::to_string(hid) + "_" + std::to_string(i)
                             + " = " + expr + ";";
-                    result += "aura_rt::GcRootHandle<aura_rt::GcString*> _h"
-                            + std::to_string(hid) + "_" + std::to_string(i)
-                            + "(_a" + std::to_string(hid) + "_" + std::to_string(i) + ");";
+                    if (g2)
+                        result += "_rf_" + std::to_string(currentFrameId_)
+                                + ".add((aura_rt::GcObject**)&_a" + std::to_string(hid)
+                                + "_" + std::to_string(i) + ");";
+                    else
+                        result += "aura_rt::GcRootHandle<aura_rt::GcString*> _h"
+                                + std::to_string(hid) + "_" + std::to_string(i)
+                                + "(_a" + std::to_string(hid) + "_" + std::to_string(i) + ");";
                 }
                 result += "return aura_rt::concat_multi({";
                 for (size_t i = 0; i < chain.size(); ++i) {
                     if (i) result += ", ";
-                    result += "_h" + std::to_string(hid) + "_" + std::to_string(i) + ".get()";
+                    result += g2
+                        ? ("_a" + std::to_string(hid) + "_" + std::to_string(i))
+                        : ("_h" + std::to_string(hid) + "_" + std::to_string(i) + ".get()");
                 }
                 result += "}); }()";
                 return result;

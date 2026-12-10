@@ -259,6 +259,16 @@ TEST(Phase8AnySema, T23AnyListParamElemBoxing) {
         "aura_rt::reflect::Any::of_int(aura_rt::reflect::typeInfoOf(\"int\"), 1)");
     EXPECT_CONTAINS(unit.impl,
         "aura_rt::reflect::Any::of_int(aura_rt::reflect::typeInfoOf(\"int\"), 2)");
+    // feature-15 S7-B4（G2 点 #15/#16）：Any 列表 IIFE 的本体与元素根的根化改走帧槽。
+    //   锚定实际产物变量：`_ae1_0/_ae1_1` 是元素 Any 值，槽指向其 `v.p`（GC 指针字段）。
+    EXPECT_CONTAINS(unit.impl, ".add((aura_rt::GcObject**)&_raw);");            // #15 列表本体
+    EXPECT_CONTAINS(unit.impl, ".add((aura_rt::GcObject**)&_ae1_0.v.p);");      // #16 元素 0
+    EXPECT_CONTAINS(unit.impl, ".add((aura_rt::GcObject**)&_ae1_1.v.p);");      // #16 元素 1
+    EXPECT_CONTAINS(unit.impl, "_raw->append(_ae1_0);");                        // 消费点用裸名
+    // 反向：旧句柄形态（`_alist_N` / `_aerN_M`）必须已消失 —— 退回旧实现即红
+    EXPECT_NOT_CONTAINS(unit.impl, "_alist_1.get()");
+    EXPECT_NOT_CONTAINS(unit.impl, "GcRootHandle<aura_rt::GcObject*> _aer");
+    EXPECT_NOT_CONTAINS(unit.impl, "GcRootHandle<decltype(_raw)> _alist_");
 }
 
 // ============================================================
@@ -361,7 +371,11 @@ TEST(Phase8AnySema, T27ValueReceiverChainUsesDot) {
     EXPECT_FALSE(diag.hasErrors());
     if (diag.hasErrors()) aura_test::fail(__FILE__, __LINE__, "cg diag: " + allErrorsOf(diag));
     // Type 是值类型（aura_rt::reflect::Type）⇒ `.name()`；不得出现 `->name()`
-    EXPECT_CONTAINS(unit.impl, ".get().name()");
+    // feature-15 S7-B4（G2 点 #2/#4）：接收者根的根化走帧槽 ⇒ 调用点消费裸名 `_a2_0`。
+    //   锚定实际产物变量（`reflect.type(...).unwrap()` 的接收者）。
+    EXPECT_CONTAINS(unit.impl, "_a2_0.name();");
+    // 反向：不得再经过 GcRootHandle 句柄取接收者（旧形态 `.get().name()`）——退回旧实现即红
+    EXPECT_NOT_CONTAINS(unit.impl, ".get().name()");
     EXPECT_NOT_CONTAINS(unit.impl, "->name()");
 }
 

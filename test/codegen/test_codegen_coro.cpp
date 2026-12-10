@@ -187,9 +187,12 @@ TEST(CodeGen, NonCoroMethodStaysPlain) {
         diag);
     EXPECT_FALSE(diag.hasErrors());
     EXPECT_CONTAINS(unit.impl, "void Point::moveBy(int32_t dx, int32_t dy)");
-    // 非协程方法调用点直接生成 _h.get()->moveBy(...)（无 co_await 前缀；
-    // 若误加 co_await，void 方法调用点会坏 C++，探针运行测试已覆盖）
-    EXPECT_CONTAINS(unit.impl, "get()->moveBy(");
+    // feature-15 S7-B4（G2 点 #2）：接收者/实参的根改走帧槽 ⇒ 调用点消费裸名。
+    //   锚定实际产物变量（`p` 的接收者是 `_a0_0`，实参是 `_a0_1/_a0_2`），no co_await 前缀。
+    EXPECT_CONTAINS(unit.impl, "_a0_0->moveBy(_a0_1, _a0_2);");
+    // 反向：旧句柄形态（`_h0_0.get()->moveBy(`）必须已消失 —— 若实现退回旧形态，本用例变红
+    EXPECT_NOT_CONTAINS(unit.impl, "_h0_0.get()->moveBy(");
+    EXPECT_NOT_CONTAINS(unit.impl, "_a0_0.get()->moveBy(");
 }
 
 // ============================================================

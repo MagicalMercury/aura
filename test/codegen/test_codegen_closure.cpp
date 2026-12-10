@@ -246,7 +246,7 @@ TEST(CodeGen, GenericFunDefaultArgClosureStringMaterialized) {
     // feature-06：默认闭包 IIFE 分配（T→GcString* 物化）+ 经中间变量传递
     EXPECT_CONTAINS(unit.impl,
         "([&]() -> aura_rt::CallableObj<aura_rt::GcString*, aura_rt::GcString*>* {");
-    EXPECT_CONTAINS(unit.impl, "return useS(_h1_0.get(), _h1_1.get(), _a1_2);");
+    EXPECT_CONTAINS(unit.impl, "return useS(_a1_0, _a1_1, _a1_2);");
     // #32：入口 GcRootHandle 包裹（先于体内任何 GC 触发点）
     EXPECT_CONTAINS(unit.impl, "aura_rt::GcRootHandle<decltype(x_raw)> x(x_raw, aura_rt::GcRootScope::ThreadLocal);");
 }
@@ -276,7 +276,7 @@ TEST(CodeGen, NonGenericFunDefaultArgClosureUnchanged) {
         diag);
     EXPECT_FALSE(diag.hasErrors());
     EXPECT_CONTAINS(unit.impl, "([&]() -> aura_rt::CallableObj<int32_t, int32_t>* {");
-    EXPECT_CONTAINS(unit.impl, "return usePlain(_a0_0, _h0_1.get());");
+    EXPECT_CONTAINS(unit.impl, "return usePlain(_a0_0, _a0_1);");
     // 被调函数 usePlain 体内回调调用走 G6 加固形态（callee 单次物化；
     // usePlain 非模板 -> 定义在 impl）
     // ---- feature-15 S6-B2：旧形态断言已注释（2026-12-09）----
@@ -494,7 +494,7 @@ TEST(CodeGen, MethodParamGenericFunTypeWrapped) {
     // 定义侧模板前缀（feature-06：函数类型形参 → CallableObj 指针）
     EXPECT_CONTAINS(unit.header, "template<typename U>\nint32_t Box::apply(aura_rt::CallableObj<U, U>* f_raw)");
     // 调用点闭包实参 IIFE 分配后直传（无 std::function 包装）
-    EXPECT_CONTAINS(unit.impl, "return _h0_0.get()->apply(_h0_1.get());");
+    EXPECT_CONTAINS(unit.impl, "return _a0_0->apply(_a0_1);");
     // apply 体内回调调用走 G6 加固形态（callee 单次物化）
     // ---- feature-15 S6-B2：旧形态断言已注释（2026-12-09）----
     //   本断言锁的是「GcRootHandle 发射形态」，该形态将在 S9 随 --no-frame-roots 开关
@@ -525,7 +525,7 @@ TEST(CodeGen, MethodParamGenericFunTypeFallbackInGenericBody) {
     EXPECT_CONTAINS(unit.header, "int32_t genericCaller(Box* b_raw, aura_rt::CallableObj<U, U>* g_raw)");
     // 顶层 main 调用 genericCaller：闭包实参 IIFE 分配（具体 FuncSemType）后直传
     EXPECT_CONTAINS(unit.impl, "auto _a1_1 = ([&]() -> aura_rt::CallableObj<int32_t, int32_t>* {");
-    EXPECT_CONTAINS(unit.impl, "return genericCaller(_h1_0.get(), _h1_1.get());");
+    EXPECT_CONTAINS(unit.impl, "return genericCaller(_a1_0, _a1_1);");
     // Box::apply 体内回调调用 f(42) 走 G6 加固形态（callee 单次物化）
     // ---- feature-15 S6-B2：旧形态断言已注释（2026-12-09）----
     //   本断言锁的是「GcRootHandle 发射形态」，该形态将在 S9 随 --no-frame-roots 开关
@@ -555,7 +555,7 @@ TEST(CodeGen, MethodParamGenericReceiverTypeArgsNotWrapped) {
     // 无 std::function<T(T)> 包装（T ∈ receiverTypeArgs 不注册回调）；闭包实参经
     // GC 保护中间变量直传（feature-06）
     EXPECT_NOT_CONTAINS(unit.impl, "std::function<T(T)>(");
-    EXPECT_CONTAINS(unit.impl, "return _h1_0.get()->useCb(_a1_1, _h1_2.get());");
+    EXPECT_CONTAINS(unit.impl, "return _a1_0->useCb(_a1_1, _a1_2);");
 }
 
 TEST(CodeGen, MethodParamGenericFunTypeCtorWrapped) {
@@ -584,7 +584,7 @@ TEST(CodeGen, MethodParamGenericFunTypeCtorWrapped) {
         "aura_rt::GcRootHandle<decltype(f_raw)> f(f_raw);");
 #endif
     // 调用点闭包实参 IIFE 分配后直传
-    EXPECT_CONTAINS(unit.impl, "return Box_ctor(_h0_0.get());");
+    EXPECT_CONTAINS(unit.impl, "return Box_ctor(_a0_0);");
 }
 
 TEST(CodeGen, IfaceMethodBareGenericOrthogonalToMethodSetFill) {
@@ -613,7 +613,7 @@ TEST(CodeGen, IfaceMethodBareGenericOrthogonalToMethodSetFill) {
     EXPECT_NOT_CONTAINS(unit.header, "std::function<U(U)> (*applyFn)");
     EXPECT_CONTAINS(unit.header, "valFn");
     // record 直调含 U 方法：闭包实参 IIFE 分配后直传（feature-06）
-    EXPECT_CONTAINS(unit.impl, "return _h0_0.get()->apply(_h0_1.get());");
+    EXPECT_CONTAINS(unit.impl, "return _a0_0->apply(_a0_1);");
 }
 
 // ============================================================
@@ -745,7 +745,7 @@ TEST(CodeGen, ClosureStringParamRawSuffixEntryRoot) {
     EXPECT_TRUE(gcPos != std::string::npos);
     EXPECT_TRUE(rootPos < gcPos);
     // 体内方法调用经 GcRootHandle 取最新（_h0_0 包裹 x.get()）
-    EXPECT_CONTAINS(all, "_h0_0.get()->len()");
+    EXPECT_CONTAINS(all, "_a0_0->len()");
 }
 
 TEST(CodeGen, InterfaceDefaultMethodClosureRefsSelfUsesViewSlot) {

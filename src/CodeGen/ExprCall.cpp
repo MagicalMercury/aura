@@ -544,12 +544,19 @@ std::string CodeGenerator::genCallExpr(const CallExpr& e, bool isCoroutine,
                         std::string adName = (ifaceName == "Iterator")
                             ? safeName(recName) + "Iterator"
                             : safeName(recName) + ifaceName;
+                        // feature-15 S7-B4（G2 点 #8）：`_ah` 的根化改走帧槽（IIFE 自带 Scope，
+                        //   产物直线代码）；消费点（gcConstruct 实参）经 `ahUse` 收口。
+                        //   旧轨 g2=false ⇒ 原句柄 + `.get()` 逐字保留。
+                        const bool g2 = useFrameRoot(RootGroup::G2);
+                        const std::string ahUse = g2 ? std::string("_ar") : std::string("_ah.get()");
                         arg = "[&]() -> auto {\n"
                               + iifeScopeGuardStmt("    ")
                               + "    " + recName + "* _ar = (" + arg + ");\n"
-                              "    aura_rt::GcRootHandle<" + recName + "*> _ah(_ar);\n"
-                              "    auto* _ad = aura_rt::gcConstruct<" + adName
-                              + ">(&" + adName + "::desc(), _ah.get());\n"
+                              + (g2 ? ("    _rf_" + std::to_string(currentFrameId_)
+                                       + ".add((aura_rt::GcObject**)&_ar);\n")
+                                    : ("    aura_rt::GcRootHandle<" + recName + "*> _ah(_ar);\n"))
+                              + "    auto* _ad = aura_rt::gcConstruct<" + adName
+                              + ">(&" + adName + "::desc(), " + ahUse + ");\n"
                               "    return " + adName + "::view(_ad);\n"
                               "  }()";
                         viewArgTypes[i] = makeIfaceViewMarker(ifaceName);

@@ -505,7 +505,7 @@ TEST(CodeGen, NamedTypeCallbackGenericWrapped) {
     // 模板函数保留（T 在形参可推导），返回 T
     EXPECT_CONTAINS(unit.header, "T wrapT(Transform<T> f);");
     // 调用点闭包实参 IIFE 分配后直传具体 CallableObj<int32_t,int32_t>*
-    EXPECT_CONTAINS(unit.impl, "return wrapT(_h0_0.get());");
+    EXPECT_CONTAINS(unit.impl, "return wrapT(_a0_0);");
     EXPECT_NOT_CONTAINS(unit.impl, "wrapT(Transform<T>(");
     EXPECT_NOT_CONTAINS(unit.impl, "wrapT([]");
 }
@@ -547,7 +547,7 @@ TEST(CodeGen, CtorNamedTypeCallbackWrapped) {
     // ctor 模板化（T 来自 receiverTypeArgs）+ 形参含 T
     EXPECT_CONTAINS(unit.header, "B<T>* B_ctor(Transform<T> f);");
     // 调用点闭包实参 IIFE 分配后直传
-    EXPECT_CONTAINS(unit.impl, "return B_ctor(_h0_0.get());");
+    EXPECT_CONTAINS(unit.impl, "return B_ctor(_a0_0);");
     EXPECT_NOT_CONTAINS(unit.impl, "B_ctor([]");
 }
 
@@ -574,7 +574,7 @@ TEST(CodeGen, CtorNoTInFormalAnnotatedLetExplicitTargs) {
     // ctor 模板化（T 来自 receiverTypeArgs）+ 形参不含 T
     EXPECT_CONTAINS(unit.header, "B<T>* B_ctor(Transform<int32_t> f);");
     // 调用点生成显式模板实参 int32_t（T 无法从形参推导）
-    EXPECT_CONTAINS(unit.impl, "return B_ctor<int32_t>(_h0_0.get());");
+    EXPECT_CONTAINS(unit.impl, "return B_ctor<int32_t>(_a0_0);");
     EXPECT_NOT_CONTAINS(unit.impl, "B_ctor(std::function<int32_t(int32_t)>");
 }
 
@@ -615,7 +615,7 @@ TEST(CodeGen, CtorExplicitTypeArgsGeneratesTargs) {
     EXPECT_FALSE(diag.hasErrors());
     EXPECT_CONTAINS(unit.header, "B4<T>* B4_ctor(Transform<int32_t> f);");
     // 显式类型实参生成 B4_ctor<int32_t>(...)，而非无 targs 的 B4_ctor(...)
-    EXPECT_CONTAINS(unit.impl, "return B4_ctor<int32_t>(_h0_0.get());");
+    EXPECT_CONTAINS(unit.impl, "return B4_ctor<int32_t>(_a0_0);");
     EXPECT_NOT_CONTAINS(unit.impl, "= B4_ctor(std::function<int32_t(int32_t)>");
 }
 
@@ -635,7 +635,7 @@ TEST(CodeGen, CtorExplicitTypeArgsReturnPosGeneratesTargs) {
         diag);
     EXPECT_FALSE(diag.hasErrors());
     // makeB 返回泛型 record B<int>（typeAliasTemplateParams_ 含 B）→ 定义入 header
-    EXPECT_CONTAINS(unit.header, "return B_ctor<int32_t>(_h0_0.get());");
+    EXPECT_CONTAINS(unit.header, "return B_ctor<int32_t>(_a0_0);");
 }
 
 TEST(CodeGen, CtorExplicitTypeArgsMultiGeneratesTargs) {
@@ -811,7 +811,7 @@ TEST(CodeGen, GenericRecordFieldDeferredIfConstexpr) {
     std::string all = unit.header + "\n" + unit.impl;
     EXPECT_CONTAINS(all,
         "if constexpr (std::is_convertible_v<decltype(_fv_0_val), aura_rt::GcObject*>) {");
-    EXPECT_CONTAINS(all, "aura_rt::GcRootHandle<decltype(_fv_0_val)> _fh_0_val(_fv_0_val);");
+    EXPECT_CONTAINS(all, ".add((aura_rt::GcObject**)&_fv_0_val);");
 }
 
 // ============================================================

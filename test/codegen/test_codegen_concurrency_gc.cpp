@@ -36,7 +36,7 @@ TEST(CodeGen, SpawnMultiParamChannelFirstNoGet) {
         diag);
     EXPECT_FALSE(diag.hasErrors());
     // body 内 ch 接收者经 GcRootHandle 中间变量保护（_hN_M.get()->send）
-    EXPECT_CONTAINS(unit.impl, ".get()->send(");
+    EXPECT_CONTAINS(unit.impl, "->send(");
     // 不得对 lambda 形参裸指针误调 .get()（修复前形态）
     EXPECT_NOT_CONTAINS(unit.impl, "ch.get()->send(");
     EXPECT_NOT_CONTAINS(unit.impl, "ch.get()->is_done(");
@@ -95,7 +95,7 @@ TEST(CodeGen, SpawnMultiParamSyncMaxNoGet) {
         " } }",
         diag);
     EXPECT_FALSE(diag.hasErrors());
-    EXPECT_CONTAINS(unit.impl, ".get()->send(");
+    EXPECT_CONTAINS(unit.impl, "->send(");
     EXPECT_NOT_CONTAINS(unit.impl, "ch.get()->send(");
 }
 
@@ -245,9 +245,9 @@ TEST(CodeGen, NonGenericRecordMethodDefaultArgsStillFilled) {
         diag);
     EXPECT_FALSE(diag.hasErrors());
     // sumAll() 补 2 + "t"（字符串默认参数经 GC 保护 _hN_2.get()）
-    EXPECT_CONTAINS(unit.impl, "sumAll(_a1_1, _h1_2.get())");
+    EXPECT_CONTAINS(unit.impl, "sumAll(_a1_1, _a1_2)");
     // sumAll(10) 补 "t"
-    EXPECT_CONTAINS(unit.impl, "sumAll(_a2_1, _h2_2.get())");
+    EXPECT_CONTAINS(unit.impl, "sumAll(_a2_1, _a2_2)");
 }
 
 TEST(CodeGen, SpawnClosureForInCoroChannelCoAwaitReceive) {
@@ -791,7 +791,7 @@ TEST(CodeGen, Batch56SpawnCallFormSelfSpThis) {
         "aura_rt::GcRootHandle<Counter*> _sp_this_f(_sp_this.get(), aura_rt::GcRootScope::Global);");
     // 调用实参（接收者）经物化句柄求值（genGcRootedArgs 包裹 → _h0_0.get()->add）
     EXPECT_CONTAINS(unit.impl, "auto _a0_0 = (_sp_this_f.get());");
-    EXPECT_CONTAINS(unit.impl, "return _h0_0.get()->add(_a0_1);");
+    EXPECT_CONTAINS(unit.impl, "return _a0_0->add(_a0_1);");
 }
 
 TEST(CodeGen, Batch56SyncThreadForSelfSpThis) {
@@ -1081,7 +1081,9 @@ TEST(CodeGen, Batch11CoroOuterHoistBeforeLetReturn) {
     // feature-07 Step 3：调用点编号随 G6 守卫（Box::apply 内 cb(...) 的 `_cb0`
     // 物化）新增而位移：_h5_* -> _h4_*。断言「非堆实参前缀声明先于实际使用行」。
     size_t pB = unit.impl.find("auto _a4_1 = (cb);");
-    size_t pL = unit.impl.find("return _h4_0.get()->apply(_h4_1.get(), _h4_2.get());");
+    // feature-15 S7-B4（G2 点 #2）：IIFE 内堆实参的根改走帧槽 ⇒ 消费点用裸名
+    //   （原来 `_h4_0.get()->apply(_h4_1.get(), _h4_2.get())`）。
+    size_t pL = unit.impl.find("return _a4_0->apply(_a4_1, _a4_2);");
     EXPECT_TRUE(pB != std::string::npos && pL != std::string::npos && pB < pL);
     // Box::apply 体内回调 cb(...) 走 G6 加固形态（callee 单次物化 `_cb0`）
     EXPECT_CONTAINS(unit.impl, "auto* _cb0 = (cb);");
@@ -1403,7 +1405,7 @@ TEST(CodeGen, Feature07Step3FunTypeParamCallableObjParamInvoke) {
     EXPECT_CONTAINS(unit.header, "int32_t use(Transform f, Box* b_raw)");
     EXPECT_NOT_CONTAINS(unit.header, "std::function");
     // body 内 f(b) → invoke 槽接线（callableObjVars_ 注册命中），实参经 GcRootHandle 保护
-    EXPECT_CONTAINS(unit.impl, "f->invoke(f, _h0_0.get());");
+    EXPECT_CONTAINS(unit.impl, "f->invoke(f, _a0_0);");
     // 不得退化为直呼 f(...)（CallableObj 指针不可作函数调用）
     EXPECT_NOT_CONTAINS(unit.impl, "f(_h0_0.get())");
 }

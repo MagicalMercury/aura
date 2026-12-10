@@ -149,11 +149,17 @@ std::string CodeGenerator::genRecordToViewIIFE(const std::string& expr,
     if (const std::string nsPrefix = "aura_rt::"; ifaceBaseName.compare(0, nsPrefix.size(), nsPrefix) == 0)
         ifaceBaseName = ifaceBaseName.substr(nsPrefix.size());
     const std::string adName = safeName(recName) + ifaceBaseName;
+    // feature-15 S7-B4（G2 点 #42）：`_ah` 的根化改走帧槽（IIFE 自带 Scope，退出即清槽；
+    //   产物直线代码，运行期只 add 一次）。旧轨 g2=false ⇒ 原句柄 + `.get()` 逐字保留。
+    const bool g2 = useFrameRoot(RootGroup::G2);
+    const std::string ahUse = g2 ? std::string("_ar") : std::string("_ah.get()");
     return "[&]() -> auto {\n" + iifeScopeGuardStmt("    ")
            + "    " + recName + "* _ar = (" + expr + ");\n"
-           "    aura_rt::GcRootHandle<" + recName + "*> _ah(_ar);\n"
-           "    auto* _ad = aura_rt::gcConstruct<" + adName
-           + ">(&" + adName + "::desc(), _ah.get());\n"
+           + (g2 ? ("    _rf_" + std::to_string(currentFrameId_)
+                    + ".add((aura_rt::GcObject**)&_ar);\n")
+                 : ("    aura_rt::GcRootHandle<" + recName + "*> _ah(_ar);\n"))
+           + "    auto* _ad = aura_rt::gcConstruct<" + adName
+           + ">(&" + adName + "::desc(), " + ahUse + ");\n"
            "    return " + adName + "::view(_ad);\n"
            "  }()";
 }
@@ -207,11 +213,18 @@ std::string CodeGenerator::genOptionalBoxIIFE(const std::string& elemCpp,
     // S7-B0：Optional 装箱 IIFE 的清理守卫（旧轨返回空串 ⇒ 产物逐字不变）
     oss << iifeScopeGuardStmt("    ");
     oss << "    auto " << ov << " = (" << valueExpr << ");\n";
-    if (heap)
-        oss << "    aura_rt::GcRootHandle<decltype(" << ov << ")> " << oh
-            << "(" << ov << ");\n";
+    // feature-15 S7-B4（G2 点 #43）：Optional 装箱值的根化改走帧槽（IIFE 自带 Scope）。
+    const bool g2 = useFrameRoot(RootGroup::G2);
+    const std::string ohUse = g2 ? ov : (oh + ".get()");
+    if (heap) {
+        if (g2)
+            oss << "    _rf_" << currentFrameId_ << ".add((aura_rt::GcObject**)&" << ov << ");\n";
+        else
+            oss << "    aura_rt::GcRootHandle<decltype(" << ov << ")> " << oh
+                << "(" << ov << ");\n";
+    }
     oss << "    return aura_rt::make_optional<" << elemCpp << ">("
-        << (heap ? oh + ".get()" : ov) << ");\n";
+        << (heap ? ohUse : ov) << ");\n";
     oss << "  }()";
     return oss.str();
 }
@@ -511,14 +524,23 @@ std::string CodeGenerator::genUnionBoxingImpl(
         oss << "    return _mv" << bid << ";\n";
     } else if (initIsHeap) {
         // 原路径：普通堆值用 GcRootHandle<T> 包裹
-        oss << "    aura_rt::GcRootHandle<decltype(_bx" << bid << ")> _bhx"
-            << bid << "(_bx" << bid << ");\n";
+        // feature-15 S7-B4（G2 点 #46）：根化改走帧槽（IIFE 自带 Scope）。
+        //   `make_variant` 收的是「指针变量的地址」：旧 = `&_bhx{bid}.get()`（Ref 模式 ⇒
+        //   即 `_bx{bid}` 本体），新 = `&_bx{bid}` —— 同一地址，语义等价。
+        const bool g2v = useFrameRoot(RootGroup::G2);
+        const std::string bhxUse = g2v ? ("_bx" + std::to_string(bid))
+                                       : ("_bhx" + std::to_string(bid) + ".get()");
+        if (g2v)
+            oss << "    _rf_" << currentFrameId_ << ".add((aura_rt::GcObject**)&_bx" << bid << ");\n";
+        else
+            oss << "    aura_rt::GcRootHandle<decltype(_bx" << bid << ")> _bhx"
+                << bid << "(_bx" << bid << ");\n";
         oss << "    return aura_rt::make_variant<";
         for (size_t k = 0; k < cppTypes.size(); ++k) {
             if (k > 0) oss << ", ";
             oss << cppTypes[k];
         }
-        oss << ">(" << idx << ", &_bhx" << bid << ".get());\n";
+        oss << ">(" << idx << ", &" << bhxUse << ");\n";
     } else {
         // 值/指针裸值：直接取地址
         oss << "    return aura_rt::make_variant<";

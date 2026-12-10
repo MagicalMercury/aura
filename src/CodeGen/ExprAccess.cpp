@@ -71,9 +71,17 @@ std::string CodeGenerator::genMemberAccess(const MemberAccessExpr& e, FunctionGe
             uout << iifeScopeGuardStmt(indentStr());
             std::string objExpr = genExpr(*e.object, false, c);
             uout << indentStr() << "auto _fa_v = (" << objExpr << ");\n";
-            if (hasHeap)
-                uout << indentStr()
-                     << "aura_rt::GcRootHandle<decltype(_fa_v)> _fa_rh(_fa_v);\n";
+            if (hasHeap) {
+                // feature-15 S7-B4（G2 点 #6）：`_fa_v` 的根化改走帧槽（IIFE 自带 Scope）。
+                //   本句柄是**纯 RAII 根**（0 个消费点：下方访问全走裸变量 `_fa_v`）
+                //   ⇒ 新分支只 add、不声明 `_fa_rh`。旧轨逐字保留。
+                if (useFrameRoot(RootGroup::G2))
+                    uout << indentStr() << "_rf_" << currentFrameId_
+                         << ".add((aura_rt::GcObject**)&_fa_v);\n";
+                else
+                    uout << indentStr()
+                         << "aura_rt::GcRootHandle<decltype(_fa_v)> _fa_rh(_fa_v);\n";
+            }
             std::string acc = hasHeap ? "->" : ".";
             if (hit.empty()) {
                 // 防御：正常编译产物不可达（Sema 已拦截无字段联合）
@@ -188,9 +196,20 @@ std::string CodeGenerator::genUnionDispatch(const MethodCallExpr& e,
     // S7-B0：联合分派 IIFE（实参包）的清理守卫（旧轨返回空串 ⇒ 产物逐字不变）
     out << iifeScopeGuardStmt(indentStr());
     out << indentStr() << "auto&& _dsp_v" << dspHid << " = (" << obj << ");\n";
-    out << indentStr() << "aura_rt::GcRootHandle<std::remove_reference_t<decltype(_dsp_v"
-        << dspHid << ")>> _dsp_h" << dspHid << "(_dsp_v" << dspHid
-        << ", aura_rt::GcRootScope::ThreadLocal);\n";
+    // feature-15 S7-B4（G2 点 #7）：`_dsp_v{id}` 的根化改走帧槽（IIFE 自带 Scope）。
+    //   4 个消费点（下方 `.get()->index()` / `.get()->get<I>()`）统一经 `dspHandle` 收口：
+    //   新 = 裸名 `_dsp_v{id}`，旧 = `_dsp_h{id}.get()`。两种形态取的是同一地址
+    //   （旧轨 Ref 模式 ptr_ref_ = &_dsp_v{id}）。旧轨逐字保留句柄声明。
+    const bool g2 = useFrameRoot(RootGroup::G2);
+    const std::string dspHandle = g2 ? ("_dsp_v" + std::to_string(dspHid))
+                                     : ("_dsp_h" + std::to_string(dspHid) + ".get()");
+    if (g2)
+        out << indentStr() << "_rf_" << currentFrameId_
+            << ".add((aura_rt::GcObject**)&_dsp_v" << dspHid << ");\n";
+    else
+        out << indentStr() << "aura_rt::GcRootHandle<std::remove_reference_t<decltype(_dsp_v"
+            << dspHid << ")>> _dsp_h" << dspHid << "(_dsp_v" << dspHid
+            << ", aura_rt::GcRootScope::ThreadLocal);\n";
     // 单包展开的实参传递（经 _as 包，与 G6 一致：只有一个 \...\）
     // arguments are injected through the _as pack (single ... expansion, same as G6)
     std::string argCallArgs;   // args injected via the _as pack (single ... expansion, same as G6)
@@ -199,13 +218,13 @@ std::string CodeGenerator::genUnionDispatch(const MethodCallExpr& e,
     if (sups.size() == 1) {
         // 单支持变体：运行时类型检查 + 直调
         size_t I = sups[0];
-        out << indentStr() << "if (_dsp_h" << dspHid << ".get()->index() != " << I
+        out << indentStr() << "if (" << dspHandle << "->index() != " << I
             << ") throw aura_rt::make_type_error(\"TypeError: variant active variant has no method '"
             << e.method << "'\");\n";
         out << indentStr();
         if (!retIsVoid) out << "return ";
         // #3：接口视图变体是值类型（Stringer），用 . 访问；其余变体用 ->
-        out << "_dsp_h" << dspHid << ".get()->get<" << I << ">()"
+        out << dspHandle << "->get<" << I << ">()"
             << (isIfaceView(u.variants[I].get()) ? "." : "->")
             << safeName(e.method) << "(" << argCallArgs << ")";
         if (retIsVoid)
@@ -214,12 +233,12 @@ std::string CodeGenerator::genUnionDispatch(const MethodCallExpr& e,
             out << ";\n";
     } else {
         // 多变体：switch 分派，default 抛 TypeError
-        out << indentStr() << "switch (_dsp_h" << dspHid << ".get()->index()) {\n";
+        out << indentStr() << "switch (" << dspHandle << "->index()) {\n";
         indentLevel_++;
         for (size_t k : sups) {
             out << indentStr() << "case " << k << ": ";
             if (!retIsVoid) out << "return ";
-            out << "_dsp_h" << dspHid << ".get()->get<" << k << ">()"
+            out << dspHandle << "->get<" << k << ">()"
                 << (isIfaceView(u.variants[k].get()) ? "." : "->")
                 << safeName(e.method) << "(" << argCallArgs << ")";
             if (retIsVoid)

@@ -673,7 +673,16 @@ std::string CodeGenerator::genListExpr(const ListExpr& e, bool isCoroutine, Func
     oss << iifeScopeGuardStmt("    ");
     oss << "    auto* _raw = aura_rt::Array<" << elemType
         << ">::make(" << e.elements.size() << ");\n";
-    oss << "    aura_rt::GcRootHandle<decltype(_raw)> " << var << "(_raw, aura_rt::GcRootScope::ThreadLocal);\n";
+    // feature-15 S7-B4（G2 点 #9）：列表本体的根化改走帧槽。
+    //   IIFE 自带 `RootFrame::Scope`（同函数上方注入）⇒ 退出即清槽；产物是**直线代码**
+    //   （元素循环是生成期展开，运行期只执行一次）⇒ 槽位不会随元素数在运行期累积。
+    //   旧轨 g2=false ⇒ 原句柄声明逐字保留，消费点 `listHandle` 仍解析成 `${var}.get()`。
+    const bool g2 = useFrameRoot(RootGroup::G2);
+    const std::string listHandle = g2 ? std::string("_raw") : (var + ".get()");
+    if (g2)
+        oss << "    _rf_" << currentFrameId_ << ".add((aura_rt::GcObject**)&_raw);\n";
+    else
+        oss << "    aura_rt::GcRootHandle<decltype(_raw)> " << var << "(_raw, aura_rt::GcRootScope::ThreadLocal);\n";
     // 每个元素：预求值并用 GcRootHandle 保护（防止 append 内部 alloc 触发 GC 回收临时值）
     // append 内部 ArrayChunk::make 会触发 GC，未保护的临时 GcString* 会被 mark-sweep 回收
     for (size_t i = 0; i < elemExprs.size(); ++i) {
@@ -698,22 +707,36 @@ std::string CodeGenerator::genListExpr(const ListExpr& e, bool isCoroutine, Func
         std::string vi = "_e" + std::to_string(idx) + "_" + std::to_string(i);
         oss << "    auto " << vi << " = (" << elemExprs[i] << ");\n";
         if (isHeap && !deferred) {
-            oss << "    aura_rt::GcRootHandle<decltype(" << vi << ")> _eh"
-                << idx << "_" << i << "(" << vi << ");\n";
-            oss << "    " << var << ".get()->append(_eh" << idx << "_" << i << ".get());\n";
+            // feature-15 S7-B4（G2 点 #10）：元素值的根化改走帧槽（IIFE 自带 Scope；
+            //   生成期展开 ⇒ 直线代码，运行期每元素只 add 一次）。旧轨逐字保留句柄。
+            const std::string eh = "_eh" + std::to_string(idx) + "_" + std::to_string(i);
+            if (useFrameRoot(RootGroup::G2)) {
+                oss << "    _rf_" << currentFrameId_ << ".add((aura_rt::GcObject**)&" << vi << ");\n";
+                oss << "    " << listHandle << "->append(" << vi << ");\n";
+            } else {
+                oss << "    aura_rt::GcRootHandle<decltype(" << vi << ")> " << eh << "(" << vi << ");\n";
+                oss << "    " << listHandle << "->append(" << eh << ".get());\n";
+            }
         } else if (deferred) {
             std::string hi = "_eh" + std::to_string(idx) + "_" + std::to_string(i);
             oss << "    if constexpr (std::is_convertible_v<decltype(" << vi << "), aura_rt::GcObject*>) {\n";
-            oss << "        aura_rt::GcRootHandle<decltype(" << vi << ")> " << hi << "(" << vi << ");\n";
-            oss << "        " << var << ".get()->append(" << hi << ".get());\n";
+            // feature-15 S7-B4（G2 点 #11）：保护分支内的根化改走帧槽；`else` 分支不登记
+            //   （与旧轨一致，消除 GcRootHandle<int> 假根）。旧轨逐字保留句柄。
+            if (useFrameRoot(RootGroup::G2)) {
+                oss << "        _rf_" << currentFrameId_ << ".add((aura_rt::GcObject**)&" << vi << ");\n";
+                oss << "        " << listHandle << "->append(" << vi << ");\n";
+            } else {
+                oss << "        aura_rt::GcRootHandle<decltype(" << vi << ")> " << hi << "(" << vi << ");\n";
+                oss << "        " << listHandle << "->append(" << hi << ".get());\n";
+            }
             oss << "    } else {\n";
-            oss << "        " << var << ".get()->append(" << vi << ");\n";
+            oss << "        " << listHandle << "->append(" << vi << ");\n";
             oss << "    }\n";
         } else {
-            oss << "    " << var << ".get()->append(" << vi << ");\n";
+            oss << "    " << listHandle << "->append(" << vi << ");\n";
         }
     }
-    oss << "    return " << var << ".get();\n";
+    oss << "    return " << listHandle << ";\n";
     oss << "  }()";
     return oss.str();
 }
@@ -752,7 +775,14 @@ std::string CodeGenerator::genRecordExpr(const RecordExpr& e, bool isCoroutine, 
         oss << iifeScopeGuardStmt("    ");
         oss << "    auto* _raw = aura_rt::gc_alloc<" << recType
             << ">(&" << recType << "::_desc);\n";
-        oss << "    aura_rt::GcRootHandle<decltype(_raw)> " << var << "(_raw, aura_rt::GcRootScope::ThreadLocal);\n";
+        // feature-15 S7-B4（G2 点 #12）：record 本体的根化改走帧槽（IIFE 自带 Scope）。
+        //   旧轨 g2=false ⇒ 原句柄声明逐字保留，消费点 `recHandle` 仍解析成 `${var}.get()`。
+        const bool g2 = useFrameRoot(RootGroup::G2);
+        const std::string recHandle = g2 ? std::string("_raw") : (var + ".get()");
+        if (g2)
+            oss << "    _rf_" << currentFrameId_ << ".add((aura_rt::GcObject**)&_raw);\n";
+        else
+            oss << "    aura_rt::GcRootHandle<decltype(_raw)> " << var << "(_raw, aura_rt::GcRootScope::ThreadLocal);\n";
         for (auto& f : e.fields) {
             // 堆类型字段值：预求值并用 GcRootHandle 保护
             // #10：按字段声明类型（e.inferredType->fields）装箱（Optional/Variant 字段）
@@ -764,30 +794,45 @@ std::string CodeGenerator::genRecordExpr(const RecordExpr& e, bool isCoroutine, 
             bool deferredF = isHeapF && f.value && isDeferredGcRoot(f.value->inferredType, &c.tParams);
             if (isHeapF && !deferredF) {
                 oss << "    auto _fv_" << safeName(f.name) << " = (" << fval << ");\n";
-                oss << "    aura_rt::GcRootHandle<decltype(_fv_" << safeName(f.name)
-                    << ")> _fh_" << safeName(f.name) << "(_fv_" << safeName(f.name) << ");\n";
-                oss << "    " << var << ".get()->" << safeName(f.name)
-                    << " = _fh_" << safeName(f.name) << ".get();\n";
+                // feature-15 S7-B4（G2 点 #13）：字段值改走帧槽（生成期展开 ⇒ 直线代码，
+                //   运行期每字段只 add 一次；IIFE 退出统一 truncate）。旧轨逐字保留句柄。
+                const std::string fvN = "_fv_" + safeName(f.name);
+                if (g2) {
+                    oss << "    _rf_" << currentFrameId_ << ".add((aura_rt::GcObject**)&" << fvN << ");\n";
+                    oss << "    " << recHandle << "->" << safeName(f.name) << " = " << fvN << ";\n";
+                } else {
+                    oss << "    aura_rt::GcRootHandle<decltype(_fv_" << safeName(f.name)
+                        << ")> _fh_" << safeName(f.name) << "(_fv_" << safeName(f.name) << ");\n";
+                    oss << "    " << recHandle << "->" << safeName(f.name)
+                        << " = _fh_" << safeName(f.name) << ".get();\n";
+                }
             } else if (deferredF) {
                 std::string fv = "_fv_" + safeName(f.name);
                 std::string fh = "_fh_" + safeName(f.name);
                 oss << "    auto " << fv << " = (" << fval << ");\n";
                 oss << "    if constexpr (std::is_convertible_v<decltype(" << fv
                     << "), aura_rt::GcObject*>) {\n";
-                oss << "        aura_rt::GcRootHandle<decltype(" << fv << ")> " << fh
-                    << "(" << fv << ");\n";
-                oss << "        " << var << ".get()->" << safeName(f.name)
-                    << " = " << fh << ".get();\n";
+                // feature-15 S7-B4（G2 点 #14）：保护分支内改走帧槽；`else` 分支不登记
+                //   （与旧轨一致，消除 GcRootHandle<int> 假根）。旧轨逐字保留句柄。
+                if (g2) {
+                    oss << "        _rf_" << currentFrameId_ << ".add((aura_rt::GcObject**)&" << fv << ");\n";
+                    oss << "        " << recHandle << "->" << safeName(f.name) << " = " << fv << ";\n";
+                } else {
+                    oss << "        aura_rt::GcRootHandle<decltype(" << fv << ")> " << fh
+                        << "(" << fv << ");\n";
+                    oss << "        " << recHandle << "->" << safeName(f.name)
+                        << " = " << fh << ".get();\n";
+                }
                 oss << "    } else {\n";
-                oss << "        " << var << ".get()->" << safeName(f.name)
+                oss << "        " << recHandle << "->" << safeName(f.name)
                     << " = " << fv << ";\n";
                 oss << "    }\n";
             } else {
-                oss << "    " << var << ".get()->" << safeName(f.name)
+                oss << "    " << recHandle << "->" << safeName(f.name)
                     << " = " << fval << ";\n";
             }
         }
-        oss << "    return " << var << ".get();\n";
+        oss << "    return " << recHandle << ";\n";
         oss << "  }()";
         return oss.str();
     }
@@ -1050,18 +1095,29 @@ std::string CodeGenerator::genAnyElemListExpr(const ListExpr& e, bool isCoroutin
     oss << iifeScopeGuardStmt("    ");
     oss << "    auto* _raw = aura_rt::Array<aura_rt::reflect::Any>::make("
         << e.elements.size() << ");\n";
-    oss << "    aura_rt::GcRootHandle<decltype(_raw)> " << var
-        << "(_raw, aura_rt::GcRootScope::ThreadLocal);\n";
+    // feature-15 S7-B4（G2 点 #15）：Any 列表本体的根化改走帧槽（IIFE 自带 Scope）。
+    const bool g2 = useFrameRoot(RootGroup::G2);
+    const std::string anyListHandle = g2 ? std::string("_raw") : (var + ".get()");
+    if (g2)
+        oss << "    _rf_" << currentFrameId_ << ".add((aura_rt::GcObject**)&_raw);\n";
+    else
+        oss << "    aura_rt::GcRootHandle<decltype(_raw)> " << var
+            << "(_raw, aura_rt::GcRootScope::ThreadLocal);\n";
     for (size_t i = 0; i < boxes.size(); ++i) {
         const std::string vi = "_ae" + std::to_string(idx) + "_" + std::to_string(i);
         oss << "    aura_rt::reflect::Any " << vi << " = (" << boxes[i] << ");\n";
         // Any 的 v.p 是 GC 指针：append 内部 ArrayChunk::make 会 alloc（可触发 compact）
-        // ⇒ 元素值落地后立刻发 Ref 模式根，append 期间由 GC 重写
-        oss << "    aura_rt::GcRootHandle<aura_rt::GcObject*> _aer" << idx << "_" << i
-            << "(" << vi << ".v.p);\n";
-        oss << "    " << var << ".get()->append(" << vi << ");\n";
+        // ⇒ 元素值落地后立刻发根，append 期间由 GC 重写。
+        // feature-15 S7-B4（G2 点 #16）：根化改走帧槽（槽指向 `vi.v.p`；无独立消费点，
+        //   与 S7-B2 #20 同款纯 RAII 根）。旧轨逐字保留句柄。
+        if (g2)
+            oss << "    _rf_" << currentFrameId_ << ".add((aura_rt::GcObject**)&" << vi << ".v.p);\n";
+        else
+            oss << "    aura_rt::GcRootHandle<aura_rt::GcObject*> _aer" << idx << "_" << i
+                << "(" << vi << ".v.p);\n";
+        oss << "    " << anyListHandle << "->append(" << vi << ");\n";
     }
-    oss << "    return " << var << ".get();\n";
+    oss << "    return " << anyListHandle << ";\n";
     oss << "  }()";
     return oss.str();
 }

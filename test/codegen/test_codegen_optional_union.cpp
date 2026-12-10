@@ -564,7 +564,7 @@ TEST(CodeGen, OptionalTargetFromPlainIndexElemBoxed) {
         " let o: Optional<Point> = arr[1] }",
         diag);
     EXPECT_FALSE(diag.hasErrors());
-    EXPECT_CONTAINS(unit.impl, "aura_rt::make_optional<Point*>(_ohx");
+    EXPECT_CONTAINS(unit.impl, "aura_rt::make_optional<Point*>(_ox");
 }
 
 TEST(CodeGen, FoldTargetFromPlainIndexElemBoxed) {
@@ -577,7 +577,7 @@ TEST(CodeGen, FoldTargetFromPlainIndexElemBoxed) {
         " let o: Point|None = arr[1] }",
         diag);
     EXPECT_FALSE(diag.hasErrors());
-    EXPECT_CONTAINS(unit.impl, "aura_rt::make_optional<Point*>(_ohx");
+    EXPECT_CONTAINS(unit.impl, "aura_rt::make_optional<Point*>(_ox");
 }
 
 TEST(CodeGen, LetIndexValueTypeOptionalElemNoDoubleBox) {
@@ -631,8 +631,8 @@ TEST(CodeGen, DoubleBoxFoldUnionSomeRecord) {
         " io.println(str(o.unwrap().unwrap().x)) }", diag);
     EXPECT_FALSE(diag.hasErrors());
     // 外层元素为 Optional<Point*>*，内层为 Point*
-    EXPECT_CONTAINS(unit.impl, "aura_rt::make_optional<aura_rt::Optional<Point*>*>(_ohx");
-    EXPECT_CONTAINS(unit.impl, "aura_rt::make_optional<Point*>(_ohx");
+    EXPECT_CONTAINS(unit.impl, "aura_rt::make_optional<aura_rt::Optional<Point*>*>(_ox");
+    EXPECT_CONTAINS(unit.impl, "aura_rt::make_optional<Point*>(_ox");
 }
 
 TEST(CodeGen, DoubleBoxExplicitNestedSomeRecord) {
@@ -644,8 +644,8 @@ TEST(CodeGen, DoubleBoxExplicitNestedSomeRecord) {
         " let o: Optional<Optional<Point>> = some(some({x=1,y=2}))"
         " io.println(str(o.unwrap().unwrap().x)) }", diag);
     EXPECT_FALSE(diag.hasErrors());
-    EXPECT_CONTAINS(unit.impl, "aura_rt::make_optional<aura_rt::Optional<Point*>*>(_ohx");
-    EXPECT_CONTAINS(unit.impl, "aura_rt::make_optional<Point*>(_ohx");
+    EXPECT_CONTAINS(unit.impl, "aura_rt::make_optional<aura_rt::Optional<Point*>*>(_ox");
+    EXPECT_CONTAINS(unit.impl, "aura_rt::make_optional<Point*>(_ox");
 }
 
 TEST(CodeGen, DoubleBoxSingleSomeToDoubleTarget) {
@@ -657,8 +657,8 @@ TEST(CodeGen, DoubleBoxSingleSomeToDoubleTarget) {
         " let o: Optional<Optional<Point>> = some({x=1,y=2})"
         " io.println(str(o.unwrap().unwrap().x)) }", diag);
     EXPECT_FALSE(diag.hasErrors());
-    EXPECT_CONTAINS(unit.impl, "aura_rt::make_optional<aura_rt::Optional<Point*>*>(_ohx");
-    EXPECT_CONTAINS(unit.impl, "aura_rt::make_optional<Point*>(_ohx");
+    EXPECT_CONTAINS(unit.impl, "aura_rt::make_optional<aura_rt::Optional<Point*>*>(_ox");
+    EXPECT_CONTAINS(unit.impl, "aura_rt::make_optional<Point*>(_ox");
 }
 
 TEST(CodeGen, DoubleBoxTripleNestedSome) {
@@ -671,9 +671,9 @@ TEST(CodeGen, DoubleBoxTripleNestedSome) {
         " io.println(str(o.unwrap().unwrap().unwrap().x)) }", diag);
     EXPECT_FALSE(diag.hasErrors());
     EXPECT_CONTAINS(unit.impl,
-        "aura_rt::make_optional<aura_rt::Optional<aura_rt::Optional<Point*>*>*>(_ohx");
-    EXPECT_CONTAINS(unit.impl, "aura_rt::make_optional<aura_rt::Optional<Point*>*>(_ohx");
-    EXPECT_CONTAINS(unit.impl, "aura_rt::make_optional<Point*>(_ohx");
+        "aura_rt::make_optional<aura_rt::Optional<aura_rt::Optional<Point*>*>*>(_ox");
+    EXPECT_CONTAINS(unit.impl, "aura_rt::make_optional<aura_rt::Optional<Point*>*>(_ox");
+    EXPECT_CONTAINS(unit.impl, "aura_rt::make_optional<Point*>(_ox");
 }
 
 TEST(CodeGen, DoubleBoxListElement) {
@@ -685,8 +685,8 @@ TEST(CodeGen, DoubleBoxListElement) {
         " let arr: [Optional<Optional<Point>>] = [some({x=1,y=2})]"
         " io.println(str(arr[0].unwrap().unwrap().x)) }", diag);
     EXPECT_FALSE(diag.hasErrors());
-    EXPECT_CONTAINS(unit.impl, "aura_rt::make_optional<aura_rt::Optional<Point*>*>(_ohx");
-    EXPECT_CONTAINS(unit.impl, "aura_rt::make_optional<Point*>(_ohx");
+    EXPECT_CONTAINS(unit.impl, "aura_rt::make_optional<aura_rt::Optional<Point*>*>(_ox");
+    EXPECT_CONTAINS(unit.impl, "aura_rt::make_optional<Point*>(_ox");
 }
 
 TEST(CodeGen, DoubleBoxListElementNestedSome) {
@@ -698,8 +698,8 @@ TEST(CodeGen, DoubleBoxListElementNestedSome) {
         " let arr: [Optional<Optional<Point>>] = [some(some({x=1,y=2}))]"
         " io.println(str(arr[0].unwrap().unwrap().x)) }", diag);
     EXPECT_FALSE(diag.hasErrors());
-    EXPECT_CONTAINS(unit.impl, "aura_rt::make_optional<aura_rt::Optional<Point*>*>(_ohx");
-    EXPECT_CONTAINS(unit.impl, "aura_rt::make_optional<Point*>(_ohx");
+    EXPECT_CONTAINS(unit.impl, "aura_rt::make_optional<aura_rt::Optional<Point*>*>(_ox");
+    EXPECT_CONTAINS(unit.impl, "aura_rt::make_optional<Point*>(_ox");
 }
 
 TEST(CodeGen, DoubleBoxFieldSomeRecord) {
@@ -712,8 +712,8 @@ TEST(CodeGen, DoubleBoxFieldSomeRecord) {
         " let h: H = { p = some({x=1,y=2}) }"
         " io.println(str(h.p.unwrap().unwrap().x)) }", diag);
     EXPECT_FALSE(diag.hasErrors());
-    EXPECT_CONTAINS(unit.impl, "aura_rt::make_optional<aura_rt::Optional<Point*>*>(_ohx");
-    EXPECT_CONTAINS(unit.impl, "aura_rt::make_optional<Point*>(_ohx");
+    EXPECT_CONTAINS(unit.impl, "aura_rt::make_optional<aura_rt::Optional<Point*>*>(_ox");
+    EXPECT_CONTAINS(unit.impl, "aura_rt::make_optional<Point*>(_ox");
 }
 
 TEST(CodeGen, DoubleBoxFieldNestedSome) {
@@ -726,8 +726,8 @@ TEST(CodeGen, DoubleBoxFieldNestedSome) {
         " let h: H = { p = some(some({x=1,y=2})) }"
         " io.println(str(h.p.unwrap().unwrap().x)) }", diag);
     EXPECT_FALSE(diag.hasErrors());
-    EXPECT_CONTAINS(unit.impl, "aura_rt::make_optional<aura_rt::Optional<Point*>*>(_ohx");
-    EXPECT_CONTAINS(unit.impl, "aura_rt::make_optional<Point*>(_ohx");
+    EXPECT_CONTAINS(unit.impl, "aura_rt::make_optional<aura_rt::Optional<Point*>*>(_ox");
+    EXPECT_CONTAINS(unit.impl, "aura_rt::make_optional<Point*>(_ox");
 }
 
 TEST(CodeGen, DoubleBoxReturnSomeRecord) {
@@ -739,8 +739,8 @@ TEST(CodeGen, DoubleBoxReturnSomeRecord) {
         " fun main(io: Io) throws {"
         " let o = make(); io.println(str(o.unwrap().unwrap().x)) }", diag);
     EXPECT_FALSE(diag.hasErrors());
-    EXPECT_CONTAINS(unit.impl, "aura_rt::make_optional<aura_rt::Optional<Point*>*>(_ohx");
-    EXPECT_CONTAINS(unit.impl, "aura_rt::make_optional<Point*>(_ohx");
+    EXPECT_CONTAINS(unit.impl, "aura_rt::make_optional<aura_rt::Optional<Point*>*>(_ox");
+    EXPECT_CONTAINS(unit.impl, "aura_rt::make_optional<Point*>(_ox");
 }
 
 TEST(CodeGen, DoubleBoxAssignSomeRecord) {
@@ -753,8 +753,8 @@ TEST(CodeGen, DoubleBoxAssignSomeRecord) {
         " o = some({x=1,y=2})"
         " io.println(str(o.unwrap().unwrap().x)) }", diag);
     EXPECT_FALSE(diag.hasErrors());
-    EXPECT_CONTAINS(unit.impl, "aura_rt::make_optional<aura_rt::Optional<Point*>*>(_ohx");
-    EXPECT_CONTAINS(unit.impl, "aura_rt::make_optional<Point*>(_ohx");
+    EXPECT_CONTAINS(unit.impl, "aura_rt::make_optional<aura_rt::Optional<Point*>*>(_ox");
+    EXPECT_CONTAINS(unit.impl, "aura_rt::make_optional<Point*>(_ox");
 }
 
 TEST(CodeGen, DoubleBoxValueTypeInt) {
@@ -765,7 +765,7 @@ TEST(CodeGen, DoubleBoxValueTypeInt) {
         " let o: Optional<Optional<int>> = some(5)"
         " io.println(str(o.unwrap().unwrap())) }", diag);
     EXPECT_FALSE(diag.hasErrors());
-    EXPECT_CONTAINS(unit.impl, "aura_rt::make_optional<aura_rt::Optional<int32_t>*>(_ohx");
+    EXPECT_CONTAINS(unit.impl, "aura_rt::make_optional<aura_rt::Optional<int32_t>*>(_ox");
     EXPECT_CONTAINS(unit.impl, "aura_rt::make_optional<int32_t>(_ox");
 }
 
@@ -779,7 +779,7 @@ TEST(CodeGen, DoubleBoxSomeNoneNoDouble) {
         " let o: Optional<Optional<Point>> = some(none())"
         " io.println(str(o.unwrap().is_none())) }", diag);
     EXPECT_FALSE(diag.hasErrors());
-    EXPECT_CONTAINS(unit.impl, "aura_rt::make_optional<aura_rt::Optional<Point*>*>(_ohx");
+    EXPECT_CONTAINS(unit.impl, "aura_rt::make_optional<aura_rt::Optional<Point*>*>(_ox");
     EXPECT_CONTAINS(unit.impl, "aura_rt::make_none<Point*>()");
     EXPECT_NOT_CONTAINS(unit.impl, "make_optional<aura_rt::Optional<Point*>*>(aura_rt::make_optional<Point*>");
 }
@@ -795,7 +795,7 @@ TEST(CodeGen, DoubleBoxOptionalVarNoDouble) {
         " let o: Optional<Optional<Point>> = some(p)"
         " io.println(str(o.unwrap().unwrap().x)) }", diag);
     EXPECT_FALSE(diag.hasErrors());
-    EXPECT_CONTAINS(unit.impl, "aura_rt::make_optional<aura_rt::Optional<Point*>*>(_ohx");
+    EXPECT_CONTAINS(unit.impl, "aura_rt::make_optional<aura_rt::Optional<Point*>*>(_ox");
     // p 已是内层 Optional：不应出现 make_optional<Point*>( 内层装箱
     EXPECT_NOT_CONTAINS(unit.impl, "make_optional<aura_rt::Optional<Point*>*>(aura_rt::make_optional<Point*>");
 }
@@ -811,7 +811,7 @@ TEST(CodeGen, DoubleBoxUnionElementSomeRange) {
         " io.println(str(it.match_is(0))) }", diag);
     EXPECT_FALSE(diag.hasErrors());
     EXPECT_CONTAINS(unit.impl,
-        "aura_rt::make_optional<aura_rt::Variant<aura_rt::Iterator<int32_t>, aura_rt::NoneType>*>(_ohx");
+        "aura_rt::make_optional<aura_rt::Variant<aura_rt::Iterator<int32_t>, aura_rt::NoneType>*>(_ox");
     EXPECT_CONTAINS(unit.impl, "aura_rt::make_variant<aura_rt::Iterator<int32_t>, aura_rt::NoneType>(");
 }
 
@@ -830,7 +830,7 @@ TEST(CodeGen, DoubleBoxNestedOptionalView) {
         " let o: Optional<Optional<Stringer>> = some(r)"
         " io.println(str(o.unwrap().unwrap().to_string())) }", diag);
     EXPECT_FALSE(diag.hasErrors());
-    EXPECT_CONTAINS(unit.impl, "aura_rt::make_optional<aura_rt::Optional<aura_rt::Stringer>*>(_ohx");
+    EXPECT_CONTAINS(unit.impl, "aura_rt::make_optional<aura_rt::Optional<aura_rt::Stringer>*>(_ox");
     // bug-85（方案 B3，2026-09-18）：内层视图类型名随 B3 迁入 runtime 公共头，
     // 由裸名 "Stringer" 变为 "aura_rt::Stringer"（与上一行同源，此前漏改此行）。
     EXPECT_CONTAINS(unit.impl, "aura_rt::make_optional<aura_rt::Stringer>");
@@ -1216,8 +1216,10 @@ TEST(CodeGen, UnionRecordFieldDispatchRootWrapped) {
         " let h: H = { v = p } let got: int = h.v.x }\n",
         diag);
     EXPECT_FALSE(diag.hasErrors());
-    EXPECT_CONTAINS(unit.impl,
-        "aura_rt::GcRootHandle<decltype(_fa_v)> _fa_rh(_fa_v);");
+    // feature-15 S7-B4（G2 点 #6）：`_fa_v` 的根改走帧槽（IIFE 自带 Scope），
+    //   故断言帧槽登记形态（帧号不写死）+ 反向断言旧句柄形态已消失。
+    EXPECT_CONTAINS(unit.impl, ".add((aura_rt::GcObject**)&_fa_v);");
+    EXPECT_NOT_CONTAINS(unit.impl, "_fa_rh(_fa_v);");
 }
 
 TEST(CodeGen, NonUnionFieldAccessUnchanged) {
@@ -1254,12 +1256,15 @@ TEST(CodeGen, UnionMethodCallReceiverEvalWindowHardened) {
     EXPECT_FALSE(diag.hasErrors());
     // 加固形态：参数包 + 接收者在体内绑定并根化
     EXPECT_CONTAINS(unit.impl, "[&](auto&&... _as) -> ");
+    // feature-15 S7-B4（G2 点 #7）：`_dsp_v0` 的根改走帧槽（IIFE 自带 Scope），
+    //   消费点统一走裸名 `_dsp_v0`（帧号不写死）。
+    EXPECT_CONTAINS(unit.impl, ".add((aura_rt::GcObject**)&_dsp_v0);");
+    EXPECT_CONTAINS(unit.impl, "_dsp_v0->index() != 0");
     EXPECT_CONTAINS(unit.impl,
-        "aura_rt::GcRootHandle<std::remove_reference_t<decltype(_dsp_v0)>>"
-        " _dsp_h0(_dsp_v0, aura_rt::GcRootScope::ThreadLocal);");
-    EXPECT_CONTAINS(unit.impl, "_dsp_h0.get()->index() != 0");
-    EXPECT_CONTAINS(unit.impl,
-        "_dsp_h0.get()->get<0>().greet(static_cast<decltype(_as)>(_as)...)");
+        "_dsp_v0->get<0>().greet(static_cast<decltype(_as)>(_as)...)");
+    // negative：旧句柄形态已消失（默认轨 G1|G2 不再声明 `_dsp_h0`）
+    EXPECT_NOT_CONTAINS(unit.impl, "_dsp_h0(_dsp_v0, aura_rt::GcRootScope::ThreadLocal);");
+    EXPECT_NOT_CONTAINS(unit.impl, "_dsp_h0.get()");
     // negative：接收者不再是无根裸引用（旧形态 `auto&& _dsp_v = (obj);` 后直接调方法）
     EXPECT_NOT_CONTAINS(unit.impl, "_dsp_v->get<0>().greet(");
 }

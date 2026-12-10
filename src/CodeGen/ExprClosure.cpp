@@ -117,11 +117,20 @@ std::string CodeGenerator::genGcRootedArgs(
                           << ", aura_rt::GcRootScope::ThreadLocal);\n";
                 }
             } else {
-                // 堆类型：IIFE 内 auto + GcRootHandle
+                // 堆类型：IIFE 内 auto + 根保护
                 inner << "    auto " << vi << " = (" << argExpr << ");\n";
-                inner << "    aura_rt::GcRootHandle<decltype(" << vi << ")> _h"
-                      << hid << "_" << i << "(" << vi
-                      << ", aura_rt::GcRootScope::ThreadLocal);\n";
+                // feature-15 S7-B4（G2 点 #2）：IIFE 内堆实参的根化改走帧槽
+                //   （IIFE 自带 Scope ⇒ 退出即清槽；产物直线代码，运行期每实参只 add 一次）。
+                //   消费点由 `outerFrameSlot[i]` 收口成裸名；旧轨逐字保留句柄声明。
+                if (g2) {
+                    inner << "    _rf_" << currentFrameId_
+                          << ".add((aura_rt::GcObject**)&" << vi << ");\n";
+                    outerFrameSlot[i] = true;
+                } else {
+                    inner << "    aura_rt::GcRootHandle<decltype(" << vi << ")> _h"
+                          << hid << "_" << i << "(" << vi
+                          << ", aura_rt::GcRootScope::ThreadLocal);\n";
+                }
             }
         } else if (deferred[i]) {
             // 未绑定泛型实参：仅绑定值（协程参数因 co_await 语法限制放 IIFE 外），
@@ -179,9 +188,13 @@ std::string CodeGenerator::genGcRootedArgs(
             std::string placeholder = "{" + std::to_string(i) + "}";
             std::string repl;
             if (deferred[i]) {
+                const std::string bare = "_a" + std::to_string(hid) + "_" + std::to_string(i);
+                // feature-15 S7-B4（G2 点 #4）：帧槽模式下保护分支消费裸名；
+                //   旧轨（g2=false）仍是 `_h{hid}_{i}.get()`。
                 repl = prot[i]
-                    ? "_h" + std::to_string(hid) + "_" + std::to_string(i) + ".get()"
-                    : "_a" + std::to_string(hid) + "_" + std::to_string(i);
+                    ? (g2 ? bare
+                          : "_h" + std::to_string(hid) + "_" + std::to_string(i) + ".get()")
+                    : bare;
             } else if (isHeapSemType(args[i].second, &c.tParams) && !isIfaceView(args[i].second)) {
                 // #1：outer 帧槽分支消费裸名 `_a{hid}_{i}`；IIFE 内 `_h` 分支原样 `.get()`
                 repl = outerFrameSlot[i]
@@ -221,8 +234,15 @@ std::string CodeGenerator::genGcRootedArgs(
         const std::string cond = "std::is_convertible_v<decltype(" + vi + "), aura_rt::GcObject*>";
         std::ostringstream s;
         s << "    if constexpr (" << cond << ") {\n";
-        s << "        aura_rt::GcRootHandle<decltype(" << vi << ")> " << hi
-          << "(" << vi << ");\n";
+        // feature-15 S7-B4（G2 点 #4）：延迟判定的保护分支内改走帧槽（IIFE 自带 Scope；
+        //   每个 deferred 实参在生成期展开成一条直线 add）。`else` 分支不登记（与旧轨一致，
+        //   消除 GcRootHandle<int> 假根）。旧轨逐字保留句柄声明。
+        if (g2)
+            s << "        _rf_" << currentFrameId_ << ".add((aura_rt::GcObject**)&"
+              << vi << ");\n";
+        else
+            s << "        aura_rt::GcRootHandle<decltype(" << vi << ")> " << hi
+              << "(" << vi << ");\n";
         prot[k] = true;
         s << genRegion(dIdx + 1, prot);
         prot[k] = false;
