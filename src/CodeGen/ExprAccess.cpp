@@ -67,6 +67,8 @@ std::string CodeGenerator::genMemberAccess(const MemberAccessExpr& e, FunctionGe
             std::ostringstream uout;
             uout << "[&]() -> " << retType << " {\n";
             indentLevel_++;
+            // S7-B0：联合字段访问 IIFE 的清理守卫（旧轨返回空串 ⇒ 产物逐字不变）
+            uout << iifeScopeGuardStmt(indentStr());
             std::string objExpr = genExpr(*e.object, false, c);
             uout << indentStr() << "auto _fa_v = (" << objExpr << ");\n";
             if (hasHeap)
@@ -183,6 +185,8 @@ std::string CodeGenerator::genUnionDispatch(const MethodCallExpr& e,
     const int dspHid = unionDispatchCounter_++;
     out << "[&](auto&&... _as) -> " << retType << " {\n";
     indentLevel_++;
+    // S7-B0：联合分派 IIFE（实参包）的清理守卫（旧轨返回空串 ⇒ 产物逐字不变）
+    out << iifeScopeGuardStmt(indentStr());
     out << indentStr() << "auto&& _dsp_v" << dspHid << " = (" << obj << ");\n";
     out << indentStr() << "aura_rt::GcRootHandle<std::remove_reference_t<decltype(_dsp_v"
         << dspHid << ")>> _dsp_h" << dspHid << "(_dsp_v" << dspHid

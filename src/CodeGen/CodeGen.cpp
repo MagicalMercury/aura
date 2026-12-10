@@ -1281,4 +1281,23 @@ CodeGenerator::FrameIdGuard::~FrameIdGuard() {
     // ⚠️ nextBlockId_ 与 nextFrameSeq_ **不复原**：全局唯一，便于读产物（P2-1）
 }
 
+// ============================================================
+// feature-15 S7-B0：IIFE 清理守卫
+//   IIFE 的 lambda 体是独立 C++ 作用域，但生成时**完全不经 `genBlock`**（各生成点是手拼
+//   `"[&]() -> X* {"`），因此没有块级 `RootFrame::Scope`。若在里面 `_rf_.add(...)`，槽在 IIFE
+//   返回后仍留在外层帧 ⇒ 表达式位于循环中时每次求值累积一个槽 + 保住一个死对象。
+//   · 注入条件与 genBlock 守卫同款：本帧已发 `_rf_<id>`（frameEmitted_）且 G2 组开启；
+//     否则返回空串 ⇒ `--no-frame-roots` 旧轨产物逐字不变（红线 4）。
+//   · 帧归属：挂 `currentFrameId_`。IIFE 在闭包/spawn 体内时该值已由 FrameIdGuard 切到
+//     它自己的帧；在外层函数体内时就是外层帧 —— 两种情形都正确。
+//   · 语义等价性：IIFE 返回时 Scope 析构清槽 ⇒ `return _raw;` 返回的指针「返回后无根」。
+//     旧路径（`GcRootHandle` 在 IIFE 体内析构）同样如此 ⇒ 不是本批引入的新风险。
+// ============================================================
+std::string CodeGenerator::iifeScopeGuardStmt(const std::string& indent) {
+    if (!frameEmitted_ || !useFrameRoot(RootGroup::G2)) return "";
+    return indent + "aura_rt::RootFrame::Scope _rfScope_iife_"
+         + std::to_string(nextBlockId_++) + "(_rf_"
+         + std::to_string(currentFrameId_) + ");\n";
+}
+
 } // namespace Aura

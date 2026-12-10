@@ -149,8 +149,8 @@ std::string CodeGenerator::genRecordToViewIIFE(const std::string& expr,
     if (const std::string nsPrefix = "aura_rt::"; ifaceBaseName.compare(0, nsPrefix.size(), nsPrefix) == 0)
         ifaceBaseName = ifaceBaseName.substr(nsPrefix.size());
     const std::string adName = safeName(recName) + ifaceBaseName;
-    return "[&]() -> auto {\n"
-           "    " + recName + "* _ar = (" + expr + ");\n"
+    return "[&]() -> auto {\n" + iifeScopeGuardStmt("    ")
+           + "    " + recName + "* _ar = (" + expr + ");\n"
            "    aura_rt::GcRootHandle<" + recName + "*> _ah(_ar);\n"
            "    auto* _ad = aura_rt::gcConstruct<" + adName
            + ">(&" + adName + "::desc(), _ah.get());\n"
@@ -204,6 +204,8 @@ std::string CodeGenerator::genOptionalBoxIIFE(const std::string& elemCpp,
     const bool heap = isContainer || isHeapSemType(initExpr.inferredType, &c.tParams);
     std::ostringstream oss;
     oss << "[&]() -> auto {\n";
+    // S7-B0：Optional 装箱 IIFE 的清理守卫（旧轨返回空串 ⇒ 产物逐字不变）
+    oss << iifeScopeGuardStmt("    ");
     oss << "    auto " << ov << " = (" << valueExpr << ");\n";
     if (heap)
         oss << "    aura_rt::GcRootHandle<decltype(" << ov << ")> " << oh
@@ -487,6 +489,8 @@ std::string CodeGenerator::genUnionBoxingImpl(
         initIsHeap = true;
     std::ostringstream oss;
     oss << "[&]() -> auto {\n";
+    // S7-B0：Variant/接口视图装箱 IIFE 的清理守卫（旧轨返回空串 ⇒ 产物逐字不变）
+    oss << iifeScopeGuardStmt("    ");
     oss << "    auto _bx" << bid << " = (" << expr << ");\n";
     if (isIfaceViewVariant) {
         // 缺口 1 修复：接口视图变体用 ViewRoot 包裹（保护 self，不破坏视图）

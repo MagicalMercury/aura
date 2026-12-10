@@ -665,6 +665,8 @@ std::string CodeGenerator::genListExpr(const ListExpr& e, bool isCoroutine, Func
     // IIFE：将多行语句包装为单个表达式
     std::ostringstream oss;
     oss << "[&]() -> aura_rt::Array<" << elemType << ">* {\n";
+    // S7-B0：IIFE 体不经 genBlock ⇒ 无块级 Scope，显式注入（旧轨返回空串 ⇒ 产物逐字不变）
+    oss << iifeScopeGuardStmt("    ");
     oss << "    auto* _raw = aura_rt::Array<" << elemType
         << ">::make(" << e.elements.size() << ");\n";
     oss << "    aura_rt::GcRootHandle<decltype(_raw)> " << var << "(_raw, aura_rt::GcRootScope::ThreadLocal);\n";
@@ -742,6 +744,8 @@ std::string CodeGenerator::genRecordExpr(const RecordExpr& e, bool isCoroutine, 
         std::string var = "_rec_" + std::to_string(idx);
         std::ostringstream oss;
         oss << "[&]() -> " << recType << "* {\n";
+        // S7-B0：record 字面量 IIFE 的清理守卫（旧轨返回空串 ⇒ 产物逐字不变）
+        oss << iifeScopeGuardStmt("    ");
         oss << "    auto* _raw = aura_rt::gc_alloc<" << recType
             << ">(&" << recType << "::_desc);\n";
         oss << "    aura_rt::GcRootHandle<decltype(_raw)> " << var << "(_raw, aura_rt::GcRootScope::ThreadLocal);\n";
@@ -1038,6 +1042,8 @@ std::string CodeGenerator::genAnyElemListExpr(const ListExpr& e, bool isCoroutin
     const std::string var = "_alist_" + std::to_string(idx);
     std::ostringstream oss;
     oss << "[&]() -> aura_rt::Array<aura_rt::reflect::Any>* {\n";
+    // S7-B0：Any 列表 IIFE 的清理守卫（旧轨返回空串 ⇒ 产物逐字不变）
+    oss << iifeScopeGuardStmt("    ");
     oss << "    auto* _raw = aura_rt::Array<aura_rt::reflect::Any>::make("
         << e.elements.size() << ");\n";
     oss << "    aura_rt::GcRootHandle<decltype(_raw)> " << var

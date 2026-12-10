@@ -545,7 +545,8 @@ std::string CodeGenerator::genCallExpr(const CallExpr& e, bool isCoroutine,
                             ? safeName(recName) + "Iterator"
                             : safeName(recName) + ifaceName;
                         arg = "[&]() -> auto {\n"
-                              "    " + recName + "* _ar = (" + arg + ");\n"
+                              + iifeScopeGuardStmt("    ")
+                              + "    " + recName + "* _ar = (" + arg + ");\n"
                               "    aura_rt::GcRootHandle<" + recName + "*> _ah(_ar);\n"
                               "    auto* _ad = aura_rt::gcConstruct<" + adName
                               + ">(&" + adName + "::desc(), _ah.get());\n"

@@ -461,6 +461,11 @@ void CodeGenerator::genSyncForStmt(std::ostream& cpp, const SyncForStmt& stmt, b
     //      本文件唯一的协程上下文 lambda 就在这里（与 change.md CP4 的 `:448` 锚点一致）。
     emitAnonFrame(forBuf, "sync", static_cast<uint32_t>(stmt.line), stmt);
     indentLevel_++;
+    // feature-15 S7-B0：sync-for 的 `addTask([...](auto v, ...) -> task<void> {...}(x, io))`
+    //   捕获列表为空 `[]`，**立即调用也无法引用外层局部** ⇒ 体内引用外层 `_rf_N` 会
+    //   `'_rf_N' is not captured`。必须有自己的帧（与上面 thread 版 :309 对称）。
+    //   旧轨：emitRootFrame 提前 return ⇒ 产物逐字不变。
+    FrameIdGuard _fg(*this, forBuf);
     // 缺口 1：task body 首语句物化 frame-local 句柄（协程 lambda init-capture 存在
     // g++ 暂存窗口 → 首段 GC 后不重定位；物化句柄先于任何 GC 注册、地址固定 → GC
     // 可重定位），body 内 self 恒映射物化句柄；体生成期间隔离外层闭包/方法句柄映射

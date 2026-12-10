@@ -89,6 +89,11 @@ void CodeGenerator::genSpawnStmt(std::ostream& cpp, const SpawnStmt& stmt,
     //   —— 注入点 = lambda 头的 `{` 之后（本行即 `…task<void> {`）⇒ 匿名帧区编号。
     //   🔴 门控：`emitAnonFrame` 内部随 `metaCollector_` 门控（`NullMetadata` ⇒ 零注入）。
     emitAnonFrame(out, "spawn", static_cast<uint32_t>(stmt.line), stmt);
+    // feature-15 S7-B0：块形态 spawn 的协程 lambda 是**逃逸**作用域（提交 sync 域驱动，
+    //   捕获列表不含 `_rf_`）⇒ 必须有自己的帧，否则体内引用外层 `_rf_N` 会
+    //   `'_rf_N' is not captured`（S6-B1 漏项，S7-B0 扫描补）。
+    //   旧轨（--no-frame-roots / 未选组）：emitRootFrame 提前 return ⇒ 产物逐字不变。
+    FrameIdGuard _fg(*this, out);
     // ============================================================
     // 🔴 bug-98（A″，2026-10-02）：块形态 spawn lambda 体**同样不继承**外层 sync
     //    块的「延迟协程调用」语义（与调用形态同一条契约，CodeGen.h:1205）。
@@ -262,6 +267,11 @@ void CodeGenerator::genSpawnCallAsCoro(std::ostream& cpp, const SpawnStmt& stmt,
     //   的协程 lambda 头注入（与块形态①**同款同源**：同一 `emitAnonFrame`）。
     emitAnonFrame(cpp, "spawn(call)", static_cast<uint32_t>(stmt.line), stmt);
     indentLevel_++;
+    // feature-15 S7-B0：调用形态 spawn 的协程 lambda 是**逃逸到 sync 域**的协程 ⇒ 必须有自己的帧
+    //   （与 genSpawnAsThread:726 线程版同款；S6-B1 当时只漏了协程版）。否则 G2 的 IIFE 守卫
+    //   会引用外层 `_rf_N`，而该 lambda 是 `[]` 无捕获 ⇒ `'_rf_N' is not captured` 坏 C++。
+    //   旧轨（--no-frame-roots / 未选组）：emitRootFrame 提前 return ⇒ 产物逐字不变。
+    FrameIdGuard _fg(*this, cpp);
     // ============================================================
     // 🔴 bug-98（A″，2026-10-02）：spawn lambda 体**不继承**外层 sync 块的
     //    「延迟协程调用」语义 —— CodeGen.h:1205 早已把该不变量写成契约，但此前
@@ -414,6 +424,10 @@ void CodeGenerator::genSpawnCallAsThread(std::ostream& cpp, const SpawnStmt& stm
     }
     cpp << "]() mutable {";
     indentLevel_++;
+    // feature-15 S7-B0：调用形态 spawn 的线程 lambda 同样逃逸（提交线程池），捕获列表是
+    //   `[_sp_this=..., freeVars..., &io]` —— 不含 `_rf_N` ⇒ 体内不能引用外层帧。
+    //   S6-B1 只补了块形态线程版（:726），此调用形态漏项 ⇒ 本波补。
+    FrameIdGuard _fg(*this, cpp);
     // #56 §1.8：lambda 体生成期间隔离外层闭包/方法句柄映射（body 内 self → 捕获句柄
     // .get()）；体后恢复。线程版为普通 lambda（非协程），无缺口 1 的协程暂存窗口，
     // 直接映射 init-capture 句柄（move 进线程池队列时注册正确迁移）

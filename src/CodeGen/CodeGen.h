@@ -886,6 +886,13 @@ private:
     // --- 函数体 ---
     void genBlock(std::ostream& cpp, const BlockStmt& block, bool isCoroutine,
                   FunctionGenContext& c, bool opensScope = false);
+    // feature-15 S7-B0：IIFE 清理守卫语句。IIFE 的 lambda 体是独立 C++ 作用域，但**不经
+    //   `genBlock`** ⇒ 没有 `RootFrame::Scope`。块内 `_rf_.add(...)` 的槽在 IIFE 返回后仍留在
+    //   外层帧 ⇒ 表达式在循环里每次求值都累积槽 + 保留死对象（隐蔽资源泄漏）。
+    //   返回空串 = 不注入（旧轨 / 未选 G2 / 本帧未发 `_rf_<id>`）⇒ 旧产物逐字不变。
+    //   帧归属：一律挂 `currentFrameId_` —— IIFE 在闭包/spawn 体内时该值已被 `FrameIdGuard`
+    //   切到它自己的帧，在外层函数体内时就是外层帧（两种情形都正确，无需额外判断）。
+    std::string iifeScopeGuardStmt(const std::string& indent);
     void genFunctionPrologue(std::ostream& cpp, const FunDecl& decl);
     void genFunctionEpilogue(std::ostream& cpp, const FunDecl& decl);
 
@@ -983,9 +990,11 @@ private:
                                                  bool isCoroutine, FunctionGenContext& c);
     // record → 接口视图适配器 view() 预转换 IIFE（提取自 genLetStmt §3.10，供其与 genUnionBoxingImpl 共用）
     // expr: 已生成的 record 指针表达式字符串；recName: record canonicalName；viewCppType: 视图 C++ 类型
-    [[nodiscard]] static std::string genRecordToViewIIFE(const std::string& expr,
-                                                         const std::string& recName,
-                                                         const std::string& viewCppType);
+    // ⚠️ S7-B0：**不再是 static** —— IIFE 体要注入 `iifeScopeGuardStmt()`，需读帧状态
+    //   （`frameEmitted_` / `currentFrameId_` / `nextBlockId_`）。所有调用点都在成员函数内。
+    [[nodiscard]] std::string genRecordToViewIIFE(const std::string& expr,
+                                                  const std::string& recName,
+                                                  const std::string& viewCppType);
 
     // G1：Optional/Union 形参实参装箱（genCallExpr / genMethodCall 共用）。paramCpp 为
     // 形参 C++ 类型名（mapType 产物）：aura_rt::Optional<X>* → genOptionalTargetInit；

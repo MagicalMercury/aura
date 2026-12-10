@@ -213,6 +213,8 @@ std::string CodeGenerator::genBinaryExpr(const BinaryExpr& e, bool isCoroutine,
                 // 用 IIFE + GcRootHandle 包裹每个参数，compact 移动对象后自动更新指针
                 int hid = argHandleCounter_++;
                 std::string result = "[&](){";
+                // S7-B0：concat 多参 IIFE 的清理守卫（紧凑单行 lambda；旧轨空串 ⇒ 产物逐字不变）
+                result += iifeScopeGuardStmt("");
                 for (size_t i = 0; i < chain.size(); ++i) {
                     std::string expr = isStringExprInChain(chain[i])
                                        ? chain[i]

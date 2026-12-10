@@ -85,6 +85,9 @@ std::string CodeGenerator::genGcRootedArgs(
     std::ostringstream outer;  // 协程调用时，非堆参数声明到 IIFE 外
     std::ostringstream inner;  // IIFE 内：堆参数 + 非协程非堆参数
     inner << "[&]() -> auto {\n";
+    // S7-B0：GC 根化实参 IIFE 的清理守卫（旧轨返回空串 ⇒ 产物逐字不变）。
+    //   本 IIFE 体内含 #1/#2/#4 三个 G2 点（`_h{hid}_{i}`，含 if constexpr 延迟分支）。
+    inner << iifeScopeGuardStmt("    ");
     std::vector<size_t> deferredIndices;   // 需 if constexpr 延迟判定的实参下标（保序）
     for (size_t i = 0; i < args.size(); ++i) {
         auto& [argExpr, type] = args[i];
