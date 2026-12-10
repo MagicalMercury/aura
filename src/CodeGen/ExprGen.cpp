@@ -148,7 +148,11 @@ bool CodeGenerator::funcTypeHasOwnUnboundGeneric(const FuncSemType* f,
                 // `fun (io2: Io)` 被推出 CallableObj 新路径、F 域也不收 ⇒ 落到永久防御断言
                 // 「removed old-path generator」内部错误（bug-125）。
                 // 判据：registry 命中即具体内置类型（模板形参名不可能与内置类型名同名）。
-                if (BuiltinRegistry::get().findType(g->name)) return false;
+                // bug-136 收口：改为调用**单点谓词**（BuiltinRegistry.h）。判据仍是
+                // 「registry 注册的具体具名类型」，与门内的 `resolvedName.empty()` 合取后
+                // 等价于原来的 `findType(...)`——能落到这里的 GenericSemType 名字必然属于
+                // `BuiltinPrim::Other`（基础类型走 PrimSemType、Any/Callable 有专属载体）。
+                if (isBuiltinConcreteTypeName(g->name)) return false;
                 if (tParams) {
                     for (auto& tp : *tParams)
                         if (tp == g->name) return false;

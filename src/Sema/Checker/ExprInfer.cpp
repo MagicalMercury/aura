@@ -710,17 +710,17 @@ bool SemAnalyzer::containsUnresolvedGeneric(const SemType* t) const {
         for (auto& layer : fnGenericStack_)
             if (std::find(layer.begin(), layer.end(), g->name) != layer.end())
                 return false;
-        // feature-21 P8 s2-fix3（缺陷 2）：内置**非泛型**类型（reflect.aurai 的句柄视图 /
-        // 运行期值类型）在 Sema 里同样是 `GenericSemType{name, resolvedName=""}` ——
-        // 它们不是「未绑定泛型参数」。旧逻辑只看 fnGenericStack_ ⇒
-        // `fun takeT(x: Any) -> Type { return x.type(); }` 的返回类型 Type 被判未绑定
-        // ⇒ 调用 `takeT(5)` 误报 "cannot infer type parameter(s)"。
-        // 判据：无 resolvedName + 名字 ∈ reflect.aurai 声明的非泛型类型集合 ⇒ 已解析。
+        // 内置**具体**类型（`Io` / `Path` / `Mutex` / `VariantSpec` …，registry 的
+        // `BuiltinPrim::Other` 条目）在 Sema 里同样是 `GenericSemType{name, resolvedName=""}`
+        // —— 它们不是「未绑定泛型参数」：
+        //   · feature-21 P8 s2-fix3：`fun takeT(x: Any) -> Type { return x.type(); }` 的返回
+        //     类型 Type 被误判未绑定 ⇒ 调用 `takeT(5)` 误报 "cannot infer type parameter(s)"；
+        //   · bug-136：同一判据对 `Path` / `Io` / `VariantSpec` 等 13 个同族类型全裸露
+        //     （旧版这里硬编码 6 个名字的集合，且其中 "Any" 是死条目）。
+        // ⇒ 改为调用**单点谓词**（BuiltinRegistry.h）。判据只认 registry 的
+        //   `BuiltinPrim::Other`，新增内置类型自动生效，不再需要维护名单。
         // （放在 fnGenericStack_ 之后：用户显式泛型参数同名时仍按「可引用」处理。）
-        static const std::set<std::string> kBuiltinNonGenericTypes = {
-            "Type", "Field", "Method", "Entry", "Any", "Config",
-        };
-        if (kBuiltinNonGenericTypes.contains(g->name)) return false;
+        if (isBuiltinConcreteTypeName(g->name)) return false;
         return true;
     }
     if (auto* l = dynamic_cast<const ListSemType*>(t))
@@ -758,8 +758,14 @@ bool SemAnalyzer::containsUnboundGenericParam(const SemType* t) const {
     // feature-21 P8：Any 的 inner 递归（空 inner = 动态 Any，不是未绑定泛型）
     if (auto* a = dynamic_cast<const AnySemType*>(t))
         return containsUnboundGenericParam(a->inner.get());
-    if (auto* g = dynamic_cast<const GenericSemType*>(t))
-        return g->resolvedName.empty();   // 裸泛型变量（无 resolvedName）→ 未绑定
+    if (auto* g = dynamic_cast<const GenericSemType*>(t)) {
+        if (!g->resolvedName.empty()) return false;               // 已实例化
+        // bug-136：内置具体类型（registry `BuiltinPrim::Other`，如 Path/Io/Mutex/VariantSpec）
+        // 不是「裸泛型变量」——否则 `[Path]` 之类的声明元素类型会被当成需替换的泛型。
+        // 判据走单点谓词，与 containsUnresolvedGeneric / collectGenericNames 同源。
+        if (isBuiltinConcreteTypeName(g->name)) return false;
+        return true;                                              // 裸泛型变量（无 resolvedName）→ 未绑定
+    }
     if (auto* l = dynamic_cast<const ListSemType*>(t))
         return containsUnboundGenericParam(l->elementType.get());
     if (auto* o = dynamic_cast<const OptionalSemType*>(t))
@@ -834,9 +840,15 @@ bool SemAnalyzer::sameShapeWithUnbound(const SemType* target, const SemType* sou
 void SemAnalyzer::collectGenericNames(const SemType* t, std::vector<std::string>& out) {
     if (!t) return;
     if (auto* g = dynamic_cast<const GenericSemType*>(t)) {
-        if (g->resolvedName.empty())
+        if (g->resolvedName.empty()) {
+            // bug-136：内置具体类型（registry `BuiltinPrim::Other`，如 Path/Io/VariantSpec）
+            // **不得**当泛型名收集 —— 否则它会被灌进 fnGenericStack_，让「签名里出现过该名字」
+            // 变成「可引用泛型」的掩盖条件（v11 通过 / v12 报错即此因），并污染
+            // CallInfer 的 unboundFromFormal 启发式。判据走单点谓词。
+            if (isBuiltinConcreteTypeName(g->name)) return;
             if (std::find(out.begin(), out.end(), g->name) == out.end())
                 out.push_back(g->name);
+        }
         return;
     }
     if (auto* l = dynamic_cast<const ListSemType*>(t)) return collectGenericNames(l->elementType.get(), out);

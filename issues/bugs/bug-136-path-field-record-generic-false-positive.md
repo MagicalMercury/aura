@@ -3,7 +3,7 @@ type: bug_report
 module: src/Sema（`containsUnresolvedGeneric` 的内置类型白名单）
 sub_module: `ExprInfer.cpp:700-724` / 调用点误报 `CallInfer.cpp:259-262`
 status:
-  - pending_fix
+  - fixed
 severity:
   - medium
 discover_date: 2026-12-10
@@ -18,7 +18,7 @@ tags:
   - false-positive
 ---
 
-# [ ] bug-136 —— record 字段类型为内置 `Path` 时，该 record 作函数返回类型 ⇒ 调用点误报 `cannot infer type parameter(s)`
+# [x] bug-136 —— record 字段类型为内置 `Path` 时，该 record 作函数返回类型 ⇒ 调用点误报 `cannot infer type parameter(s)`
 
 > **一句话摘要**：`containsUnresolvedGeneric` 对「Sema 形态为 `GenericSemType{name, resolvedName=""}`」的内置
 > 非泛型类型只认一份**硬编码白名单**（`Type/Field/Method/Entry/Any/Config`），漏了 `Path` 等
@@ -133,11 +133,11 @@ error: cannot infer type parameter(s) in call to 'mkBoxed'; bind them via concre
 
 ## 6. 回归验证清单（Regression Checklist，修复时填）
 
-- [ ] `v1_repro.aura` 编译通过
-- [ ] `v2`–`v5` 仍全部通过（防误伤）
-- [ ] `aura_tests` 全绿（基线 1982）
-- [ ] `used/1..6` 6/6
-- [ ] 泛型相关既有用例（`SemaGenerics.*` / `SemaWhere.*`）全绿
+- [x] `v1_repro.aura` 编译通过（rc 1 → 0）
+- [x] `v2`–`v5` 仍全部通过（防误伤）
+- [x] `aura_tests` 全绿（1987 / 1987，含新增 5 条）
+- [x] `used/1..6` 6/6
+- [x] 泛型相关既有用例（`SemaGenerics.*` 73 passed / 0 failed）全绿
 
 ## 7. 附加资源与产物
 
@@ -149,3 +149,66 @@ error: cannot infer type parameter(s) in call to 'mkBoxed'; bind them via concre
 ---
 
 **当前状态**：`2026-12-10` 调研完成（待修复；本批仅登记）
+
+---
+
+## 8. 修复记录（方案 A′：单点谓词 + 3 消费点/3 硬编码收口）
+
+**修复日期**：2026-12-10 ｜ **依据**：`scripts/bug136_decouple_research.md` ｜ **实施**：f15-impl
+
+### 8.1 改动清单
+
+| 文件 | 改动 |
+| :--- | :--- |
+| `src/Sema/BuiltinRegistry.h:440-458` | **新增单点谓词** `Aura::isBuiltinConcreteTypeName(name)`：`findType(name) && primKind == BuiltinPrim::Other`（与 `TypeResolution.cpp:250-251` 同口径；放在 registry 旁 ⇒ Sema/CodeGen 共用一份，不加跨层 include） |
+| `src/Sema/Checker/ExprInfer.cpp:707-724` | `containsUnresolvedGeneric`：**删除** `kBuiltinNonGenericTypes` 6 名硬编码 → 谓词（顺序仍在 `fnGenericStack_` 之后） |
+| `src/Sema/Checker/ExprInfer.cpp:756-773` | `containsUnboundGenericParam`：`resolvedName.empty()` 后加谓词排除（内置具体类型不是「裸泛型变量」） |
+| `src/Sema/Checker/ExprInfer.cpp:836-850` | `collectGenericNames`：内置具体类型**不再**被收集为泛型名（否则灌进 `fnGenericStack_` 造成掩盖 + 污染 `unboundFromFormal`） |
+| `src/Sema/Checker/TypeResolver.cpp:38-52` | `undefined type` 兜底的 `Io`/`Path` 手写排除 → 谓词（基础类型 5 名保留，它们不在谓词口径内） |
+| `src/CodeGen/ExprGen.cpp:150-158` | bug-125 的 `BuiltinRegistry::get().findType(...)` → 谓词（等价收口：能落到该处的 `GenericSemType` 名字必属 `Other`） |
+| `test/sema/test_sema_builtin_concrete_type.cpp`（新增） | 5 条用例：Path 字段通过 / Mutex 字段通过 / Io 字段通过（回归守卫）/ **真泛型仍被拒（反例）** / 谓词口径直测 |
+
+**刻意没改的一处（附证据）**：`src/CodeGen/ExprGen.cpp:117-121` 的 `g->name != "Iterator"` 特例。
+`isUnboundGenericSemType` 的结果经 `isDeferredGcRoot` 决定「是否延迟到 C++ 编译期判定根化」，
+而 `isHeapSemType`（`ExprGen.cpp:74-86`）对未知 `GenericSemType` **默认 true** ⇒ 若这里改用谓词
+（把 `Io`/`Path`/`Mutex`/`channel`/`sync.Channel` 一并判为「非未绑定泛型」），这些类型的
+deferred 判定会翻转，直接改变 CodeGen 形态（Path 是值类型，会出现 `GcRootHandle<aura_rt::Path>` 类坏 C++）。
+**不属本缺陷判据，按红线不扩大。**
+
+### 8.2 探针矩阵（`scripts/bug136_repro/`，10 个，逐个 `aurac -S`）
+
+| 探针 | 修复前 rc | 修复后 rc | 结论 |
+| :--- | :-: | :-: | :--- |
+| `v1_repro` | 1 | **0** | ✅ 本缺陷修复 |
+| `v12_no_masking_no_param` | 1 | **0** | ✅ 同因第二例（无签名掩盖形态） |
+| `v11_masking_with_param` | 0 | 0 | ✅ 掩盖形态仍通过 |
+| `v7_io_field` | 0 | 0 | ✅ 不变 |
+| `v13_any_field` | 0 | 0 | ✅ 不变（`AnySemType` 专属载体） |
+| `v2_not_called_ok` / `v3_string_field_ok` / `v4_path_param_ok` / `v5_direct_construct_ok` | 0 | 0 | ✅ 不误伤 |
+| `v8_user_path_shadow` | 1 | 1 | ✅ 不变（用户同名遮蔽，已单列 bug-137） |
+
+### 8.3 验收
+
+- `aura_tests`：**1987 / 1987 passed, 0 failed**（1982 + 新增 5）
+- `--filter=SemaGenerics`：73 passed / 0 failed（真泛型路径无回归）
+- harness：`PASS=11 DIFF=0 COMPILE_FAIL=0 UNRESOLVED=4 TIMEOUT=0`，54.4s（new 轨 hash 与本改动前**完全一致** ⇒ 纯诊断修复、零代码生成影响）
+- `used/1..6`：6/6
+
+### 8.4 「收口」自查（grep 证据）
+
+- `kBuiltinNonGenericTypes` 全仓 **0 命中**（`grep src/Sema src/CodeGen`）。
+- `isBuiltinConcreteTypeName` 命中 6 处：定义 1（`BuiltinRegistry.h:456`）+ 消费 5
+  （`ExprInfer.cpp:723/766/848`、`TypeResolver.cpp:48`、`ExprGen.cpp:155`）。
+- 仍存在的**单类型语义**判断（**不是**内置类型名单，本次不动）：
+  `BodyChecker.cpp:158` `g->name == "Io"`、`ExprMethodCall.cpp:395` `typeName == "Path"`、
+  `ExprMethodCall.cpp:1024` `g->name == "VariantSpec"`、`StmtLet.cpp:902` `nt->name == "Path"`。
+- 谓词口径直测已入单测（`PredicateCoversRegistryOtherKinds`：15 个 true / 10 个 false）。
+
+### 8.5 遗留
+
+1. **数据结构层根治（方案 B）**：给 `GenericSemType` 加 `bool isBuiltinConcrete`（唯一设置点
+   `SemTypeUtils.cpp:114-118`，clone 必须复制、equals 不参与）⇒ 本修复的 3 个消费点届时各改 1 行。
+   建议另开一个小 feature（约半天）。
+2. 用户 `type Path` 静默无效 ⇒ **bug-137**（已登记，`pending_fix`）。
+3. `VariantSpec` 字段形态未能造出「可构造值」的探针（reflect 无 `typeOf` 入口）⇒ 其覆盖由
+   `PredicateCoversRegistryOtherKinds` 单测（直测谓词）承担，未做端到端探针。

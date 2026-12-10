@@ -35,10 +35,17 @@ std::unique_ptr<SemType> SemAnalyzer::resolveType(const TypeExpr& astType) {
             n->namespacePrefix.size() == 1 && n->namespacePrefix[0] == "sync") {
             result = resolveNamedType(n->name);
         }
-        // 未找到类型 → 报错（Io/Path 为内置能力类型，由 CodeGen 注册）
+        // 未找到类型 → 报错。
+        // 基础类型（int/float/bool/string/None）与内置具体类型（registry 的
+        // `BuiltinPrim::Other`：Io / Path / Mutex / VariantSpec …）都会被
+        // `resolveNamedType` 命中（`SemTypeUtils.cpp:429-432` 的 registry 优先），
+        // 正常到不了这里；下面的排除只是兜底。
+        // bug-136 收口：`Io`/`Path` 的手写排除改走**单点谓词**（BuiltinRegistry.h），
+        // 不再维护第二份内置类型名单。
         if (dynamic_cast<const ErrorSemType*>(result.get()) &&
             fullName != "None" && fullName != "int" && fullName != "float" &&
-            fullName != "bool" && fullName != "string" && fullName != "Io" && fullName != "Path") {
+            fullName != "bool" && fullName != "string" &&
+            !isBuiltinConcreteTypeName(fullName)) {
             error(n->line, n->col, "undefined type '" + fullName + "'");
         }
         // 若有名称类型且有泛型实参（如 Tree<int>），用 substitute 将泛型形参替换为实参

@@ -437,4 +437,25 @@ private:
     }
 };
 
+// ============================================================
+// 单点谓词：「该名字是 registry 注册的**内置具体（非泛型）类型**」
+//
+// 为什么需要它（bug-136）：`Io` / `Path` / `Mutex` / `VariantSpec` 等内置类型在 Sema 里的
+//   类型对象是 `GenericSemType{name, resolvedName=""}`（唯一产生点
+//   `SemTypeUtils.cpp:114-118` 的 `BuiltinPrim::Other` 分支）—— 与「真·未绑定泛型参数」
+//   （`SemTypeUtils.cpp:467-471`）**形态完全相同**，下游只能靠名字区分。
+//   本谓词是该事实的**唯一真源**：Sema / CodeGen 的消费点必须调用它，
+//   不得再手写名单（feature-15「single-point predicates」原则）。
+//
+// 判据与 `TypeResolution.cpp:250-251` 的既有口径一致：只认 `BuiltinPrim::Other`。
+//   基础类型（int/float/bool/string）走 `PrimSemType`、`None` 走 `NoneSemType`、
+//   `Any`/`Callable` 有专属载体（`AnySemType`/`CallableSemType`），都不会进
+//   `GenericSemType` 分支 ⇒ 若把判据放宽成 `findType(name) != nullptr`，
+//   「内置具体具名类型」的语义就不精确了（未来容易误用）。
+// ============================================================
+inline bool isBuiltinConcreteTypeName(const std::string& name) {
+    const BuiltinTypeInfo* ti = BuiltinRegistry::get().findType(name);
+    return ti != nullptr && ti->primKind == BuiltinPrim::Other;
+}
+
 } // namespace Aura
