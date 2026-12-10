@@ -148,3 +148,73 @@ TEST(SemaChannel, SyncChannelForInInThread) {
         diag);
     EXPECT_FALSE(diag.hasErrors());
 }
+
+// ============================================================
+// bug-135 —— `sync` 块体内「spawn + 阻塞消费」⇒ 必然死锁
+//
+// 机制：sync 块体内联在调用方协程里（StmtSync.cpp:118-127），块内 spawn 任务
+//       要到**块出口**的 wait_all() 才启动（sync_context.h:91-93 / 153-158）
+//       ⇒ 块体内直接阻塞等待这些生产者 = 永远等不到。
+// 判据两级，缺一不报；消费者写在 spawn 任务体内 / sync thread 块内 / 块内无 spawn
+// 的三种写法一律不能报（feature-15 变体 b / c / e）。
+// ============================================================
+TEST(SemaChannel, SyncBodySpawnPlusChannelBlockingRejected) {
+    // 命中必须报错，且消息点明 deadlock
+
+    // ① receive() 形态（bug-135 最小复现）
+    {
+        Aura::DiagnosticEngine diag;
+        analyzeSource(
+            "fun main(io: Io) {"
+            " let ch: sync.Channel<int> = sync.Channel(4);"
+            " sync { spawn (ch: sync.Channel<int>) { ch.send(1); ch.close() }"
+            " let v = ch.receive() } }",
+            diag);
+        EXPECT_TRUE(diag.hasErrors());
+        bool deadlockMsg = false;
+        for (auto& m : diag.errorMessages())
+            if (m.find("deadlock") != std::string::npos) deadlockMsg = true;
+        EXPECT_TRUE(deadlockMsg);
+    }
+
+    // ② for-in 形态（feature-15 harness 的原始形态）
+    {
+        Aura::DiagnosticEngine diag;
+        analyzeSource(
+            "fun main(io: Io) {"
+            " let ch: sync.Channel<int> = sync.Channel(4);"
+            " sync { spawn (ch: sync.Channel<int>) { ch.send(1); ch.close() }"
+            " for v in ch { io.println(str(v)) } } }",
+            diag);
+        EXPECT_TRUE(diag.hasErrors());
+        bool deadlockMsg = false;
+        for (auto& m : diag.errorMessages())
+            if (m.find("deadlock") != std::string::npos) deadlockMsg = true;
+        EXPECT_TRUE(deadlockMsg);
+    }
+}
+
+TEST(SemaChannel, SyncBodyChannelLoopWithoutSpawnAccepted) {
+    // 防误报（变体 e）：块内 for-in 但**块内无 spawn**（channel 已在块外填满并 close）⇒ 合法
+    Aura::DiagnosticEngine diag;
+    analyzeSource(
+        "fun main(io: Io) {"
+        " let ch: sync.Channel<int> = sync.Channel(4);"
+        " ch.send(1); ch.close();"
+        " sync { for v in ch { io.println(str(v)) } } }",
+        diag);
+    EXPECT_FALSE(diag.hasErrors());
+}
+
+TEST(SemaChannel, SpawnTaskBodyChannelLoopAccepted) {
+    // 防误报（变体 b）：消费者写在 spawn 任务体内 ⇒ 正确写法（used/5.aura K23 同形）
+    Aura::DiagnosticEngine diag;
+    analyzeSource(
+        "fun main(io: Io) {"
+        " let ch: sync.Channel<int> = sync.Channel(4);"
+        " sync {"
+        " spawn (ch: sync.Channel<int>) { ch.send(1); ch.close() }"
+        " spawn (ch: sync.Channel<int>, io: Io) { for v in ch { io.println(str(v)) } } } }",
+        diag);
+    EXPECT_FALSE(diag.hasErrors());
+}

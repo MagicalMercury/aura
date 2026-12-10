@@ -41,6 +41,12 @@ static bool isSameLockExpr(const ASTNode* a, const ASTNode* b) {
     return false;
 }
 
+namespace {
+// bug-135：块体「spawn + 阻塞消费」死锁扫描（实现在文件下方的匿名命名空间，
+// 因为需要 StmtWalker/ExprWalker 的完整访问器；此处前置声明供 checkSyncStmt 使用）。
+const ASTNode* syncBodySpawnBlockDeadlockNode(const BlockStmt& body);
+} // namespace
+
 void SemAnalyzer::checkSyncStmt(const SyncStmt& stmt) {
     // sync thread 分支：多线程模式
     if (stmt.isThread) {
@@ -64,6 +70,19 @@ void SemAnalyzer::checkSyncStmt(const SyncStmt& stmt) {
     SyncBoundaryGuard bg(*this, "sync");
     ScopedValue<bool> g(insideSync_, true);
     if (stmt.body) checkBlock(*stmt.body);
+
+    // bug-135：块体「spawn + 阻塞消费」⇒ 必然死锁，必须给诊断。
+    // ⚠️ 顺序要求：必须在 checkBlock() 之后（扫描依赖已写好的 inferredType）。
+    // ⚠️ 只在**非 thread** 分支做：`sync thread` / `sync thread for` 走真线程池，
+    //    块体内阻塞消费合法（早在上方 isThread 分支 return，天然不会走到这里）。
+    if (stmt.body) {
+        if (const ASTNode* blockingNode = syncBodySpawnBlockDeadlockNode(*stmt.body)) {
+            error(*blockingNode,
+                  "sync block body cannot block on a channel while it also spawns producers"
+                  " — spawn tasks do not start until the block exits, so this would deadlock"
+                  " (move the consumer into a spawn task)");
+        }
+    }
 }
 
 void SemAnalyzer::checkSyncForStmt(const SyncForStmt& stmt) {
@@ -345,6 +364,161 @@ struct SpawnBodyScanner {
         return false;
     }
 };
+
+// ============================================================
+// bug-135 — `sync` 块体「spawn + 阻塞消费」死锁扫描器
+//
+// 语义依据（非猜测）：
+//   - 块体内联：CodeGen `src/CodeGen/StmtSync.cpp:118-127`「sync { } / sync(max=N) { }」
+//     把块体**直接展开在调用方协程里**，块尾才 `co_await _ctx.wait_all()`；
+//   - 任务只收集不启动：`runtime/builtin/sync_context.h:91-93` `addTask()` 仅 push_back，
+//     `:153-158` `wait_all()` 才逐项 `co_await` ⇒ **spawn 的启动时刻 = 块出口**。
+//   ⇒ 块体内直接阻塞等待这些生产者**必然死锁**（`sync_context.h:123-128` 的注释亦点明
+//     「sync 跑在主协程上，阻塞会卡死事件循环」）。
+//
+// 判据两级，**缺一不报**：
+//   ① 块体内存在 SpawnStmt（任意形态；if/while/for/match/try 等内联分支内也算）
+//   ② 块体内存在阻塞消费：`for v in <channel>` 或 `<channel>.receive()`
+//
+// 扫描边界（防误报——变体 b/c/e 必须保持沉默）：
+//   - **不下潜** spawn 任务体：消费者写在 spawn 任务里是**正确**写法（used/5.aura K23）；
+//     spawn 的显式实参在外层域求值，仍照常扫；
+//   - **不下潜**嵌套 SyncStmt / SyncForStmt：各自独立同步域，内层自会判定
+//     （`sync thread` 走真线程池，本就不在诊断范围内）；
+//   - **不下潜** FunExpr 体：宁漏勿误；
+//   - if/while/for/loop/match/try 的**内联**体照常下潜。
+// ============================================================
+bool isChannelSemType(const SemType* t) {
+    if (!t) return false;
+    if (auto* g = dynamic_cast<const GenericSemType*>(t))
+        return g->name == "channel" || g->name == "sync.Channel";
+    return false;
+}
+
+struct SyncBodyBlockingScanner {
+    bool hasSpawn = false;                  // ① 命中
+    const ASTNode* blockingNode = nullptr;  // ② 首个命中节点（报错定位）
+
+    bool scanStmt(const Stmt& st) { return StmtWalker<SyncBodyBlockingScanner>::walk(st, *this); }
+    bool scanExpr(const ASTNode& e) { return ExprWalker<SyncBodyBlockingScanner>::walk(e, *this); }
+
+    // ---------------- 语句 ----------------
+    bool visit(const BlockStmt& n, SyncBodyBlockingScanner& self) {
+        for (auto& x : n.stmts) if (x) self.scanStmt(*x);
+        return false;
+    }
+    bool visit(const SpawnStmt& n, SyncBodyBlockingScanner& self) {
+        self.hasSpawn = true;                       // ① 命中
+        // 实参在外层域求值 ⇒ 照常扫；任务体（body）**不下潜**（变体 b 合法）
+        for (auto& a : n.args) if (a) self.scanExpr(*a);
+        if (n.callExpr) self.scanExpr(*n.callExpr);
+        return false;
+    }
+    bool visit(const ForStmt& n, SyncBodyBlockingScanner& self) {
+        if (!self.blockingNode && n.iterable && isChannelSemType(n.iterable->inferredType))
+            self.blockingNode = &n;                 // ② 命中：for v in <channel>
+        if (n.iterable) self.scanExpr(*n.iterable);
+        if (n.body) self.scanStmt(*n.body);
+        return false;
+    }
+    bool visit(const WhileStmt& n, SyncBodyBlockingScanner& self) {
+        if (n.condition) self.scanExpr(*n.condition);
+        if (n.body) self.scanStmt(*n.body);
+        return false;
+    }
+    bool visit(const LoopStmt& n, SyncBodyBlockingScanner& self) {
+        if (n.body) self.scanStmt(*n.body);
+        return false;
+    }
+    bool visit(const IfStmt& n, SyncBodyBlockingScanner& self) {
+        if (n.condition) self.scanExpr(*n.condition);
+        if (n.thenBranch) self.scanStmt(*n.thenBranch);
+        for (auto& ei : n.elseIfs) {
+            if (ei.condition) self.scanExpr(*ei.condition);
+            if (ei.body) self.scanStmt(*ei.body);
+        }
+        if (n.elseBranch) self.scanStmt(*n.elseBranch);
+        return false;
+    }
+    bool visit(const TryCatchStmt& n, SyncBodyBlockingScanner& self) {
+        if (n.tryBody) self.scanStmt(*n.tryBody);
+        if (n.catchBody) self.scanStmt(*n.catchBody);
+        return false;
+    }
+    bool visit(const MatchStmt& n, SyncBodyBlockingScanner& self) {
+        if (n.expr) self.scanExpr(*n.expr);
+        for (auto& c : n.cases)
+            if (c.body) {
+                if (auto* cb = dynamic_cast<const BlockStmt*>(c.body.get())) self.scanStmt(*cb);
+                else self.scanExpr(*c.body);
+            }
+        return false;
+    }
+    bool visit(const LetDecl& n, SyncBodyBlockingScanner& self) {
+        if (n.initializer) self.scanExpr(*n.initializer);
+        return false;
+    }
+    bool visit(const ConstDecl& n, SyncBodyBlockingScanner& self) {
+        if (n.initializer) self.scanExpr(*n.initializer);
+        return false;
+    }
+    bool visit(const ReturnStmt& n, SyncBodyBlockingScanner& self) {
+        if (n.expr) self.scanExpr(*n.expr);
+        return false;
+    }
+    bool visit(const ThrowStmt& n, SyncBodyBlockingScanner& self) {
+        if (n.expr) self.scanExpr(*n.expr);
+        return false;
+    }
+    bool visit(const ExprStmt& n, SyncBodyBlockingScanner& self) {
+        if (n.expr) self.scanExpr(*n.expr);
+        return false;
+    }
+    // 嵌套同步域：独立判定，本层不越界（`sync thread` 合法 ⇒ 不能把它的语句算到外层）
+    bool visit(const SyncStmt&, SyncBodyBlockingScanner&) { return false; }
+    bool visit(const SyncForStmt&, SyncBodyBlockingScanner&) { return false; }
+    bool visit(const BreakStmt&, SyncBodyBlockingScanner&) { return false; }
+    bool visit(const ContinueStmt&, SyncBodyBlockingScanner&) { return false; }
+
+    // ---------------- 表达式 ----------------
+    bool visit(const MethodCallExpr& n, SyncBodyBlockingScanner& self) {
+        if (!self.blockingNode && n.method == "receive"
+            && n.object && isChannelSemType(n.object->inferredType))
+            self.blockingNode = &n;                 // ② 命中：<channel>.receive()
+        if (n.object) self.scanExpr(*n.object);
+        for (auto& a : n.args) if (a) self.scanExpr(*a);
+        return false;
+    }
+    // 闭包体：可能逃逸到别处调用，也可能就地调用 —— 宁漏勿误，不下潜
+    bool visit(const FunExpr&, SyncBodyBlockingScanner&) { return false; }
+
+    bool visit(const BinaryExpr& n, SyncBodyBlockingScanner& self) { if (n.left) self.scanExpr(*n.left); if (n.right) self.scanExpr(*n.right); return false; }
+    bool visit(const UnaryExpr& n, SyncBodyBlockingScanner& self) { if (n.operand) self.scanExpr(*n.operand); return false; }
+    bool visit(const CallExpr& n, SyncBodyBlockingScanner& self) { if (n.callee) self.scanExpr(*n.callee); for (auto& a : n.args) if (a) self.scanExpr(*a); return false; }
+    bool visit(const MemberAccessExpr& n, SyncBodyBlockingScanner& self) { if (n.object) self.scanExpr(*n.object); return false; }
+    bool visit(const IndexExpr& n, SyncBodyBlockingScanner& self) { if (n.object) self.scanExpr(*n.object); if (n.index) self.scanExpr(*n.index); return false; }
+    bool visit(const AssignExpr& n, SyncBodyBlockingScanner& self) { if (n.target) self.scanExpr(*n.target); if (n.value) self.scanExpr(*n.value); return false; }
+    bool visit(const ErrorPropagationExpr& n, SyncBodyBlockingScanner& self) { if (n.expr) self.scanExpr(*n.expr); return false; }
+    bool visit(const PipeExpr& n, SyncBodyBlockingScanner& self) { if (n.left) self.scanExpr(*n.left); if (n.right) self.scanExpr(*n.right); return false; }
+    bool visit(const ConditionalExpr& n, SyncBodyBlockingScanner& self) { if (n.cond) self.scanExpr(*n.cond); if (n.thenBranch) self.scanExpr(*n.thenBranch); if (n.elseBranch) self.scanExpr(*n.elseBranch); return false; }
+    bool visit(const ListExpr& n, SyncBodyBlockingScanner& self) { for (auto& e : n.elements) if (e) self.scanExpr(*e); return false; }
+    bool visit(const RecordExpr& n, SyncBodyBlockingScanner& self) { for (auto& f : n.fields) if (f.value) self.scanExpr(*f.value); return false; }
+    bool visit(const Identifier&, SyncBodyBlockingScanner&) { return false; }
+    bool visit(const IntLiteral&, SyncBodyBlockingScanner&) { return false; }
+    bool visit(const FloatLiteral&, SyncBodyBlockingScanner&) { return false; }
+    bool visit(const StringLiteral&, SyncBodyBlockingScanner&) { return false; }
+    bool visit(const BoolLiteral&, SyncBodyBlockingScanner&) { return false; }
+    bool visit(const NoneLiteral&, SyncBodyBlockingScanner&) { return false; }
+};
+
+// bug-135：命中「块体内既有 spawn、又有阻塞消费」⇒ 返回阻塞节点（报错定位）；否则 nullptr。
+// 必须在 checkBlock() **之后**调用 —— 依赖 inferExpr() 已写到节点上的 inferredType
+// （src/Sema/Checker/ExprInfer.cpp:78-83），不重复推断、不产生第二次诊断。
+const ASTNode* syncBodySpawnBlockDeadlockNode(const BlockStmt& body) {
+    SyncBodyBlockingScanner sc;
+    for (auto& s : body.stmts) if (s) sc.scanStmt(*s);
+    return sc.hasSpawn ? sc.blockingNode : nullptr;
+}
 
 } // namespace
 
