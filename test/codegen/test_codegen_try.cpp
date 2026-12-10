@@ -255,7 +255,15 @@ TEST(CodeGenTry, EscapeStringLiteralIsUsedForFile) {
     //   而该「本阶段」正是被 P3 §3.9 终结的阶段 ⇒ 旧断言必然失配。
     //   本用例单文件（moduleIdx=0）且仅 1 个 throw ⇒ site = localSeq = 0（未超界、不 clamp）。
     //   下仅断言**形态**，不写死具体数字（数字随 throw 点顺序变）。
-    EXPECT_CONTAINS(impl, "_hk.get(), _hm.get(), nullptr, _f, ");   // 6 参显式构造 + file 在位
+    // feature-15 S7-B2（G2 #21/#22）：throw 记录的 kind/message 根走帧槽，throw 用裸名
+    //   ⇒ 断言帧槽登记形态（帧号随生成顺序变，故不写死 `_rf_N`）
+    EXPECT_CONTAINS(impl, ".add((aura_rt::GcObject**)&_k);");
+    EXPECT_CONTAINS(impl, ".add((aura_rt::GcObject**)&_m);");
+    EXPECT_CONTAINS(impl, "throw aura_rt::Error(_k, _m, nullptr, _f, ");   // 6 参显式构造 + file 在位
+    // 反向：旧句柄形态已消失（默认轨 G1|G2 下不再声明 `_hk`/`_hm`）
+    EXPECT_NOT_CONTAINS(impl, "GcRootHandle<decltype(_k)> _hk(");
+    EXPECT_NOT_CONTAINS(impl, "GcRootHandle<decltype(_m)> _hm(");
+    EXPECT_NOT_CONTAINS(impl, "_hk.get()");
     {
         size_t recP = impl.find("throw aura_rt::Error(");
         ASSERT_TRUE(recP != std::string::npos);
@@ -293,25 +301,29 @@ TEST(CodeGenTry, EscapeStringLiteralIsUsedForFile) {
 // ============================================================
 TEST(CodeGenTry, ThrowRecordExprWithEmptySourceFileKeepsFileNull) {
     Aura::DiagnosticEngine diag;
-    auto unit = compileSource(
+    const std::string src =
         "fun boom() throws {"
         "   throw { kind = \"boom\", message = \"rec\" }"
         " }"
-        " fun main(io: Io) throws { boom() }",
-        diag);
+        " fun main(io: Io) throws { boom() }";
+    auto unit = compileSource(src, diag);
     EXPECT_FALSE(diag.hasErrors());
     const std::string& impl = unit.impl;
-    // RecordExpr 路径确有生成：预求值 + 真句柄保护 kind/message
-    EXPECT_CONTAINS(impl, "aura_rt::GcRootHandle<decltype(_k)> _hk(_k);");
-    EXPECT_CONTAINS(impl, "aura_rt::GcRootHandle<decltype(_m)> _hm(_m);");
+    // RecordExpr 路径确有生成：预求值 + kind/message 的根走帧槽（feature-15 S7-B2 #21/#22）
+    EXPECT_CONTAINS(impl, ".add((aura_rt::GcObject**)&_k);");
+    EXPECT_CONTAINS(impl, ".add((aura_rt::GcObject**)&_m);");
+    // 反向：旧真句柄形态已消失（默认轨 G1|G2）
+    EXPECT_NOT_CONTAINS(impl, "GcRootHandle<decltype(_k)> _hk(");
+    EXPECT_NOT_CONTAINS(impl, "GcRootHandle<decltype(_m)> _hm(");
     // 定位该路径的唯一 throw 语句（截到行尾，避免误判其它 intern_string 用途）
     size_t tPos = impl.find("throw aura_rt::Error(");
     ASSERT_TRUE(tPos != std::string::npos);
     size_t tEnd = impl.find('\n', tPos);
     std::string throwStmt = impl.substr(
         tPos, (tEnd == std::string::npos ? impl.size() : tEnd) - tPos);
-    // 真句柄仍在（M-R1/红线：不得删）
-    EXPECT_CONTAINS(throwStmt, "_hk.get(), _hm.get()");
+    // 帧槽根仍在（M-R1/红线：不得删）——feature-15 S7-B2 后 throw 用裸名
+    EXPECT_CONTAINS(throwStmt, "throw aura_rt::Error(_k, _m, ");
+    EXPECT_NOT_CONTAINS(throwStmt, "_hk.get()");
     // file/line 坐标整体置空（空路径下同不补）
     // §3.9（P3）起 `throwSite` 由常量 `kThrowSiteUnknown` 改为**计算值**（P3 设计意图变更，非实现缺陷；
     //   依据 `change.md §4.4` 例外块，2026-10-02 更新）。下断言**形态**：坐标整体置空后，第 6 参
@@ -331,4 +343,16 @@ TEST(CodeGenTry, ThrowRecordExprWithEmptySourceFileKeepsFileNull) {
     EXPECT_NOT_CONTAINS(impl, "intern_string(\"\")");
     // 空路径不得生成预 intern 语句
     EXPECT_NOT_CONTAINS(impl, "auto _f = ");
+
+    // feature-15 S7-B2 **双轨对照**：同一份源码在 G1 轨（G2 关）下必须仍是旧真句柄形态
+    //   ⇒ 证明默认轨断言的是「新行为已生效」，而不是「旧行为被删掉后无法反证」。
+    {
+        Aura::DiagnosticEngine diagG1;
+        auto unitG1 = compileSource(src, diagG1, "main", {}, Aura::RootGroup::G1);
+        EXPECT_FALSE(diagG1.hasErrors());
+        EXPECT_CONTAINS(unitG1.impl, "aura_rt::GcRootHandle<decltype(_k)> _hk(_k);");
+        EXPECT_CONTAINS(unitG1.impl, "aura_rt::GcRootHandle<decltype(_m)> _hm(_m);");
+        EXPECT_CONTAINS(unitG1.impl, "throw aura_rt::Error(_hk.get(), _hm.get(), ");
+        EXPECT_NOT_CONTAINS(unitG1.impl, ".add((aura_rt::GcObject**)&_k);");
+    }
 }

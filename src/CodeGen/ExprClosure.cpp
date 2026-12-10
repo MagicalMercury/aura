@@ -88,6 +88,12 @@ std::string CodeGenerator::genGcRootedArgs(
     // S7-B0：GC 根化实参 IIFE 的清理守卫（旧轨返回空串 ⇒ 产物逐字不变）。
     //   本 IIFE 体内含 #1/#2/#4 三个 G2 点（`_h{hid}_{i}`，含 if constexpr 延迟分支）。
     inner << iifeScopeGuardStmt("    ");
+    // feature-15 S7-B2（G2 B 类点 #1）：outer 堆实参（`argIsAwait` 分支）的根化改走帧槽。
+    //   该 `_h{hid}_{i}` 声明写进 `outer` 缓冲，经 hoistPrefixPending_ 落到**所在语句之前**
+    //   （语句级）⇒ 与 #17 同款可切；`buildCall` 的消费点按 `outerFrameSlot[i]` 分流
+    //   （新 = 裸名 `_a{hid}_{i}`，旧 = `_h{hid}_{i}.get()`）。旧轨 g2=false ⇒ 逐字不变。
+    const bool g2 = useFrameRoot(RootGroup::G2);
+    std::vector<bool> outerFrameSlot(args.size(), false);
     std::vector<size_t> deferredIndices;   // 需 if constexpr 延迟判定的实参下标（保序）
     for (size_t i = 0; i < args.size(); ++i) {
         auto& [argExpr, type] = args[i];
@@ -98,11 +104,18 @@ std::string CodeGenerator::genGcRootedArgs(
         bool argIsAwait = argExpr.compare(0, coAwaitKw.size(), coAwaitKw) == 0;
         if (isHeap && !deferred[i]) {
             if (argIsAwait) {
-                // 堆 + 协程参数：IIFE 外 auto 值拷贝 + GcRootHandle，生命周期跨越 co_await
+                // 堆 + 协程参数：IIFE 外 auto 值拷贝 + 根保护，生命周期跨越 co_await
                 outer << "auto " << vi << " = (" << argExpr << ");\n";
-                outer << "aura_rt::GcRootHandle<decltype(" << vi << ")> _h"
-                      << hid << "_" << i << "(" << vi
-                      << ", aura_rt::GcRootScope::ThreadLocal);\n";
+                if (g2) {
+                    // #1 新分支：值拷贝仍是裸变量，改登记帧槽（不声明 `_h{hid}_{i}`）
+                    outer << "_rf_" << currentFrameId_
+                          << ".add((aura_rt::GcObject**)&" << vi << ");\n";
+                    outerFrameSlot[i] = true;
+                } else {
+                    outer << "aura_rt::GcRootHandle<decltype(" << vi << ")> _h"
+                          << hid << "_" << i << "(" << vi
+                          << ", aura_rt::GcRootScope::ThreadLocal);\n";
+                }
             } else {
                 // 堆类型：IIFE 内 auto + GcRootHandle
                 inner << "    auto " << vi << " = (" << argExpr << ");\n";
@@ -170,7 +183,10 @@ std::string CodeGenerator::genGcRootedArgs(
                     ? "_h" + std::to_string(hid) + "_" + std::to_string(i) + ".get()"
                     : "_a" + std::to_string(hid) + "_" + std::to_string(i);
             } else if (isHeapSemType(args[i].second, &c.tParams) && !isIfaceView(args[i].second)) {
-                repl = "_h" + std::to_string(hid) + "_" + std::to_string(i) + ".get()";
+                // #1：outer 帧槽分支消费裸名 `_a{hid}_{i}`；IIFE 内 `_h` 分支原样 `.get()`
+                repl = outerFrameSlot[i]
+                    ? "_a" + std::to_string(hid) + "_" + std::to_string(i)
+                    : "_h" + std::to_string(hid) + "_" + std::to_string(i) + ".get()";
             } else if (isIfaceView(args[i].second)
                        && (!awaitPrefix.empty()
                            || args[i].first.compare(0, coAwaitKw.size(), coAwaitKw) == 0)) {

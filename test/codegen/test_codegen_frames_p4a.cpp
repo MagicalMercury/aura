@@ -794,8 +794,13 @@ TEST(CodeGenFrame, SetFrameLineAtThrowSite) {
 
     EXPECT_CONTAINS(r.unit.impl, "aura_rt::setFrameLine(" + ls + ");");
     // Error(kind, message, extra, file, line, site)：第 5 参 = 同一行号
+    // feature-15 S7-B2（G2 #21/#22）：throw 记录根走帧槽，throw 用裸名（不写死帧号）
     EXPECT_CONTAINS(r.unit.impl,
-                    "throw aura_rt::Error(_hk.get(), _hm.get(), nullptr, _f, " + ls + ", ");
+                    "throw aura_rt::Error(_k, _m, nullptr, _f, " + ls + ", ");
+    EXPECT_CONTAINS(r.unit.impl, ".add((aura_rt::GcObject**)&_k);");
+    EXPECT_CONTAINS(r.unit.impl, ".add((aura_rt::GcObject**)&_m);");
+    // 反向：旧句柄形态已消失
+    EXPECT_NOT_CONTAINS(r.unit.impl, "_hk.get()");
 }
 
 // ============================================================
@@ -916,8 +921,13 @@ TEST(CodeGenFrame, SetFrameLineIsIdentityToErrorLine) {
 
     // 分支 (a) 无条件填 stmt.line ⇒ 两值同源同值
     EXPECT_CONTAINS(r.unit.impl, "aura_rt::setFrameLine(" + ls + ");");
+    // feature-15 S7-B2（G2 #21/#22）：throw 记录根走帧槽，throw 用裸名（不写死帧号）
     EXPECT_CONTAINS(r.unit.impl,
-                    "throw aura_rt::Error(_hk.get(), _hm.get(), nullptr, _f, " + ls + ", ");
+                    "throw aura_rt::Error(_k, _m, nullptr, _f, " + ls + ", ");
+    EXPECT_CONTAINS(r.unit.impl, ".add((aura_rt::GcObject**)&_k);");
+    EXPECT_CONTAINS(r.unit.impl, ".add((aura_rt::GcObject**)&_m);");
+    // 反向：旧句柄形态已消失
+    EXPECT_NOT_CONTAINS(r.unit.impl, "_hk.get()");
     // 本形态**不**走 `throw _e;` 的守卫填装路径（守卫是重抛分支 (b) 的形态）
     EXPECT_NOT_CONTAINS(r.unit.impl, "if (_e.file == nullptr) { _e.file = _f; _e.line = " + ls + "; }");
 }

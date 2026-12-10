@@ -301,9 +301,12 @@ TEST(CodeGen, RecordFieldForInPreEvalGcRoot) {
     EXPECT_FALSE(diag.hasErrors());
     // 预求值 + GC 根保护
     EXPECT_CONTAINS(unit.impl, "auto _ch_raw = ");
-    EXPECT_CONTAINS(unit.impl, "GcRootHandle<decltype(_ch_raw)> _ch(_ch_raw, aura_rt::GcRootScope::ThreadLocal);");
-    // 循环体统一引用 _ch.get()（协程 receive 路径）
-    EXPECT_CONTAINS(unit.impl, "co_await _ch.get()->receive");
+    // feature-15 S7-B2（G2 #25）：预求值变量 `_ch_raw` 的根走帧槽，循环体用裸名 `_ch_raw`
+    EXPECT_CONTAINS(unit.impl, ".add((aura_rt::GcObject**)&_ch_raw);");
+    EXPECT_CONTAINS(unit.impl, "_ch_raw->receive");
+    // 反向：旧句柄形态已消失（默认轨 G1|G2）
+    EXPECT_NOT_CONTAINS(unit.impl, "GcRootHandle<decltype(_ch_raw)> _ch(");
+    EXPECT_NOT_CONTAINS(unit.impl, "_ch.get()->receive");
     // 不落默认 range-for（坏 C++）
     EXPECT_NOT_CONTAINS(unit.impl, "for (auto v : *");
 }
@@ -329,9 +332,12 @@ TEST(CodeGen, CallReturnForInPreEvalOnce) {
     EXPECT_FALSE(diag.hasErrors());
     // 预求值：iterable 一次性求值到 _ch_raw（而非循环内每轮重调 getCh()）
     EXPECT_CONTAINS(unit.impl, "auto _ch_raw = getCh();");
-    EXPECT_CONTAINS(unit.impl, "GcRootHandle<decltype(_ch_raw)> _ch(_ch_raw, aura_rt::GcRootScope::ThreadLocal);");
-    // 循环引用 _ch.get()，不再出现 range-for 重求值
-    EXPECT_CONTAINS(unit.impl, "co_await _ch.get()->receive");
+    // feature-15 S7-B2（G2 #25）：`getCh()` 只求值一次到 `_ch_raw`，根走帧槽、循环用裸名
+    EXPECT_CONTAINS(unit.impl, ".add((aura_rt::GcObject**)&_ch_raw);");
+    EXPECT_CONTAINS(unit.impl, "_ch_raw->receive");
+    // 反向：旧句柄形态已消失
+    EXPECT_NOT_CONTAINS(unit.impl, "GcRootHandle<decltype(_ch_raw)> _ch(");
+    EXPECT_NOT_CONTAINS(unit.impl, "_ch.get()->receive");
     EXPECT_NOT_CONTAINS(unit.impl, "for (auto v : *");
 }
 

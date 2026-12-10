@@ -150,20 +150,36 @@ void CodeGenerator::genReturnStmt(std::ostream& cpp, const ReturnStmt& stmt,
                     std::string fv = "_fv_" + std::to_string(recIdx) + "_" + safeName(f.name);
                     std::string fh = "_fh_" + std::to_string(recIdx) + "_" + safeName(f.name);
                     writeLine(cpp, "auto " + fv + " = (" + fval + ");");
-                    writeLine(cpp, "aura_rt::GcRootHandle<decltype(" + fv
-                              + ")> " + fh + "(" + fv + ");");
+                    // feature-15 S7-B2（G2 B 类点 #18）：`_fh_` 的根化改走帧槽
+                    //   （语句级、紧随 `return`；旧轨 g2=false ⇒ 逐字不变）。
+                    if (g2) {
+                        writeLine(cpp, "_rf_" + std::to_string(currentFrameId_)
+                                  + ".add((aura_rt::GcObject**)&" + fv + ");");
+                    } else {
+                        writeLine(cpp, "aura_rt::GcRootHandle<decltype(" + fv
+                                  + ")> " + fh + "(" + fv + ");");
+                    }
                     writeLine(cpp, handle + "->" + safeName(f.name)
-                              + " = " + fh + ".get();");
+                              + " = " + (g2 ? fv : (fh + ".get()")) + ";");
                 } else if (deferredF) {
                     std::string fv = "_fv_" + std::to_string(recIdx) + "_" + safeName(f.name);
                     std::string fh = "_fh_" + std::to_string(recIdx) + "_" + safeName(f.name);
                     writeLine(cpp, "auto " + fv + " = (" + fval + ");");
                     writeLine(cpp, "if constexpr (std::is_convertible_v<decltype(" + fv
                               + "), aura_rt::GcObject*>) {");
-                    writeLine(cpp, "    aura_rt::GcRootHandle<decltype(" + fv + ")> "
-                              + fh + "(" + fv + ");");
-                    writeLine(cpp, "    " + handle + "->" + safeName(f.name)
-                              + " = " + fh + ".get();");
+                    // feature-15 S7-B2（G2 B 类点 #19）：延迟判定保护分支内的根化改走帧槽；
+                    //   值类型分支（else）不登记（与旧轨一致，消除假根）。旧轨逐字不变。
+                    if (g2) {
+                        writeLine(cpp, "    _rf_" + std::to_string(currentFrameId_)
+                                  + ".add((aura_rt::GcObject**)&" + fv + ");");
+                        writeLine(cpp, "    " + handle + "->" + safeName(f.name)
+                                  + " = " + fv + ";");
+                    } else {
+                        writeLine(cpp, "    aura_rt::GcRootHandle<decltype(" + fv + ")> "
+                                  + fh + "(" + fv + ");");
+                        writeLine(cpp, "    " + handle + "->" + safeName(f.name)
+                                  + " = " + fh + ".get();");
+                    }
                     writeLine(cpp, "} else {");
                     writeLine(cpp, "    " + handle + "->" + safeName(f.name)
                               + " = " + fv + ";");
@@ -189,7 +205,14 @@ void CodeGenerator::genReturnStmt(std::ostream& cpp, const ReturnStmt& stmt,
         if (it && !dynamic_cast<const AnySemType*>(it))
             val = genAnyBoxing(*it, val, c);
         writeLine(cpp, "aura_rt::reflect::Any __ret = " + val + ";");
-        writeLine(cpp, "aura_rt::GcRootHandle<aura_rt::GcObject*> __gcroot_ret(__ret.v.p);");
+        if (useFrameRoot(RootGroup::G2)) {
+            // feature-15 S7-B2（G2 B 类点 #20）：`__ret.v.p` 直接登记帧槽。
+            //   该句柄是纯 RAII 根（0 消费点）⇒ 新分支只需 add、不再声明 `__gcroot_ret`。
+            writeLine(cpp, "_rf_" + std::to_string(currentFrameId_)
+                      + ".add((aura_rt::GcObject**)&__ret.v.p);");
+        } else {
+            writeLine(cpp, "aura_rt::GcRootHandle<aura_rt::GcObject*> __gcroot_ret(__ret.v.p);");
+        }
         writeLine(cpp, prefix + " __ret;");
         return;
     }
@@ -263,12 +286,29 @@ void CodeGenerator::genThrowStmt(std::ostream& cpp, const ThrowStmt& stmt, Funct
                 if (name == "kind")    kind    = value ? genExpr(*value, false, c) : "???";
                 if (name == "message") message = value ? genExpr(*value, false, c) : "???";
             }
-            // 预求值 + GcRootHandle 保护 kind/message（Error 浅拷贝裸指针）
+            // 预求值 + 根化保护 kind/message（Error 浅拷贝裸指针）
+            // feature-15 S7-B2（G2 B 类点 #21/#22）：根化改走帧槽；4 个消费点
+            //   （:295/:298 两个 throw 分支各 2 处）统一收口到 hkExpr/hmExpr。
+            //   ⚠️ 本块为手写 `{`、语句级，紧随 `throw` ⇒ 函数级 RootFrame / 所在块 Scope 兜底；
+            //      旧轨 g2Thr=false ⇒ `_hk`/`_hm` 声明与 `.get()` 逐字不变。
+            const bool g2Thr = useFrameRoot(RootGroup::G2);
+            const std::string hkExpr = g2Thr ? "_k" : "_hk.get()";
+            const std::string hmExpr = g2Thr ? "_m" : "_hm.get()";
             writeLine(cpp, "{");
             writeLine(cpp, "    auto _k = (" + kind + ");");
-            writeLine(cpp, "    aura_rt::GcRootHandle<decltype(_k)> _hk(_k);");
+            if (g2Thr) {
+                writeLine(cpp, "    _rf_" + std::to_string(currentFrameId_)
+                          + ".add((aura_rt::GcObject**)&_k);");
+            } else {
+                writeLine(cpp, "    aura_rt::GcRootHandle<decltype(_k)> _hk(_k);");
+            }
             writeLine(cpp, "    auto _m = (" + message + ");");
-            writeLine(cpp, "    aura_rt::GcRootHandle<decltype(_m)> _hm(_m);");
+            if (g2Thr) {
+                writeLine(cpp, "    _rf_" + std::to_string(currentFrameId_)
+                          + ".add((aura_rt::GcObject**)&_m);");
+            } else {
+                writeLine(cpp, "    aura_rt::GcRootHandle<decltype(_m)> _hm(_m);");
+            }
             // feature-18 P2：填 Error.file / Error.line（唯一自然填装点）。
             // file 用 intern_string（同字面量 intern 命中 ⇒ 零分配；全局根常驻 ⇒ 无需二次根化）。
             // 【M-R2 / E3 修正（2026-09-30）】`sourceFile_` 为空（如单测 `compileSource` 只传 5 参）
@@ -292,10 +332,10 @@ void CodeGenerator::genThrowStmt(std::ostream& cpp, const ThrowStmt& stmt, Funct
                 : std::to_string(site);
             if (!sourceFile_.empty()) {
                 writeLine(cpp, "    auto _f = aura_rt::intern_string(\"" + escapeStringLiteral(sourceFile_) + "\");");
-                writeLine(cpp, "    throw aura_rt::Error(_hk.get(), _hm.get(), nullptr, _f, " +
+                writeLine(cpp, "    throw aura_rt::Error(" + hkExpr + ", " + hmExpr + ", nullptr, _f, " +
                                std::to_string(stmt.line) + ", " + siteExpr + ");");
             } else {
-                writeLine(cpp, "    throw aura_rt::Error(_hk.get(), _hm.get(), nullptr, nullptr, 0, " +
+                writeLine(cpp, "    throw aura_rt::Error(" + hkExpr + ", " + hmExpr + ", nullptr, nullptr, 0, " +
                                siteExpr + ");");
             }
             writeLine(cpp, "}");
@@ -438,10 +478,24 @@ void CodeGenerator::genForStmt(std::ostream& cpp, const ForStmt& stmt,
             std::string recName = r->canonicalName;
             std::string adName = safeName(recName) + "Iterator";
             writeLine(cpp, "auto _it_raw = [&]() -> auto {");
+            // feature-15 S7-B3：本 IIFE 是 S7-B0 审计**漏掉的第 12 处**（见
+            //   scripts/f15_s7b0_scan.md），体内含 G2 点 #23 的帧槽登记 ⇒ 必须自带清理守卫，
+            //   否则每次求值都 add、只在**外层**块退出时才清（槽位只增不减）。
+            //   旧轨（`--no-frame-roots` / 未开 G2）返回空串 ⇒ 产物逐字不变。
+            cpp << iifeScopeGuardStmt("    ");
             writeLine(cpp, "    " + recName + "* _ar = (" + itExpr + ");");
-            writeLine(cpp, "    aura_rt::GcRootHandle<" + recName + "*> _ah(_ar, aura_rt::GcRootScope::ThreadLocal);");
-            writeLine(cpp, "    auto* _ad = aura_rt::gcConstruct<" + adName
-                      + ">(&" + adName + "::desc(), _ah.get());");
+            // feature-15 S7-B3（G2 B 类点 #23）：`_ah` 的根化改走帧槽；唯一消费点
+            //   （`gcConstruct` 实参）用裸名 `_ar`。旧轨逐字保留 `_ah` + `.get()`。
+            if (useFrameRoot(RootGroup::G2)) {
+                writeLine(cpp, "    _rf_" + std::to_string(currentFrameId_)
+                          + ".add((aura_rt::GcObject**)&_ar);");
+                writeLine(cpp, "    auto* _ad = aura_rt::gcConstruct<" + adName
+                          + ">(&" + adName + "::desc(), _ar);");
+            } else {
+                writeLine(cpp, "    aura_rt::GcRootHandle<" + recName + "*> _ah(_ar, aura_rt::GcRootScope::ThreadLocal);");
+                writeLine(cpp, "    auto* _ad = aura_rt::gcConstruct<" + adName
+                          + ">(&" + adName + "::desc(), _ah.get());");
+            }
             writeLine(cpp, "    return " + adName + "::view(_ad);");
             writeLine(cpp, "  }();");
         } else {
@@ -499,8 +553,17 @@ void CodeGenerator::genForStmt(std::ostream& cpp, const ForStmt& stmt,
             cpp << indentStr() << "{\n";
             indentLevel_++;
             writeLine(cpp, "auto _ch_raw = " + genExpr(*stmt.iterable, isCoroutine, c) + ";");
-            writeLine(cpp, "aura_rt::GcRootHandle<decltype(_ch_raw)> _ch(_ch_raw, aura_rt::GcRootScope::ThreadLocal);");
-            chName = "_ch.get()";
+            // feature-15 S7-B2（G2 B 类点 #25）：`_ch` 的根化改走帧槽；
+            //   4 个消费点（:522/:540/:553/:554）全部经 chName 收口
+            //   ⇒ 新分支 chName 用裸名 `_ch_raw`、不声明 `_ch`；旧轨逐字不变。
+            if (useFrameRoot(RootGroup::G2)) {
+                writeLine(cpp, "_rf_" + std::to_string(currentFrameId_)
+                          + ".add((aura_rt::GcObject**)&_ch_raw);");
+                chName = "_ch_raw";
+            } else {
+                writeLine(cpp, "aura_rt::GcRootHandle<decltype(_ch_raw)> _ch(_ch_raw, aura_rt::GcRootScope::ThreadLocal);");
+                chName = "_ch.get()";
+            }
         }
         // sync thread 内：阻塞 while + receive（不调用 is_done()，避免冗余锁）
         // sync.ThreadChannel.receive() 返回 Optional<T>，关闭且空时返回 None

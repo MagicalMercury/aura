@@ -87,7 +87,15 @@ void CodeGenerator::genMatchStmt(std::ostream& cpp, const MatchStmt& stmt,
         // 与 genLetStmt L428-432 / genUnionBoxingImpl L189-190 对齐：Ref 模式（T& 构造）
         // GC compact 经 ptr_ref_ 直接更新 _match_val 变量本身，后续 _match_val->... 拼接零改动
         writeLine(cpp, "auto _match_val = " + expr + ";");
-        writeLine(cpp, "aura_rt::GcRootHandle<decltype(_match_val)> _match_rh(_match_val);");
+        if (useFrameRoot(RootGroup::G2)) {
+            // feature-15 S7-B2（G2 B 类点 #26）：`_match_val` 直接登记帧槽。
+            //   该句柄是纯 RAII 根（0 处 `.get()` 消费，分支体全部走 `_match_val`）
+            //   ⇒ 新分支只需 add、不声明 `_match_rh`；旧轨逐字不变。
+            writeLine(cpp, "_rf_" + std::to_string(currentFrameId_)
+                      + ".add((aura_rt::GcObject**)&_match_val);");
+        } else {
+            writeLine(cpp, "aura_rt::GcRootHandle<decltype(_match_val)> _match_rh(_match_val);");
+        }
     } else {
         // 全值 ValueVariant / 普通类型：无 GC 指针跨栈窗口，保持现状 auto&&（避免拷贝）
         writeLine(cpp, "auto&& _match_val = " + expr + ";");
