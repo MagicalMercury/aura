@@ -1058,11 +1058,15 @@ TEST(CodeGen, ClosureLiteralToAnnotatedCallableErasedWrap) {
     EXPECT_CONTAINS(all,
         "aura_rt::CallableErased* c_raw = [&]() -> aura_rt::CallableErased* {");
     EXPECT_CONTAINS(all, "aura_rt::make_erased(&__erased_");
-    EXPECT_CONTAINS(all, "aura_rt::GcRootHandle<aura_rt::CallableErased*> c(");
+    // feature-15 S7-B5（方案 E，G2 点 #39）：CallableErased 变量 → 帧槽薄句柄
+    EXPECT_CONTAINS(all, "aura_rt::FrameSlot<aura_rt::CallableErased*> c(_rf_");
     // const 形态同款包装
     EXPECT_CONTAINS(all,
         "const aura_rt::CallableErased* k_raw = [&]() -> aura_rt::CallableErased* {");
-    EXPECT_CONTAINS(all, "aura_rt::GcRootHandle<aura_rt::CallableErased*> k(");
+    EXPECT_CONTAINS(all, "aura_rt::FrameSlot<aura_rt::CallableErased*> k(_rf_");
+    // 判别力：旧形态（逐字 GcRootHandle 声明）在新轨不得出现
+    EXPECT_NOT_CONTAINS(all, "aura_rt::GcRootHandle<aura_rt::CallableErased*> c(");
+    EXPECT_NOT_CONTAINS(all, "aura_rt::GcRootHandle<aura_rt::CallableErased*> k(");
     // 调用点经 invokeErased（CallArg 媒介）拆箱，不残留裸闭包 IIFE 直赋
     EXPECT_CONTAINS(all, "invokeErased(");
     EXPECT_NOT_CONTAINS(all,
@@ -1096,8 +1100,11 @@ TEST(CodeGen, RecordFunFieldUnannotatedLetConstRooted) {
     // 无标注 let：字段读取按 CallableObj<sig>* 静态类型根化（不得落 auto 裸指针）
     EXPECT_CONTAINS(all,
         "aura_rt::CallableObj<int32_t, int32_t>* back_raw = box.get()->f;");
+    // feature-15 S7-B5（方案 E，G2 点 #39）：record fun 字段 let → 帧槽薄句柄
     EXPECT_CONTAINS(all,
-        "aura_rt::GcRootHandle<aura_rt::CallableObj<int32_t, int32_t>*> back(back_raw, aura_rt::GcRootScope::ThreadLocal);");
+        "aura_rt::FrameSlot<aura_rt::CallableObj<int32_t, int32_t>*> back(_rf_");
+    EXPECT_NOT_CONTAINS(all,
+        "aura_rt::GcRootHandle<aura_rt::CallableObj<int32_t, int32_t>*> back(");
     // 调用点经 .get() 句柄 invoke 派发（compact 后取最新对象起始）
     EXPECT_CONTAINS(all, "auto* _cb0 = (back.get());");
     EXPECT_CONTAINS(all,
@@ -1477,8 +1484,10 @@ TEST(CodeGen, F07Step4CoroClosureRootTypeSingleSource) {
     EXPECT_FALSE(diag.hasErrors());
     std::string all = unit.header + "\n" + unit.impl;
     // 根化句柄类型为 task 签名基类（单源）；内层签名句柄不应出现
-    EXPECT_CONTAINS(all, "aura_rt::GcRootHandle<aura_rt::CallableObj<aura_rt::task<aura_rt::GcString*>, int32_t>*> make");
-    EXPECT_NOT_CONTAINS(all, "aura_rt::GcRootHandle<aura_rt::CallableObj<aura_rt::GcString*, int32_t>*> make");
+    // feature-15 S7-B5（方案 E，G2 点 #39）：声明形态为帧槽薄句柄
+    EXPECT_CONTAINS(all, "aura_rt::FrameSlot<aura_rt::CallableObj<aura_rt::task<aura_rt::GcString*>, int32_t>*> make(_rf_");
+    EXPECT_NOT_CONTAINS(all, "aura_rt::FrameSlot<aura_rt::CallableObj<aura_rt::GcString*, int32_t>*> make(");
+    EXPECT_NOT_CONTAINS(all, "aura_rt::GcRootHandle<aura_rt::CallableObj<aura_rt::task<aura_rt::GcString*>, int32_t>*> make");
 }
 
 // ============================================================
@@ -1616,9 +1625,11 @@ TEST(CodeGen, Bug74ElementFunValueEscapesToVar) {
     EXPECT_FALSE(diag.hasErrors());
     std::string all = unit.header + "\n" + unit.impl;
     // 元素取出的函数值按静态 CallableObj 类型根化（非 auto）：句柄 g 包 g_raw
+    // feature-15 S7-B5（方案 E，G2 点 #39）：帧槽薄句柄（`.get()` 调用形态不变）
     EXPECT_CONTAINS(all,
-        "aura_rt::GcRootHandle<aura_rt::CallableObj<int32_t, int32_t>*> g(g_raw, "
-        "aura_rt::GcRootScope::ThreadLocal);");
+        "aura_rt::FrameSlot<aura_rt::CallableObj<int32_t, int32_t>*> g(_rf_");
+    EXPECT_NOT_CONTAINS(all,
+        "aura_rt::GcRootHandle<aura_rt::CallableObj<int32_t, int32_t>*> g(");
     // 调用点经守卫 IIFE 单次物化句柄解引用后 invoke
     EXPECT_CONTAINS(all, "auto* _cb0 = (g.get()); return _cb0->invoke(_cb0,");
     EXPECT_NOT_CONTAINS(all, "auto g = (*arr.get())[0];");

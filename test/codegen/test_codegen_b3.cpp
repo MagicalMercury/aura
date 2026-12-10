@@ -110,7 +110,9 @@ TEST(CodeGen, B3MethodReturnedClosureInvokable) {
     EXPECT_FALSE(diag.hasErrors());
     // 方法调用返回 CallableObj ⇒ let 必须静态定型（不能 auto，否则调用点直呼 f()）
     EXPECT_CONTAINS(unit.impl, "aura_rt::CallableObj<int32_t>* f_raw");
-    EXPECT_CONTAINS(unit.impl, "aura_rt::GcRootHandle<aura_rt::CallableObj<int32_t>*> f(");
+    // feature-15 S7-B5（方案 E，G2 点 #39）：帧槽薄句柄；调用点仍是 f.get()->invoke(...)
+    EXPECT_CONTAINS(unit.impl, "aura_rt::FrameSlot<aura_rt::CallableObj<int32_t>*> f(_rf_");
+    EXPECT_NOT_CONTAINS(unit.impl, "aura_rt::GcRootHandle<aura_rt::CallableObj<int32_t>*> f(");
     EXPECT_CONTAINS(unit.impl, "f.get()->invoke(f.get())");
 }
 

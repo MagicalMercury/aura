@@ -313,11 +313,15 @@ TEST(CodeGen, S2_CoroClosureLetRooted) {
     const auto unit = compileSource(src, diag);
     ASSERT_FALSE(diag.hasErrors());
     // 根化句柄类型 = task 签名基类（cp.cppBase 单源）
+    // feature-15 S7-B5（方案 E，G2 点 #39）：声明形态为帧槽薄句柄（`.get()` 用法不变）
     EXPECT_CONTAINS(unit.impl,
-                    "aura_rt::GcRootHandle<aura_rt::CallableObj<aura_rt::task<aura_rt::GcString*>, int32_t>*> make(");
+                    "aura_rt::FrameSlot<aura_rt::CallableObj<aura_rt::task<aura_rt::GcString*>, int32_t>*> make(_rf_");
     // 内层签名句柄不应出现（cp.cppBase 缺失时的退化形态）
     EXPECT_NOT_CONTAINS(unit.impl,
-                        "aura_rt::GcRootHandle<aura_rt::CallableObj<aura_rt::GcString*, int32_t>*> make(");
+                        "aura_rt::FrameSlot<aura_rt::CallableObj<aura_rt::GcString*, int32_t>*> make(");
+    // 判别力：旧形态（GcRootHandle 声明）在新轨不得出现
+    EXPECT_NOT_CONTAINS(unit.impl,
+                        "aura_rt::GcRootHandle<aura_rt::CallableObj<aura_rt::task<aura_rt::GcString*>, int32_t>*> make(");
 }
 
 // ------------------------------------------------------------
@@ -347,7 +351,9 @@ TEST(CodeGen, S2_GcUClosureLetTyped) {
     std::string all = unit.header + "\n" + unit.impl;
     // F 实例化类型来自 cp.gcUBase（`__GcUClosure_N*` 直接定型，不是 decltype 推导）
     EXPECT_CONTAINS(all, "__GcUClosure_0* h_raw = ");
-    EXPECT_CONTAINS(all, "aura_rt::GcRootHandle<__GcUClosure_0*> h(");
+    // feature-15 S7-B5（方案 E，G2 点 #38/#39）：帧槽薄句柄
+    EXPECT_CONTAINS(all, "aura_rt::FrameSlot<__GcUClosure_0*> h(_rf_");
+    EXPECT_NOT_CONTAINS(all, "aura_rt::GcRootHandle<__GcUClosure_0*> h(");
     // 退化形态（cp.gcUBase 缺失 ⇒ 走 auto/decltype 路）不得出现
     EXPECT_NOT_CONTAINS(all, "auto h_raw");
 }

@@ -965,7 +965,10 @@ TEST(CodeGen, Batch57UnannotatedLetGenericRecordRootConcrete) {
         " fun main(io: Io) { let t = build(); gc_force(); io.println(t.value) }", diag);
     EXPECT_FALSE(diag.hasErrors());
     EXPECT_CONTAINS(unit.impl, "Tree<aura_rt::GcString*>* t_raw = build();");
-    EXPECT_CONTAINS(unit.impl, "aura_rt::GcRootHandle<Tree<aura_rt::GcString*>*> t(t_raw, aura_rt::GcRootScope::ThreadLocal);");
+    // feature-15 S7-B5（方案 E，G2 点 #39）：类型化句柄 → 帧槽薄句柄（`.get()` 用法不变）
+    EXPECT_CONTAINS(unit.impl, "aura_rt::FrameSlot<Tree<aura_rt::GcString*>*> t(_rf_");
+    EXPECT_NOT_CONTAINS(unit.impl,
+        "aura_rt::GcRootHandle<Tree<aura_rt::GcString*>*> t(");
 }
 
 TEST(CodeGen, Batch57UnannotatedLetGenericRecordRootGenericCtx) {
@@ -981,7 +984,9 @@ TEST(CodeGen, Batch57UnannotatedLetGenericRecordRootGenericCtx) {
     EXPECT_FALSE(diag.hasErrors());
     std::string all = unit.header + "\n" + unit.impl;
     EXPECT_CONTAINS(all, "Tree<T>* t_raw = ");
-    EXPECT_CONTAINS(all, "aura_rt::GcRootHandle<Tree<T>*> t(t_raw, aura_rt::GcRootScope::ThreadLocal);");
+    // feature-15 S7-B5（方案 E，G2 点 #39）：泛型上下文同款帧槽（模板上下文合法）
+    EXPECT_CONTAINS(all, "aura_rt::FrameSlot<Tree<T>*> t(_rf_");
+    EXPECT_NOT_CONTAINS(all, "aura_rt::GcRootHandle<Tree<T>*> t(");
 }
 
 TEST(CodeGen, Batch52CtorSelfRootAndClosureInitCapture) {

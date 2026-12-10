@@ -583,20 +583,20 @@ fiber：     同协程；RootFrame 在 fiber 栈/AuraContext 内，fiber 迁移�
 | 25 | `StmtControl.cpp:491` | `_ch`（for-in channel） | B |
 | 26 | `StmtMatch.cpp:90` | `_match_rh` | B |
 | 27 | `StmtMatch.cpp:212` | `ViewRoot`（变体视图） | C |
-| 28 | `StmtMatch.cpp:229` | `binding` 内 `GcRootHandle<decltype(rawName)>` | B（分支绑定） |
+| 28 | `StmtMatch.cpp:229` | `binding` 内 `GcRootHandle<decltype(rawName)>` | B（分支绑定）→ **S7-B5 方案 E 已切（FrameSlot）** |
 | 29 | `StmtMatch.cpp:256` | `ViewRoot`（元素视图） | C |
-| 30 | `StmtMatch.cpp:264` | 元素 `GcRootHandle` | B |
+| 30 | `StmtMatch.cpp:264` | 元素 `GcRootHandle` | B → **S7-B5 方案 E 已切（FrameSlot）** |
 | 31 | `StmtLet.cpp:87` | 解构 `_tup_` 句柄 | A |
 | 32 | `StmtLet.cpp:96` | `ViewRoot`（视图 let） | C |
-| 33 | `StmtLet.cpp:103` | record 字段 `GcRootHandle` | B |
-| 34 | `StmtLet.cpp:278` | `_raw` + 句柄（泛型 let） | A |
+| 33 | `StmtLet.cpp:103` | record 字段 `GcRootHandle` | B → **S7-B5 方案 E 已切（FrameSlot）** |
+| 34 | `StmtLet.cpp:278` | `_raw` + 句柄（泛型 let） | A → **S7-B5 方案 E 已切（FrameSlot）** |
 | 35 | `StmtLet.cpp:305` | `_fv` 字段（let 初始化） | B |
 | 36 | `StmtLet.cpp:315` | `_fh` 字段 2 | B |
 | 37 | `StmtLet.cpp:804` | `ViewRoot`（视图 let 2） | C |
-| 38 | `StmtLet.cpp:824` | `decltype(varName_raw)` 句柄 | A |
-| 39 | `StmtLet.cpp:830` | 类型化句柄 | A |
+| 38 | `StmtLet.cpp:824` | `decltype(varName_raw)` 句柄 | A → **S7-B5 方案 E 已切（FrameSlot）** |
+| 39 | `StmtLet.cpp:830` | 类型化句柄 | A → **S7-B5 方案 E 已切（FrameSlot）** |
 | 40 | `StmtLet.cpp:844` | `_any_h_`（Any 变量） | A |
-| 41 | `StmtLet.cpp:1037` | const `GcRootHandle` | A |
+| 41 | `StmtLet.cpp:1037` | const `GcRootHandle` | A → **S7-B5 方案 E 已切（FrameSlot）** |
 | 42 | `UnionBoxing.cpp:154` | `_ah`（Optional 装箱） | B |
 | 43 | `UnionBoxing.cpp:209` | `_oh`（Optional 装箱 2） | B |
 | 44 | `UnionBoxing.cpp:229` | `ViewRoot _vr` | C |
@@ -607,6 +607,29 @@ fiber：     同协程；RootFrame 在 fiber 栈/AuraContext 内，fiber 迁移�
 - **B 类（28 点）**：需新增裸变量（`auto* _v = ...;`）+ `add`；清槽由所在块/IIFE 的 `RootFrame::Scope` 守卫析构负责（覆盖提前退出）。
 - **C 类（8 点）**：**保留 `ViewRoot`**（本 plan 不清算视图语义，见 §4.6 业务边界）；S9 后 `handles.h` 保留 ViewRoot 最小实现。
 - **D 类（2 点，enum 静态根，不在本表）**：`DeclEnum.cpp:327/331` 保留（进程级单例，不是帧根）。
+
+##### 4.4.3.1 S7-B5 落地记录（**方案 E：`FrameSlot` 薄句柄**，2026-12-10）
+
+上表 **7 点**（#28/#30/#33/#34/#38/#39/#41，全在 `StmtMatch`/`StmtLet`）**已切换**，方案不是原表的 A/B 裸名，而是 **E**：
+
+- **契约**：新增 `runtime/gc/frame_slot.h` 的 `template<typename T> class FrameSlot` —— `GcRootHandle` 在**读侧**的 drop-in 替代：
+  - 构造 `FrameSlot(RootFrame& f, T v)`：值拷进 `value_`，`idx_ = f.add((GcObject**)&value_)`（不注册任何全局/线程局部根，不计 `gNumRoots`）；
+  - `T& get()` / `set(T)` 与 `GcRootHandle` 同形 ⇒ **产物里 `.get()` 一个字符都不改**；
+  - 析构 `frame_->clear(idx_)`（防悬垂地址）；**不可复制/不可移动**（`value_` 地址被槽引用）；
+  - 非指针 `T`（如 `int`）= 旧轨 `GcRootHandle<int>` 同款「安全空转」；构造不 `noexcept`。
+- **发射侧单点**：`CodeGenerator::rootHandleDeclText(cppType, name, initExpr)`（`CodeGen.cpp`）——
+  `frameEmitted_ && useFrameRoot(G2)` ⇒ `aura_rt::FrameSlot<T> name(_rf_<id>, initExpr)`，否则逐字旧轨
+  `aura_rt::GcRootHandle<T> name(initExpr, aura_rt::GcRootScope::ThreadLocal)`。
+- **名字集合登记全部保留**（`gcRootVarNames_`/`gcRootTypes_` 不变）⇒ 捕获面、spawn 面、`isSyncChannelType` 兜底、
+  `IterVarGuard`、`StmtLet.cpp:916` 的值类型判定 **零改动**（`.get()` 形态不变是全部收益来源）。
+- **附带修一处**：`StmtSpawn.cpp` 调用形态 spawn 的自由变量实参在旧轨按值拷贝句柄（`auto` 形参）；
+  `FrameSlot` 不可拷贝 ⇒ 新轨改为 `aura_rt::GcRootHandle<T>(name.get(), GcRootScope::Global)`
+  （形参仍是 `GcRootHandle<T>`，体内 `.get()` 不变；Global 根跨线程安全）。
+- **模板实参口径**：#28/#30/#38 的 `T` 仍是 `decltype(<raw裸名>)`（`s_raw`/`p_raw` 声明保留），
+  **不是**源码名；#41 的 initExpr 仍是调用侧 `const_cast<T&>(<raw>)`。
+- **验收**：`aura_tests` 2000/2000；harness `PASS=15 DIFF=0 TIMEOUT=0`，**old 轨 15 个 hash 逐字未变**；
+  `used/1..6` 6/6；新增 runtime 单测 `GcFrameSlot` 8 条（含「compact 后 `.get()` 返新址」核心语义）。
+- **S9 待办**：见 §4.4.5.1 末条（这 7 点要从 `FrameSlot` 改回裸名，与其余 31 点统一）。
 
 - **G5**（`_u5err`/`_tk_hold`）：10 个发射点（5+5）。5 槽直接 `add`；清槽随 sync/try 块的 `RootFrame::Scope` 守卫析构。
   - **非指针槽是「安全空转」（P1-2）**：`_u5err.kind`（`int`）等**非 GC 字段**的地址也会 `add` 进帧 ⇒ GC 遍历时 `isGCAddress` 会把小整数过滤掉 ⇒ **安全但无意义**，不是错误。旧路径 `GcRootHandle<int>` 同样把 int 当根遍历，语义等价。
@@ -627,6 +650,15 @@ fiber：     同协程；RootFrame 在 fiber 栈/AuraContext 内，fiber 迁移�
 - `IterVarGuard`（`CodeGen.h:1906-1925` 一带）删除（名字屏蔽无对象）。
 - 旧发射点（97 处）全部删除；`handles.h` 保留 **Value + Global + ViewRoot 最小实现**（§9.7 目标）。
 - **`genIdentifier` 简化**：去掉 `.get()` 分支（`ExprGen.cpp:392-399` 一带），变量直出。
+- 🔵 **S7-B5 遗留（S9 必做，方案 E 的阶段性代价）**：S7-B5 用 `FrameSlot` 薄句柄切了 7 点
+  （#28/#30/#33/#34/#38/#39/#41，见 §4.4.3.1），产物仍是 `x.get()` 形态、名字集合登记不变。
+  S9 必须把这 7 点统一成**裸名 + `RootFrame::add`**（与其余 31 点同形），配套改动 3 处：
+  1. 7 个发射点的声明：`FrameSlot<T> x(_rf_N, raw)` → `auto* x = raw; _rf_N.add((GcObject**)&x);`；
+  2. `genIdentifier` 去掉 `.get()` 分支时，这 7 点的消费串同步改为裸名（届时已是**唯一**形态，无分派）；
+  3. 删除 `runtime/gc/frame_slot.h` 与 `CodeGenerator::rootHandleDeclText`（届时无调用方）。
+  ⚠️ **`StmtSpawn.cpp` 调用形态 spawn 的自由变量实参**（S7-B5 新轨包装成
+  `GcRootHandle<T>(x.get(), Global)`）届时要复查：裸名化后 `.get()` 不存在，须回到「按值传裸指针
+  + lambda 形参登记」口径（与 G1 形参已切点一致）。
 
 ##### 4.4.5.2 删除顺序（防一次性大爆炸）
 
@@ -811,6 +843,11 @@ fun main(io: Io) throws {
 | 差分（S6+） | `.\scripts\f15_diff_baseline.ps1 -Group <Gx>` | **16/16 PASS**（12+4 样本） |
 
 #### 4.7.4 41 条断言逐条表（P1-5，直接产出）
+
+> ⚠️ **S7-B5 已更新（2026-12-10）**：下表标 **U**（「改为 add 形态」）的 #28/#30/#33/#34/#38/#39/#41 七行
+> —— 实际采用的是**方案 E**（`FrameSlot`），断言改的是「`aura_rt::FrameSlot<T> name(_rf_` 正向 +
+> `aura_rt::GcRootHandle<T> name(` 反向」，**不是** `add` 裸名形态。详见 §4.4.3.1 与
+> `scripts/f15_s7b5_progress.md`。S9 裸名化时才改成 add 形态断言。
 
 > 口径：`rg -n 'EXPECT_(CONTAINS|NOT_CONTAINS)\([^)]*GcRootHandle' test`（41 行 / 13 文件，2026-12-09 实测）。
 > 处置代码：**U** = 更新为新形态；**K** = 保留（锁语义/负向）；**R** = 改写（计数/单源）。

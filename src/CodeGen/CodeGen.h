@@ -893,6 +893,19 @@ private:
     //   帧归属：一律挂 `currentFrameId_` —— IIFE 在闭包/spawn 体内时该值已被 `FrameIdGuard`
     //   切到它自己的帧，在外层函数体内时就是外层帧（两种情形都正确，无需额外判断）。
     std::string iifeScopeGuardStmt(const std::string& indent);
+    // feature-15 S7-B5（方案 E）：把「值持有型 GC 根变量」声明为**帧槽薄句柄**（新轨）
+    //   或 `GcRootHandle`（旧轨）。返回**不含分号**的声明文本，调用方自行补 `;`
+    //   （writeLine 与 match 分支的 binding 字符串拼接都能用）。
+    //
+    //   · 新轨形态：`aura_rt::FrameSlot<T> name(_rf_<id>, initExpr)`
+    //     —— 构造把值拷进 `value_` 并登记 `&value_` 到当前函数帧；析构 `clear(idx)`。
+    //   · 旧轨形态：`aura_rt::GcRootHandle<T> name(initExpr, GcRootScope::ThreadLocal)`
+    //     —— **逐字保留**（G1 轨产物 byte-for-byte 保真）。
+    //   · 两侧的**读取语法都是 `name.get()`** ⇒ 消费面零改动（这是方案 E 的全部意义）。
+    //   · `frameEmitted_` 为假（`--no-frame-roots` / 未选组）⇒ 一律旧轨。
+    std::string rootHandleDeclText(const std::string& cppType,
+                                   const std::string& name,
+                                   const std::string& initExpr) const;
     void genFunctionPrologue(std::ostream& cpp, const FunDecl& decl);
     void genFunctionEpilogue(std::ostream& cpp, const FunDecl& decl);
 

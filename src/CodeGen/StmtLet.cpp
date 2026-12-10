@@ -111,8 +111,11 @@ void CodeGenerator::genLetStmt(std::ostream& cpp, const LetDecl& decl, FunctionG
                 valueTypeVarNames_.insert(varName);
             } else if (isGcPointerType(fldType)) {
                 writeLine(cpp, fldType + " " + varName + "_raw = " + getter + ";");
-                writeLine(cpp, "aura_rt::GcRootHandle<" + fldType + "> " + varName
-                          + "(" + varName + "_raw, aura_rt::GcRootScope::ThreadLocal);");
+                // feature-15 S7-B5（方案 E，G2 点 #33）：解构出的**源码名**字段变量 →
+                //   帧槽薄句柄。与同循环已切的 #31（`_tup_N` 内部名，裸 add）不同，
+                //   这里的 varName 是源码名 ⇒ 保留 `gcRootVarNames_`/`gcRootTypes_` 登记，
+                //   仅把声明换成 FrameSlot ⇒ `varName.get()` 用法零改动。
+                writeLine(cpp, rootHandleDeclText(fldType, varName, varName + "_raw") + ";");
                 gcRootVarNames_.insert(varName);
                 gcRootTypes_[varName] = fldType;
             } else {
@@ -286,7 +289,12 @@ void CodeGenerator::genLetStmt(std::ostream& cpp, const LetDecl& decl, FunctionG
                     init = "aura_rt::gc_alloc<" + recType + ">(&" + recType + "::_desc)";
                     std::string var = safeName(decl.name);
                     writeLine(cpp, type + " " + var + "_raw = " + init + ";");
-                    writeLine(cpp, "aura_rt::GcRootHandle<" + type + "> " + var + "(" + var + "_raw, aura_rt::GcRootScope::ThreadLocal);");
+                    // feature-15 S7-B5（方案 E，G2 点 #34）：record-init let 的**源码名变量**
+                    //   改为帧槽薄句柄。旧轨 `GcRootHandle<type> var(var_raw, ThreadLocal)`
+                    //   逐字保留；新轨 `FrameSlot<type> var(_rf_N, var_raw)` ⇒ 产物内所有
+                    //   `var.get()` 用法（本段字段赋值 / genIdentifier / 捕获面 / spawn）零改动，
+                    //   `gcRootVarNames_` 与 `gcRootTypes_` 的登记也**保持不变**。
+                    writeLine(cpp, rootHandleDeclText(type, var, var + "_raw") + ";");
                     gcRootVarNames_.insert(var);
                     gcRootTypes_[var] = type;
                     int recIdx = recordAllocCounter_++;
@@ -853,13 +861,18 @@ void CodeGenerator::genLetStmt(std::ostream& cpp, const LetDecl& decl, FunctionG
         // feature-12（方案 F，C′）：F 家族多态闭包 let（__GcUClosure_N<...>*）同款——
         // **defer 到 C++ 自行推导类型**，根化不依赖任何跨函数类型串（顺序无关）。
         writeLine(cpp, "auto " + varName + "_raw = " + init + ";");
-        writeLine(cpp, "aura_rt::GcRootHandle<decltype(" + varName + "_raw)> " + varName
-                  + "(" + varName + "_raw, aura_rt::GcRootScope::ThreadLocal);");
+        // feature-15 S7-B5（方案 E，G2 点 #38）：decltype 形态句柄 → 帧槽薄句柄。
+        //   ⚠️ 模板实参仍是 `decltype(<varName>_raw)`（裸名，声明照旧保留）——不能换成
+        //   源码名（否则 decltype 引用不存在的变量 ⇒ 坏 C++，且捕获槽类型串同步失效）。
+        writeLine(cpp, rootHandleDeclText("decltype(" + varName + "_raw)", varName,
+                                          varName + "_raw") + ";");
         gcRootVarNames_.insert(varName);
         gcRootTypes_[varName] = "decltype(" + varName + "_raw)";
     } else if (isGcPointerType(type) && !init.empty()) {
         writeLine(cpp, type + " " + varName + "_raw = " + init + ";");
-        writeLine(cpp, "aura_rt::GcRootHandle<" + type + "> " + varName + "(" + varName + "_raw, aura_rt::GcRootScope::ThreadLocal);");
+        // feature-15 S7-B5（方案 E，G2 点 #39）：类型化句柄 → 帧槽薄句柄。
+        //   类型串本就登记具体 C++ 类型（如 `aura_rt::GcString*`），捕获槽类型零变化。
+        writeLine(cpp, rootHandleDeclText(type, varName, varName + "_raw") + ";");
         gcRootVarNames_.insert(varName);
         gcRootTypes_[varName] = type;
     } else {
@@ -1076,8 +1089,12 @@ void CodeGenerator::genConstStmt(std::ostream& cpp, const ConstDecl& decl, Funct
     // GC 指针类型 const 变量 → 包装为 GcRootHandle
     if (isGcPointerType(type) && !init.empty()) {
         writeLine(cpp, "const " + type + " " + varName + "_raw = " + init + ";");
-        writeLine(cpp, "aura_rt::GcRootHandle<" + type + "> " + varName
-                  + "(const_cast<" + type + "&>(" + varName + "_raw), aura_rt::GcRootScope::ThreadLocal);");
+        // feature-15 S7-B5（方案 E，G2 点 #41）：const GC 变量 → 帧槽薄句柄。
+        //   const 处理与旧轨**同款**：调用侧 `const_cast<T&>(<varName>_raw)` 得到非 const
+        //   指针值，FrameSlot 的 `T` 恒为非 const 指针类型（`FrameSlot` 自身不做 const_cast）。
+        //   旧轨 `GcRootHandle<T> name(const_cast<T&>(raw), ThreadLocal)` 逐字保留。
+        writeLine(cpp, rootHandleDeclText(type, varName,
+                                          "const_cast<" + type + "&>(" + varName + "_raw)") + ";");
         gcRootVarNames_.insert(varName);
         gcRootTypes_[varName] = type;
     } else {

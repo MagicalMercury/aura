@@ -1300,4 +1300,33 @@ std::string CodeGenerator::iifeScopeGuardStmt(const std::string& indent) {
          + std::to_string(currentFrameId_) + ");\n";
 }
 
+// ============================================================
+// feature-15 S7-B5（方案 E）：值持有型根的声明文本（帧槽薄句柄 / GcRootHandle）
+//
+// 7 个发射点（#28/#30/#33/#34/#38/#39/#41）的旧轨形态**统一**是
+//   `GcRootHandle<T> name(initExpr, GcRootScope::ThreadLocal)`   ← Value 模式
+// （值拷进句柄的 `val_`，GC compact 原位重写 `val_`，`name.get()` 读 `val_`）。
+// `FrameSlot<T> name(_rf_<id>, initExpr)` 在语义上与之**逐项对齐**：
+//   拷贝进 `value_` ↔ 拷贝进 `val_`；登记 `&value_` 到帧 ↔ 注册 `val_` 到线程局部链；
+//   `get()` 返回 `value_` ↔ `get()` 返回 `val_`。
+// ⇒ 产物侧唯一变化是**声明文本**：所有 `name.get()`、捕获槽类型串（`gcRootTypes_`）、
+//   spawn 的 Global 句柄转换、`StmtLet.cpp:916` 的「是否已根」判定**全部不变**。
+//
+// ⚠️ 模板实参必须与旧轨**同串**：`#28/#30/#38` 传的是 `decltype(<raw裸名>)`（如
+//   `decltype(s_raw)`），切到 FrameSlot 后 `<raw裸名>` 仍是那个 `_raw` 变量（声明照旧
+//   保留）⇒ 类型完整、不引用不存在的名字。**不要**换成源码名。
+// ⚠️ `#41` 的 initExpr 是调用侧已有的 `const_cast<T&>(<raw>)` —— 与旧轨同款，
+//   FrameSlot 自身不处理 const（`T` 恒为非 const 指针类型）。
+// ============================================================
+std::string CodeGenerator::rootHandleDeclText(const std::string& cppType,
+                                              const std::string& name,
+                                              const std::string& initExpr) const {
+    if (frameEmitted_ && useFrameRoot(RootGroup::G2)) {
+        return "aura_rt::FrameSlot<" + cppType + "> " + name + "(_rf_"
+             + std::to_string(currentFrameId_) + ", " + initExpr + ")";
+    }
+    return "aura_rt::GcRootHandle<" + cppType + "> " + name + "(" + initExpr
+         + ", aura_rt::GcRootScope::ThreadLocal)";
+}
+
 } // namespace Aura

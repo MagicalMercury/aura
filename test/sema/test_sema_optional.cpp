@@ -788,7 +788,9 @@ TEST(SemaOptional, MatchNoneExplicitOptionalRecordCodegen) {
     EXPECT_FALSE(diag.hasErrors());
     EXPECT_CONTAINS(unit.impl, "_match_val->is_none()");
     EXPECT_CONTAINS(unit.impl, "auto p_raw = _match_val->unwrap()");
-    EXPECT_CONTAINS(unit.impl, "GcRootHandle<decltype(p_raw)> p");
+    // feature-15 S7-B5（方案 E，G2 点 #30）：Optional 堆元素绑定 → 帧槽薄句柄
+    EXPECT_CONTAINS(unit.impl, "FrameSlot<decltype(p_raw)> p(_rf_");
+    EXPECT_NOT_CONTAINS(unit.impl, "GcRootHandle<decltype(p_raw)> p(");
 }
 
 TEST(SemaOptional, MatchNoneExplicitOptionalIfaceCodegen) {

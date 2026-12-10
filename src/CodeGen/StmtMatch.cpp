@@ -234,8 +234,11 @@ void CodeGenerator::genMatchStmt(std::ostream& cpp, const MatchStmt& stmt,
                             binding = "auto " + rawName + " = _match_val->get<"
                                       + std::to_string(idx) + ">();";
                             if (isGcPointerType(cppType)) {
-                                binding += " aura_rt::GcRootHandle<decltype(" + rawName
-                                           + ")> " + varName + "(" + rawName + ", aura_rt::GcRootScope::ThreadLocal);";
+                                // feature-15 S7-B5（方案 E，G2 点 #28）：变体分支绑定的
+                                //   源码名变量 → 帧槽薄句柄。旧轨 GcRootHandle 逐字保留；
+                                //   模板实参仍是 `decltype(<rawName>)`（rawName 声明照旧）。
+                                binding += " " + rootHandleDeclText("decltype(" + rawName + ")",
+                                                                    varName, rawName) + ";";
                                 gcRootVarNames_.insert(varName);
                                 gcRootTypes_[varName] = "decltype(" + rawName + ")";
                                 gcTmpVars.push_back(varName);
@@ -268,9 +271,11 @@ void CodeGenerator::genMatchStmt(std::ostream& cpp, const MatchStmt& stmt,
                         viewTmpVar = varName;
                     } else if (elemIsHeap) {
                         std::string rawName = varName + "_raw";
+                        // feature-15 S7-B5（方案 E，G2 点 #30）：Optional 堆元素绑定的
+                        //   源码名变量 → 帧槽薄句柄（同 #28 口径；模板实参仍用 rawName）。
                         binding = "auto " + rawName + " = _match_val->unwrap();"
-                                + " aura_rt::GcRootHandle<decltype(" + rawName
-                                + ")> " + varName + "(" + rawName + ", aura_rt::GcRootScope::ThreadLocal);";
+                                + " " + rootHandleDeclText("decltype(" + rawName + ")",
+                                                           varName, rawName) + ";";
                         gcRootVarNames_.insert(varName);
                         gcRootTypes_[varName] = "decltype(" + rawName + ")";
                         gcTmpVars.push_back(varName);

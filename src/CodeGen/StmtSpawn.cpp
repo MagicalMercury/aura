@@ -322,7 +322,25 @@ void CodeGenerator::genSpawnCallAsCoro(std::ostream& cpp, const SpawnStmt& stmt,
     bool firstArgDone = false;
     for (auto& v : freeVars) {
         if (firstArgDone) cpp << ", ";
-        cpp << safeName(v);
+        // feature-15 S7-B5（方案 E）：自由变量若是 GC 根**句柄**变量，新轨的声明可能是
+        //   `FrameSlot<T>`（**不可复制**：value_ 的地址已被帧槽引用）。
+        //   旧轨把它按值拷贝进 `auto` 形参（GcRootHandle 可拷贝）⇒ 帧槽形态会命中
+        //   deleted copy ctor。修法：新轨传**裸指针值** + Global 根包装 ——
+        //     · lambda 形参 `auto` 推导为 `GcRootHandle<T>` ⇒ 体内 `.get()` 用法不变
+        //       （形参名仍登记在 gcRootVarNames_ ⇒ genIdentifier 照旧发 .get()）；
+        //     · Global 根跨线程安全（lambda 在提交线程构造 / 可能在 worker 线程析构，
+        //       bug-72 的教训），比旧轨的 ThreadLocal 句柄副本更稳。
+        //   旧轨（未选 G2 / 无帧）：仍传裸名 ⇒ 产物逐字保真。
+        const std::string vn = safeName(v);
+        if (frameEmitted_ && useFrameRoot(RootGroup::G2) && gcRootVarNames_.contains(vn)) {
+            const auto gtIt = gcRootTypes_.find(vn);
+            const std::string gt = gtIt != gcRootTypes_.end() ? gtIt->second
+                                                              : "decltype(" + vn + ")";
+            cpp << "aura_rt::GcRootHandle<" << gt << ">(" << vn
+                << ".get(), aura_rt::GcRootScope::Global)";
+        } else {
+            cpp << vn;
+        }
         firstArgDone = true;
     }
     if (refsIo) {   // #46：追加了 io 参数才传 io

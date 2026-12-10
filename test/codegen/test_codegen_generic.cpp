@@ -785,7 +785,10 @@ TEST(CodeGen, GenericListUnboundElemDeclAutoDecltypeRoot) {
     std::string all = unit.header + "\n" + unit.impl;
     // #55：IIFE 返回 Array<T>*（模板上下文合法），声明 auto + decltype 包装
     EXPECT_CONTAINS(all, "auto arr_raw = [&]() -> aura_rt::Array<T>* {");
-    EXPECT_CONTAINS(all, "aura_rt::GcRootHandle<decltype(arr_raw)> arr(arr_raw, aura_rt::GcRootScope::ThreadLocal);");
+    // feature-15 S7-B5（方案 E，G2 点 #38）：decltype 句柄 → 帧槽薄句柄
+    //   （模板实参仍是裸名 decltype(arr_raw)；`.get()` 用法不变）
+    EXPECT_CONTAINS(all, "aura_rt::FrameSlot<decltype(arr_raw)> arr(_rf_");
+    EXPECT_NOT_CONTAINS(all, "aura_rt::GcRootHandle<decltype(arr_raw)> arr(");
     EXPECT_NOT_CONTAINS(all, "aura_rt::Array<auto>*");
     // #29：未绑定泛型元素走 if constexpr 延迟判定（T=值不包装 / T=堆仍保护）
     EXPECT_CONTAINS(all,

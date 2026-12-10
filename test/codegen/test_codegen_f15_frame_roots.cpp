@@ -97,3 +97,111 @@ TEST(CodeGenG1Track, DefaultTrackIsG1FrameRoots) {
     EXPECT_CONTAINS(unit.impl, "auto* _this = this;");
     EXPECT_NOT_CONTAINS(unit.impl, "GcRootHandle<decltype(p_raw)> p(p_raw)");
 }
+
+// ============================================================
+// feature-15 S7-B5（方案 E）：7 个发射点 → `FrameSlot<T>` 薄句柄
+//
+// 契约：新轨声明 `aura_rt::FrameSlot<T> name(_rf_<id>, <raw>)`，**读取语法仍是
+//   `name.get()`**（旧轨 `GcRootHandle<T> name(<raw>, GcRootScope::ThreadLocal)`）。
+// 双轨判别：同一源码在 G1 轨（只开 G1 组，G2 点未切）必须回到 GcRootHandle 形态
+//   —— 这是「不回退旧轨」的机械证据，而不是靠人眼。
+// 依据：scripts/f15_s9_s7b5_impl_brief.md（Lead 裁定方案 E）。
+// ============================================================
+namespace {
+
+// #34 record-init let：`let b: Box = { v = 7 }`（_raw + 值持有根）
+const char* const kRecInitSrc =
+    "type Box = { v: int }\n"
+    "fun main(io: Io) { let b: Box = { v = 7 }; io.println(str(b.v)) }\n";
+
+// #28 联合变体绑定：堆 record 变体 `P p =>`（isVariantPtr + isGcPointerType）
+const char* const kMatchVariantSrc =
+    "type P = { x: int }\n"
+    "fun pick(u: int | P) -> int {\n"
+    "    match u { int n => { return n } P p => { return p.x } }\n"
+    "}\n"
+    "fun main(io: Io) { io.println(str(pick(4))) }\n";
+
+// #41 const GC 变量（const 形态走 const_cast，与旧轨同款）
+const char* const kConstSrc =
+    "fun main(io: Io) { const s: string = \"hi\"; io.println(str(s.len())) }\n";
+
+// #33 解构 per-field（源码名字段变量；同循环的 #31 `_tup_N` 是内部名）
+const char* const kDestructureSrc =
+    "fun pair2() -> (string, string) { return \"a\", \"bb\" }\n"
+    "fun main(io: Io) { let a, b = pair2(); io.println(str(a.len() + b.len())) }\n";
+
+} // namespace
+
+// #34 双轨：默认轨 FrameSlot / G1 轨 GcRootHandle
+TEST(CodeGenG2Track, RecordInitLetUsesFrameSlot) {
+    Aura::DiagnosticEngine diag;
+    auto unit = compileSource(kRecInitSrc, diag);           // 默认 = G1|G2
+    ASSERT_FALSE(diag.hasErrors());
+    EXPECT_CONTAINS(unit.impl, "aura_rt::FrameSlot<Box*> b(_rf_");
+    EXPECT_NOT_CONTAINS(unit.impl, "aura_rt::GcRootHandle<Box*> b(b_raw");
+    // 读取语法不变：字段赋值仍走 `b.get()->v`
+    EXPECT_CONTAINS(unit.impl, "b.get()->v");
+
+    // 判别力：G1 轨（G2 未开）⇒ 必须回到旧句柄形态
+    Aura::DiagnosticEngine diagG1;
+    auto g1 = compileSource(kRecInitSrc, diagG1, "main", {}, Aura::RootGroup::G1);
+    ASSERT_FALSE(diagG1.hasErrors());
+    EXPECT_CONTAINS(g1.impl, "aura_rt::GcRootHandle<Box*> b(b_raw");
+    EXPECT_NOT_CONTAINS(g1.impl, "aura_rt::FrameSlot<Box*> b(");
+}
+
+// #28 双轨：默认轨 FrameSlot<decltype(p_raw)> / G1 轨 GcRootHandle<decltype(p_raw)>
+TEST(CodeGenG2Track, MatchVariantBindingUsesFrameSlot) {
+    Aura::DiagnosticEngine diag;
+    auto unit = compileSource(kMatchVariantSrc, diag);
+    ASSERT_FALSE(diag.hasErrors());
+    EXPECT_CONTAINS(unit.impl, "aura_rt::FrameSlot<decltype(p_raw)> p(_rf_");
+    EXPECT_NOT_CONTAINS(unit.impl, "aura_rt::GcRootHandle<decltype(p_raw)> p(");
+    // 模板实参必须仍是**裸名** decltype(p_raw)（不是源码名）
+    EXPECT_NOT_CONTAINS(unit.impl, "FrameSlot<decltype(p)>");
+
+    // 判别力：G1 轨 ⇒ 旧句柄形态
+    Aura::DiagnosticEngine diagG1;
+    auto g1 = compileSource(kMatchVariantSrc, diagG1, "main", {}, Aura::RootGroup::G1);
+    ASSERT_FALSE(diagG1.hasErrors());
+    EXPECT_CONTAINS(g1.impl, "aura_rt::GcRootHandle<decltype(p_raw)> p(p_raw");
+    EXPECT_NOT_CONTAINS(g1.impl, "aura_rt::FrameSlot<");
+}
+
+// #41 const 变量：FrameSlot + const_cast（与旧轨同款转换）
+TEST(CodeGenG2Track, ConstGcLetUsesFrameSlot) {
+    Aura::DiagnosticEngine diag;
+    auto unit = compileSource(kConstSrc, diag);
+    ASSERT_FALSE(diag.hasErrors());
+    EXPECT_CONTAINS(unit.impl, "const aura_rt::GcString* s_raw");
+    EXPECT_CONTAINS(unit.impl,
+        "aura_rt::FrameSlot<aura_rt::GcString*> s(_rf_");
+    EXPECT_CONTAINS(unit.impl, "const_cast<aura_rt::GcString*&>(s_raw)");
+    EXPECT_NOT_CONTAINS(unit.impl, "aura_rt::GcRootHandle<aura_rt::GcString*> s(");
+}
+
+// #33 解构 per-field：两个源码名字段各自帧槽
+TEST(CodeGenG2Track, DestructureFieldUsesFrameSlot) {
+    Aura::DiagnosticEngine diag;
+    auto unit = compileSource(kDestructureSrc, diag);
+    ASSERT_FALSE(diag.hasErrors());
+    EXPECT_CONTAINS(unit.impl, "aura_rt::FrameSlot<aura_rt::GcString*> a(_rf_");
+    EXPECT_CONTAINS(unit.impl, "aura_rt::FrameSlot<aura_rt::GcString*> b(_rf_");
+    EXPECT_NOT_CONTAINS(unit.impl, "aura_rt::GcRootHandle<aura_rt::GcString*> a(");
+    // 同段的 #31（内部名 `_tup_N`）仍是裸名 add（未被本波改回句柄形态）
+    EXPECT_CONTAINS(unit.impl, "add((aura_rt::GcObject**)&_tup_");
+}
+
+// 红线：`--no-frame-roots`（显式旧轨）下 7 点必须仍逐字是 GcRootHandle、零 FrameSlot
+TEST(CodeGenG2Track, ExplicitOldTrackKeepsHandlesForAllSevenPoints) {
+    Aura::CodeGenConfig legacyCfg;
+    legacyCfg.frameRoots = false;                    // = CLI --no-frame-roots
+    for (const char* src : {kRecInitSrc, kMatchVariantSrc, kConstSrc, kDestructureSrc}) {
+        Aura::DiagnosticEngine d2;
+        auto unit = compileSource(src, d2, "main", legacyCfg);
+        ASSERT_FALSE(d2.hasErrors());
+        EXPECT_NOT_CONTAINS(unit.impl, "aura_rt::FrameSlot<");
+        EXPECT_NOT_CONTAINS(unit.impl, "_rf_");
+    }
+}

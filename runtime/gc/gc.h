@@ -796,3 +796,8 @@ inline void gc_force_major() { GcHeap::instance().forceGc(); }
 // 同样必须在 GcHeap 完整定义之后（其 inline ctor/dtor 调用 GcHeap::instance()）
 // ============================================================
 #include "root_frame.h"
+// ============================================================
+// feature-15 S7-B5（方案 E）：帧槽薄句柄（GcRootHandle 的读侧 drop-in 替代）
+// 必须在 root_frame.h 之后 include（构造里调 RootFrame::add / 析构调 clear）
+// ============================================================
+#include "frame_slot.h"
