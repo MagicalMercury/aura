@@ -84,12 +84,23 @@ void CodeGenerator::genLetStmt(std::ostream& cpp, const LetDecl& decl, FunctionG
         std::string tvar = "_tup_" + std::to_string(recordAllocCounter_++);
         writeLine(cpp, "auto " + tvar + "_raw = "
                   + genExpr(*decl.initializer, c.isCoroutine, c) + ";");
-        writeLine(cpp, "aura_rt::GcRootHandle<decltype(" + tvar + "_raw)> "
-                  + tvar + "(" + tvar + "_raw, aura_rt::GcRootScope::ThreadLocal);");
+        // feature-15 S7-B1（G2 A 类点 #31）：`_tup_N_raw` 已是裸变量 ⇒ 新分支只登记帧槽，
+        //   `_tup_N` 句柄不再声明；getter 走 `_tup_N_raw->_i`（旧分支仍 `_tup_N.get()->_i`）。
+        //   A 类为何可切：`_tup_N` 是**生成器内部名**（不进 genIdentifier / 名字集合），
+        //   且解构 let 要么在函数体顶层（槽随 RootFrame 析构清）、要么在块内（块有 Scope）。
+        const bool g2Tup = useFrameRoot(RootGroup::G2);
+        if (g2Tup) {
+            writeLine(cpp, "_rf_" + std::to_string(currentFrameId_)
+                      + ".add((aura_rt::GcObject**)&" + tvar + "_raw);");
+        } else {
+            writeLine(cpp, "aura_rt::GcRootHandle<decltype(" + tvar + "_raw)> "
+                      + tvar + "(" + tvar + "_raw, aura_rt::GcRootScope::ThreadLocal);");
+        }
         for (size_t i = 0; i < decl.names.size() && i < rs->fields.size(); ++i) {
             std::string varName = safeName(decl.names[i]);
             std::string fldType = rs->fields[i].type ? mapSemType(*rs->fields[i].type) : "auto";
-            std::string getter = tvar + ".get()->_" + std::to_string(i);
+            std::string getter = (g2Tup ? tvar + "_raw->_" : tvar + ".get()->_")
+                               + std::to_string(i);
             if (isIfaceViewTypeName(fldType)
                 || fldType.rfind("aura_rt::Iterator", 0) == 0) {
                 writeLine(cpp, fldType + " " + varName + "_raw = " + getter + ";");
@@ -841,8 +852,18 @@ void CodeGenerator::genLetStmt(std::ostream& cpp, const LetDecl& decl, FunctionG
     //   A1 已替换成具体类型的场景不产生 Any ⇒ 本处只在真出现 Any 时发。
     // ⚠️ 落点 = 五分支链**之后**（不是分支内部）：Any 走的是上面的 else 值声明分支。
     if (!init.empty() && type == "aura_rt::reflect::Any") {
-        writeLine(cpp, "aura_rt::GcRootHandle<aura_rt::GcObject*> _any_h_"
-                  + std::to_string(recordAllocCounter_++) + "(" + varName + ".v.p);");
+        // feature-15 S7-B1（G2 A 类点 #40）：`_any_h_N` 是**生成器内部名**（不进任何名字集合），
+        //   新分支直接对 `Any::v.p` 的地址登记帧槽 —— 与旧 Ref 模式语义等价
+        //   （都指向同一地址，`a = <新 Any>` 赋值后 GC 读到新值）。计数器两种分支都只 +1，
+        //   保证 `--no-frame-roots` 旧轨产物编号与 S7-A 完全一致。
+        const std::string anyH = "_any_h_" + std::to_string(recordAllocCounter_++);
+        if (useFrameRoot(RootGroup::G2)) {
+            writeLine(cpp, "_rf_" + std::to_string(currentFrameId_)
+                      + ".add((aura_rt::GcObject**)&" + varName + ".v.p);");
+        } else {
+            writeLine(cpp, "aura_rt::GcRootHandle<aura_rt::GcObject*> " + anyH
+                      + "(" + varName + ".v.p);");
+        }
         // D13：登记 Any 变量名 —— 闭包捕获时 desc 走 anySlotOffsets（kind-aware）
         anyValueVarNames_.insert(varName);
     }

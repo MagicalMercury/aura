@@ -113,8 +113,12 @@ struct CodeGenConfig {
     //   `frameRoots=true` + `rootGroups=G1` ⇒ 默认产物即 G1 帧根轨；md5 基线自本批起
     //   整体 DRIFT 属**预期**（change.md §8.0：S6 起判据改为差分 harness + used/1..6）。
     //   `--root-groups=...` 覆盖本值；`--no-frame-roots` 仍可整体关闭（S9 才删该开关）。
-    uint32_t rootGroups = RootGroup::G1;   // 位掩码：G1=1<<0, G2=1<<1, G5=1<<2,
-                                           //   G4=1<<3, G3=1<<4（预留，无发射点）
+    uint32_t rootGroups = RootGroup::G1 | RootGroup::G2;
+    //   ⚠️ G2 组当前仅覆盖 3/46 个发射点（#17/#31/#40，S7-B1）；其余 43 点：
+    //      #34/#38/#39/#41 等 4 点归 S7-B2（源码变量 + 名字集合解耦），
+    //      #9/#12/#15 等 3 点归 S8（IIFE Scope 注入），B 类 28 点归 S7-B2。
+    //      在 G2 全部完成前，本掩码不代表「G2 已切换完毕」，只用于让已切点生效。
+    //   位掩码：G1=1<<0, G2=1<<1, G5=1<<2, G4=1<<3, G3=1<<4（预留，无发射点）
 
     // 从 SemAnalyzer 中提取所有 #config 配置项（对外唯一入口）
     void setConfig(const SemAnalyzer& sema);
@@ -1728,7 +1732,8 @@ private:
 
     // ---- feature-15 S6：帧级根表（逐字段拷贝自 CodeGenConfig，同 ioSync_ 模式）----
     bool                     frameRoots_ = true;    // 整程序总开关（默认使用；--no-frame-roots 关闭）
-    uint32_t                 rootGroups_ = RootGroup::G1;  // 组级位掩码（默认与 CodeGenConfig 同值 = G1）
+    uint32_t                 rootGroups_ = RootGroup::G1 | RootGroup::G2;  // 组级位掩码（默认与 CodeGenConfig 同值；
+                                                                           //   ⚠️ G2 仅覆盖 3/46 点，见 CodeGenConfig 注释）
     uint32_t                 nextBlockId_ = 0;      // 块级守卫变量命名序号（仅命名用）
     uint32_t                 currentFrameId_ = 0;   // 当前帧 id（= emitRootFrame 分配的序号）
     bool                     frameEmitted_ = false; // 当前函数体是否已发 `_rf_<id>`（守卫前提）

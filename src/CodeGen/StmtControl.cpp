@@ -125,7 +125,18 @@ void CodeGenerator::genReturnStmt(std::ostream& cpp, const ReturnStmt& stmt,
             std::string var = "_rec_" + std::to_string(recIdx);
             writeLine(cpp, "auto* _raw = aura_rt::gc_alloc<" + recType
                       + ">(&" + recType + "::_desc);");
-            writeLine(cpp, "aura_rt::GcRootHandle<decltype(_raw)> " + var + "(_raw, aura_rt::GcRootScope::ThreadLocal);");
+            // feature-15 S7-B1（G2 A 类点 #17）：`_raw` 已是裸变量 ⇒ 新分支只需登记帧槽，
+            //   `_rec_N` 句柄不再声明；消费点统一走 `handle`（新 = `_raw`，旧 = `_rec_N.get()`）。
+            //   A 类为何可切：`_rec_N` 是**生成器内部名**（不进 genIdentifier / 名字集合），
+            //   且本语句紧跟 `return`（函数级 `RootFrame` 或所在块的 `Scope` 兜底清槽）。
+            const bool g2 = useFrameRoot(RootGroup::G2);
+            const std::string handle = g2 ? "_raw" : (var + ".get()");
+            if (g2) {
+                writeLine(cpp, "_rf_" + std::to_string(currentFrameId_)
+                          + ".add((aura_rt::GcObject**)&_raw);");
+            } else {
+                writeLine(cpp, "aura_rt::GcRootHandle<decltype(_raw)> " + var + "(_raw, aura_rt::GcRootScope::ThreadLocal);");
+            }
             for (auto& f : rec->fields) {
                 // #10：按字段声明类型（rs->fields）装箱（Optional/Variant 字段）；
                 // rs 为 nullptr（returnIsOptional 等场景）时直赋不误伤
@@ -141,7 +152,7 @@ void CodeGenerator::genReturnStmt(std::ostream& cpp, const ReturnStmt& stmt,
                     writeLine(cpp, "auto " + fv + " = (" + fval + ");");
                     writeLine(cpp, "aura_rt::GcRootHandle<decltype(" + fv
                               + ")> " + fh + "(" + fv + ");");
-                    writeLine(cpp, var + ".get()->" + safeName(f.name)
+                    writeLine(cpp, handle + "->" + safeName(f.name)
                               + " = " + fh + ".get();");
                 } else if (deferredF) {
                     std::string fv = "_fv_" + std::to_string(recIdx) + "_" + safeName(f.name);
@@ -151,20 +162,20 @@ void CodeGenerator::genReturnStmt(std::ostream& cpp, const ReturnStmt& stmt,
                               + "), aura_rt::GcObject*>) {");
                     writeLine(cpp, "    aura_rt::GcRootHandle<decltype(" + fv + ")> "
                               + fh + "(" + fv + ");");
-                    writeLine(cpp, "    " + var + ".get()->" + safeName(f.name)
+                    writeLine(cpp, "    " + handle + "->" + safeName(f.name)
                               + " = " + fh + ".get();");
                     writeLine(cpp, "} else {");
-                    writeLine(cpp, "    " + var + ".get()->" + safeName(f.name)
+                    writeLine(cpp, "    " + handle + "->" + safeName(f.name)
                               + " = " + fv + ";");
                     writeLine(cpp, "}");
                 } else {
-                    writeLine(cpp, var + ".get()->" + safeName(f.name) + " = " + fval + ";");
+                    writeLine(cpp, handle + "->" + safeName(f.name) + " = " + fval + ";");
                 }
             }
             writeLine(cpp, prefix + " "
                 + (returnIsOptional
-                   ? "aura_rt::make_optional<" + optElem + ">(" + var + ".get())"
-                   : var + ".get()")
+                   ? "aura_rt::make_optional<" + optElem + ">(" + handle + ")"
+                   : handle)
                 + ";");
             return;
         }

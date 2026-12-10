@@ -66,7 +66,7 @@ struct CliOptions {
     bool        noFrameRoots = false; // --no-frame-roots：关闭帧根表（回到旧轨）
     // ⚠️ S7-A：本默认值**必须**与 CodeGenConfig::rootGroups 同值（= G1）。下方两处
     //   `cfg.rootGroups = opts.rootGroups;` **无条件**赋回，故这里写 0 会把配置默认值覆盖掉。
-    uint32_t    rootGroups   = Aura::RootGroup::G1;  // --root-groups=G1,G2,G5,G4 覆盖
+    uint32_t    rootGroups   = Aura::RootGroup::G1 | Aura::RootGroup::G2;  // --root-groups=... 覆盖
 };
 
 // feature-15 S6：解析 `--root-groups` 的组列表（"G1,G2,G5,G4"，大小写敏感、允许空格）。
