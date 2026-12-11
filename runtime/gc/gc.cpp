@@ -10,10 +10,11 @@
 #include "gc_log_writer.h"  // gcLogStart/gcLogShutdown（异步日志 Logger 生命周期）
 #include "gc_interrupt.h"   // gcInstallSafepointSignalHandler（P2：Linux SIGURG）
 #include <algorithm>  // std::min（parallelFor 分片）
-#include <cstdlib>   // getenv（AURA_GC_LOG 解析）
+#include <cstdlib>   // getenv（AURA_GC_LOG / AURA_GC_DIAG 解析）
 #include <string>    // std::string
 #include <cstdio>    // std::fprintf（未知标签 warning）
 #include <chrono>    // steady_clock（进程启动基准时刻）
+#include <cctype>    // std::tolower（AURA_GC_DIAG 大小写归一）
 
 
 namespace aura_rt {
@@ -127,8 +128,34 @@ void GcHeap::parseGcLogEnv() {
         gcLogLevels_[kTagGc] = static_cast<uint8_t>(GcLogLevel::Info);
 }
 
+// ============================================================
+// 方案 C：AURA_GC_DIAG 解析（GcHeap 构造期一次）
+//
+// 语义（与 AURA_GC_LOG 一致：进程启动后修改不生效）：
+//   未设置 / 空 / "0" / "off"（任意大小写） → 方案 C（零时钟热路径，默认）
+//   其它非空值                              → 精确心跳（旧行为，每次读 steady_clock）
+//
+// 为什么与 AURA_GC_LOG 分开：
+//   AURA_GC_LOG 是事件日志开关，开了会持续往 stderr 写 GC 事件；
+//   而「要精确心跳」往往只想在死锁排查时用，不该被迫接受日志刷屏。
+// ============================================================
+void GcHeap::parseDiagEnv() {
+    const char* e = std::getenv("AURA_GC_DIAG");
+    if (!e || !*e) {                 // 未设置 → 方案 C（零开销）
+        diagFullHeartbeat_ = false;
+        return;
+    }
+    std::string v(e);
+    for (auto& c : v)                // strcasecmp 非可移植 → 手动小写化
+        c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
+    diagFullHeartbeat_ = !(v == "0" || v == "off");
+    if (diagFullHeartbeat_)
+        std::fprintf(stderr, "[GC][diag] precise heartbeat enabled (AURA_GC_DIAG)\n");
+}
+
 GcHeap::GcHeap() {
     parseGcLogEnv();
+    parseDiagEnv();          // 方案 C：决定 safepoint 热路径用「零时钟」还是精确心跳
 #ifndef _WIN32
     // P2：进程级安装 SIGURG handler（空操作；GcHeap 全局构造于 main 前，sigaction 可用）
     gcInstallSafepointSignalHandler();

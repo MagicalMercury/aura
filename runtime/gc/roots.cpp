@@ -68,12 +68,16 @@ GcHeap::ThreadRootList* GcHeap::ensureThreadRootList() {
     if (tl_roots_) return tl_roots_;
     auto* list = new ThreadRootList();  // 堆分配，避免 thread_local 析构顺序问题
     // bug-47 诊断：记录拥有者 TID + 初始心跳（此后 safepoint() 入口持续刷新）
+    // 方案 C：TID 加宽到 uint64_t（dumpThreadStates 的 selfTid 必须同宽）
 #ifdef _WIN32
-    list->diag_tid = static_cast<unsigned>(GetCurrentThreadId());
+    list->diag_tid = static_cast<uint64_t>(GetCurrentThreadId());
 #else
-    list->diag_tid = static_cast<unsigned>(
+    list->diag_tid = static_cast<uint64_t>(
         std::hash<std::thread::id>{}(std::this_thread::get_id()));
 #endif
+    // 方案 C：唯一序号。必须在本 list 通过 tl_roots_ 对外可见之前就绪
+    //（fetch_add 在该线程首次建链时执行一次，不在热路径）。
+    list->diag_seq = diagSeqCounter_.fetch_add(1, std::memory_order_relaxed) + 1;
     list->diag_last_safepoint = std::chrono::steady_clock::now();
     tl_roots_ = list;
     {

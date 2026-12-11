@@ -20,6 +20,12 @@
 //
 // 注：本文件拆分自原 runtime/gc.h，实现分布在 gc/*.cpp 中。
 //     句柄模板（GcRootHandle/GcWeakHandle 等）在 handles.h。
+//
+// 诊断开关（进程启动时读取一次）：
+//   AURA_GC_LOG  = 1  → 往 stderr 输出 GC 事件日志（parseGcLogEnv）
+//   AURA_GC_DIAG = 1  → safepoint 心跳退回「每次读 steady_clock」的精确模式
+//                       （默认走方案 C：热路径零时钟，STW 超时 dump 时两阶段采样）。
+//                       未设置 / 空 / "0" / "off" 即默认零时钟模式（parseDiagEnv）。
 // ============================================================
 
 #include "../types.h"
@@ -185,6 +191,23 @@ public:
 };
 
 // ============================================================
+// 方案 C（AURA_GC_DIAG）：两阶段采样的快照单元
+//
+// 只含**标量值拷贝**，不含任何指针 —— 采样与判定之间线程可能退出，
+// 若持有 ThreadRootList*/GcRootHandleBase* 会 UAF。
+//   tid    : 拥有者线程标识（Windows GetCurrentThreadId；非 Windows hash<thread::id> 完整值）
+//   seq    : 该 ThreadRootList 的唯一序号（单调递增）—— 用于识别 TID 复用
+//   parked : 该线程当时是否停靠在 safepoint 等待分支
+//   ticks  : safepoint() 入口的调用计数（方案 C 的"进度"）
+// ============================================================
+struct DiagSnap {
+    uint64_t tid    = 0;
+    uint64_t seq    = 0;
+    bool     parked = false;
+    uint64_t ticks  = 0;
+};
+
+// ============================================================
 // GcHeap — GC 堆管理器（单例）
 //
 // 分代 GC 策略：
@@ -264,14 +287,32 @@ public:
         // 线程是谁、多久没到任何检查点"。diag_last_safepoint 为并发读写（mutator
         // 线程写在先、initiator 线程超时 dump 读在后）——8 字节对齐单写实践中
         // 原子，撕裂风险仅影响诊断数值，可接受（诊断专用，非协议状态）。
-        unsigned diag_tid = 0;
-        std::chrono::steady_clock::time_point diag_last_safepoint{};
+        //
+        // 方案 C（AURA_GC_DIAG）：加宽到 uint64_t —— 它已从"打印字段"升级为
+        // 两阶段采样的**匹配键**，非 Windows 路径用 hash<thread::id> 完整值。
+        // ⚠️ dumpThreadStates 的 selfTid 必须同宽，否则非 Windows 下
+        //    `rl->diag_tid != selfTid` 恒真 ⇒ initiator 自己被标 SUSPECT。
+        uint64_t diag_tid = 0;
+        // 方案 C：本 list 的唯一序号（进程内单调递增，1 起）。
+        // 两阶段采样用它识别「同一 TID 已被新线程复用」——新 list 的 seq 必然不同，
+        // 与 ticks 大小无关（只比 ticks 会漏掉"新线程跑得比旧线程多"的情形）。
+        uint64_t diag_seq = 0;
+        std::chrono::steady_clock::time_point diag_last_safepoint{};   // 仅精确心跳模式维护
         // bug-47 诊断第二轮：本线程当前是否停靠在 safepoint 等待（else/Finalize 分支）。
         // dump 时区分「心跳新鲜且已停靠（正常，已计数）」vs「心跳新鲜但未停靠
         // （反复早退/循环别处——未计数真凶之一）」。
         std::atomic<bool> diag_parked{false};
+        // 方案 C 的进度计数：**单写者**（仅属主线程写）+ 多读者（dump 时读）。
+        // 用 load+store 而非 fetch_add：单写者场景下 x86-64 生成 mov/add/mov，
+        // 而 fetch_add 会生成 lock xadd（~20 cycles + 完整屏障）。
+        std::atomic<uint64_t> diag_ticks{0};
         ThreadRootList() : head(nullptr) {}
     };
+
+    // 方案 C 要求 64 位无锁原子（本机 x86-64 恒成立）。
+    // 32 位平台会退化为 libatomic 加锁 ⇒ 编译期拦下，改用「节流时间戳」降级方案。
+    static_assert(std::atomic<uint64_t>::is_always_lock_free,
+                  "方案 C 要求 64 位原子；32 位平台请降级为节流时间戳（每 N 次刷新）");
 
     // 根集合管理（线程局部侵入式链表）
     // 构造/析构在 mutator 线程无锁操作自己的链表；GC 在 STW 期间遍历所有线程链表
@@ -449,7 +490,18 @@ public:
     void  scanStackCandidate(GcObject* obj);
     // bug-47 诊断：dump 所有注册线程/root list 状态（owner TID、心跳距今、根句柄数）
     // 到 stderr。仅在 STW 超时 abort 前调用——回答"差的线程是谁、卡了多久"。
+    // 方案 C：diagFullHeartbeat_ 为真时输出精确心跳（旧格式），否则走两阶段采样。
     void dumpThreadStates(const char* where);
+
+    // ---- 方案 C：两阶段采样 ----
+    // 快照当前所有 root list 的**标量**状态（不遍历 head 链：属主线程无锁改链 ⇒ UAF）。
+    std::vector<DiagSnap> collectDiagSnapshot();
+    // 比对两次快照并按 classifyDiag 打标签（只打印，不改状态）。
+    void printSampledDiff(const std::vector<DiagSnap>& a,
+                          const std::vector<DiagSnap>& b,
+                          uint64_t selfTid);
+    // 解析 AURA_GC_DIAG（构造期调用一次，与 parseGcLogEnv 并列）。
+    void parseDiagEnv();
     // 完整停靠：等所有"有根链表的线程"停止（threadRootLists_ 精确反映需停线程，
     // 含启动窗口期新注册——registered_threads_ 快照可能落后，循环确认 size 稳定）
     void  waitForRootThreadsStopped();
@@ -720,9 +772,58 @@ public:
     // ---- 空闲唤醒广播状态（阶段 2.1）----
     std::mutex                         idleWakeupsM_;
     std::vector<std::function<void()>> idleWakeups_;
+    // ---- safepoint 诊断模式（方案 C，AURA_GC_DIAG）----
+    // true  = 精确心跳（旧行为）：每次 safepoint 读 steady_clock；
+    // false = 方案 C（默认）：热路径只自增 diag_ticks，dump 时两阶段采样。
+    // 仅构造期由 parseDiagEnv() 写入，其后只读（无竞争）。
+    bool                      diagFullHeartbeat_ = false;
+    // ThreadRootList 序号发号器（1 起）。每次 ensureThreadRootList() 取一号。
+    // 用原子是因为 list 在持 threadRootLists_m_ 之前就已通过 tl_roots_ 可见。
+    std::atomic<uint64_t>     diagSeqCounter_{0};
+    // 两阶段采样的窗口（ms）。Windows 定时器粒度 ~15.6ms ⇒ 实际 25~31ms；
+    // 判据为「窗口内是否有进展（0 vs >0）」，不依赖窗口精度。
+    static constexpr int      kDiagSampleMs = 25;
     // ---- 退出标志（阶段 3 常驻 GC 线程；阶段 1 的 waitForRootThreadsStopped 早退已使用）----
     std::atomic<bool>         shutdown_{false};
 };
+
+// ============================================================
+// 方案 C：两阶段采样的判定（纯函数，供 dumpThreadStates 与单测共用）
+//
+// 判定顺序（**与 §5 单测逐条对应，改动任何一条都必须同步改测试**）：
+//   1. 两次都不存在          → Ok（无意义）
+//   2. 只在 a 存在           → Exited（线程在两阶段之间退出）
+//   3. 只在 b 存在           → New（线程在两阶段之间新建）
+//   4. seq 不同              → Restarted（TID 被复用：旧 list 已销毁、新 list 已建）
+//   5. 任一次采样已停靠      → Ok（停靠中的线程不可能是 stuck/cycling）
+//   6. tid == selfTid        → Ok（initiator 自己不打标签）
+//   7. ticks 未变            → Stuck（窗口内零进展）
+//   8. 否则                  → Cycling（有进展却未停靠）
+// ============================================================
+enum class DiagTag : uint8_t { Ok, Stuck, Cycling, Exited, Restarted, New };
+
+inline const char* diagTagName(DiagTag t) {
+    switch (t) {
+        case DiagTag::Stuck:     return "SUSPECT(stuck)";
+        case DiagTag::Cycling:   return "SUSPECT(cycling)";
+        case DiagTag::Exited:    return "exited";
+        case DiagTag::Restarted: return "restarted";
+        case DiagTag::New:       return "new";
+        case DiagTag::Ok:        return "";
+    }
+    return "";
+}
+
+inline DiagTag classifyDiag(const DiagSnap* a, const DiagSnap* b, uint64_t selfTid) {
+    if (!a && !b)          return DiagTag::Ok;
+    if (a && !b)           return DiagTag::Exited;
+    if (!a && b)           return DiagTag::New;
+    if (a->seq != b->seq)  return DiagTag::Restarted;
+    if (a->parked || b->parked) return DiagTag::Ok;
+    if (a->tid == selfTid) return DiagTag::Ok;
+    if (a->ticks == b->ticks) return DiagTag::Stuck;
+    return DiagTag::Cycling;
+}
 
 // ============================================================
 // 模板化便捷接口

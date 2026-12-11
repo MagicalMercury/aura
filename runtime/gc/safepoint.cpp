@@ -69,7 +69,18 @@ void GcHeap::safepoint() {
     // 超时 dump 时 last_safepoint 距今大 = 该线程长时间未到任何检查点（真凶）；
     // 距今小 = 活跃（Marking 期早退路径也会经过此处）。位于 in_gc_internal_ 检查
     // 之前——mark worker 恒不参与 STW，其心跳语义为"到过入口"，无害。
-    if (tl_roots_) tl_roots_->diag_last_safepoint = std::chrono::steady_clock::now();
+    //
+    // 方案 C（AURA_GC_DIAG，默认）：**不再读时钟**——本处原先每次循环迭代一次
+    // steady_clock::now()（-O2 实测让纯算术循环慢 24 倍）。改为单写者计数自增，
+    // 由 dumpThreadStates() 的两阶段采样比较增量来判定 stuck/cycling。
+    // 设置 AURA_GC_DIAG 时退回旧行为（精确时间戳）。
+    if (tl_roots_) {
+        tl_roots_->diag_ticks.store(
+            tl_roots_->diag_ticks.load(std::memory_order_relaxed) + 1,
+            std::memory_order_relaxed);
+        if (diagFullHeartbeat_)
+            tl_roots_->diag_last_safepoint = std::chrono::steady_clock::now();
+    }
 
     if (in_gc_internal_) return;  // P1：GC 内部线程（mark worker）不参与 STW/alloc
 
@@ -101,7 +112,10 @@ void GcHeap::safepoint() {
             all_stopped_cv_.wait_for(lk, std::chrono::milliseconds(5));
             // bug-47 诊断心跳：已停靠等待中——保持心跳新鲜，与"从未到达检查点"
             // 的真凶区分（否则停靠线程 2s 等待后心跳陈旧被误标 SUSPECT）
-            if (tl_roots_) tl_roots_->diag_last_safepoint = std::chrono::steady_clock::now();
+            // 方案 C：停靠线程 held in this loop；ticks 在入口已自增一次后就不再增长，
+            // 而 diag_parked=true 使其不参与 stuck/cycling 判定 ⇒ 默认模式无需刷时间戳。
+            if (diagFullHeartbeat_ && tl_roots_)
+                tl_roots_->diag_last_safepoint = std::chrono::steady_clock::now();
         }
         if (tl_roots_) tl_roots_->diag_parked.store(false, std::memory_order_relaxed);  // bug-47 诊断
         return;
@@ -209,6 +223,10 @@ void GcHeap::safepoint() {
                             "[GC] *** STW DEADLOCK ***: %d/%d thread(s) cannot reach safepoint.\n",
                             static_cast<int>(threadCount) - 1 - stopped_threads_.load(),
                             static_cast<int>(threadCount) - 1);
+                        // 方案 C：先放掉 all_stopped_m_ 再做诊断——两阶段采样要 sleep 25ms，
+                        // 若持锁会把被诊断的 cycling 线程挡在停靠等待处 ⇒ 窗口内 ticks 不增长
+                        // ⇒ 误标 stuck（诊断自遮挡）。下一句就是 abort，提前放锁无副作用。
+                        lk.unlock();
                         dumpThreadStates("STW DEADLOCK");   // bug-47 诊断：abort 前回答"差的是谁"
                         std::abort();
                     }
@@ -290,7 +308,9 @@ void GcHeap::safepoint() {
         while (gc_epoch_.load() == my_epoch) {
             all_stopped_cv_.wait_for(lk, std::chrono::milliseconds(5));
             // bug-47 诊断心跳：已停靠等待中（同 Finalize 分支，防误标 SUSPECT）
-            if (tl_roots_) tl_roots_->diag_last_safepoint = std::chrono::steady_clock::now();
+            // 方案 C：理由同 Finalize 分支（已停靠 ⇒ 不参与判定）。
+            if (diagFullHeartbeat_ && tl_roots_)
+                tl_roots_->diag_last_safepoint = std::chrono::steady_clock::now();
         }
         if (tl_roots_) tl_roots_->diag_parked.store(false, std::memory_order_relaxed);  // bug-47 诊断
     }
@@ -663,50 +683,182 @@ void GcHeap::broadcastInterrupt() {
 //     （状态机分支问题，如 phase 观察错序）
 //   - registered 与 rootLists 数量差：registered_threads_ 快照与懒分配
 //     root list 的差集（启动窗口新注册线程）
+// ============================================================
+// 方案 C：两阶段采样快照
+//
+// ⚠️ **不遍历 rl->head**：head 链由属主线程无锁增删（roots.cpp 的
+//    registerRootThreadLocal / unregisterRootThreadLocal / moveRootNode），
+//    而 dump 的触发条件恰是「停靠未完成」—— 被诊断的线程正在改链，
+//    遍历会撞已释放节点（UAF）。本函数只读四个标量字段。
+// ============================================================
+std::vector<DiagSnap> GcHeap::collectDiagSnapshot() {
+    std::vector<DiagSnap> v;
+    std::lock_guard<std::mutex> lk(threadRootLists_m_);   // 短临界区，返回即释放
+    v.reserve(threadRootLists_.size());
+    for (auto* rl : threadRootLists_) {
+        v.push_back(DiagSnap{rl->diag_tid,
+                             rl->diag_seq,
+                             rl->diag_parked.load(std::memory_order_relaxed),
+                             rl->diag_ticks.load(std::memory_order_relaxed)});
+    }
+    return v;
+}
+
+// ============================================================
+// 方案 C：比对两次快照并打印（判定走纯函数 classifyDiag）
+//
+// 输出顺序：先按第二阶段（b）的顺序，再补第一阶段（a）独有的已退出线程。
+// ============================================================
+void GcHeap::printSampledDiff(const std::vector<DiagSnap>& a,
+                              const std::vector<DiagSnap>& b,
+                              uint64_t selfTid) {
+    // 同一快照内若同 TID 出现两次（旧 list 未 erase + 新 list 已 push），后者覆盖前者
+    // —— 只影响"取哪一条做基线"的诊断精度，不构成 UAF（快照里只有标量值）。
+    std::unordered_map<uint64_t, const DiagSnap*> ma;
+    ma.reserve(a.size());
+    for (auto& s : a) ma[s.tid] = &s;
+    std::unordered_map<uint64_t, const DiagSnap*> mb;
+    mb.reserve(b.size());
+    for (auto& s : b) mb[s.tid] = &s;
+
+    std::vector<uint64_t> tids;
+    tids.reserve(b.size() + a.size());
+    // 去重：同一 TID 可能在同一份快照里出现两次（旧 list 尚未 erase、新 list 已 push_back
+    // —— 线程快速退出+新建且 TID 被复用的瞬间）。只打印一行即可（诊断精度，非协议）；
+    // 用 find 线性去重而不是 unordered_set：线程数很小，避免再引一个 include。
+    auto addTid = [&tids](uint64_t t) {
+        if (std::find(tids.begin(), tids.end(), t) == tids.end()) tids.push_back(t);
+    };
+    for (auto& s : b) addTid(s.tid);
+    for (auto& s : a)
+        if (mb.find(s.tid) == mb.end()) addTid(s.tid);
+
+    size_t parkedCount = 0, nStuck = 0, nCycling = 0;
+    size_t nExited = 0, nNew = 0, nRestarted = 0;
+
+    for (size_t i = 0; i < tids.size(); ++i) {
+        const uint64_t tid = tids[i];
+        auto ita = ma.find(tid);
+        auto itb = mb.find(tid);
+        const DiagSnap* pa = (ita == ma.end()) ? nullptr : ita->second;
+        const DiagSnap* pb = (itb == mb.end()) ? nullptr : itb->second;
+
+        const DiagTag tag = classifyDiag(pa, pb, selfTid);
+        const DiagSnap* cur = pb ? pb : pa;
+        const bool parked = (pa && pa->parked) || (pb && pb->parked);
+        if (parked) ++parkedCount;
+
+        uint64_t delta = 0;
+        if (pa && pb && pa->seq == pb->seq && pb->ticks >= pa->ticks)
+            delta = pb->ticks - pa->ticks;
+
+        switch (tag) {
+            case DiagTag::Stuck:     ++nStuck;     break;
+            case DiagTag::Cycling:   ++nCycling;   break;
+            case DiagTag::Exited:    ++nExited;    break;
+            case DiagTag::New:       ++nNew;       break;
+            case DiagTag::Restarted: ++nRestarted; break;
+            case DiagTag::Ok:                      break;
+        }
+
+        const char* tn = diagTagName(tag);
+        std::fprintf(stderr,
+            "[GC][diag]   root[%zu] tid=%llu seq=%llu parked=%d progress=+%llu/%dms%s%s\n",
+            i,
+            static_cast<unsigned long long>(cur->tid),
+            static_cast<unsigned long long>(cur->seq),
+            static_cast<int>(parked),
+            static_cast<unsigned long long>(delta),
+            kDiagSampleMs,
+            (tn[0] != '\0') ? "  <<<< " : "", tn);
+    }
+    std::fprintf(stderr,
+        "[GC][diag] parked=%zu / rootLists=%zu stopped=%d  stuck=%zu cycling=%zu\n",
+        parkedCount, tids.size(), stopped_threads_.load(), nStuck, nCycling);
+    std::fprintf(stderr,
+        "[GC][diag] exited=%zu new=%zu restarted=%zu\n", nExited, nNew, nRestarted);
+}
+
+// ============================================================
+// bug-47 诊断 dump：STW 超时 abort 前回答"差的线程是谁、卡了多久"
+//
+// 两种模式（由 AURA_GC_DIAG 决定）：
+//   precise(heartbeat) —— 旧行为：时间戳 + sinceMs>1000 判据；输出格式逐字段不变
+//   sample(25ms)       —— 方案 C：两阶段采样，比 progress 增量
+//
+// ⚠️ 两个调用点都在 all_stopped_m_ 的 unique_lock 内，但**已在调用前 unlock()**
+//    （见 safepoint.cpp 的两处 abort 分支），故本函数全程不持有 all_stopped_m_。
+// ⚠️ full 分支的 lock_guard 必须随块退出（return 前），不得在块外再取
+//    threadRootLists_m_ —— std::mutex 非递归，会自死锁。
+// ============================================================
 void GcHeap::dumpThreadStates(const char* where) {
-    auto now = std::chrono::steady_clock::now();
+    const auto now = std::chrono::steady_clock::now();
     size_t registered = 0;
     {
         std::lock_guard<std::mutex> lk(threads_m_);
         registered = registered_threads_.size();
     }
-    int phaseInt = static_cast<int>(phase_.load(std::memory_order_acquire));
+    const int phaseInt = static_cast<int>(phase_.load(std::memory_order_acquire));
+    // 方案 C：selfTid 与 ThreadRootList::diag_tid 必须同宽（uint64_t）。
+    // 非 Windows 路径用 hash<thread::id> 的**完整值**，与 roots.cpp 的赋值一致。
 #ifdef _WIN32
-    unsigned selfTid = static_cast<unsigned>(GetCurrentThreadId());
+    const uint64_t selfTid = static_cast<uint64_t>(GetCurrentThreadId());
 #else
-    unsigned selfTid = static_cast<unsigned>(
+    const uint64_t selfTid = static_cast<uint64_t>(
         std::hash<std::thread::id>{}(std::this_thread::get_id()));
 #endif
     std::fprintf(stderr,
         "[GC][diag] === %s: phase=%d(0=Idle,1=Marking,2=Finalize) epoch=%llu "
-        "gcPending=%d registered=%zu stopped=%d initiator_tid=%u ===\n",
+        "gcPending=%d registered=%zu stopped=%d initiator_tid=%llu ===\n",
         where, phaseInt,
         static_cast<unsigned long long>(gc_epoch_.load()),
         static_cast<int>(gcPending_.load()),
-        registered, stopped_threads_.load(), selfTid);
-    std::lock_guard<std::mutex> lk(threadRootLists_m_);
-    std::fprintf(stderr, "[GC][diag] rootLists=%zu\n", threadRootLists_.size());
-    size_t parkedCount = 0;
-    for (size_t i = 0; i < threadRootLists_.size(); ++i) {
-        auto* rl = threadRootLists_[i];
-        double sinceMs = std::chrono::duration<double, std::milli>(
-            now - rl->diag_last_safepoint).count();
-        bool parked = rl->diag_parked.load(std::memory_order_relaxed);
-        if (parked) parkedCount++;
-        size_t handleCount = 0;
-        for (GcRootHandleBase* n = rl->head; n; n = n->next_) handleCount++;
-        // SUSPECT 判据（第二轮）：未停靠（不在 else/Finalize 等待）且非 initiator
-        // ——心跳新鲜却未停靠 = 反复早退/循环别处；心跳陈旧未停靠 = 卡死无检查点
-        const char* tag = "";
-        if (!parked && rl->diag_tid != selfTid) {
-            tag = (sinceMs > 1000.0) ? "  <<<< SUSPECT(stuck)" : "  <<<< SUSPECT(cycling)";
+        registered, stopped_threads_.load(),
+        static_cast<unsigned long long>(selfTid));
+    std::fprintf(stderr, "[GC][diag]   mode=%s\n",
+                 diagFullHeartbeat_ ? "precise(heartbeat)" : "sample(25ms)");
+
+    if (diagFullHeartbeat_) {
+        // ============ 旧行为：精确心跳（除 mode 行外输出与改动前逐字段一致） ============
+        std::lock_guard<std::mutex> lk(threadRootLists_m_);   // 随本块退出而释放
+        std::fprintf(stderr, "[GC][diag] rootLists=%zu\n", threadRootLists_.size());
+        size_t parkedCount = 0;
+        for (size_t i = 0; i < threadRootLists_.size(); ++i) {
+            auto* rl = threadRootLists_[i];
+            double sinceMs = std::chrono::duration<double, std::milli>(
+                now - rl->diag_last_safepoint).count();
+            bool parked = rl->diag_parked.load(std::memory_order_relaxed);
+            if (parked) parkedCount++;
+            size_t handleCount = 0;
+            for (GcRootHandleBase* n = rl->head; n; n = n->next_) handleCount++;
+            // SUSPECT 判据（第二轮）：未停靠（不在 else/Finalize 等待）且非 initiator
+            // ——心跳新鲜却未停靠 = 反复早退/循环别处；心跳陈旧未停靠 = 卡死无检查点
+            const char* tag = "";
+            if (!parked && rl->diag_tid != selfTid) {
+                tag = (sinceMs > 1000.0) ? "  <<<< SUSPECT(stuck)"
+                                         : "  <<<< SUSPECT(cycling)";
+            }
+            std::fprintf(stderr,
+                "[GC][diag]   root[%zu] tid=%llu parked=%d last_safepoint=%.1fms ago handles=%zu%s\n",
+                i, static_cast<unsigned long long>(rl->diag_tid),
+                static_cast<int>(parked), sinceMs, handleCount, tag);
         }
-        std::fprintf(stderr,
-            "[GC][diag]   root[%zu] tid=%u parked=%d last_safepoint=%.1fms ago handles=%zu%s\n",
-            i, rl->diag_tid, static_cast<int>(parked), sinceMs, handleCount, tag);
+        std::fprintf(stderr, "[GC][diag] parked=%zu / rootLists=%zu (stopped=%d)\n",
+            parkedCount, threadRootLists_.size(), stopped_threads_.load());
+        return;
     }
-    std::fprintf(stderr, "[GC][diag] parked=%zu / rootLists=%zu (stopped=%d)\n",
-        parkedCount, threadRootLists_.size(), stopped_threads_.load());
+
+    // ============ 方案 C：两阶段采样 ============
+    // ⚠️ 诊断路径要分配（vector / unordered_map）。abort 在即，任何分配失败都**不得**让异常
+    //    逃逸回 safepoint()（会打断 GC 状态机）；吞掉后照常返回，调用点仍会 std::abort()。
+    try {
+        const std::vector<DiagSnap> a = collectDiagSnapshot();
+        std::this_thread::sleep_for(std::chrono::milliseconds(kDiagSampleMs));
+        const std::vector<DiagSnap> b = collectDiagSnapshot();
+        printSampledDiff(a, b, selfTid);
+    } catch (...) {
+        std::fprintf(stderr, "[GC][diag] sample failed (allocation); dump incomplete\n");
+    }
 }
 
 void GcHeap::waitForRootThreadsStopped() {
@@ -735,6 +887,8 @@ void GcHeap::waitForRootThreadsStopped() {
                         std::fprintf(stderr,
                             "[GC] *** ROOT STOP TIMEOUT *** stopped=%d target=%d interrupts=%u\n",
                             stopped, target - 1, interruptSentCount_.load());
+                        // 方案 C：先放掉 all_stopped_m_ 再做诊断（理由同 STW DEADLOCK 分支）。
+                        lk.unlock();
                         dumpThreadStates("ROOT STOP TIMEOUT");   // bug-47 诊断：abort 前回答"差的是谁"
                         std::abort();
                     }
