@@ -2,9 +2,60 @@
 #include "Sema/BuiltinRegistry.h"
 
 #include <algorithm>
+#include <cstdio>
+#include <map>
 #include <set>
+#include <string>
 
 namespace Aura {
+
+// ============================================================
+// bug-136 根治（③ 诊断层）：内置具体类型字段「漏置位」的 debug 体检
+// ============================================================
+// 用法：3 个消费点（containsUnresolvedGeneric / containsUnboundGenericParam /
+//   collectGenericNames）在「名字命中 registry 的 `BuiltinPrim::Other` 条目 ⇒ 返回
+//   false / 不收集」之前调用。命中谓词但字段没打勾 ⇒ 某创建点漏置位。
+// 形式：**计数汇总**（进程退出时打印一行），不是每次命中打一行 ——
+//   ① 防刷屏：同一次编译里同一名字可能被递归查上百次，逐次打印会淹没真正的编译错误；
+//   ② 更稳健：单行汇总便于 harness 在 stderr 上 grep，也便于判断「一处漏置还是多处」。
+//   计数用「函数内 static + 析构」而不是跨 TU 的 flush 钩子（SemAnalyzer::analyze() 在
+//   SemAnalyzer.cpp，本 helper 在 ExprInfer.cpp，后者 flush 就得改 SemAnalyzer.h 接口）。
+// ⚠️ 诊断是**启发式检查，不是绝对不变量**：命中不必然等于出错（例如未来某创建点故意造
+//   同名占位）；按创建点核对后接受，不阻断实施。
+// ⚠️ Release（NDEBUG）下退化为空 inline 函数 ⇒ 调用点无需条件编译、零开销、无未使用告警。
+//   本机 build/CMakeCache.txt 为 `CMAKE_BUILD_TYPE=Debug` + `CMAKE_CXX_FLAGS_DEBUG=-g`
+//   （无 -DNDEBUG）⇒ 现有构建里本诊断**实际生效**。
+#ifdef NDEBUG
+static inline void checkBuiltinConcreteMarked(const GenericSemType&) {}
+#else
+namespace {
+struct BuiltinConcreteDiag {
+    std::map<std::string, int> counts;   // name → 次数（std::map ⇒ 输出顺序稳定）
+    ~BuiltinConcreteDiag() {
+        if (counts.empty()) return;
+        int total = 0;
+        std::string detail;
+        for (auto& [n, c] : counts) {
+            total += c;
+            if (!detail.empty()) detail += ", ";
+            detail += n + "×" + std::to_string(c);
+        }
+        std::fprintf(stderr,
+            "[BUG] 共 %d 次 GenericSemType 未打勾 isBuiltinConcrete：%s"
+            "（SemTypeUtils.cpp 的 BuiltinPrim::Other 分支应打勾）\n",
+            total, detail.c_str());
+    }
+};
+BuiltinConcreteDiag& builtinConcreteDiag() {
+    static BuiltinConcreteDiag d;
+    return d;
+}
+} // namespace
+
+static void checkBuiltinConcreteMarked(const GenericSemType& g) {
+    if (!g.isBuiltinConcrete) ++builtinConcreteDiag().counts[g.name];
+}
+#endif
 
 // feature-21 P8（A3）：`[Any]` 字面量的元素类型联合推断 —— `[2, "d"]` ⇒ int | string。
 // 合并规则：相同类型去重；任一侧已是 Union 则并入其变体（保序、按 equals 去重）。
@@ -720,7 +771,13 @@ bool SemAnalyzer::containsUnresolvedGeneric(const SemType* t) const {
         // ⇒ 改为调用**单点谓词**（BuiltinRegistry.h）。判据只认 registry 的
         //   `BuiltinPrim::Other`，新增内置类型自动生效，不再需要维护名单。
         // （放在 fnGenericStack_ 之后：用户显式泛型参数同名时仍按「可引用」处理。）
-        if (isBuiltinConcreteTypeName(g->name)) return false;
+        // bug-136 根治：主判据改为**读字段**（类型自描述，O(1) 无查表）；
+        //   名字查表降级为兜底（防漏置位），删兜底是后续独立 feature。
+        if (g->isBuiltinConcrete) return false;
+        if (isBuiltinConcreteTypeName(g->name)) {
+            checkBuiltinConcreteMarked(*g);   // ③ debug 体检：命中兜底却没打勾 ⇒ 漏置位
+            return false;
+        }
         return true;
     }
     if (auto* l = dynamic_cast<const ListSemType*>(t))
@@ -763,7 +820,14 @@ bool SemAnalyzer::containsUnboundGenericParam(const SemType* t) const {
         // bug-136：内置具体类型（registry `BuiltinPrim::Other`，如 Path/Io/Mutex/VariantSpec）
         // 不是「裸泛型变量」——否则 `[Path]` 之类的声明元素类型会被当成需替换的泛型。
         // 判据走单点谓词，与 containsUnresolvedGeneric / collectGenericNames 同源。
-        if (isBuiltinConcreteTypeName(g->name)) return false;
+        // bug-136 根治：先读字段，名字查表降级为兜底 + debug 诊断。
+        // ⚠️ 本函数是**字面判定**（不做 symtab / fnGenericStack_ 判定，见函数头注释）
+        //   —— 不得在此加 fnGenericStack_ 短路，否则裸 T 会被误判为已绑定。
+        if (g->isBuiltinConcrete) return false;
+        if (isBuiltinConcreteTypeName(g->name)) {
+            checkBuiltinConcreteMarked(*g);
+            return false;
+        }
         return true;                                              // 裸泛型变量（无 resolvedName）→ 未绑定
     }
     if (auto* l = dynamic_cast<const ListSemType*>(t))
@@ -845,7 +909,13 @@ void SemAnalyzer::collectGenericNames(const SemType* t, std::vector<std::string>
             // **不得**当泛型名收集 —— 否则它会被灌进 fnGenericStack_，让「签名里出现过该名字」
             // 变成「可引用泛型」的掩盖条件（v11 通过 / v12 报错即此因），并污染
             // CallInfer 的 unboundFromFormal 启发式。判据走单点谓词。
-            if (isBuiltinConcreteTypeName(g->name)) return;
+            // bug-136 根治：先读字段，名字查表降级为兜底 + debug 诊断。
+            // ⚠️ 本函数是 fnGenericStack_ 的**生产者** —— 不得在此加该栈的短路判定。
+            if (g->isBuiltinConcrete) return;
+            if (isBuiltinConcreteTypeName(g->name)) {
+                checkBuiltinConcreteMarked(*g);
+                return;
+            }
             if (std::find(out.begin(), out.end(), g->name) == out.end())
                 out.push_back(g->name);
         }

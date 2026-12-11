@@ -14,6 +14,7 @@
 #include "framework/test_framework.h"
 #include "framework/test_helpers.h"
 #include "Sema/BuiltinRegistry.h"
+#include "Sema/SemType.h"
 
 using namespace aura_test;
 
@@ -123,4 +124,124 @@ TEST(SemaBuiltinConcreteType, PredicateCoversRegistryOtherKinds) {
     EXPECT_FALSE(isBuiltinConcreteTypeName("U"));
     EXPECT_FALSE(isBuiltinConcreteTypeName("MyRecord"));
     EXPECT_FALSE(isBuiltinConcreteTypeName(""));
+}
+
+// ============================================================
+// ④ bug-136 根治：`GenericSemType::isBuiltinConcrete` 字段
+//    锁住三件事：① 默认 false；② clone 复制；③ 唯一置位点（Other 分支）真的打勾，
+//    且 `Callable` / `Any`（专属载体早返回）与真泛型（registry 未命中）**不会**被置 true。
+// ============================================================
+TEST(SemaBuiltinConcreteType, GenericSemTypeFieldDefaultsFalse) {
+    // 直接构造 ⇒ 默认 false（其余 15 个创建点依赖这个默认值）
+    Aura::GenericSemType g;
+    g.name = "T";
+    EXPECT_FALSE(g.isBuiltinConcrete);
+    // 只设 name / resolvedName 不应产生副作用
+    g.resolvedName = "aura_rt::Array<int32_t>*";
+    EXPECT_FALSE(g.isBuiltinConcrete);
+}
+
+TEST(SemaBuiltinConcreteType, ClonePreservesBuiltinConcreteMark) {
+    // 置 true 后 clone ⇒ 字段必须随行（跨模块深拷贝 / 类型缓存 clone 的唯一路径）
+    Aura::GenericSemType g;
+    g.name = "Path";
+    g.isBuiltinConcrete = true;
+    auto c = g.clone();
+    auto* cg = dynamic_cast<const Aura::GenericSemType*>(c.get());
+    ASSERT_TRUE(cg != nullptr);
+    EXPECT_TRUE(cg->isBuiltinConcrete);
+    EXPECT_EQ(cg->name, std::string("Path"));
+    // 反方向：false 的对象 clone 后仍是 false（不得凭空变 true）
+    Aura::GenericSemType t;
+    t.name = "T";
+    auto tc = t.clone();
+    auto* tcg = dynamic_cast<const Aura::GenericSemType*>(tc.get());
+    ASSERT_TRUE(tcg != nullptr);
+    EXPECT_FALSE(tcg->isBuiltinConcrete);
+}
+
+// ---- 取「源码里某个 type 别名的 SemType」的公开路径 ----
+// `SemAnalyzer::semTypeFromAuraName` 是 private ⇒ 走公开的 `extractExports()`
+// （`ModuleExports.types` 里 TypeAlias 项 = `sym.type->clone()`）。
+// 好处：同时覆盖「Other 分支确实打勾」+「clone 保留字段」两件事（export 走 clone）。
+// 注意返回值是裸 `ModuleExports`（含 unique_ptr 成员 ⇒ 移动语义，不能用 unique_ptr 包）。
+static Aura::ModuleExports exportsOf(const std::string& src, Aura::DiagnosticEngine& diag) {
+    diag.setSourceView(src);
+    diag.reset();
+    Aura::ModuleManager mgr(diag);
+    mgr.loadBuiltinAurai();
+    Aura::Lexer lexer(src);
+    auto tokens = lexer.scanAll();
+    Aura::Parser parser(std::move(tokens), diag);
+    auto program = parser.parse();
+    if (!program) return {};
+    loadImportedBuiltins(mgr, *program);
+    Aura::SemAnalyzer sema(diag);
+    (void)sema.analyze(*program);
+    return sema.extractExports();
+}
+
+TEST(SemaBuiltinConcreteType, PathTypeObjectIsMarked) {
+    // 「唯一置位点确实打勾」的可观测断言：把 Path 别名为用户类型，导出表里的 SemType
+    // 必须是 GenericSemType 且字段为 true（若哪天 `SemTypeUtils.cpp` 的 Other 分支
+    // 忘记置位，本用例立刻红）。
+    Aura::DiagnosticEngine diag;
+    auto exports = exportsOf("type MyPath = Path", diag);
+    EXPECT_FALSE(diag.hasErrors());
+    auto it = exports.types.find("MyPath");
+    ASSERT_TRUE(it != exports.types.end());
+    auto* g = dynamic_cast<const Aura::GenericSemType*>(it->second.get());
+    ASSERT_TRUE(g != nullptr);
+    EXPECT_TRUE(g->isBuiltinConcrete);
+    EXPECT_TRUE(g->name == "Path");
+    EXPECT_TRUE(g->resolvedName.empty());   // 裸名形态：resolvedName 空
+
+    // 同族再抽一个（Mutex）：确认不是只对 Path 生效
+    Aura::DiagnosticEngine diag2;
+    auto exports2 = exportsOf("type MyMutex = Mutex", diag2);
+    EXPECT_FALSE(diag2.hasErrors());
+    auto it2 = exports2.types.find("MyMutex");
+    ASSERT_TRUE(it2 != exports2.types.end());
+    auto* mg = dynamic_cast<const Aura::GenericSemType*>(it2->second.get());
+    ASSERT_TRUE(mg != nullptr);
+    EXPECT_TRUE(mg->isBuiltinConcrete);
+}
+
+TEST(SemaBuiltinConcreteType, BaseTypeNeverReachesTheFlag) {
+    // 基础类型走 `PrimSemType`（`SemTypeUtils.cpp` 的 Int/Float/Bool/String 分支）
+    // ⇒ 根本不会造 GenericSemType；同时锁住「字段不会放宽到基础类型」。
+    Aura::DiagnosticEngine diag;
+    auto exports = exportsOf("type MyInt = int", diag);
+    EXPECT_FALSE(diag.hasErrors());
+    auto it = exports.types.find("MyInt");
+    ASSERT_TRUE(it != exports.types.end());
+    EXPECT_TRUE(dynamic_cast<const Aura::GenericSemType*>(it->second.get()) == nullptr);
+    EXPECT_TRUE(dynamic_cast<const Aura::PrimSemType*>(it->second.get()) != nullptr);
+}
+
+TEST(SemaBuiltinConcreteType, ExclusiveCarriersNeverReachTheFlag) {
+    // 语义边界（plan §4.1）：`Callable` / `Any` 在 `semTypeFromAuraName` 里有专属载体
+    // 早返回（`SemTypeUtils.cpp:101` / `:105`）⇒ **不经过** BuiltinPrim::Other 分支
+    // ⇒ 不可能带该标记。
+    Aura::DiagnosticEngine diag;
+    auto exports = exportsOf("type MyCb = Callable\ntype MyAny = Any", diag);
+    EXPECT_FALSE(diag.hasErrors());
+    auto cb = exports.types.find("MyCb");
+    ASSERT_TRUE(cb != exports.types.end());
+    EXPECT_TRUE(dynamic_cast<const Aura::CallableSemType*>(cb->second.get()) != nullptr);
+    EXPECT_TRUE(dynamic_cast<const Aura::GenericSemType*>(cb->second.get()) == nullptr);
+
+    auto any = exports.types.find("MyAny");
+    ASSERT_TRUE(any != exports.types.end());
+    EXPECT_TRUE(dynamic_cast<const Aura::AnySemType*>(any->second.get()) != nullptr);
+    EXPECT_TRUE(dynamic_cast<const Aura::GenericSemType*>(any->second.get()) == nullptr);
+}
+
+TEST(SemaBuiltinConcreteType, GenericParamNotMarkedBuiltin) {
+    // 真泛型参数不经 registry ⇒ 不会被置 true；直接构造的裸泛型对象也必须是 false。
+    Aura::GenericSemType raw;
+    raw.name = "T";
+    EXPECT_FALSE(raw.isBuiltinConcrete);
+    EXPECT_TRUE(raw.clone() != nullptr);
+    EXPECT_FALSE(static_cast<const Aura::GenericSemType&>(*raw.clone()).isBuiltinConcrete);
 }

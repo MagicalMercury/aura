@@ -294,6 +294,7 @@ std::unique_ptr<SemType> GenericSemType::clone() const {
     auto n = std::make_unique<GenericSemType>();
     n->name = name;
     n->resolvedName = resolvedName;
+    n->isBuiltinConcrete = isBuiltinConcrete;   // bug-136 根治：派生事实必须随 clone 走
     return n;
 }
 

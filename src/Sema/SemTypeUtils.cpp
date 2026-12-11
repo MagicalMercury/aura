@@ -114,6 +114,9 @@ std::unique_ptr<SemType> SemAnalyzer::semTypeFromAuraName(const std::string& nam
             case BuiltinPrim::Other: {
                 auto t = std::make_unique<GenericSemType>();
                 t->name = name;
+                // bug-136 根治：**唯一**置位处（本分支只在 findType(name) 命中时进入 ⇒
+                // 无条件 true 是安全的）。其余 15 个创建点保持默认 false。
+                t->isBuiltinConcrete = true;
                 return t;
             }
         }

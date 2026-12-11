@@ -191,6 +191,24 @@ struct InterfaceSemType : SemType {
 struct GenericSemType : SemType {
     std::string name;           // 如 "A", "T"
     std::string resolvedName;   // 自引用类型的 C++ 名（如 "Tree<int32_t>"），空 = 未解析
+    // feature-15 §9 / bug-136 根治：该名字是 BuiltinRegistry 里 **`BuiltinPrim::Other` 的条目**
+    //   （不透明具体类型：Path / Io / Mutex / RWMutex / Once / channel / sync.Channel / Type /
+    //    Field / Method / Entry / Config / VariantSpec …，以及**裸名形态**的 Optional / Iterator），
+    //   不是「未绑定的泛型参数」。两者形态相同（name 非空 + resolvedName 空），
+    //   此前只能靠名字查表区分（`isBuiltinConcreteTypeName`）。
+    //   ⚠️ 语义边界：本字段只覆盖 registry 的 `BuiltinPrim::Other` **裸名形态**；
+    //     `Callable` / `Any` 因 `semTypeFromAuraName` 早有专属载体
+    //     （`SemTypeUtils.cpp:101` / `:105` 早返回）**不经过**该分支；基础类型走
+    //     `PrimSemType`、`None` 走专属载体 ⇒ 一律不进本字段。
+    //   ⚠️ **物化后的 `Iterator<...>` / `Optional<...>`（resolvedName 非空）本字段为 false**
+    //     —— 它们不是裸名形态，且 3 个消费点在读本字段之前已由 resolvedName 早返回。
+    //
+    // ⚠️ 唯一置 true 处：`SemTypeUtils.cpp` 的 `BuiltinPrim::Other` 分支（该分支只在
+    //   `findType(name)` 命中时进入，未命中走 `ErrorSemType`）。其余 15 个创建点
+    //   （真泛型 / 自引用 / Iterator / Optional / 泛型替换）保持默认 false。
+    // ⚠️ 不参与 equals / toString：本字段只在 resolvedName 空的形态被读，且 equals
+    //   已把 resolvedName 纳入比较（论证见 plan/f15-s9-bug136-root-fix.md §3.4）。
+    bool isBuiltinConcrete = false;
     [[nodiscard]] bool equals(const SemType& other) const override;
     [[nodiscard]] std::string toString() const override;
     [[nodiscard]] std::unique_ptr<SemType> clone() const override;
