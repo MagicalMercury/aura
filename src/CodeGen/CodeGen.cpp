@@ -655,6 +655,43 @@ CompileUnit CodeGenerator::generate(const Program& program,
             }
             if (!sigOk) continue;   // 签名不可静态构造 ⇒ 跳过（详见回报 §6）
 
+            // 🔴 bug-141（方案甲）：**纯值变体 union 的返回值** ⇒ 不可走「函数值物化 thunk」模板。
+            //   与上方 enum 接收者门**同构**：thunk 的 erased 适配器把返回值一律按 GC 指针打包 ——
+            //   `ExprClosureArgs.cpp:64-67 erasedRetToCallArg` 对非白名单类型生成
+            //   `static_cast<aura_rt::GcObject*>(...)`；而纯值 union 映射到
+            //   `aura_rt::ValueVariant<...>`（值类型、**非** GcObject 派生）⇒ 必报
+            //   `invalid static_cast from 'ValueVariant<...>' to 'GcObject*'`
+            //   （实测：scripts/_bug14x_probe/p141_ret_union.cpp:112）。
+            //   ⚠️ **不要**改 `erasedIsPtrCpp` 补判据：那只会把它改判成标量，生成
+            //      `(int64_t)(ValueVariant)` 同样非法；且 `CallArg` 只有 I64/F64/Ptr 三槽
+            //      （callable.h:122-124），`ValueVariant` 的 sizeof ≥ 12（index_ + storage_，
+            //      variant.h:137-139）塞不进 I64 ⇒ 必须在**上层**决定不发 thunk。
+            //   语言侧：纯值 union 返回值的函数暂不支持一等化（与 enum 方法值同款限制，§4.9.4-L7）；
+            //   表项随后被 `pruneUnmaterialized` 降级（`thunkName` 清空 ⇒ 渲染 `nullptr`、
+            //   不发 thunk 前置声明）⇒ 无悬空、无坏 C++。
+            //   判据：优先语义（`UnionSemType` 且**所有**变体都 `!isUnionHeapVariant`
+            //   = 非堆 / 非接口视图 / 非 Any）；语义类型缺失时退化为 `mapSemType` 结果串前缀 ——
+            //   与 mapSemType 的「值 union → ValueVariant / 含堆 → Variant*」分流**同源**，
+            //   避免引入第二套判据造成分歧。
+            {
+                const SemType* rtSem = sig->returnType.get();
+                bool pureValueUnion = false;
+                if (auto* us = dynamic_cast<const UnionSemType*>(rtSem)) {
+                    pureValueUnion = !us->variants.empty();
+                    for (const auto& v : us->variants) {
+                        if (!v || isUnionHeapVariant(v.get(), nullptr)) {
+                            pureValueUnion = false;
+                            break;
+                        }
+                    }
+                }
+                if (!pureValueUnion && rtSem
+                    && mapSemType(*rtSem).rfind("aura_rt::ValueVariant<", 0) == 0) {
+                    pureValueUnion = true;
+                }
+                if (pureValueUnion) continue;
+            }
+
             // ---- ① save（§9-V3-a 权威清单）----
             //  · feature-15 S2-3：原 save/restore 的「闭包基类」信号（cppBase / cppBaseIsCoro）
             //    已随信号族成员一并删除。**历史理由（保留）**：该信号的写点（`ExprClosureArgs.cpp`
