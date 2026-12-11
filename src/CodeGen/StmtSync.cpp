@@ -39,7 +39,8 @@ std::string CodeGenerator::genU5ErrDecls(std::ostream& cpp) {
 
 // 块首声明（写在 sync 的 `{` 之后、`_ctx`/`_sync` 之后）。
 // 引用点：① 嵌套块尾驱动（写入）；② 块尾重抛（读取）→ 必须块首可见。
-void CodeGenerator::emitU5ErrDecls(std::ostream& cpp, const std::string& sfx) {
+void CodeGenerator::emitU5ErrDecls(std::ostream& cpp, const std::string& sfx,
+                                   int32_t explicitFrameId) {
     if (sfx.empty()) return;
     // GC 根化：Error 内嵌 GcString*（runtime/types.h 的 kind/message）。协程帧不在
     // GC 保守扫描范围（registerStackRoots 全仓仅 task.cpp 一处 = 仅 main 帧）→
@@ -55,6 +56,36 @@ void CodeGenerator::emitU5ErrDecls(std::ostream& cpp, const std::string& sfx) {
     //   kind/message 字段不会被 compact 更新 ⇒ 块尾重抛会抛旧地址（既有隐患）。
     //   Ref 模式绑定 `_u5err` 的成员地址 ⇒ compact 原位改写 ✅
     writeLine(cpp, "aura_rt::Error _u5err" + sfx + "{};");
+    // feature-15 S9-A（方案 C 的 5 槽帧根化）：**帧根表**路径 —— 裸名 + 把 5 个成员地址直接
+    // 登记进当前帧（与 G2 各发射点同款写法：`_rf_N.add((aura_rt::GcObject**)&…)`）。
+    //
+    // `_rf_N` 的来源：**当前块帧上下文**（`FrameIdGuard` 维护的 `currentFrameId_`），
+    //   不自己拼名字。S9-C7 起旧轨已删，唯一判据只剩 `frameEmitted_`
+    //   （本帧确实已发过 `_rf_<id>` 声明）；不成立则退回旧式句柄，**绝不生成裸 `_rf_` 引用**。
+    //
+    // ⚠️ 必须带 `RootFrame::Scope` 守卫：帧槽没有「变量析构时自动注销」机制（那是
+    //    GcRootHandle 的语义），而 `_u5err` 是**块作用域**变量 —— 块退出后槽里会留
+    //    悬垂栈地址（后续 GC 扫描该帧 ⇒ UAF）。Scope 析构 `truncate` 回块首 mark ⇒
+    //    与 GcRootHandle 析构注销的语义对齐；且 truncate 不解引用变量，故「_u5err
+    //    先析构、Scope 后析构」安全（见 runtime/gc/root_frame.h:38 的约定与 :58-75）。
+    //
+    // feature-15 S9-C4/C5：`explicitFrameId >= 0` ⇒ 用调用方指定的帧（**跨流**场景）。
+    //   `sync for` 的帧声明写在 forBuf（稍后 `cpp << fb` 才落盘），而本声明的输出
+    //   直接写 cpp（更早落盘）⇒ 不能取 `currentFrameId_`（那已是 lambda 私有帧），
+    //   必须由调用方在 `FrameIdGuard` **之前**快照外层帧 id 传入。
+    const int32_t fid =
+        (explicitFrameId >= 0)
+            ? explicitFrameId
+            : (frameEmitted_ ? static_cast<int32_t>(currentFrameId_) : -1);
+    if (fid >= 0) {
+        const std::string rf = "_rf_" + std::to_string(fid);
+        writeLine(cpp, "aura_rt::RootFrame::Scope _rfScope_u5_" + sfx + "(" + rf + ");");
+        writeLine(cpp, rf + ".add((aura_rt::GcObject**)&_u5err" + sfx + ".kind);");
+        writeLine(cpp, rf + ".add((aura_rt::GcObject**)&_u5err" + sfx + ".message);");
+        writeLine(cpp, rf + ".add((aura_rt::GcObject**)&_u5err" + sfx + ".extra);");
+        writeLine(cpp, rf + ".add((aura_rt::GcObject**)&_u5err" + sfx + ".file);");
+        writeLine(cpp, rf + ".add((aura_rt::GcObject**)&_u5err" + sfx + ".stack);");
+    } else {
     // Ref 模式：`GcRootHandle<T>(T& ref)` —— **无 scope 参数**（Ref 恒为线程局部根，见 gc.h:50 注释与 gc.h:93 声明）
     //   ⚠️ 不可写成 `GcRootHandle<T>(val, GcRootScope::ThreadLocal)`（那是 **Value** 模式 ⇒ 只更新句柄内部副本）
     writeLine(cpp, "aura_rt::GcRootHandle<decltype(_u5err" + sfx + ".kind)> _u5err" + sfx + "_kind_h(_u5err" + sfx + ".kind);");
@@ -62,6 +93,7 @@ void CodeGenerator::emitU5ErrDecls(std::ostream& cpp, const std::string& sfx) {
     writeLine(cpp, "aura_rt::GcRootHandle<decltype(_u5err" + sfx + ".extra)> _u5err" + sfx + "_extra_h(_u5err" + sfx + ".extra);");
     writeLine(cpp, "aura_rt::GcRootHandle<decltype(_u5err" + sfx + ".file)> _u5err" + sfx + "_file_h(_u5err" + sfx + ".file);");
     writeLine(cpp, "aura_rt::GcRootHandle<decltype(_u5err" + sfx + ".stack)> _u5err" + sfx + "_stack_h(_u5err" + sfx + ".stack);");
+    }
     writeLine(cpp, "bool _u5has" + sfx + " = false;");
 }
 
@@ -478,6 +510,12 @@ void CodeGenerator::genSyncForStmt(std::ostream& cpp, const SyncForStmt& stmt, b
     //   捕获列表为空 `[]`，**立即调用也无法引用外层局部** ⇒ 体内引用外层 `_rf_N` 会
     //   `'_rf_N' is not captured`。必须有自己的帧（与上面 thread 版 :309 对称）。
     //   旧轨：emitRootFrame 提前 return ⇒ 产物逐字不变。
+    // feature-15 S9-C4：**必须在 FrameIdGuard 构造之前**快照外层帧 id ——
+    //   guard 一构造，`currentFrameId_` 就变成 lambda 私有帧（声明写进 forBuf、稍后才
+    //   落盘），而 `_u5err` 的 5 个槽声明写在外层 cpp（更早落盘）⇒ 必须登记外层帧。
+    //   放到 guard 之后会生成外层不可见的 `_rf_N` ⇒ 坏 C++。
+    const int32_t outerG5FrameId =
+        frameEmitted_ ? static_cast<int32_t>(currentFrameId_) : -1;
     FrameIdGuard _fg(*this, forBuf);
     // 缺口 1：task body 首语句物化 frame-local 句柄（协程 lambda init-capture 存在
     // g++ 暂存窗口 → 首段 GC 后不重定位；物化句柄先于任何 GC 注册、地址固定 → GC
@@ -543,7 +581,12 @@ void CodeGenerator::genSyncForStmt(std::ostream& cpp, const SyncForStmt& stmt, b
     // 探测判据：genFutureDrive 在有收集器上下文时写 `_u5has<sfx>` 判断。
     // u5forDriven 由 genSyncBodyBuffered 出参给出，此处直接用（两边同门）。
     if (u5forDriven) {
-        emitU5ErrDecls(cpp, u5sfxFor);   // ① 声明（在 for 头之前）
+        // feature-15 S9-C4（G5）：`sync for` 的 5 槽现已切到帧根轨 —— 用 guard **之前**
+        //   快照的 `outerG5FrameId` 显式指定外层帧（`_u5err` 声明在外层 cpp 作用域）。
+        //   `outerG5FrameId < 0`（无外层帧 / G5 未开）时该参数被忽略、自动退回旧轨。
+        //   Scope 守卫也落在外层 cpp（for 头之前构造）⇒ 不受 break/continue/return 影响；
+        //   `sync for` 结束会等待全部 task，Scope 析构晚于整个 for ⇒ 槽在 sync 期间有效。
+        emitU5ErrDecls(cpp, u5sfxFor, outerG5FrameId);   // ① 声明（在 for 头之前）
         // 收集器捕获：驱动写在 spawn lambda 内部、变量在块作用域 → 必须按引用捕获
         // （否则 not captured）。⚠️ 与声明**同门**：仅在真有驱动时才并入捕获列表，
         // 否则捕获名指向未声明的变量（坏 C++）。

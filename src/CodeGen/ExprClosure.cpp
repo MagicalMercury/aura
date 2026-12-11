@@ -92,7 +92,7 @@ std::string CodeGenerator::genGcRootedArgs(
     //   该 `_h{hid}_{i}` 声明写进 `outer` 缓冲，经 hoistPrefixPending_ 落到**所在语句之前**
     //   （语句级）⇒ 与 #17 同款可切；`buildCall` 的消费点按 `outerFrameSlot[i]` 分流
     //   （新 = 裸名 `_a{hid}_{i}`，旧 = `_h{hid}_{i}.get()`）。旧轨 g2=false ⇒ 逐字不变。
-    const bool g2 = useFrameRoot(RootGroup::G2);
+    const bool g2 = true;   // S9-C7: 旧轨已删，G2 恒生效
     std::vector<bool> outerFrameSlot(args.size(), false);
     std::vector<size_t> deferredIndices;   // 需 if constexpr 延迟判定的实参下标（保序）
     for (size_t i = 0; i < args.size(); ++i) {

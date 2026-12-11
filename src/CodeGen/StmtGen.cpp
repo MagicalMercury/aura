@@ -185,8 +185,8 @@ void CodeGenerator::genBlock(std::ostream& cpp, const BlockStmt& block,
     //   · 守卫析构走 `f_.truncate(mark_)`（**缩容**，P0-1）——不是只置空，否则
     //     `while` 循环每轮 add 都会让 slots_ 单调增长。
     //   · 判据传**完整掩码**（不是某一组）：只要有任一组开启，块内就可能出现 add。
-    //   ⚠️ S6-A 阶段：rootGroups_ 默认 0 ⇒ needGuard 恒 false ⇒ 产物逐字不变。
-    const bool needGuard = opensScope && frameEmitted_ && useFrameRoot(rootGroups_);
+    //   S9-C7：旧轨已删，块守卫只取决于「本块确实开了 C++ 作用域」+「本帧已发声明」。
+    const bool needGuard = opensScope && frameEmitted_;
     if (needGuard) {
         cpp << indentStr() << "aura_rt::RootFrame::Scope _rfScope_" << nextBlockId_++
             << "(_rf_" << currentFrameId_ << ");\n";

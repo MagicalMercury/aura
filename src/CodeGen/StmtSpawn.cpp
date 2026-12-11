@@ -92,7 +92,7 @@ void CodeGenerator::genSpawnStmt(std::ostream& cpp, const SpawnStmt& stmt,
     // feature-15 S7-B0：块形态 spawn 的协程 lambda 是**逃逸**作用域（提交 sync 域驱动，
     //   捕获列表不含 `_rf_`）⇒ 必须有自己的帧，否则体内引用外层 `_rf_N` 会
     //   `'_rf_N' is not captured`（S6-B1 漏项，S7-B0 扫描补）。
-    //   旧轨（--no-frame-roots / 未选组）：emitRootFrame 提前 return ⇒ 产物逐字不变。
+    //   无帧上下文时 emitRootFrame 不分配 id ⇒ 不生成裸 `_rf_` 引用。
     FrameIdGuard _fg(*this, out);
     // ============================================================
     // 🔴 bug-98（A″，2026-10-02）：块形态 spawn lambda 体**同样不继承**外层 sync
@@ -132,17 +132,17 @@ void CodeGenerator::genSpawnStmt(std::ostream& cpp, const SpawnStmt& stmt,
         if (isFunctionTypedParam(spS))
             callableObjVars_.insert(safeName(spS.name));
     }
-    // 屏蔽参数名：闭包参数可能与外层同名 GcRootHandle 变量冲突（gcRootVarNames_ 无
+    // 屏蔽参数名：闭包参数可能与外层同名 GC 根变量冲突（类型表无
     // 作用域清理），否则参数被误判生成 .get()；块结束（实参生成前）guard 析构恢复外层状态
     {
         // reserve：IterVarGuard 含引用成员 + 用户声明析构函数（C++11 起抑制隐式移动构造），
-        // vector 扩容迁移旧元素时用拷贝构造迁移后立即析构旧对象，析构执行 roots.insert(name)
-        // 会把该参数名提前恢复回 gcRootVarNames_ → body 生成期间误生 .get()。
+        // vector 扩容迁移旧元素时用拷贝构造迁移后立即析构旧对象，析构执行 types[name] 恢复
+        // 会把该参数名提前恢复回类型表 → body 生成期间误生 .get()。
         // reserve 后不扩容即无拷贝迁移，各参数名在整个 body 生成期间保持屏蔽。
         std::vector<IterVarGuard> guards;
         guards.reserve(stmt.params.size());
         for (auto& p : stmt.params)
-            guards.emplace_back(gcRootVarNames_, gcRootTypes_, safeName(p.name));
+            guards.emplace_back(gcRootTypes_, safeName(p.name));
 
         // 缺口 1：task body 首语句物化 frame-local 句柄（见上注释）
         // feature-15 S8（G4 新轨）：改为 `FrameSlot<decltype(_sp_this_raw)> _sp_this_f(...)`。
@@ -174,10 +174,10 @@ void CodeGenerator::genSpawnStmt(std::ostream& cpp, const SpawnStmt& stmt,
                 continue;   // receiver 参数不传实参（由 [this] 捕获提供）
             if (!firstArg) out << ", ";
             firstArg = false;
-            // 同名自动绑定：外层 GcRootHandle 变量 → 传 .get() 裸指针（guards 已析构，
-            // gcRootVarNames_ 已恢复外层状态）
+            // 同名自动绑定：外层 GC 根变量 → 传 .get() 裸指针（guards 已析构，
+            // 类型表已恢复外层状态）
             std::string pname = safeName(param.name); // 同名自动绑定
-            out << (gcRootVarNames_.contains(pname) ? pname + ".get()" : pname);
+            out << (gcRootTypes_.count(pname) > 0 ? pname + ".get()" : pname);
         }
     }
     if (!hasIo && bodyRefsIo) out << ", io";   // #46：仅 body 实际引用 io 时传 io
@@ -269,7 +269,7 @@ void CodeGenerator::genSpawnCallAsCoro(std::ostream& cpp, const SpawnStmt& stmt,
     // feature-15 S7-B0：调用形态 spawn 的协程 lambda 是**逃逸到 sync 域**的协程 ⇒ 必须有自己的帧
     //   （与 genSpawnAsThread:726 线程版同款；S6-B1 当时只漏了协程版）。否则 G2 的 IIFE 守卫
     //   会引用外层 `_rf_N`，而该 lambda 是 `[]` 无捕获 ⇒ `'_rf_N' is not captured` 坏 C++。
-    //   旧轨（--no-frame-roots / 未选组）：emitRootFrame 提前 return ⇒ 产物逐字不变。
+    //   无帧上下文时 emitRootFrame 不分配 id ⇒ 不生成裸 `_rf_` 引用。
     FrameIdGuard _fg(*this, cpp);
     // ============================================================
     // 🔴 bug-98（A″，2026-10-02）：spawn lambda 体**不继承**外层 sync 块的
@@ -331,7 +331,7 @@ void CodeGenerator::genSpawnCallAsCoro(std::ostream& cpp, const SpawnStmt& stmt,
         //   旧轨把它按值拷贝进 `auto` 形参（GcRootHandle 可拷贝）⇒ 帧槽形态会命中
         //   deleted copy ctor。修法：新轨传**裸指针值** + Global 根包装 ——
         //     · lambda 形参 `auto` 推导为 `GcRootHandle<T>` ⇒ 体内 `.get()` 用法不变
-        //       （形参名仍登记在 gcRootVarNames_ ⇒ genIdentifier 照旧发 .get()）；
+        //       （形参名仍登记在类型表 ⇒ genIdentifier 照旧发 .get()）；
         //     · Global 根跨线程安全（lambda 在提交线程构造 / 可能在 worker 线程析构，
         //       bug-72 的教训），比旧轨的 ThreadLocal 句柄副本更稳。
         //   旧轨（未选 G2 / 无帧）：仍传裸名 ⇒ 产物逐字保真。
@@ -340,7 +340,7 @@ void CodeGenerator::genSpawnCallAsCoro(std::ostream& cpp, const SpawnStmt& stmt,
             // feature-15 S8（G4 新轨）：裸值实参，形参 `_sp_cap_<name>` 推导为裸指针；
             //   体内首行已帧槽化为原名 ⇒ 消费点 `.get()` 用法不变。
             cpp << vn << ".get()";
-        } else if (frameEmitted_ && useFrameRoot(RootGroup::G2) && gcRootVarNames_.contains(vn)) {
+        } else if (frameEmitted_ && gcRootTypes_.count(vn) > 0) {
             const auto gtIt = gcRootTypes_.find(vn);
             const std::string gt = gtIt != gcRootTypes_.end() ? gtIt->second
                                                               : "decltype(" + vn + ")";
@@ -672,7 +672,7 @@ void CodeGenerator::genSpawnAsThread(std::ostream& cpp, const SpawnStmt& stmt, F
     // 值类型显式实参参数：body 生成期间屏蔽外层同名 GcRootHandle 残留（否则误生 .get()）
     std::vector<IterVarGuard> valueGuards;
     valueGuards.reserve(stmt.params.size()); // 防扩容拷贝迁移提前析构恢复（同 genSpawnStmt）
-    // 堆类型显式实参的 handle 名（body 生成期间注册 gcRootVarNames_ → 参数名自动 .get()）
+    // 堆类型显式实参的 handle 名（body 生成期间注册 gcRootTypes_ → 参数名自动 .get()）
     std::vector<std::pair<std::string, std::string>> heapInitNames; // (name, cppType)
     // feature-15 S8（G4）：同名绑定且为真 GC 根的参数名（body 首行帧槽化回原名）
     std::vector<std::string> g4SlotParams;
@@ -704,7 +704,7 @@ void CodeGenerator::genSpawnAsThread(std::ostream& cpp, const SpawnStmt& stmt, F
                 // 裸 init-capture，实参在捕获初始化器求值（提交线程、外层作用域）。
                 captureItems.push_back(pname + " = " + genExpr(*stmt.args[i], false, c));
                 // 值捕获为裸值，body 内参数名须为裸标识符；屏蔽外层同名 GcRootHandle 残留
-                valueGuards.emplace_back(gcRootVarNames_, gcRootTypes_, pname);
+                valueGuards.emplace_back(gcRootTypes_, pname);
             }
         } else {
             // 同名自动绑定（args 空 或 数量不匹配兜底——bug-21 Sema 已拦截数量不匹配，兜底为死代码）
@@ -735,19 +735,17 @@ void CodeGenerator::genSpawnAsThread(std::ostream& cpp, const SpawnStmt& stmt, F
     }
     cpp << "]() mutable {";
 
-    // 堆类型显式实参：body 生成期间注册 gcRootVarNames_/gcRootTypes_，参数名引用自动
+    // 堆类型显式实参：body 生成期间注册 gcRootTypes_，参数名引用自动
     // 生成 .get()（闭包体内 GcRootHandle 解引用取最新指针）；body 结束后恢复外层状态
-    struct SavedHeapRoot { std::string name; bool wasRoot{}; bool hadType{}; std::string savedType; };
+    struct SavedHeapRoot { std::string name; bool hadType{}; std::string savedType; };
     std::vector<SavedHeapRoot> savedHeapRoots;
     savedHeapRoots.reserve(heapInitNames.size());
     for (auto& hp : heapInitNames) {
         SavedHeapRoot sr;
         sr.name = hp.first;
-        sr.wasRoot = gcRootVarNames_.contains(hp.first);
         auto it = gcRootTypes_.find(hp.first);
         sr.hadType = it != gcRootTypes_.end();
         if (sr.hadType) sr.savedType = it->second;
-        gcRootVarNames_.insert(hp.first);
         gcRootTypes_[hp.first] = hp.second;
         savedHeapRoots.push_back(std::move(sr));
     }
@@ -790,9 +788,8 @@ void CodeGenerator::genSpawnAsThread(std::ostream& cpp, const SpawnStmt& stmt, F
     indentLevel_--;
     cpp << "\n";
 
-    // 恢复外层 gcRootVarNames_/gcRootTypes_ 状态
+    // 恢复外层 gcRootTypes_ 状态
     for (auto& sr : savedHeapRoots) {
-        if (!sr.wasRoot) gcRootVarNames_.erase(sr.name);
         if (sr.hadType) gcRootTypes_[sr.name] = sr.savedType;
         else gcRootTypes_.erase(sr.name);
     }
@@ -820,16 +817,15 @@ void CodeGenerator::genSpawnAsThread(std::ostream& cpp, const SpawnStmt& stmt, F
 // ============================================================
 std::string CodeGenerator::crossThreadCaptureItem(const std::string& rawName) const {
     std::string cn = safeName(rawName);
-    if (gcRootVarNames_.contains(cn)) {
-        if (const auto it = gcRootTypes_.find(cn); it != gcRootTypes_.end()) {
-            // feature-15 S8（G4 新轨）：改**裸值 + 内部名**捕获（不注册任何根）；
-            //   lambda 体首行由 crossThreadSlotDecls 帧槽化回原名 ⇒ 体内 `.get()` 不变。
-            //   ⚠️ 窗口（lambda 构造 → 首行 add）由**外层活变量**的根覆盖（R1 确认表）。
-            if (g4SlotVar(cn))
-                return crossThreadCapName(cn) + " = " + cn + ".get()";
-            return cn + " = aura_rt::GcRootHandle<" + it->second + ">(" + cn
-                   + ".get(), aura_rt::GcRootScope::Global)";
-        }
+    // feature-15 S9-C3：判据统一到类型表（原「名字集命中 + 类型查表」两步已合并为一次查表）
+    if (const auto it = gcRootTypes_.find(cn); it != gcRootTypes_.end()) {
+        // feature-15 S8（G4 新轨）：改**裸值 + 内部名**捕获（不注册任何根）；
+        //   lambda 体首行由 crossThreadSlotDecls 帧槽化回原名 ⇒ 体内 `.get()` 不变。
+        //   ⚠️ 窗口（lambda 构造 → 首行 add）由**外层活变量**的根覆盖（R1 确认表）。
+        if (g4SlotVar(cn))
+            return crossThreadCapName(cn) + " = " + cn + ".get()";
+        return cn + " = aura_rt::GcRootHandle<" + it->second + ">(" + cn
+               + ".get(), aura_rt::GcRootScope::Global)";
     } else if (viewRootVarNames_.contains(cn)) {
         // viewRoot 分支**保留 Global**：视图是 {fnPtr, self} 复合值，FrameSlot 只支持
         // 单指针槽（会把 fnPtr 当对象指针扫）⇒ 复合偏移追踪只能由 ViewRoot 承担。
@@ -845,13 +841,13 @@ std::string CodeGenerator::crossThreadCaptureItem(const std::string& rawName) co
 // `auto` 推导类型与修复前完全一致（GcRootHandle<T> / ViewRoot<T>），lambda 体生成零改动。
 std::string CodeGenerator::crossThreadGlobalArg(const std::string& rawName) const {
     std::string cn = safeName(rawName);
-    if (gcRootVarNames_.contains(cn)) {
+    // feature-15 S9-C3：判据统一到类型表（同 crossThreadCaptureItem）
+    if (const auto it = gcRootTypes_.find(cn); it != gcRootTypes_.end()) {
         // feature-15 S8（G4 新轨）：裸值实参（形参由调用方改名 `_sp_cap_<name>` 承载），
         //   lambda 体首行帧槽化回原名 ⇒ 体内 `.get()` 不变。
         if (g4SlotVar(cn)) return cn + ".get()";
-        if (const auto it = gcRootTypes_.find(cn); it != gcRootTypes_.end())
-            return "aura_rt::GcRootHandle<" + it->second + ">(" + cn
-                   + ".get(), aura_rt::GcRootScope::Global)";
+        return "aura_rt::GcRootHandle<" + it->second + ">(" + cn
+               + ".get(), aura_rt::GcRootScope::Global)";
     } else if (viewRootVarNames_.contains(cn)) {
         // viewRoot 分支保留 Global（同 crossThreadCaptureItem 的复合偏移理由）
         if (const auto it = viewRootTypes_.find(cn); it != viewRootTypes_.end())

@@ -50,6 +50,20 @@
 #include <vector>
 
 // ============================================================
+// 编译器可执行文件 —— 从环境变量读取
+//
+// 优先级：`AURA_CXX` > `CXX` > `"g++"`
+//   用于生成链接/编译命令（`<cxx> -std=gnu++20 -fcoroutines ...`），
+//   允许用户指定绝对路径或其它兼容编译器，而不必改源码。
+//   路径可能含空格，调用处统一加引号包裹。
+// ============================================================
+static std::string cxxCompiler() {
+    if (const char* e = std::getenv("AURA_CXX"); e && *e) return e;
+    if (const char* e = std::getenv("CXX"); e && *e) return e;
+    return "g++";
+}
+
+// ============================================================
 // 命令行参数解析
 // ============================================================
 struct CliOptions {
@@ -62,40 +76,9 @@ struct CliOptions {
     int         gLevel       = 0;     // -G0（默认 debug）或 -G1（release）
     bool        sizeOptimize = false; // -s：-Os 体积优化
     int         jobs         = 0;     // -j N：并行任务数（0 = 自动）
-    // feature-15 S6/S7：帧级根表双轨开关（主人 2026-12-09 定：默认使用帧根表）
-    bool        noFrameRoots = false; // --no-frame-roots：关闭帧根表（回到旧轨）
-    // ⚠️ S7-A：本默认值**必须**与 CodeGenConfig::rootGroups 同值（= G1）。下方两处
-    //   `cfg.rootGroups = opts.rootGroups;` **无条件**赋回，故这里写 0 会把配置默认值覆盖掉。
-    uint32_t    rootGroups   = Aura::RootGroup::G1 | Aura::RootGroup::G2;  // --root-groups=... 覆盖
+    // feature-15 S9-C7：帧根表的双轨开关已删除（整程序关闭 + 逐组选择），帧根表恒开。
+    //   帧根表是唯一路径。
 };
-
-// feature-15 S6：解析 `--root-groups` 的组列表（"G1,G2,G5,G4"，大小写敏感、允许空格）。
-//   G3 是 S9 的删除面（非发射组）⇒ 置位合法但无效果，不报错。
-//   未知组 ⇒ 报错退出 1（配置错误应尽早暴露，不静默降级）。
-static uint32_t parseRootGroups(std::string_view list) {
-    uint32_t mask = 0;
-    size_t pos = 0;
-    while (pos <= list.size()) {
-        size_t comma = list.find(',', pos);
-        if (comma == std::string_view::npos) comma = list.size();
-        std::string_view tok = list.substr(pos, comma - pos);
-        // 去空白
-        while (!tok.empty() && (tok.front() == ' ' || tok.front() == '\t')) tok.remove_prefix(1);
-        while (!tok.empty() && (tok.back() == ' ' || tok.back() == '\t')) tok.remove_suffix(1);
-        if (tok == "G1")      mask |= Aura::RootGroup::G1;
-        else if (tok == "G2") mask |= Aura::RootGroup::G2;
-        else if (tok == "G5") mask |= Aura::RootGroup::G5;
-        else if (tok == "G4") mask |= Aura::RootGroup::G4;
-        else if (tok == "G3") mask |= Aura::RootGroup::G3;   // 预留位：置位无效果，不报错
-        else if (!tok.empty()) {
-            std::cerr << "error: unknown root group '" << tok << "' (expected G1/G2/G5/G4)\n";
-            std::exit(1);
-        }
-        if (comma == list.size()) break;
-        pos = comma + 1;
-    }
-    return mask;
-}
 
 CliOptions parseArgs(const std::vector<std::string_view>& args) {
     CliOptions opts;
@@ -107,13 +90,6 @@ CliOptions parseArgs(const std::vector<std::string_view>& args) {
             // opts.astOutput = args[++i];  // DEPRECATED
         } else if (arg == "--cpp" && i + 1 < args.size()) {
             opts.cppOutput = args[++i];
-        } else if (arg == "--no-frame-roots") {
-            // feature-15 S6（主人 2026-12-09 语义反转）：默认使用帧根表，本开关关闭。
-            opts.noFrameRoots = true;
-        } else if (arg.rfind("--root-groups=", 0) == 0) {
-            opts.rootGroups = parseRootGroups(arg.substr(14));   // len("--root-groups=")==14
-        } else if (arg == "--root-groups" && i + 1 < args.size()) {
-            opts.rootGroups = parseRootGroups(args[++i]);
         } else if (arg == "-S") {
             opts.stopAfterCpp = true;
         } else if (arg == "-G0") {
@@ -319,10 +295,7 @@ int compileSingleFile(const CliOptions& opts, Aura::DiagnosticEngine& diag) {
         Aura::CodeGenerator cg(diag);
         Aura::CodeGenConfig cfg;
         cfg.setConfig(sema);
-        // feature-15 S6/S7：帧级根表双轨开关（默认使用；--no-frame-roots 关闭；
-        //   组掩码默认 G1 ⇒ 默认产物即 G1 帧根轨，见 CodeGenConfig::rootGroups 注释）
-        cfg.frameRoots = !opts.noFrameRoots;
-        cfg.rootGroups = opts.rootGroups;
+        // feature-15 S9-C7：双轨开关已删除，帧根表恒开（cfg.frameRoots 默认即 true）。
         // ---- 🔵 feature-21 Phase 5（P5-6，change.md §10）：注解通道 + 运行期表 gate ----
         // M8：`serializeMounts(mounts, modulePath)` 是**唯一签名**：单文件传 `opts.inputPath`
         //   （与 `MetaRegistry::addModule` / `MountRecord.modulePath` 同键）。
@@ -377,7 +350,7 @@ int compileSingleFile(const CliOptions& opts, Aura::DiagnosticEngine& diag) {
         // 编译
         std::string exePath = Aura::pathString(Aura::fsPath(cppPath).replace_extension(".exe"));
         std::ostringstream compileCmd;
-        compileCmd << "g++ -std=gnu++20 -fcoroutines " << gccFlags(opts)
+        compileCmd << cxxCompiler() << " -std=gnu++20 -fcoroutines " << gccFlags(opts)
                    << " -w -I runtime"
                    << " \"" << cppPath << "\""
                    << " build/runtime/libaura_rt.a"
@@ -740,9 +713,7 @@ int compileMultiFile(const CliOptions& opts, bool keepIntermediate, Aura::Diagno
         // feature-18 P3 §3.6(b)/B16：**不能**再用临时默认对象 —— 需显式构造并置 External
         Aura::CodeGenConfig cfg;
         cfg.metaMode = Aura::CodeGenConfig::MetaMode::External;
-        // feature-15 S6/S7：帧级根表双轨开关（多文件同样按模块应用；默认使用，组掩码默认 G1）
-        cfg.frameRoots = !opts.noFrameRoots;
-        cfg.rootGroups = opts.rootGroups;
+        // feature-15 S9-C7：双轨开关已删除，多文件同样恒开帧根表。
         // ---- 🔵 feature-21 Phase 5（P5-6，change.md §10）：注解通道（按模块裁剪）+ gate ----
         // M8：`serializeMounts(mounts, modulePath)` —— 多文件**按模块循环、各传该模块的 path**；
         //   下游 `collectAnnotations` 只按「本模块已入表的 name」配对（§8.3）。
@@ -857,7 +828,7 @@ int compileMultiFile(const CliOptions& opts, bool keepIntermediate, Aura::Diagno
 
     // 8. 链接
     std::ostringstream compileCmd;
-    compileCmd << "g++ -std=gnu++20 -fcoroutines " << gccFlags(opts)
+    compileCmd << cxxCompiler() << " -std=gnu++20 -fcoroutines " << gccFlags(opts)
                << " -w -I " << outDir
                << " -I runtime";
     for (auto& cpp : allCppPaths)

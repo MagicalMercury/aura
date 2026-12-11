@@ -108,9 +108,11 @@ TEST(CodeGenTry, CatchBodyCanCoAwait) {
 }
 
 // ============================================================
-// ③ sync 收集器承载完整 Error 值 + 5 个 Ref 模式句柄 + 单值重抛
+// ③ sync 收集器承载完整 Error 值 + 5 个根槽 + 单值重抛
 //    P2 前：_u5msg/_u5kind 双标量 + Value 模式句柄（GcRootHandle(val, ThreadLocal)）
 //    ⇒ compact 只更新句柄内部副本，变量本身仍悬垂（既有隐患）。
+//    feature-15 S9-B 起（默认组全集）：5 槽走 G5 帧根轨（`_rfScope_u5_0` + `add(...)`），
+//    旧轨的 5 个 GcRootHandle 成员句柄在默认路径下**不再出现**。
 //    ⚠️ sync 块内须有**被驱动的 future**（failCoro 含 io.println ⇒ 协程）才会产生收集器。
 // ============================================================
 TEST(CodeGenTry, SyncCollectorSingleErrorValue) {
@@ -131,19 +133,19 @@ TEST(CodeGenTry, SyncCollectorSingleErrorValue) {
     const std::string& impl = unit.impl;
     // 承装槽：完整 Error 值对象（取代 _u5msg/_u5kind 双标量）
     EXPECT_CONTAINS(impl, "aura_rt::Error _u5err0{};");
-    // 5 个 Ref 模式句柄：单参构造（绑定 _u5err0 的成员地址）⇒ 结尾是 `);`
-    // ⚠️ 句柄名用的是**短后缀**（msg，非 message）——实测形态见 change.md §3.5(a)
-    const char* fieldNames[5]  = {"kind", "message", "extra", "file", "stack"};
-    const char* handleSuffix[5] = {"kind", "msg",     "extra", "file", "stack"};
+    // feature-15 S9-B：默认组全集 ⇒ G5 走**帧根轨**。5 个槽改由块级帧守卫 + 帧槽注册
+    //   （`_rfScope_u5_0` 先于 5 个 add，C++ 逆序析构 ⇒ 槽先失效、守卫后 truncate）。
+    EXPECT_CONTAINS(impl, "aura_rt::RootFrame::Scope _rfScope_u5_0(_rf_");
+    const char* fieldNames[5] = {"kind", "message", "extra", "file", "stack"};
     for (int i = 0; i < 5; ++i) {
         std::string f = fieldNames[i];
-        std::string h = handleSuffix[i];
-        EXPECT_CONTAINS(impl, "aura_rt::GcRootHandle<decltype(_u5err0." + f +
-                              ")> _u5err0_" + h + "_h(_u5err0." + f + ");");
-        // Value 模式形态（带 scope 实参）不得出现
-        EXPECT_NOT_CONTAINS(impl, "_u5err0_" + h + "_h(_u5err0." + f + ", ");
+        // 单参帧槽注册：成员地址直挂当前帧
+        EXPECT_CONTAINS(impl, "add((aura_rt::GcObject**)&_u5err0." + f + ");");
     }
-    EXPECT_EQ(countOccurrences(impl, "aura_rt::GcRootHandle<decltype(_u5err0."), 5);
+    // 5 个槽一个不漏地进入帧根表
+    EXPECT_EQ(countOccurrences(impl, "add((aura_rt::GcObject**)&_u5err0."), 5);
+    // 旧轨成员句柄形态必须彻底退出（双形态会让同一地址被重复根化）
+    EXPECT_NOT_CONTAINS(impl, "aura_rt::GcRootHandle<decltype(_u5err0.");
     // 双标量旧形态退役
     EXPECT_NOT_CONTAINS(impl, "_u5kind0");
     EXPECT_NOT_CONTAINS(impl, "_u5msg0");
@@ -344,15 +346,24 @@ TEST(CodeGenTry, ThrowRecordExprWithEmptySourceFileKeepsFileNull) {
     // 空路径不得生成预 intern 语句
     EXPECT_NOT_CONTAINS(impl, "auto _f = ");
 
-    // feature-15 S7-B2 **双轨对照**：同一份源码在 G1 轨（G2 关）下必须仍是旧真句柄形态
-    //   ⇒ 证明默认轨断言的是「新行为已生效」，而不是「旧行为被删掉后无法反证」。
+    // feature-15 S9-C7 **开关失效对照**（原 S7-B2 双轨对照的改写）：
+    //   原意图：G1 轨（G2 关）下必须是旧真句柄形态（`GcRootHandle<decltype(_k)> _hk(_k)`）
+    //     ⇒ 反证「默认轨确实切了新形态，而不是旧行为被删后无法反证」。
+    //   现语义：组位选择器与 `--no-frame-roots` 均已删除、`emitRootFrame()` 无 gate
+    //     ⇒ 设 `frameRoots=false` 也**必然**产新形态。本段因此锁死两件事，防 gate 复活：
+    //     (a) 设 false 与默认产物**逐字相同**（开关不再影响产物）；
+    //     (b) 旧真句柄四件套（_hk/_hm 及其 .get() 形态）确实已不再出现。
     {
-        Aura::DiagnosticEngine diagG1;
-        auto unitG1 = compileSource(src, diagG1, "main", {}, Aura::RootGroup::G1);
-        EXPECT_FALSE(diagG1.hasErrors());
-        EXPECT_CONTAINS(unitG1.impl, "aura_rt::GcRootHandle<decltype(_k)> _hk(_k);");
-        EXPECT_CONTAINS(unitG1.impl, "aura_rt::GcRootHandle<decltype(_m)> _hm(_m);");
-        EXPECT_CONTAINS(unitG1.impl, "throw aura_rt::Error(_hk.get(), _hm.get(), ");
-        EXPECT_NOT_CONTAINS(unitG1.impl, ".add((aura_rt::GcObject**)&_k);");
+        Aura::DiagnosticEngine diagLegacy;
+        Aura::CodeGenConfig legacyCfg;
+        legacyCfg.frameRoots = false;                 // 已删开关的残留字段
+        auto unitLegacy = compileSource(src, diagLegacy, "main", legacyCfg);
+        EXPECT_FALSE(diagLegacy.hasErrors());
+        EXPECT_TRUE(unitLegacy.impl == unit.impl);
+        EXPECT_NOT_CONTAINS(unitLegacy.impl, "aura_rt::GcRootHandle<decltype(_k)> _hk(_k);");
+        EXPECT_NOT_CONTAINS(unitLegacy.impl, "aura_rt::GcRootHandle<decltype(_m)> _hm(_m);");
+        EXPECT_NOT_CONTAINS(unitLegacy.impl, "throw aura_rt::Error(_hk.get(), _hm.get(), ");
+        // 新形态在「开关设 false」下同样成立（与主用例 315/316 呼应）
+        EXPECT_CONTAINS(unitLegacy.impl, ".add((aura_rt::GcObject**)&_k);");
     }
 }

@@ -129,7 +129,7 @@ void CodeGenerator::genReturnStmt(std::ostream& cpp, const ReturnStmt& stmt,
             //   `_rec_N` 句柄不再声明；消费点统一走 `handle`（新 = `_raw`，旧 = `_rec_N.get()`）。
             //   A 类为何可切：`_rec_N` 是**生成器内部名**（不进 genIdentifier / 名字集合），
             //   且本语句紧跟 `return`（函数级 `RootFrame` 或所在块的 `Scope` 兜底清槽）。
-            const bool g2 = useFrameRoot(RootGroup::G2);
+            const bool g2 = true;   // S9-C7: 旧轨已删，G2 恒生效
             const std::string handle = g2 ? "_raw" : (var + ".get()");
             if (g2) {
                 writeLine(cpp, "_rf_" + std::to_string(currentFrameId_)
@@ -205,14 +205,11 @@ void CodeGenerator::genReturnStmt(std::ostream& cpp, const ReturnStmt& stmt,
         if (it && !dynamic_cast<const AnySemType*>(it))
             val = genAnyBoxing(*it, val, c);
         writeLine(cpp, "aura_rt::reflect::Any __ret = " + val + ";");
-        if (useFrameRoot(RootGroup::G2)) {
-            // feature-15 S7-B2（G2 B 类点 #20）：`__ret.v.p` 直接登记帧槽。
-            //   该句柄是纯 RAII 根（0 消费点）⇒ 新分支只需 add、不再声明 `__gcroot_ret`。
-            writeLine(cpp, "_rf_" + std::to_string(currentFrameId_)
-                      + ".add((aura_rt::GcObject**)&__ret.v.p);");
-        } else {
-            writeLine(cpp, "aura_rt::GcRootHandle<aura_rt::GcObject*> __gcroot_ret(__ret.v.p);");
-        }
+        // feature-15 S7-B2（G2 B 类点 #20）：`__ret.v.p` 直接登记帧槽。
+        //   该句柄是纯 RAII 根（0 消费点）⇒ 只 add、不再声明 `__gcroot_ret`。
+        //   S9-C7：旧轨分支已删除。
+        writeLine(cpp, "_rf_" + std::to_string(currentFrameId_)
+                  + ".add((aura_rt::GcObject**)&__ret.v.p);");
         writeLine(cpp, prefix + " __ret;");
         return;
     }
@@ -291,7 +288,7 @@ void CodeGenerator::genThrowStmt(std::ostream& cpp, const ThrowStmt& stmt, Funct
             //   （:295/:298 两个 throw 分支各 2 处）统一收口到 hkExpr/hmExpr。
             //   ⚠️ 本块为手写 `{`、语句级，紧随 `throw` ⇒ 函数级 RootFrame / 所在块 Scope 兜底；
             //      旧轨 g2Thr=false ⇒ `_hk`/`_hm` 声明与 `.get()` 逐字不变。
-            const bool g2Thr = useFrameRoot(RootGroup::G2);
+            const bool g2Thr = true;   // S9-C7: 旧轨已删，G2 恒生效
             const std::string hkExpr = g2Thr ? "_k" : "_hk.get()";
             const std::string hmExpr = g2Thr ? "_m" : "_hm.get()";
             writeLine(cpp, "{");
@@ -418,7 +415,7 @@ void CodeGenerator::genWhileStmt(std::ostream& cpp, const WhileStmt& stmt,
 
 void CodeGenerator::genForStmt(std::ostream& cpp, const ForStmt& stmt,
                                 bool isCoroutine, FunctionGenContext& c) {
-    IterVarGuard iterGuard(gcRootVarNames_, gcRootTypes_, safeName(stmt.itemName));
+    IterVarGuard iterGuard(gcRootTypes_, safeName(stmt.itemName));
 
     // 检测 range() 调用 — 展开为 std::views::iota 或 step 循环
     if (auto* call = dynamic_cast<const CallExpr*>(stmt.iterable.get())) {
@@ -481,21 +478,16 @@ void CodeGenerator::genForStmt(std::ostream& cpp, const ForStmt& stmt,
             // feature-15 S7-B3：本 IIFE 是 S7-B0 审计**漏掉的第 12 处**（见
             //   scripts/f15_s7b0_scan.md），体内含 G2 点 #23 的帧槽登记 ⇒ 必须自带清理守卫，
             //   否则每次求值都 add、只在**外层**块退出时才清（槽位只增不减）。
-            //   旧轨（`--no-frame-roots` / 未开 G2）返回空串 ⇒ 产物逐字不变。
+            //   无帧上下文时返回空串 ⇒ 不生成裸 `_rf_` 引用。
             cpp << iifeScopeGuardStmt("    ");
             writeLine(cpp, "    " + recName + "* _ar = (" + itExpr + ");");
             // feature-15 S7-B3（G2 B 类点 #23）：`_ah` 的根化改走帧槽；唯一消费点
             //   （`gcConstruct` 实参）用裸名 `_ar`。旧轨逐字保留 `_ah` + `.get()`。
-            if (useFrameRoot(RootGroup::G2)) {
-                writeLine(cpp, "    _rf_" + std::to_string(currentFrameId_)
-                          + ".add((aura_rt::GcObject**)&_ar);");
-                writeLine(cpp, "    auto* _ad = aura_rt::gcConstruct<" + adName
-                          + ">(&" + adName + "::desc(), _ar);");
-            } else {
-                writeLine(cpp, "    aura_rt::GcRootHandle<" + recName + "*> _ah(_ar, aura_rt::GcRootScope::ThreadLocal);");
-                writeLine(cpp, "    auto* _ad = aura_rt::gcConstruct<" + adName
-                          + ">(&" + adName + "::desc(), _ah.get());");
-            }
+            //   （`gcConstruct` 实参）用裸名 `_ar`。S9-C7：旧轨分支已删除。
+            writeLine(cpp, "    _rf_" + std::to_string(currentFrameId_)
+                      + ".add((aura_rt::GcObject**)&_ar);");
+            writeLine(cpp, "    auto* _ad = aura_rt::gcConstruct<" + adName
+                      + ">(&" + adName + "::desc(), _ar);");
             writeLine(cpp, "    return " + adName + "::view(_ad);");
             writeLine(cpp, "  }();");
         } else {
@@ -556,14 +548,10 @@ void CodeGenerator::genForStmt(std::ostream& cpp, const ForStmt& stmt,
             // feature-15 S7-B2（G2 B 类点 #25）：`_ch` 的根化改走帧槽；
             //   4 个消费点（:522/:540/:553/:554）全部经 chName 收口
             //   ⇒ 新分支 chName 用裸名 `_ch_raw`、不声明 `_ch`；旧轨逐字不变。
-            if (useFrameRoot(RootGroup::G2)) {
-                writeLine(cpp, "_rf_" + std::to_string(currentFrameId_)
-                          + ".add((aura_rt::GcObject**)&_ch_raw);");
-                chName = "_ch_raw";
-            } else {
-                writeLine(cpp, "aura_rt::GcRootHandle<decltype(_ch_raw)> _ch(_ch_raw, aura_rt::GcRootScope::ThreadLocal);");
-                chName = "_ch.get()";
-            }
+            //   ⇒ chName 用裸名 `_ch_raw`、不声明 `_ch`。S9-C7：旧轨分支已删除。
+            writeLine(cpp, "_rf_" + std::to_string(currentFrameId_)
+                      + ".add((aura_rt::GcObject**)&_ch_raw);");
+            chName = "_ch_raw";
         }
         // sync thread 内：阻塞 while + receive（不调用 is_done()，避免冗余锁）
         // sync.ThreadChannel.receive() 返回 Optional<T>，关闭且空时返回 None

@@ -547,7 +547,7 @@ std::string CodeGenerator::genCallExpr(const CallExpr& e, bool isCoroutine,
                         // feature-15 S7-B4（G2 点 #8）：`_ah` 的根化改走帧槽（IIFE 自带 Scope，
                         //   产物直线代码）；消费点（gcConstruct 实参）经 `ahUse` 收口。
                         //   旧轨 g2=false ⇒ 原句柄 + `.get()` 逐字保留。
-                        const bool g2 = useFrameRoot(RootGroup::G2);
+                        const bool g2 = true;   // S9-C7: 旧轨已删，G2 恒生效
                         const std::string ahUse = g2 ? std::string("_ar") : std::string("_ah.get()");
                         arg = "[&]() -> auto {\n"
                               + iifeScopeGuardStmt("    ")

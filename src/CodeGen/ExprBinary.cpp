@@ -216,7 +216,7 @@ std::string CodeGenerator::genBinaryExpr(const BinaryExpr& e, bool isCoroutine,
                 //   （IIFE 自带 Scope；`chain` 长度是生成期展开 ⇒ 产物直线代码，
                 //   运行期每个实参只 add 一次）。消费点 `_h{hid}_{i}.get()` ↔ 裸名同源收口。
                 //   旧轨 g2=false ⇒ 原句柄与 `.get()` 逐字保留。
-                const bool g2 = useFrameRoot(RootGroup::G2);
+                const bool g2 = true;   // S9-C7: 旧轨已删，G2 恒生效
                 std::string result = "[&](){";
                 // S7-B0：concat 多参 IIFE 的清理守卫（紧凑单行 lambda；旧轨空串 ⇒ 产物逐字不变）
                 result += iifeScopeGuardStmt("");

@@ -74,13 +74,9 @@ std::string CodeGenerator::genMemberAccess(const MemberAccessExpr& e, FunctionGe
             if (hasHeap) {
                 // feature-15 S7-B4（G2 点 #6）：`_fa_v` 的根化改走帧槽（IIFE 自带 Scope）。
                 //   本句柄是**纯 RAII 根**（0 个消费点：下方访问全走裸变量 `_fa_v`）
-                //   ⇒ 新分支只 add、不声明 `_fa_rh`。旧轨逐字保留。
-                if (useFrameRoot(RootGroup::G2))
-                    uout << indentStr() << "_rf_" << currentFrameId_
-                         << ".add((aura_rt::GcObject**)&_fa_v);\n";
-                else
-                    uout << indentStr()
-                         << "aura_rt::GcRootHandle<decltype(_fa_v)> _fa_rh(_fa_v);\n";
+                //   ⇒ 只 add、不声明 `_fa_rh`。S9-C7：旧轨分支已删除。
+                uout << indentStr() << "_rf_" << currentFrameId_
+                     << ".add((aura_rt::GcObject**)&_fa_v);\n";
             }
             std::string acc = hasHeap ? "->" : ".";
             if (hit.empty()) {
@@ -200,7 +196,7 @@ std::string CodeGenerator::genUnionDispatch(const MethodCallExpr& e,
     //   4 个消费点（下方 `.get()->index()` / `.get()->get<I>()`）统一经 `dspHandle` 收口：
     //   新 = 裸名 `_dsp_v{id}`，旧 = `_dsp_h{id}.get()`。两种形态取的是同一地址
     //   （旧轨 Ref 模式 ptr_ref_ = &_dsp_v{id}）。旧轨逐字保留句柄声明。
-    const bool g2 = useFrameRoot(RootGroup::G2);
+    const bool g2 = true;   // S9-C7: 旧轨已删，G2 恒生效
     const std::string dspHandle = g2 ? ("_dsp_v" + std::to_string(dspHid))
                                      : ("_dsp_h" + std::to_string(dspHid) + ".get()");
     if (g2)

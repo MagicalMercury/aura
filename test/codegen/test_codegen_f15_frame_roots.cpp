@@ -2,15 +2,15 @@
 // test/codegen/test_codegen_f15_frame_roots.cpp — feature-15 S6-B2 Step 3：
 //   **G1 帧根轨的新形态断言**（旧形态断言已在同批注释，见各文件 `#if 0` 块）。
 //
-// 双轨参数：`compileSource(src, diag, "main", {}, Aura::RootGroup::G1)`
-//   → 内部同时置 `frameRoots = true` 与 `rootGroups = G1`（只设后者会静默走旧轨）。
+// 组位开关（`compileSource` 的第 5 形参 / `RootGroup::G*`）已随旧轨在 S9-C7 一并删除：
+//   本框架现在只有 4 个形参，帧根表恒为**唯一**根载体（无需再「按组置位」）。
 //
 // 依据：src/CodeGen/DeclFun.cpp 的 G1 双形态（形参 / 方法接收者 / ctor self）：
-//   · 形参：      `auto* x = x_raw;` + `_rf_<id>.add((aura_rt::GcObject**)&x);`
-//   · 方法接收者：`auto* _this = this;` + `_rf_<id>.add((aura_rt::GcObject**)&_this);`
-//   · ctor self： `auto* self = self_raw;` + 同上
-// 目标：锁住「新形态确实长这样」+「默认轨 = G1 轨（S7-A）」+「显式 --no-frame-roots 仍逐字回旧轨」，
-//   防止 S7–S9 回归。
+//   · 形参：      `aura_rt::FrameSlot<decltype(x_raw)> x(_rf_<id>, x_raw);`
+//   · 方法接收者：`aura_rt::FrameSlot<RecvType*> _this(_rf_<id>, this);`
+//   · ctor self： `aura_rt::FrameSlot<RecvType*> self(_rf_<id>, self_raw);`
+//   （S9-C2 形态统一：原「裸指针副本 + `add(&x)`」形态已退役，统一为带 `.get()` 的帧槽）
+// 目标：锁住「新形态确实长这样」+「默认配置即帧根轨」，防止 S7–S9 回归。
 // ============================================================
 #include "framework/test_framework.h"
 #include "framework/test_helpers.h"
@@ -33,53 +33,66 @@ const char* const kSrc =
 } // namespace
 
 // ------------------------------------------------------------
-// G1-1 方法接收者：G1 轨 ⇒ 裸指针副本 + 帧槽；体内不再出现 `_this.get()`
+// G1-1 方法接收者：G1 轨 ⇒ `FrameSlot<RecvType*>` 薄句柄（S9-C2 形态统一；
+//   原「裸指针副本 + add(&_this)」形态已退役）。
 // ------------------------------------------------------------
 TEST(CodeGenG1Track, MethodReceiverBarePointerWithFrameSlot) {
     Aura::DiagnosticEngine diag;
-    auto unit = compileSource(kSrc, diag, "main", {}, Aura::RootGroup::G1);
+    auto unit = compileSource(kSrc, diag, "main", {});
     ASSERT_FALSE(diag.hasErrors());
 
-    // 新形态：接收者是裸指针副本，并登记到帧槽（槽存「变量地址」）
-    EXPECT_CONTAINS(unit.impl, "auto* _this = this;");
-    EXPECT_CONTAINS(unit.impl, "add((aura_rt::GcObject**)&_this);");
-    // 旧形态必须消失：不再生成 `_this` 的 GcRootHandle，也不再经 `.get()` 访问
-    EXPECT_NOT_CONTAINS(unit.impl, "_this.get()");
+    // 新形态（S9-C2）：接收者是 FrameSlot 薄句柄，构造即登记进帧根表
+    EXPECT_CONTAINS(unit.impl, "aura_rt::FrameSlot<Player*> _this(_rf_");
+    // 读取语法：一律经 `.get()`（与旧轨 GcRootHandle 同款 ⇒ 消费点零变化）
+    EXPECT_CONTAINS(unit.impl, "_this.get()");
+    // 旧形态必须消失：裸指针副本 / GcRootHandle 声明都不得出现
+    EXPECT_NOT_CONTAINS(unit.impl, "auto* _this = this;");
     EXPECT_NOT_CONTAINS(unit.impl, "GcRootHandle<Player*> _this");
 }
 
 // ------------------------------------------------------------
-// G1-2 GC 形参：G1 轨 ⇒ `auto* p = p_raw;` + 帧槽；旧句柄声明消失
+// G1-2 GC 形参：G1 轨 ⇒ `FrameSlot<decltype(p_raw)>` 薄句柄（S9-C2 形态统一）
 // ------------------------------------------------------------
 TEST(CodeGenG1Track, GcParamBareCopyWithFrameSlot) {
     Aura::DiagnosticEngine diag;
-    auto unit = compileSource(kSrc, diag, "main", {}, Aura::RootGroup::G1);
+    auto unit = compileSource(kSrc, diag, "main", {});
     ASSERT_FALSE(diag.hasErrors());
 
-    EXPECT_CONTAINS(unit.impl, "auto* p = p_raw;");
-    EXPECT_CONTAINS(unit.impl, "add((aura_rt::GcObject**)&p);");
+    EXPECT_CONTAINS(unit.impl, "aura_rt::FrameSlot<decltype(p_raw)> p(_rf_");
+    EXPECT_CONTAINS(unit.impl, "p.get()->hp");
+    // 旧形态（裸指针副本）必须消失
+    EXPECT_NOT_CONTAINS(unit.impl, "auto* p = p_raw;");
     EXPECT_NOT_CONTAINS(unit.impl, "GcRootHandle<decltype(p_raw)> p(p_raw)");
 }
 
 // ------------------------------------------------------------
-// G1-3 **显式旧轨**（cfg.frameRoots = false，等价 CLI `--no-frame-roots`）：
-//   仍是旧句柄形态，且**不得**发射任何 `_rf_`。
-//   ⚠️ S7-A：默认轨已切 G1（`CodeGenConfig::rootGroups` 默认 = G1），故「旧轨」必须
-//   **显式**表达（原 `DefaultTrackStillEmitsHandles` 断言默认轨是旧形态，S7-A 起必然
-//   不成立——那是**设计如此**，不是回退）。改名以免后来人误读。
-//   **断言强度不变**：`--no-frame-roots` 是 S9 才删的逃生门，必须继续逐字回旧形态。
+// G1-3 **`frameRoots=false` 不再是逃生门**（原：显式旧轨，等价 CLI `--no-frame-roots`）：
+//   原意图 —— 设 false 时仍是旧句柄形态，且**不得**发射任何 `_rf_`。
+//   S9-C7 起：旧轨发射分支已删、`emitRootFrame()` 无 gate ⇒ 设 false 与默认**逐字相同**。
+//   本用例因此锁死「开关不再影响产物」+「旧句柄形态确实不再出现」，防 gate 复活。
 // ------------------------------------------------------------
-TEST(CodeGenG1Track, ExplicitOldTrackStillEmitsHandles) {
+TEST(CodeGenG1Track, FrameRootsFalseStillEmitsNewForm) {
+    // 原用例名 ExplicitOldTrackStillEmitsHandles / 原意图：`frameRoots=false`
+    //   （= 已删的 CLI `--no-frame-roots`）应回旧 `GcRootHandle` 真句柄形态。
+    // 现语义（S9-C7）：旧轨发射分支已删、`emitRootFrame()` 无 gate ⇒ 设 false 也产新形态。
+    //   改为锁死「设 false 与默认产物**逐字相同**」+「旧句柄形态确实不再出现」，防 gate 复活。
+    Aura::DiagnosticEngine diagDef;
+    auto defUnit = compileSource(kSrc, diagDef, "main", {});
+    ASSERT_FALSE(diagDef.hasErrors());
+
     Aura::DiagnosticEngine diag;
     Aura::CodeGenConfig legacyCfg;
-    legacyCfg.frameRoots = false;                        // = CLI --no-frame-roots
+    legacyCfg.frameRoots = false;                        // 已删开关的残留字段
     auto unit = compileSource(kSrc, diag, "main", legacyCfg);
     ASSERT_FALSE(diag.hasErrors());
 
-    EXPECT_CONTAINS(unit.impl, "GcRootHandle<decltype(p_raw)> p(p_raw)");
-    EXPECT_CONTAINS(unit.impl, "_this.get()");
+    EXPECT_TRUE(unit.impl == defUnit.impl);
+    // 新形态仍在（帧槽 + 帧表引用）
+    EXPECT_CONTAINS(unit.impl, "FrameSlot<");
+    EXPECT_CONTAINS(unit.impl, "_rf_");
+    // 旧形态已不存在
+    EXPECT_NOT_CONTAINS(unit.impl, "GcRootHandle<decltype(p_raw)> p(p_raw)");
     EXPECT_NOT_CONTAINS(unit.impl, "auto* _this = this;");
-    EXPECT_NOT_CONTAINS(unit.impl, "_rf_");
 }
 
 // ------------------------------------------------------------
@@ -89,12 +102,15 @@ TEST(CodeGenG1Track, ExplicitOldTrackStillEmitsHandles) {
 // ------------------------------------------------------------
 TEST(CodeGenG1Track, DefaultTrackIsG1FrameRoots) {
     Aura::DiagnosticEngine diag;
-    auto unit = compileSource(kSrc, diag, "main", {});   // 默认：frameRoots=true, rootGroups=G1
+    auto unit = compileSource(kSrc, diag, "main", {});   // 默认配置：帧根表恒开
     ASSERT_FALSE(diag.hasErrors());
 
     EXPECT_CONTAINS(unit.impl, "aura_rt::RootFrame _rf_");   // 帧声明确实发射
-    EXPECT_CONTAINS(unit.impl, "auto* p = p_raw;");
-    EXPECT_CONTAINS(unit.impl, "auto* _this = this;");
+    // S9-C2 形态统一：形参与接收者都是 FrameSlot 薄句柄（不再有裸指针副本）
+    EXPECT_CONTAINS(unit.impl, "aura_rt::FrameSlot<decltype(p_raw)> p(_rf_");
+    EXPECT_CONTAINS(unit.impl, "aura_rt::FrameSlot<Player*> _this(_rf_");
+    EXPECT_NOT_CONTAINS(unit.impl, "auto* p = p_raw;");
+    EXPECT_NOT_CONTAINS(unit.impl, "auto* _this = this;");
     EXPECT_NOT_CONTAINS(unit.impl, "GcRootHandle<decltype(p_raw)> p(p_raw)");
 }
 
@@ -143,12 +159,17 @@ TEST(CodeGenG2Track, RecordInitLetUsesFrameSlot) {
     // 读取语法不变：字段赋值仍走 `b.get()->v`
     EXPECT_CONTAINS(unit.impl, "b.get()->v");
 
-    // 判别力：G1 轨（G2 未开）⇒ 必须回到旧句柄形态
-    Aura::DiagnosticEngine diagG1;
-    auto g1 = compileSource(kRecInitSrc, diagG1, "main", {}, Aura::RootGroup::G1);
-    ASSERT_FALSE(diagG1.hasErrors());
-    EXPECT_CONTAINS(g1.impl, "aura_rt::GcRootHandle<Box*> b(b_raw");
-    EXPECT_NOT_CONTAINS(g1.impl, "aura_rt::FrameSlot<Box*> b(");
+    // 判别力（S9-C7 改写）：原「G1 轨（G2 未开）⇒ 必须回到旧句柄 `GcRootHandle<Box*> b(b_raw`」
+    //   已不成立（组位选择器删除，G2 不再可关）。现改为锁死「`frameRoots=false` 与默认产物
+    //   **逐字相同**」+「旧句柄形态不再出现 + 帧槽仍在」，防 gate 复活。
+    Aura::DiagnosticEngine diagLegacy;
+    Aura::CodeGenConfig legacyCfg;
+    legacyCfg.frameRoots = false;                        // 已删开关的残留字段
+    auto g1 = compileSource(kRecInitSrc, diagLegacy, "main", legacyCfg);
+    ASSERT_FALSE(diagLegacy.hasErrors());
+    EXPECT_TRUE(g1.impl == unit.impl);
+    EXPECT_NOT_CONTAINS(g1.impl, "aura_rt::GcRootHandle<Box*> b(b_raw");
+    EXPECT_CONTAINS(g1.impl, "aura_rt::FrameSlot<Box*> b(_rf_");
 }
 
 // #28 双轨：默认轨 FrameSlot<decltype(p_raw)> / G1 轨 GcRootHandle<decltype(p_raw)>
@@ -161,12 +182,19 @@ TEST(CodeGenG2Track, MatchVariantBindingUsesFrameSlot) {
     // 模板实参必须仍是**裸名** decltype(p_raw)（不是源码名）
     EXPECT_NOT_CONTAINS(unit.impl, "FrameSlot<decltype(p)>");
 
-    // 判别力：G1 轨 ⇒ 旧句柄形态
-    Aura::DiagnosticEngine diagG1;
-    auto g1 = compileSource(kMatchVariantSrc, diagG1, "main", {}, Aura::RootGroup::G1);
-    ASSERT_FALSE(diagG1.hasErrors());
-    EXPECT_CONTAINS(g1.impl, "aura_rt::GcRootHandle<decltype(p_raw)> p(p_raw");
-    EXPECT_NOT_CONTAINS(g1.impl, "aura_rt::FrameSlot<");
+    // 判别力（S9-C7 改写）：原「G1 轨 ⇒ match 绑定 p 仍是旧句柄 `GcRootHandle<decltype(p_raw)> p(p_raw`」
+    //   已不成立（组位选择器删除）。现改为锁死「`frameRoots=false` 与默认产物**逐字相同**」
+    //   +「旧句柄形态不再出现 + 帧槽仍在」，防 gate 复活。
+    //   ⚠️ S9-C2 起形参本身已是 FrameSlot（`FrameSlot<decltype(u_raw)> u(...)`），
+    //   故此处只锁 p 这一处，不断言「整个文件无 FrameSlot」。
+    Aura::DiagnosticEngine diagLegacy;
+    Aura::CodeGenConfig legacyCfg;
+    legacyCfg.frameRoots = false;                        // 已删开关的残留字段
+    auto g1 = compileSource(kMatchVariantSrc, diagLegacy, "main", legacyCfg);
+    ASSERT_FALSE(diagLegacy.hasErrors());
+    EXPECT_TRUE(g1.impl == unit.impl);
+    EXPECT_NOT_CONTAINS(g1.impl, "aura_rt::GcRootHandle<decltype(p_raw)> p(p_raw");
+    EXPECT_CONTAINS(g1.impl, "aura_rt::FrameSlot<decltype(p_raw)> p(_rf_");
 }
 
 // #41 const 变量：FrameSlot + const_cast（与旧轨同款转换）
@@ -193,15 +221,21 @@ TEST(CodeGenG2Track, DestructureFieldUsesFrameSlot) {
     EXPECT_CONTAINS(unit.impl, "add((aura_rt::GcObject**)&_tup_");
 }
 
-// 红线：`--no-frame-roots`（显式旧轨）下 7 点必须仍逐字是 GcRootHandle、零 FrameSlot
-TEST(CodeGenG2Track, ExplicitOldTrackKeepsHandlesForAllSevenPoints) {
-    Aura::CodeGenConfig legacyCfg;
-    legacyCfg.frameRoots = false;                    // = CLI --no-frame-roots
+// 红线（S9-C7 改写）：原「`--no-frame-roots`（显式旧轨）下 7 点必须仍逐字是 GcRootHandle、
+//   零 FrameSlot」已不成立（开关与旧发射分支均已删）。现改为：在 `frameRoots=false` 下，
+//   这 4 份源码的产物必须与默认产物**逐字相同**，且帧根表照常在场 ⇒ 锁死 gate 不复活。
+TEST(CodeGenG2Track, FrameRootsFalseKeepsNewFormOnAllSevenPoints) {
     for (const char* src : {kRecInitSrc, kMatchVariantSrc, kConstSrc, kDestructureSrc}) {
-        Aura::DiagnosticEngine d2;
-        auto unit = compileSource(src, d2, "main", legacyCfg);
-        ASSERT_FALSE(d2.hasErrors());
-        EXPECT_NOT_CONTAINS(unit.impl, "aura_rt::FrameSlot<");
-        EXPECT_NOT_CONTAINS(unit.impl, "_rf_");
+        Aura::DiagnosticEngine dDef;
+        auto defUnit = compileSource(src, dDef, "main", {});
+        ASSERT_FALSE(dDef.hasErrors());
+        Aura::DiagnosticEngine dLegacy;
+        Aura::CodeGenConfig legacyCfg;
+        legacyCfg.frameRoots = false;                // 已删开关的残留字段
+        auto unit = compileSource(src, dLegacy, "main", legacyCfg);
+        ASSERT_FALSE(dLegacy.hasErrors());
+        EXPECT_TRUE(unit.impl == defUnit.impl);
+        EXPECT_CONTAINS(unit.impl, "aura_rt::FrameSlot<");
+        EXPECT_CONTAINS(unit.impl, "_rf_");
     }
 }

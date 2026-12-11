@@ -172,10 +172,14 @@ TEST(CodeGen, SyncThreadSpawnAutoBindGcRootGlobal) {
         " ch.close() }",
         diag);
     EXPECT_FALSE(diag.hasErrors());
-    EXPECT_CONTAINS(unit.impl,
-        "submit([ch = aura_rt::GcRootHandle<aura_rt::ThreadChannel<int32_t>*>(ch.get(), "
-        "aura_rt::GcRootScope::Global), x]() mutable");
-    // 值类型绑定不受影响（不升级 Global 根、不加 init-capture）
+    // feature-15 S9-B：默认组全集 ⇒ GC 根捕获改走**帧槽**（`_sp_cap_` 前缀），
+    //   不再发射旧轨的 Global 成员句柄。
+    EXPECT_CONTAINS(unit.impl, "_stx.submit([_sp_cap_ch = ch.get(), x]() mutable");
+    EXPECT_CONTAINS(unit.impl, "aura_rt::FrameSlot<decltype(_sp_cap_ch)> ch(_rf_");
+    // 旧轨 Global 成员句柄形态必须退出
+    EXPECT_NOT_CONTAINS(unit.impl,
+        "ch = aura_rt::GcRootHandle<aura_rt::ThreadChannel<int32_t>*>(");
+    // 值类型绑定不受影响（不升级根、不加 init-capture）
     EXPECT_NOT_CONTAINS(unit.impl, "x = aura_rt::GcRootHandle");
 }
 
@@ -750,20 +754,15 @@ TEST(CodeGen, Batch56SpawnExplicitParamSelfSpThis) {
         "   sync { spawn (self, io) { self.inc = self.inc + 1; io.println(str(self.inc)) } } }"
         " fun main(io: Io) throws { let c: Counter = { inc = 41 }; c.run(io) }", diag);
     EXPECT_FALSE(diag.hasErrors());
-    // capture-init 源取方法入口句柄 _this.get()（缺口 3：不写裸 this）
-    // ---- feature-15 S6-B2：旧形态断言已注释（2026-12-09）----
-    //   本断言锁的是「GcRootHandle 发射形态」，该形态将在 S9 随 --no-frame-roots 开关
-    //   与旧路径代码一并删除（主人 2026-12-09 指令：最终全部换成 frame-roots）。
-    //   新形态覆盖：见 test/rt/test_gc_root_frame.cpp + used/1..6 的 G1 轨回归。
-    //   勿恢复——若需验证新形态，请写 G1 轨断言。
-#if 0
-    EXPECT_CONTAINS(unit.impl,
+    // capture-init 源取方法入口句柄（缺口 3：不写裸 this）
+    // feature-15 S9-B：默认组全集 ⇒ 捕获改用 `_sp_this_raw` 裸源 + body 帧槽物化；
+    //   旧轨的 Global 成员句柄在默认路径下不再出现（S6-B2 起停用，此处改为负向断言）。
+    EXPECT_NOT_CONTAINS(unit.impl,
         "_sp_this = aura_rt::GcRootHandle<Counter*>(_this.get(), aura_rt::GcRootScope::Global)");
-#endif
-    // 缺口 1：task body 首语句物化 frame-local 句柄（_sp_this_f）
-    EXPECT_CONTAINS(unit.impl,
-        "aura_rt::GcRootHandle<Counter*> _sp_this_f(_sp_this.get(), aura_rt::GcRootScope::Global);");
+    // 缺口 1：task body 首语句物化 frame-local 帧槽（_sp_this_f）
+    EXPECT_CONTAINS(unit.impl, "aura_rt::FrameSlot<decltype(_sp_this_raw)> _sp_this_f(_rf_");
     EXPECT_CONTAINS(unit.impl, "_sp_this_f.get()->inc");
+    EXPECT_NOT_CONTAINS(unit.impl, "aura_rt::GcRootHandle<Counter*> _sp_this_f(");
     // 不得退化为裸 [this]（body self 映射 _this.get() 时 _this 不可见 → 坏 C++）
     EXPECT_NOT_CONTAINS(unit.impl, "push_back([this]");
 }
@@ -778,18 +777,13 @@ TEST(CodeGen, Batch56SpawnCallFormSelfSpThis) {
         " fun (self Counter) run(io: Io) throws { sync { spawn self.add(5) } }"
         " fun main(io: Io) throws { let c: Counter = { inc = 40, sum = 0 }; c.run(io) }", diag);
     EXPECT_FALSE(diag.hasErrors());
-    // ---- feature-15 S6-B2：旧形态断言已注释（2026-12-09）----
-    //   本断言锁的是「GcRootHandle 发射形态」，该形态将在 S9 随 --no-frame-roots 开关
-    //   与旧路径代码一并删除（主人 2026-12-09 指令：最终全部换成 frame-roots）。
-    //   新形态覆盖：见 test/rt/test_gc_root_frame.cpp + used/1..6 的 G1 轨回归。
-    //   勿恢复——若需验证新形态，请写 G1 轨断言。
-#if 0
-    EXPECT_CONTAINS(unit.impl,
+    // feature-15 S9-B：默认组全集 ⇒ 捕获改用 `_sp_this_raw` 裸源 + body 帧槽物化；
+    //   旧轨的 Global 成员句柄改为负向断言（S6-B2 起停用）。
+    EXPECT_NOT_CONTAINS(unit.impl,
         "_sp_this = aura_rt::GcRootHandle<Counter*>(_this.get(), aura_rt::GcRootScope::Global)");
-#endif
-    EXPECT_CONTAINS(unit.impl,
-        "aura_rt::GcRootHandle<Counter*> _sp_this_f(_sp_this.get(), aura_rt::GcRootScope::Global);");
-    // 调用实参（接收者）经物化句柄求值（genGcRootedArgs 包裹 → _h0_0.get()->add）
+    EXPECT_CONTAINS(unit.impl, "aura_rt::FrameSlot<decltype(_sp_this_raw)> _sp_this_f(_rf_");
+    EXPECT_NOT_CONTAINS(unit.impl, "aura_rt::GcRootHandle<Counter*> _sp_this_f(");
+    // 调用实参（接收者）经物化帧槽求值（genGcRootedArgs 包裹 → _a0_0.get()->add）
     EXPECT_CONTAINS(unit.impl, "auto _a0_0 = (_sp_this_f.get());");
     EXPECT_CONTAINS(unit.impl, "return _a0_0->add(_a0_1);");
 }
@@ -806,15 +800,11 @@ TEST(CodeGen, Batch56SyncThreadForSelfSpThis) {
         " fun main(io: Io) { let c: Counter = { base = 100 }"
         "   let ch: sync.Channel<int> = sync.Channel(20); c.run(ch) }", diag);
     EXPECT_FALSE(diag.hasErrors());
-    // ---- feature-15 S6-B2：旧形态断言已注释（2026-12-09）----
-    //   本断言锁的是「GcRootHandle 发射形态」，该形态将在 S9 随 --no-frame-roots 开关
-    //   与旧路径代码一并删除（主人 2026-12-09 指令：最终全部换成 frame-roots）。
-    //   新形态覆盖：见 test/rt/test_gc_root_frame.cpp + used/1..6 的 G1 轨回归。
-    //   勿恢复——若需验证新形态，请写 G1 轨断言。
-#if 0
-    EXPECT_CONTAINS(unit.impl, "_stx.submit([_sp_this = aura_rt::GcRootHandle<Counter*>(_this.get(), aura_rt::GcRootScope::Global)");
-#endif
-    EXPECT_CONTAINS(unit.impl, "_sp_this.get()->base");
+    EXPECT_NOT_CONTAINS(unit.impl,
+        "_stx.submit([_sp_this = aura_rt::GcRootHandle<Counter*>(_this.get(), aura_rt::GcRootScope::Global)");
+    // feature-15 S9-B：默认组全集 ⇒ 捕获为 `_sp_this_raw` 裸源 + body 帧槽物化
+    EXPECT_CONTAINS(unit.impl, "_sp_this_f.get()->base");
+    EXPECT_CONTAINS(unit.impl, "aura_rt::FrameSlot<decltype(_sp_this_raw)> _sp_this_f(_rf_");
     EXPECT_NOT_CONTAINS(unit.impl, "submit([this");
 }
 
@@ -830,17 +820,11 @@ TEST(CodeGen, Batch56SyncForCoroSelfSpThisMaterialized) {
         " fun main(io: Io) throws { let c: Counter = { base = 100 }"
         "   let ch: channel<int> = channel(10); c.run(io, ch) }", diag);
     EXPECT_FALSE(diag.hasErrors());
-    // ---- feature-15 S6-B2：旧形态断言已注释（2026-12-09）----
-    //   本断言锁的是「GcRootHandle 发射形态」，该形态将在 S9 随 --no-frame-roots 开关
-    //   与旧路径代码一并删除（主人 2026-12-09 指令：最终全部换成 frame-roots）。
-    //   新形态覆盖：见 test/rt/test_gc_root_frame.cpp + used/1..6 的 G1 轨回归。
-    //   勿恢复——若需验证新形态，请写 G1 轨断言。
-#if 0
-    EXPECT_CONTAINS(unit.impl,
+    EXPECT_NOT_CONTAINS(unit.impl,
         "requireSync()->addTask([_sp_this = aura_rt::GcRootHandle<Counter*>(_this.get(), aura_rt::GcRootScope::Global)](auto i,");
-#endif
-    EXPECT_CONTAINS(unit.impl,
-        "aura_rt::GcRootHandle<Counter*> _sp_this_f(_sp_this.get(), aura_rt::GcRootScope::Global);");
+    // feature-15 S9-B：默认组全集 ⇒ 捕获为 `_sp_this_raw` 裸源 + body 帧槽物化
+    EXPECT_CONTAINS(unit.impl, "aura_rt::FrameSlot<decltype(_sp_this_raw)> _sp_this_f(_rf_");
+    EXPECT_NOT_CONTAINS(unit.impl, "aura_rt::GcRootHandle<Counter*> _sp_this_f(");
     EXPECT_CONTAINS(unit.impl, "_sp_this_f.get()->base");
     // feature-14 P2：登记载体已由 push_back 改为 addTask → 裸 this 守卫同步换锚
     EXPECT_NOT_CONTAINS(unit.impl, "push_back([this]");
@@ -857,17 +841,12 @@ TEST(CodeGen, Batch56ThreadSpawnCallFormSelfSpThis) {
         " fun (self Counter) run(io: Io) { sync thread { spawn self.work(5) } }"
         " fun main(io: Io) { let c: Counter = { inc = 40, sum = 0 }; c.run(io) }", diag);
     EXPECT_FALSE(diag.hasErrors());
-    // ---- feature-15 S6-B2：旧形态断言已注释（2026-12-09）----
-    //   本断言锁的是「GcRootHandle 发射形态」，该形态将在 S9 随 --no-frame-roots 开关
-    //   与旧路径代码一并删除（主人 2026-12-09 指令：最终全部换成 frame-roots）。
-    //   新形态覆盖：见 test/rt/test_gc_root_frame.cpp + used/1..6 的 G1 轨回归。
-    //   勿恢复——若需验证新形态，请写 G1 轨断言。
-#if 0
-    EXPECT_CONTAINS(unit.impl,
+    EXPECT_NOT_CONTAINS(unit.impl,
         "_stx.submit([_sp_this = aura_rt::GcRootHandle<Counter*>(_this.get(), aura_rt::GcRootScope::Global)]");
-#endif
-    // 接收者经捕获句柄求值（genGcRootedArgs 包裹 → _h0_0.get()->work）
-    EXPECT_CONTAINS(unit.impl, "auto _a0_0 = (_sp_this.get());");
+    // feature-15 S9-B：默认组全集 ⇒ 捕获为 `_sp_this_raw` 裸源 + body 帧槽物化
+    EXPECT_CONTAINS(unit.impl, "aura_rt::FrameSlot<decltype(_sp_this_raw)> _sp_this_f(_rf_");
+    // 接收者经捕获帧槽求值（genGcRootedArgs 包裹 → _a0_0.get()->work）
+    EXPECT_CONTAINS(unit.impl, "auto _a0_0 = (_sp_this_f.get());");
     EXPECT_NOT_CONTAINS(unit.impl, "submit([this");
 }
 
@@ -885,22 +864,16 @@ TEST(CodeGen, Batch56NestedSpawnInitUsesOuterHandle) {
         "     io.println(str(self.inc)) } } }"
         " fun main(io: Io) throws { let c: Counter = { inc = 41 }; c.run(io) }", diag);
     EXPECT_FALSE(diag.hasErrors());
-    // 外层 spawn init-capture（方法体直引 → _this.get()）
-    // ---- feature-15 S6-B2：旧形态断言已注释（2026-12-09）----
-    //   本断言锁的是「GcRootHandle 发射形态」，该形态将在 S9 随 --no-frame-roots 开关
-    //   与旧路径代码一并删除（主人 2026-12-09 指令：最终全部换成 frame-roots）。
-    //   新形态覆盖：见 test/rt/test_gc_root_frame.cpp + used/1..6 的 G1 轨回归。
-    //   勿恢复——若需验证新形态，请写 G1 轨断言。
-#if 0
-    EXPECT_CONTAINS(unit.impl,
+    // 外层 spawn init-capture（方法体直引 → `_sp_this_raw` 裸源，源经 `_this.get()`）
+    //   ⚠️ S9-C2 起 `_this` 本身是 FrameSlot 薄句柄 ⇒ 源值必须 `.get()`
+    EXPECT_CONTAINS(unit.impl, "addTask([_sp_this_raw = _this.get()](auto io) -> aura_rt::task<void> {");
+    EXPECT_NOT_CONTAINS(unit.impl, "addTask([_sp_this_raw = _this]");
+    EXPECT_NOT_CONTAINS(unit.impl,
         "_sp_this = aura_rt::GcRootHandle<Counter*>(_this.get(), aura_rt::GcRootScope::Global)");
-#endif
-    // 内层 spawn init-capture 源 = 外层物化句柄（缺口 3 修复核心）
-    EXPECT_CONTAINS(unit.impl,
-        "_sp_this = aura_rt::GcRootHandle<Counter*>(_sp_this_f.get(), aura_rt::GcRootScope::Global)");
-    // 内层 body 亦物化自身句柄
-    EXPECT_CONTAINS(unit.impl,
-        "aura_rt::GcRootHandle<Counter*> _sp_this_f(_sp_this.get(), aura_rt::GcRootScope::Global);");
+    // 内层 spawn init-capture 源 = 外层物化帧槽（缺口 3 修复核心）
+    EXPECT_CONTAINS(unit.impl, "addTask([_sp_this_raw = _sp_this_f.get()]() -> aura_rt::task<void> {");
+    // 内层 body 亦物化自身帧槽
+    EXPECT_CONTAINS(unit.impl, "aura_rt::FrameSlot<decltype(_sp_this_raw)> _sp_this_f(_rf_");
     // 不得在内层 capture-init 出现裸 this（this 在外层 lambda 不可见）
     EXPECT_NOT_CONTAINS(unit.impl, "GcRootHandle<Counter*>(this, aura_rt::GcRootScope::Global)");
 }
@@ -916,16 +889,11 @@ TEST(CodeGen, Batch56ThreadSpawnExplicitReceiverSelf) {
         "   sync thread { spawn (self, io) { self.work(1) } } }"
         " fun main(io: Io) { let c: Counter = { inc = 40, sum = 0 }; c.run(io) }", diag);
     EXPECT_FALSE(diag.hasErrors());
-    // ---- feature-15 S6-B2：旧形态断言已注释（2026-12-09）----
-    //   本断言锁的是「GcRootHandle 发射形态」，该形态将在 S9 随 --no-frame-roots 开关
-    //   与旧路径代码一并删除（主人 2026-12-09 指令：最终全部换成 frame-roots）。
-    //   新形态覆盖：见 test/rt/test_gc_root_frame.cpp + used/1..6 的 G1 轨回归。
-    //   勿恢复——若需验证新形态，请写 G1 轨断言。
-#if 0
-    EXPECT_CONTAINS(unit.impl,
+    EXPECT_NOT_CONTAINS(unit.impl,
         "_stx.submit([_sp_this = aura_rt::GcRootHandle<Counter*>(_this.get(), aura_rt::GcRootScope::Global)");
-#endif
-    EXPECT_CONTAINS(unit.impl, "_sp_this.get()->work(1)");
+    // feature-15 S9-B：默认组全集 ⇒ 捕获为 `_sp_this_raw` 裸源 + body 帧槽物化
+    EXPECT_CONTAINS(unit.impl, "_sp_this_f.get()->work(1)");
+    EXPECT_CONTAINS(unit.impl, "aura_rt::FrameSlot<decltype(_sp_this_raw)> _sp_this_f(_rf_");
     // 不得捕获裸 [self]（外层无此 C++ 变量 → 坏 C++）
     EXPECT_NOT_CONTAINS(unit.impl, "submit([self");
     EXPECT_NOT_CONTAINS(unit.impl, "submit([this");
@@ -944,10 +912,11 @@ TEST(CodeGen, Batch56SyncThreadBodyBuiltinNotCaptured) {
         "   sync thread for i in range(3) { gc_force(); c.bump(i) }"
         "   io.println(str(c.inc)) }", diag);
     EXPECT_FALSE(diag.hasErrors());
-    // gc_force 不进捕获列表（bug-72 起 GC 根 c 为 Global 根 init-capture；仍无 gc_force）
-    EXPECT_CONTAINS(unit.impl,
-        "_stx.submit([i, c = aura_rt::GcRootHandle<Counter*>(c.get(), "
-        "aura_rt::GcRootScope::Global)]() mutable");
+    // gc_force 不进捕获列表；feature-15 S9-B：GC 根 c 改为帧槽捕获（`_sp_cap_c`）
+    EXPECT_CONTAINS(unit.impl, "_stx.submit([i, _sp_cap_c = c.get()]() mutable");
+    EXPECT_CONTAINS(unit.impl, "aura_rt::FrameSlot<decltype(_sp_cap_c)> c(_rf_");
+    // 旧轨 Global 成员句柄形态必须退出
+    EXPECT_NOT_CONTAINS(unit.impl, "c = aura_rt::GcRootHandle<Counter*>(c.get()");
     EXPECT_NOT_CONTAINS(unit.impl, "gc_force]()");
     // 调用点直转 runtime
     EXPECT_CONTAINS(unit.impl, "aura_rt::gc_force_major();");
@@ -1302,16 +1271,15 @@ TEST(CodeGen, Bug72CrossThreadGcRootCaptureGlobalRoot) {
         "   gc_force() }",
         diag);
     EXPECT_FALSE(diag.hasErrors());
-    // spawn 块形态「同名自动绑定」+ 调用形态 freeVars → Global 根 init-capture（不再是裸名）
-    EXPECT_CONTAINS(unit.impl,
-        "[p = aura_rt::GcRootHandle<Point*>(p.get(), aura_rt::GcRootScope::Global), "
-        "&io]() mutable");
+    // spawn 块形态「同名自动绑定」+ 调用形态 freeVars → 帧槽捕获（不再是裸名）
+    EXPECT_CONTAINS(unit.impl, "_stx.submit([_sp_cap_p = p.get(), &io]() mutable");
+    EXPECT_CONTAINS(unit.impl, "aura_rt::FrameSlot<decltype(_sp_cap_p)> p(_rf_");
     EXPECT_NOT_CONTAINS(unit.impl, "_stx.submit([p, &io]()");
-    // 协程 sync for：形参 auto p 不变，实参改传 Global 根临时值（auto 推导同型）
-    EXPECT_CONTAINS(unit.impl, "](auto i, auto p, aura_rt::Io& io) -> aura_rt::task<void> {");
-    EXPECT_CONTAINS(unit.impl,
-        "}(i, aura_rt::GcRootHandle<Point*>(p.get(), aura_rt::GcRootScope::Global), "
-        "io));");
+    // 旧轨 Global 成员句柄形态必须退出
+    EXPECT_NOT_CONTAINS(unit.impl, "p = aura_rt::GcRootHandle<Point*>(p.get()");
+    // 协程 sync for：形参改传 `_sp_cap_p`（帧槽物化，auto 推导同型）
+    EXPECT_CONTAINS(unit.impl, "](auto i, auto _sp_cap_p, aura_rt::Io& io) -> aura_rt::task<void> {");
+    EXPECT_CONTAINS(unit.impl, "}(i, p.get(), io));");
     // lambda 体内形态不变（同名 init-capture 遮蔽外层 → .get() 仍指向最新地址）
     EXPECT_CONTAINS(unit.impl, "p.get()->x");
 }

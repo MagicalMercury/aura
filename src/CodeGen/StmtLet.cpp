@@ -88,7 +88,7 @@ void CodeGenerator::genLetStmt(std::ostream& cpp, const LetDecl& decl, FunctionG
         //   `_tup_N` 句柄不再声明；getter 走 `_tup_N_raw->_i`（旧分支仍 `_tup_N.get()->_i`）。
         //   A 类为何可切：`_tup_N` 是**生成器内部名**（不进 genIdentifier / 名字集合），
         //   且解构 let 要么在函数体顶层（槽随 RootFrame 析构清）、要么在块内（块有 Scope）。
-        const bool g2Tup = useFrameRoot(RootGroup::G2);
+        const bool g2Tup = true;   // S9-C7: 旧轨已删，G2 恒生效
         if (g2Tup) {
             writeLine(cpp, "_rf_" + std::to_string(currentFrameId_)
                       + ".add((aura_rt::GcObject**)&" + tvar + "_raw);");
@@ -113,10 +113,9 @@ void CodeGenerator::genLetStmt(std::ostream& cpp, const LetDecl& decl, FunctionG
                 writeLine(cpp, fldType + " " + varName + "_raw = " + getter + ";");
                 // feature-15 S7-B5（方案 E，G2 点 #33）：解构出的**源码名**字段变量 →
                 //   帧槽薄句柄。与同循环已切的 #31（`_tup_N` 内部名，裸 add）不同，
-                //   这里的 varName 是源码名 ⇒ 保留 `gcRootVarNames_`/`gcRootTypes_` 登记，
+                //   这里的 varName 是源码名 ⇒ 登记 `gcRootTypes_`，
                 //   仅把声明换成 FrameSlot ⇒ `varName.get()` 用法零改动。
                 writeLine(cpp, rootHandleDeclText(fldType, varName, varName + "_raw") + ";");
-                gcRootVarNames_.insert(varName);
                 gcRootTypes_[varName] = fldType;
             } else {
                 writeLine(cpp, fldType + " " + varName + " = " + getter + ";");
@@ -293,16 +292,15 @@ void CodeGenerator::genLetStmt(std::ostream& cpp, const LetDecl& decl, FunctionG
                     //   改为帧槽薄句柄。旧轨 `GcRootHandle<type> var(var_raw, ThreadLocal)`
                     //   逐字保留；新轨 `FrameSlot<type> var(_rf_N, var_raw)` ⇒ 产物内所有
                     //   `var.get()` 用法（本段字段赋值 / genIdentifier / 捕获面 / spawn）零改动，
-                    //   `gcRootVarNames_` 与 `gcRootTypes_` 的登记也**保持不变**。
+                    //   `gcRootTypes_` 的登记也**保持不变**。
                     writeLine(cpp, rootHandleDeclText(type, var, var + "_raw") + ";");
-                    gcRootVarNames_.insert(var);
                     gcRootTypes_[var] = type;
                     int recIdx = recordAllocCounter_++;
                     // feature-15 S7-B4（G2 点 #35/#36）：record 字段值的根化改走帧槽。
                     //   ⚠️ 本路径**不在 IIFE 内**（`let x: Rec = {…}` 是 gc_alloc + 字段直写，
                     //   writeLine 直发到所在块）⇒ 位置=语句级，由所在 genBlock 的 Scope /
                     //   函数级 RootFrame 兜底清槽（与 S7-B2 #18 同款先例）。
-                    const bool g2Rec = useFrameRoot(RootGroup::G2);
+                    const bool g2Rec = true;   // S9-C7: 旧轨已删，G2 恒生效
                     // #10：字段声明类型来源（RecordSemType.fields 按字段名查声明类型装箱）；
                     // 优先 let 声明推断类型，否则 record 字面量自身推断类型
                     const SemType* fieldRecType = decl.inferredType;
@@ -872,14 +870,12 @@ void CodeGenerator::genLetStmt(std::ostream& cpp, const LetDecl& decl, FunctionG
         //   源码名（否则 decltype 引用不存在的变量 ⇒ 坏 C++，且捕获槽类型串同步失效）。
         writeLine(cpp, rootHandleDeclText("decltype(" + varName + "_raw)", varName,
                                           varName + "_raw") + ";");
-        gcRootVarNames_.insert(varName);
         gcRootTypes_[varName] = "decltype(" + varName + "_raw)";
     } else if (isGcPointerType(type) && !init.empty()) {
         writeLine(cpp, type + " " + varName + "_raw = " + init + ";");
         // feature-15 S7-B5（方案 E，G2 点 #39）：类型化句柄 → 帧槽薄句柄。
         //   类型串本就登记具体 C++ 类型（如 `aura_rt::GcString*`），捕获槽类型零变化。
         writeLine(cpp, rootHandleDeclText(type, varName, varName + "_raw") + ";");
-        gcRootVarNames_.insert(varName);
         gcRootTypes_[varName] = type;
     } else {
         writeLine(cpp, type + " " + varName +
@@ -893,17 +889,13 @@ void CodeGenerator::genLetStmt(std::ostream& cpp, const LetDecl& decl, FunctionG
     // ⚠️ 落点 = 五分支链**之后**（不是分支内部）：Any 走的是上面的 else 值声明分支。
     if (!init.empty() && type == "aura_rt::reflect::Any") {
         // feature-15 S7-B1（G2 A 类点 #40）：`_any_h_N` 是**生成器内部名**（不进任何名字集合），
-        //   新分支直接对 `Any::v.p` 的地址登记帧槽 —— 与旧 Ref 模式语义等价
-        //   （都指向同一地址，`a = <新 Any>` 赋值后 GC 读到新值）。计数器两种分支都只 +1，
-        //   保证 `--no-frame-roots` 旧轨产物编号与 S7-A 完全一致。
+        //   直接对 `Any::v.p` 的地址登记帧槽 —— 与旧 Ref 模式语义等价
+        //   （都指向同一地址，`a = <新 Any>` 赋值后 GC 读到新值）。
+        //   S9-C7：旧轨分支已删除；`anyH` 仍计算以保持 recordAllocCounter_ 编号不变。
         const std::string anyH = "_any_h_" + std::to_string(recordAllocCounter_++);
-        if (useFrameRoot(RootGroup::G2)) {
-            writeLine(cpp, "_rf_" + std::to_string(currentFrameId_)
-                      + ".add((aura_rt::GcObject**)&" + varName + ".v.p);");
-        } else {
-            writeLine(cpp, "aura_rt::GcRootHandle<aura_rt::GcObject*> " + anyH
-                      + "(" + varName + ".v.p);");
-        }
+        (void)anyH;
+        writeLine(cpp, "_rf_" + std::to_string(currentFrameId_)
+                  + ".add((aura_rt::GcObject**)&" + varName + ".v.p);");
         // D13：登记 Any 变量名 —— 闭包捕获时 desc 走 anySlotOffsets（kind-aware）
         anyValueVarNames_.insert(varName);
     }
@@ -932,7 +924,7 @@ void CodeGenerator::genLetStmt(std::ostream& cpp, const LetDecl& decl, FunctionG
     // 跟踪值类型变量（如 Path，用 . 而非 ->）
     // 排除 GC 堆指针类型：content=io.read_file(...) 的 init 是 IIFE 包装，
     // 内部可能包含 path::new_(...)，但不能因此把 GcString* 类型的 content 误判为值类型
-    if (!gcRootVarNames_.contains(varName) && !init.empty() && (
+    if (gcRootTypes_.count(varName) == 0 && !init.empty() && (
         init.find("path::") != std::string::npos ||
         init.find("Path(") != std::string::npos)) {
         valueTypeVarNames_.insert(varName);
@@ -1101,7 +1093,6 @@ void CodeGenerator::genConstStmt(std::ostream& cpp, const ConstDecl& decl, Funct
         //   旧轨 `GcRootHandle<T> name(const_cast<T&>(raw), ThreadLocal)` 逐字保留。
         writeLine(cpp, rootHandleDeclText(type, varName,
                                           "const_cast<" + type + "&>(" + varName + "_raw)") + ";");
-        gcRootVarNames_.insert(varName);
         gcRootTypes_[varName] = type;
     } else {
         writeLine(cpp, "const " + type + " " + varName +

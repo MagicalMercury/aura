@@ -162,7 +162,7 @@ CodeGenerator::ClosureExprResult CodeGenerator::genGcUClosure(const FunExpr& e,
             slots.push_back({.auraKey = sn, .slotName = "cap_self", .cppType = "aura_rt::GcObject*", .initExpr = "nullptr"});
             continue;
         }
-        if (gcRootVarNames_.contains(cn)) {
+        if (gcRootTypes_.count(cn) > 0) {
             // GC 根变量：槽直接存指针（槽即 GC 追踪对象）
             std::string gt = gcRootTypes_[cn];
             if (!nestedSrc.empty() && gt.rfind("decltype(", 0) == 0)
@@ -276,7 +276,6 @@ CodeGenerator::ClosureExprResult CodeGenerator::genGcUClosure(const FunExpr& e,
     auto savedClosureCaptures = std::move(currentClosureCaptures_);
     auto savedStringVars = stringVarNames_;
     auto savedValueVars  = valueTypeVarNames_;
-    auto savedClosureRootVars = gcRootVarNames_;
     auto savedClosureRootTypes = gcRootTypes_;
     auto savedViewRootVars = viewRootVarNames_;
     auto savedViewRootTypes = viewRootTypes_;
@@ -315,7 +314,6 @@ CodeGenerator::ClosureExprResult CodeGenerator::genGcUClosure(const FunExpr& e,
             hdr << indentStr() << "aura_rt::GcRootHandle<decltype(" << vn
                 << "_raw)> " << vn << "(" << vn
                 << "_raw, aura_rt::GcRootScope::ThreadLocal);\n";
-            gcRootVarNames_.insert(vn);
             gcRootTypes_[vn] = "decltype(" + vn + "_raw)";
         }
         if (ptype.rfind("aura_rt::CallableObj<", 0) == 0 && !ptype.empty()
@@ -437,7 +435,6 @@ CodeGenerator::ClosureExprResult CodeGenerator::genGcUClosure(const FunExpr& e,
     currentClosureThisHandle_ = savedClosureThisHandle;
     stringVarNames_ = savedStringVars;
     valueTypeVarNames_ = savedValueVars;
-    gcRootVarNames_ = savedClosureRootVars;
     gcRootTypes_ = savedClosureRootTypes;
     viewRootVarNames_ = savedViewRootVars;
     viewRootTypes_ = savedViewRootTypes;

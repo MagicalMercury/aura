@@ -154,7 +154,7 @@ CodeGenerator::ClosureExprResult CodeGenerator::genFunExprCallableObj(const Clos
                     nestedSrc.empty() ? sn + ".get()" : nestedSrc);
             continue;
         }
-        if (gcRootVarNames_.contains(cn)) {
+        if (gcRootTypes_.count(cn) > 0) {
             // GC 根变量：槽位直接存指针（.get() 取值——槽即 GC 追踪对象，
             // 机制性消灭 GcRootHandle init-capture 缺陷族 #14/#32/#52）
             // bug-71 同款：嵌套捕获时 init 取外层槽值（槽即指针，无需再 .get()）；
@@ -235,7 +235,6 @@ CodeGenerator::ClosureExprResult CodeGenerator::genFunExprCallableObj(const Clos
     auto savedClosureCaptures = std::move(currentClosureCaptures_);
     auto savedStringVars = stringVarNames_;
     auto savedValueVars  = valueTypeVarNames_;
-    auto savedClosureRootVars = gcRootVarNames_;
     auto savedClosureRootTypes = gcRootTypes_;
     // feature-15 S3a-1：返回族整体快照（原 5 个散装 savedXxx）。
     // ⚠️ 必须在下方覆盖 ctx().ret 之前存 —— makeClosureReturnCtx 要读父值。
@@ -263,7 +262,6 @@ CodeGenerator::ClosureExprResult CodeGenerator::genFunExprCallableObj(const Clos
         const std::string& ptype = paramCpp[pi];
         if (isGcPointerType(ptype)) {
             std::string vn = safeName(e.params[pi].name);
-            gcRootVarNames_.insert(vn);
             gcRootTypes_[vn] = "decltype(" + vn + "_raw)";
         }
         // feature-07 Step 3：函数类型形参（fun(A)->R 经 mapSemType 自然产出
@@ -416,7 +414,6 @@ CodeGenerator::ClosureExprResult CodeGenerator::genFunExprCallableObj(const Clos
     currentClosureThisHandle_ = savedClosureThisHandle;
     stringVarNames_ = savedStringVars;
     valueTypeVarNames_ = savedValueVars;
-    gcRootVarNames_ = savedClosureRootVars;
     gcRootTypes_ = savedClosureRootTypes;
     c.ret = std::move(savedRet);   // feature-15 S3a-1：返回族整体恢复
     callableObjVars_ = savedClosureCallableVars;   // feature-07 Step 3：恢复外层集合

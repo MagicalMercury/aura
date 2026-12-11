@@ -147,9 +147,9 @@ CompileUnit CodeGenerator::generate(const Program& program,
     metaMode_        = config.metaMode;  // 🔴 O5：CodeGenerator 逐字段拷贝配置，**没有** config_ 成员
     reflectUsed_     = config.reflectUsed;   // 🔵 feature-21 P5-6（§10）：运行期注解表 gate（显式成员，M13）
     ioSync_ = config.ioSync;
-    // feature-15 S6：帧级根表双轨开关（逐字段拷贝，同 ioSync_；O5：无 config_ 成员）
+    // feature-15 S6：帧级根表（逐字段拷贝，同 ioSync_；O5：无 config_ 成员）
+    //   S9-C7：组位掩码已删，只剩恒真的总开关。
     frameRoots_ = config.frameRoots;
-    rootGroups_ = config.rootGroups;
     crossDefaults_ = crossDefaults;   // C5.4: 跨模块函数默认参数表
     crossModuleParamSemTypes_ = crossParamSemTypes;  // bug-06: 跨模块函数形参 SemType 表
     CompileUnit unit;
@@ -1251,16 +1251,13 @@ void CodeGenerator::emitAnonFrame(std::ostream& out, const std::string& kindName
 }
 
 // ============================================================
-// feature-15 S6：帧级根表（双轨地基）
+// feature-15 S6：帧级根表
 //
-// 开关语义（主人 2026-12-09 定）：frameRoots_ 默认 **true**（默认使用帧根表），
-//   --no-frame-roots 关闭。S7-A 起 rootGroups_ 默认 **G1** ⇒ 默认产物就是 G1 帧根轨
-//   （md5 基线整体 DRIFT 属预期，见 change.md §8.0）。未选组 / 总开关关闭时
-//   emitRootFrame 不发声明、genBlock 守卫不触发 ⇒ 回落到旧轨形态。
+// feature-15 S9-C7：旧轨开关（整程序关闭 + 逐组选择）已删除 ⇒ 帧根表是
+//   **唯一**路径，本函数无条件分配帧 id 并发声明（原 `frameRoots_`/`rootGroups_` 门控已移除）。
 // ============================================================
 
 void CodeGenerator::emitRootFrame(std::ostream& out) {
-    if (!frameRoots_ || rootGroups_ == 0) { frameEmitted_ = false; return; }
     currentFrameId_ = nextFrameSeq_++;     // 分配新 id（由 FrameIdGuard 的析构负责恢复外层）
     frameEmitted_   = true;
     out << "  aura_rt::RootFrame _rf_" << currentFrameId_ << ";\n";
@@ -1286,15 +1283,16 @@ CodeGenerator::FrameIdGuard::~FrameIdGuard() {
 //   IIFE 的 lambda 体是独立 C++ 作用域，但生成时**完全不经 `genBlock`**（各生成点是手拼
 //   `"[&]() -> X* {"`），因此没有块级 `RootFrame::Scope`。若在里面 `_rf_.add(...)`，槽在 IIFE
 //   返回后仍留在外层帧 ⇒ 表达式位于循环中时每次求值累积一个槽 + 保住一个死对象。
-//   · 注入条件与 genBlock 守卫同款：本帧已发 `_rf_<id>`（frameEmitted_）且 G2 组开启；
-//     否则返回空串 ⇒ `--no-frame-roots` 旧轨产物逐字不变（红线 4）。
+//   · 注入条件与 genBlock 守卫同款：本帧已发 `_rf_<id>`（frameEmitted_）；
+//     否则返回空串 ⇒ 无帧上下文时不生成裸 `_rf_` 引用。
 //   · 帧归属：挂 `currentFrameId_`。IIFE 在闭包/spawn 体内时该值已由 FrameIdGuard 切到
 //     它自己的帧；在外层函数体内时就是外层帧 —— 两种情形都正确。
 //   · 语义等价性：IIFE 返回时 Scope 析构清槽 ⇒ `return _raw;` 返回的指针「返回后无根」。
 //     旧路径（`GcRootHandle` 在 IIFE 体内析构）同样如此 ⇒ 不是本批引入的新风险。
 // ============================================================
 std::string CodeGenerator::iifeScopeGuardStmt(const std::string& indent) {
-    if (!frameEmitted_ || !useFrameRoot(RootGroup::G2)) return "";
+    // S9-C7: unconditional (the old G2 gate is gone; frameEmitted_ still decides).
+    if (!frameEmitted_) return "";
     return indent + "aura_rt::RootFrame::Scope _rfScope_iife_"
          + std::to_string(nextBlockId_++) + "(_rf_"
          + std::to_string(currentFrameId_) + ");\n";
@@ -1321,7 +1319,10 @@ std::string CodeGenerator::iifeScopeGuardStmt(const std::string& indent) {
 std::string CodeGenerator::rootHandleDeclText(const std::string& cppType,
                                               const std::string& name,
                                               const std::string& initExpr) const {
-    if (frameEmitted_ && useFrameRoot(RootGroup::G2)) {
+    // S9-C7: the FrameSlot branch is the only one left. The `frameEmitted_` test is kept
+    // because a frame-less context (rare, e.g. codegen without a RootFrame skeleton) still
+    // must not reference an undeclared `_rf_N`.
+    if (frameEmitted_) {
         return "aura_rt::FrameSlot<" + cppType + "> " + name + "(_rf_"
              + std::to_string(currentFrameId_) + ", " + initExpr + ")";
     }
@@ -1343,12 +1344,13 @@ std::string CodeGenerator::rootHandleDeclText(const std::string& cppType,
 //      compact 搬移 ⇒ 必须先复制到 lambda 体的**栈局部**再登记（下方 slotDecls 正是这条）。
 //   ② 类型串用 `decltype(<捕获项>)`（lambda 体内可见）；不能用 `gcRootTypes_` 的
 //      `decltype(<raw>)`（`<raw>` 是外层变量，lambda 体内不可见 ⇒ 坏 C++）。
-//   ③ 只在捕获源**确为 GC 根**时生效：自由变量看 `gcRootVarNames_`；receiver 看
+//   ③ 只在捕获源**确为 GC 根**时生效：自由变量看 `gcRootTypes_`；receiver 看
 //      `receiverSourceIsRooted()`（裸 `this` 的接口默认方法/视图上下文**保留 Global**）；
 //      viewRoot（复合偏移语义）与显式堆实参（临时值无外层变量持有）**保留 Global**。
 // ============================================================
 bool CodeGenerator::g4Enabled() const {
-    return frameEmitted_ && useFrameRoot(RootGroup::G4);
+    // S9-C7: the G4 group bit is gone; gating is now just "we are inside a frame".
+    return frameEmitted_;
 }
 
 std::string CodeGenerator::crossThreadCapName(const std::string& name) const {
@@ -1356,7 +1358,9 @@ std::string CodeGenerator::crossThreadCapName(const std::string& name) const {
 }
 
 bool CodeGenerator::g4SlotVar(const std::string& name) const {
-    return g4Enabled() && gcRootVarNames_.contains(safeName(name));
+    // feature-15 S9-C3（判据迁移）：判据统一到类型表 `gcRootTypes_`（原独立名字集已删）——
+    //   两者登记范围逐点一致（S9-C3 阶段 1 门禁实证：6 样本 × 两轨产物 md5 全同）。
+    return g4Enabled() && gcRootTypes_.count(safeName(name)) > 0;
 }
 
 std::string CodeGenerator::crossThreadSlotDecls(const std::vector<std::string>& names) const {
@@ -1365,8 +1369,9 @@ std::string CodeGenerator::crossThreadSlotDecls(const std::vector<std::string>& 
     for (auto& n : names) {
         const std::string cn = safeName(n);
         // 只有真 GC 根（外层 FrameSlot / GcRootHandle 持根）才帧槽化；
-        // viewRoot 走 viewRootVarNames_（不在本集合）⇒ 自动跳过，保留 Global。
-        if (!gcRootVarNames_.contains(cn)) continue;
+        // viewRoot 走 viewRootVarNames_（不在类型表）⇒ 自动跳过，保留 Global。
+        // feature-15 S9-C3：判据统一到类型表（原名字集已删，登记范围逐点一致）。
+        if (gcRootTypes_.count(cn) == 0) continue;
         out += indentStr() + "aura_rt::FrameSlot<decltype(" + crossThreadCapName(cn) + ")> " + cn
              + "(_rf_" + std::to_string(currentFrameId_) + ", " + crossThreadCapName(cn) + ");\n";
     }

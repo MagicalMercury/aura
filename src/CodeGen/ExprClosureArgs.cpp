@@ -103,15 +103,12 @@ std::string CodeGenerator::namedFnCppName(const std::string& auraName) const {
 
 bool CodeGenerator::calleeVarIsErased(const std::string& calleeName) const {
     // safeName 可能已被调用方转好；此处兼容 raw name 查询（genIdentifier 内部用 safeName）
-    if (gcRootVarNames_.contains(calleeName)) {
-        if (const auto it = gcRootTypes_.find(calleeName); it != gcRootTypes_.end() && it->second == "aura_rt::CallableErased*")
-            return true;
-    }
-    if (gcRootVarNames_.contains(safeName(calleeName))) {
-        if (const auto it = gcRootTypes_.find(safeName(calleeName)); it != gcRootTypes_.end() && it->second == "aura_rt::CallableErased*")
-            return true;
-    }
-    return false;
+    // feature-15 S9-C3：判据统一到 `gcRootTypes_`（原名字集判定与下面的类型查表完全重复，已合并）
+    auto isErased = [this](const std::string& n) {
+        const auto it = gcRootTypes_.find(n);
+        return it != gcRootTypes_.end() && it->second == "aura_rt::CallableErased*";
+    };
+    return isErased(calleeName) || isErased(safeName(calleeName));
 }
 
 // genErasedWrap — 值包装（C4e+C4f）。spec.kind 决定目标实现形态：

@@ -79,18 +79,6 @@ struct CompileUnit {
 // ============================================================
 // CodeGenConfig — 编译器配置（来自 SemAnalyzer 的 #config 指令）
 // ============================================================
-// ============================================================
-// feature-15 S6：根化组（与 plan §4.3.3 的 G 组一一对应）
-//   G3 是 S9 的「名字集合删除面」，**不是发射组** ⇒ 位预留，置位不产生任何切换。
-// ============================================================
-namespace RootGroup {
-    inline constexpr uint32_t G1 = 1u << 0;   // 形参 / 接收者
-    inline constexpr uint32_t G2 = 1u << 1;   // 表达式临时根
-    inline constexpr uint32_t G5 = 1u << 2;   // sync/try 的 5 槽
-    inline constexpr uint32_t G4 = 1u << 3;   // 跨线程 Global
-    inline constexpr uint32_t G3 = 1u << 4;   // 预留（S9 删除面，非发射组）
-}
-
 struct CodeGenConfig {
     bool ioSync = false;  // #io.sync = true → 同步模式
 
@@ -107,18 +95,11 @@ struct CodeGenConfig {
     std::vector<AnnotSerialized> annotations;
     bool reflectUsed = false;
 
-    // ---- feature-15 S6/S7：帧级根表（双轨开关，主人 2026-12-09 定：默认使用）----
-    bool     frameRoots = true;   // 默认使用帧根表；--no-frame-roots 关闭（整体回旧轨）
-    // S7-A：逐组切换的第一步 —— G1（形参 / 接收者）**默认生效**。
-    //   `frameRoots=true` + `rootGroups=G1` ⇒ 默认产物即 G1 帧根轨；md5 基线自本批起
-    //   整体 DRIFT 属**预期**（change.md §8.0：S6 起判据改为差分 harness + used/1..6）。
-    //   `--root-groups=...` 覆盖本值；`--no-frame-roots` 仍可整体关闭（S9 才删该开关）。
-    uint32_t rootGroups = RootGroup::G1 | RootGroup::G2;
-    //   ⚠️ G2 组当前仅覆盖 3/46 个发射点（#17/#31/#40，S7-B1）；其余 43 点：
-    //      #34/#38/#39/#41 等 4 点归 S7-B2（源码变量 + 名字集合解耦），
-    //      #9/#12/#15 等 3 点归 S8（IIFE Scope 注入），B 类 28 点归 S7-B2。
-    //      在 G2 全部完成前，本掩码不代表「G2 已切换完毕」，只用于让已切点生效。
-    //   位掩码：G1=1<<0, G2=1<<1, G5=1<<2, G4=1<<3, G3=1<<4（预留，无发射点）
+    // ---- feature-15 S6/S7：帧级根表 ----
+    // feature-15 S9-C7：旧轨（GcRootHandle 发射分支）已删除，帧根表是**唯一**路径 ⇒
+    //   本标志恒为 true。保留字段而不删的理由：它仍参与生成骨架的门控（emitRootFrame /
+    //   genBlock 守卫）读值，删字段要连带改多处结构，风险远大于收益。
+    bool     frameRoots = true;   // 恒为 true（S9-C7 起旧轨已删）
 
     // 从 SemAnalyzer 中提取所有 #config 配置项（对外唯一入口）
     void setConfig(const SemAnalyzer& sema);
@@ -866,7 +847,7 @@ private:
     void registerParamTracking(const Param& p);
     // decl 函数参数特有（签名已生成 varName_raw，函数体入口 GcRootHandle/ViewRoot 包裹）：
     // 接口视图参数 → viewRootVarNames_ + viewRootTypes_[decltype(_raw)]；
-    // GC 指针参数 → gcRootVarNames_ + gcRootTypes_[decltype(_raw)]
+    // GC 指针参数 → gcRootTypes_[decltype(_raw)]（类型表即「是否 GC 根」的唯一判据）
     void registerRawParamTracking(const Param& p);
     void genFunDecl(std::ostream& h, std::ostream& cpp,
                     const FunDecl& decl, bool declarationsOnly = false);
@@ -907,7 +888,7 @@ private:
     //   · 旧轨形态：`aura_rt::GcRootHandle<T> name(initExpr, GcRootScope::ThreadLocal)`
     //     —— **逐字保留**（G1 轨产物 byte-for-byte 保真）。
     //   · 两侧的**读取语法都是 `name.get()`** ⇒ 消费面零改动（这是方案 E 的全部意义）。
-    //   · `frameEmitted_` 为假（`--no-frame-roots` / 未选组）⇒ 一律旧轨。
+    //   · `frameEmitted_` 为假（无帧上下文）⇒ 退回旧式 GcRootHandle 兜底。
     std::string rootHandleDeclText(const std::string& cppType,
                                    const std::string& name,
                                    const std::string& initExpr) const;
@@ -1238,7 +1219,7 @@ private:
     // feature-15 S8（G4 跨线程，帧级 Global）：把「每变量一个 Global 句柄」降为
     // 「每 lambda 一帧 + 每变量一个帧槽」。
     //
-    // 形态（新轨，仅 `useFrameRoot(RootGroup::G4)` 开启时）：
+    // 形态（S9-C7 起唯一路径）：
     //   捕获项/形参改**内部名**存**裸值**：  `_sp_cap_x = x.get()` / `auto _sp_cap_x`
     //   lambda 体首行帧槽化回**原名**：       `FrameSlot<decltype(_sp_cap_x)> x(_rf_N, _sp_cap_x);`
     // ⚠️ **绝不能** `add(&this->cap_x)`：捕获值在 lambda 对象 / GC 堆闭包里，地址会被
@@ -1246,15 +1227,15 @@ private:
     // ⚠️ 类型串用 `decltype(<捕获项>)`（体内可见）；**不能**用 `gcRootTypes_` 的
     //   `decltype(<raw>)` —— `<raw>` 是外层变量，lambda 体内不可见 ⇒ 坏 C++。
     // ⚠️ 只在捕获源**确为 GC 根**时生效（R1 确认表见 scripts/f15_s9_s8_step1_survey.md）：
-    //   · 自由变量：`gcRootVarNames_` 命中 ⇒ 外层 FrameSlot/GcRootHandle 持根；
+    //   · 自由变量：`gcRootTypes_` 命中 ⇒ 外层 FrameSlot/GcRootHandle 持根；
     //   · receiver：`receiverSourceIsRooted()`（裸 `this` 上下文不帧槽化，保留 Global）；
     //   · viewRoot / 显式堆实参：**保留 Global**（复合偏移语义 / 无外层变量持有临时值）。
     // ============================================================
-    [[nodiscard]] bool g4Enabled() const;              // frameEmitted_ && useFrameRoot(G4)
+    [[nodiscard]] bool g4Enabled() const;              // = frameEmitted_（S9-C7：组位已删）
     [[nodiscard]] std::string crossThreadCapName(const std::string& name) const;
     // 该名为真 GC 根且 G4 开启 ⇒ 帧槽化（形参/捕获项改名 + 首行声明回原名）
     [[nodiscard]] bool g4SlotVar(const std::string& name) const;
-    // body 首行声明块（对 names 中命中 gcRootVarNames_ 的变量逐个生成帧槽声明）
+    // body 首行声明块（对 names 中命中 gcRootTypes_ 的变量逐个生成帧槽声明）
     [[nodiscard]] std::string crossThreadSlotDecls(const std::vector<std::string>& names) const;
     // receiver 捕获源是否有根（裸 this 的接口默认方法/视图上下文返回 false）
     [[nodiscard]] bool receiverSourceIsRooted(const FunctionGenContext& c) const;
@@ -1717,7 +1698,13 @@ private:
     //    不产生空声明」（change.md §3.5「只在有 future 驱动时才生成」）。
     std::string genU5ErrDecls(std::ostream& cpp);
     // 块首写出收集器声明（`_ctx`/`_sync` 之后）——嵌套块尾驱动与块尾重抛都引用它们。
-    void emitU5ErrDecls(std::ostream& cpp, const std::string& sfx);
+    // feature-15 S9-C5：`explicitFrameId` 是**唯一**的帧选择开关（原 bool 已收掉）：
+    //   · `>= 0` ⇒ 用调用方指定的帧（**跨流**场景：`sync for` 的帧声明写 forBuf 后落盘，
+    //     本声明写 cpp 先落盘，故调用方须在 `FrameIdGuard` 之前快照外层帧 id）；
+    //   · `-1`  ⇒ 自动：有帧上下文（`frameEmitted_` 且 G5 开启）就用 `currentFrameId_`，
+    //     否则退回旧轨（5 个 GcRootHandle）。普通 `sync { }` 走这条默认路。
+    void emitU5ErrDecls(std::ostream& cpp, const std::string& sfx,
+                        int32_t explicitFrameId = -1);
     // 并在 sync 块尾、wait_all + 全部驱动之后生成重抛。
     void genU5ErrRethrow(std::ostream& cpp, const std::string& suffix);
     // 生成一个 sync 块的「块体」到临时流，返回产物。用于两段式：
@@ -1788,9 +1775,9 @@ private:
     bool                     ioSync_ = false;    // 来自 CodeGenConfig
 
     // ---- feature-15 S6：帧级根表（逐字段拷贝自 CodeGenConfig，同 ioSync_ 模式）----
-    bool                     frameRoots_ = true;    // 整程序总开关（默认使用；--no-frame-roots 关闭）
-    uint32_t                 rootGroups_ = RootGroup::G1 | RootGroup::G2;  // 组级位掩码（默认与 CodeGenConfig 同值；
-                                                                           //   ⚠️ G2 仅覆盖 3/46 点，见 CodeGenConfig 注释）
+    // feature-15 S9-C7：组位掩码与逐组判定函数都已删除（旧轨没有了，只剩一条路）。
+    //   `frameRoots_` 保留：恒 true，仍参与 emitRootFrame 的门控读值。
+    bool                     frameRoots_ = true;    // 恒 true（S9-C7 起旧轨已删）
     uint32_t                 nextBlockId_ = 0;      // 块级守卫变量命名序号（仅命名用）
     uint32_t                 currentFrameId_ = 0;   // 当前帧 id（= emitRootFrame 分配的序号）
     bool                     frameEmitted_ = false; // 当前函数体是否已发 `_rf_<id>`（守卫前提）
@@ -1798,12 +1785,7 @@ private:
     std::vector<uint32_t>    frameIdStack_;         // 帧上下文栈（P0-2：闭包体生成前后保存/恢复）
     std::vector<uint8_t>     frameEmittedStack_;    // 同上（emitted 标志）
 
-    // 唯一判定点：某组的发射点是否走 RootFrame。true/false 互斥 ⇒ 同一变量不会双形态。
-    bool useFrameRoot(uint32_t group) const {
-        return frameRoots_ && (rootGroups_ & group) != 0;
-    }
-
-    // 帧声明发射：开关关闭 / 未选组时只把 frameEmitted_ 置 false（不发任何声明）。
+    // 帧声明发射（S9-C7 起无条件发射；`frameRoots_` 恒 true 仅留作骨架读值）。
     void emitRootFrame(std::ostream& out);
 
     // P0-2：帧上下文 RAII 守卫（构造 push + 发帧声明，析构 pop 恢复外层帧上下文）。
@@ -1840,10 +1822,6 @@ private:
     // 字符串类型变量名集合（用于 genBinaryExpr 检测 string + T 拼接）
     std::set<std::string> stringVarNames_;
 
-    // 当前函数内已注册为 GcRootHandle 的变量名集合
-    // genIdentifier 遇到这些变量名时生成 .get()
-    std::set<std::string> gcRootVarNames_;
-
     // feature-21 P8（D13）：当前函数内「C++ 类型 = aura_rt::reflect::Any」的变量名集合
     //（Any 形参 / Any 局部 let；由 DeclFun 三处形参根、StmtLet 的 Any 根登记）。
     // 用途：闭包捕获这些变量时槽是 Any 值 ⇒ desc 走 anySlotOffsets（kind-aware），
@@ -1863,6 +1841,8 @@ private:
 
     // GC 根变量名 → C++ 类型映射（如 "greeting" → "aura_rt::GcString*"）
     // genFunExpr 的 init-capture 需要类型信息生成 GcSharedRoot<T>
+    // feature-15 S9-C3：本表同时充当「该变量是带 `.get()` 的 GC 根」的唯一判据
+    //   （原独立名字集已删除；本表登记范围与之逐点一致，见 S9-C3 门禁实证）。
     std::unordered_map<std::string, std::string> gcRootTypes_;
 
     // 导入的命名空间名集合（路径名 + 别名，用于 genMethodCall 判断是否用 ::）
@@ -1956,26 +1936,22 @@ private:
     DiagnosticEngine& diag_;
 };
 
-// 作用域屏蔽 guard：临时移出 GC 根集合/类型集合，析构时恢复
-// （修复：gcRootVarNames_ 无作用域清理，与其他作用域同名 GcRootHandle 变量
-//   状态残留会导致同名标识符被误判生成 .get()；用于 for 迭代变量、spawn 闭包参数等）
+// 作用域屏蔽 guard：临时移出 GC 根**类型表**，析构时恢复
+// （修复：类型表无作用域清理，与其他作用域同名 GC 根变量状态残留会导致同名标识符
+//   被误判生成 .get()；用于 for 迭代变量、spawn 闭包参数等）
+// feature-15 S9-C3：判据统一到 `gcRootTypes_` 后，本 guard 只持类型表（原名字集已删）。
 struct IterVarGuard {
-    std::set<std::string>& roots;
     std::unordered_map<std::string, std::string>& types;
     std::string name;
-    bool wasRoot;
     bool hadType;
     std::string savedType;
-    IterVarGuard(std::set<std::string>& r,
-                 std::unordered_map<std::string, std::string>& t,
+    IterVarGuard(std::unordered_map<std::string, std::string>& t,
                  const std::string& n)
-        : roots(r), types(t), name(n),
-          wasRoot(r.erase(n) > 0), hadType(false) {
+        : types(t), name(n), hadType(false) {
         auto it = t.find(n);
         if (it != t.end()) { savedType = it->second; t.erase(it); hadType = true; }
     }
     ~IterVarGuard() {
-        if (wasRoot) roots.insert(name);
         if (hadType) types[name] = savedType;
     }
 };

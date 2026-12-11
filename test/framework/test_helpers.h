@@ -117,13 +117,7 @@ inline std::unique_ptr<Aura::Program> analyzeSource(
 inline Aura::CompileUnit compileSource(
     const std::string& src, Aura::DiagnosticEngine& diag,
     const std::string& moduleName = "main",
-    const Aura::CodeGenConfig& cfg = {},
-    // ---- feature-15 S6-B2：双轨参数（默认 0 = 旧轨，现有调用点零改动）----
-    //   非 0 ⇒ 同时打开 `frameRoots` 与 `rootGroups` 两个字段（`useFrameRoot(g)` 要求
-    //   两者都满足：`frameRoots_ && (rootGroups_ & g)`）。只设 rootGroups 而不设
-    //   frameRoots 会静默走旧形态——这正是本参数必须在内部同时置位的原因。
-    //   用法：`compileSource(src, diag, "main", {}, Aura::RootGroup::G1)`。
-    uint32_t rootGroups = 0) {
+    const Aura::CodeGenConfig& cfg = {}) {
     diag.setSourceView(src);
     diag.reset();
     Aura::ModuleManager mgr(diag);
@@ -147,13 +141,10 @@ inline Aura::CompileUnit compileSource(
     //      —— 这是**合法模式**（不发射元数据表 ⇒ 不注入帧/行号，产物与 feature-17 逐字一致），
     //      由 `CodeGenFrame.NoCollectorProducesNoInjection` 用例显式断言。
     //    ⚠️ 若将来需要本框架也收集元数据，改这里的 `nullptr` 为 `&collector` 即可（单点）。
-    // ---- feature-15 S6-B2：rootGroups 非 0 ⇒ 在**拷贝**上置位（cfg 是 const&，不就地改）----
-    //   必须同时置 `frameRoots = true`，否则 `useFrameRoot(g)` 恒 false（见形参注释）。
+    // ---- feature-15 S9-C7：组位（G1..G5）与旧轨均已删除，帧根表是**唯一**根载体 ----
+    //   本框架不再需要「按组置位」的双轨参数：`CodeGenConfig::frameRoots` 恒为 true，
+    //   故 cfg 直接透传即可（保留拷贝是为了未来可能的就地覆盖点，语义与透传等价）。
     Aura::CodeGenConfig effectiveCfg = cfg;
-    if (rootGroups != 0) {
-        effectiveCfg.frameRoots = true;
-        effectiveCfg.rootGroups = rootGroups;
-    }
     return cg.generate(*program, moduleName, /*imports=*/{}, /*nsName=*/"", effectiveCfg,
                        /*crossDefaults=*/{}, /*crossParamSemTypes=*/{},
                        /*sourcePath=*/"", /*metaCollector=*/Aura::NullMetadata);

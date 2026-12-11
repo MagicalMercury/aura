@@ -44,11 +44,29 @@ void CodeGenerator::genTryCatchStmt(std::ostream& cpp,
     //       （与既有 StmtTry/CodeGen 的注释同理由）。
     writeLine(cpp, "bool _tk_err = false;");
     writeLine(cpp, "aura_rt::Error _tk_hold{};");
-    writeLine(cpp, "aura_rt::GcRootHandle<decltype(_tk_hold.kind)> _tk_kind_h(_tk_hold.kind);");
-    writeLine(cpp, "aura_rt::GcRootHandle<decltype(_tk_hold.message)> _tk_msg_h(_tk_hold.message);");
-    writeLine(cpp, "aura_rt::GcRootHandle<decltype(_tk_hold.extra)> _tk_extra_h(_tk_hold.extra);");
-    writeLine(cpp, "aura_rt::GcRootHandle<decltype(_tk_hold.file)> _tk_file_h(_tk_hold.file);");
-    writeLine(cpp, "aura_rt::GcRootHandle<decltype(_tk_hold.stack)> _tk_stack_h(_tk_hold.stack);");
+    // feature-15 S9-A（方案 C 的 5 槽帧根化）：帧根表路径 —— 5 个成员地址直接登记进当前帧
+    //（裸名 + `_rf_N.add((aura_rt::GcObject**)&…)`，与 StmtSync 的 emitU5ErrDecls 同款）。
+    // `_rf_N` 取自当前块帧上下文（FrameIdGuard 维护的 currentFrameId_）；本函数把声明
+    // 直接写进调用方流（不另开缓冲），故帧声明必在同一流且在前 ⇒ 判据只需 `frameEmitted_`
+    //（S9-C7 起旧轨已删）；不成立则退回旧式句柄，绝不生成裸 `_rf_` 引用。
+    // ⚠️ 同样必须带 `RootFrame::Scope`：`_tk_hold` 是块作用域变量，块退出后帧槽里会留
+    //    悬垂栈地址；Scope 析构 truncate 回块首 mark，与旧轨 5 个 GcRootHandle 的
+    //    析构注销语义对齐。
+    if (frameEmitted_) {
+        const std::string rf = "_rf_" + std::to_string(currentFrameId_);
+        writeLine(cpp, "aura_rt::RootFrame::Scope _rfScope_tk(" + rf + ");");
+        writeLine(cpp, rf + ".add((aura_rt::GcObject**)&_tk_hold.kind);");
+        writeLine(cpp, rf + ".add((aura_rt::GcObject**)&_tk_hold.message);");
+        writeLine(cpp, rf + ".add((aura_rt::GcObject**)&_tk_hold.extra);");
+        writeLine(cpp, rf + ".add((aura_rt::GcObject**)&_tk_hold.file);");
+        writeLine(cpp, rf + ".add((aura_rt::GcObject**)&_tk_hold.stack);");
+    } else {
+        writeLine(cpp, "aura_rt::GcRootHandle<decltype(_tk_hold.kind)> _tk_kind_h(_tk_hold.kind);");
+        writeLine(cpp, "aura_rt::GcRootHandle<decltype(_tk_hold.message)> _tk_msg_h(_tk_hold.message);");
+        writeLine(cpp, "aura_rt::GcRootHandle<decltype(_tk_hold.extra)> _tk_extra_h(_tk_hold.extra);");
+        writeLine(cpp, "aura_rt::GcRootHandle<decltype(_tk_hold.file)> _tk_file_h(_tk_hold.file);");
+        writeLine(cpp, "aura_rt::GcRootHandle<decltype(_tk_hold.stack)> _tk_stack_h(_tk_hold.stack);");
+    }
 
     // ② try 体：**原地**生成（isCoroutine 原样透传 ⇒ try 内 co_await / sync 块合法）
     writeLine(cpp, "try {");

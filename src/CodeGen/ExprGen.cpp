@@ -378,10 +378,8 @@ std::string CodeGenerator::genIdentifier(const Identifier& e, FunctionGenContext
         //（"_self_root"），取值为视图值（视图恒定 {fnPtr, self}；self 由 ViewRoot
         // 内部 GcRootHandle 保活/重定位）。
         if (!c.methodThisHandle.empty()) {
-            // feature-15 S6-B1（G1）：`_this` 在新形态下是裸指针副本 ⇒ 直出（不再 .get()）；
-            //   `_self_root`（接口默认方法的 ViewRoot）不在 G1 切换范围 ⇒ 仍走 .get()。
-            if (useFrameRoot(RootGroup::G1) && c.methodThisHandle == "_this")
-                return c.methodThisHandle;
+            // feature-15 S9-C2（形态统一）：`_this` 已改为 FrameSlot 薄句柄 ⇒ 一律 `.get()`
+            //   （`_self_root` 是接口默认方法的 ViewRoot，本就走 `.get()`）。
             return c.methodThisHandle + ".get()";
         }
         return "this";
@@ -398,8 +396,9 @@ std::string CodeGenerator::genIdentifier(const Identifier& e, FunctionGenContext
         if (ccit != currentClosureCaptures_.end()) return ccit->second;
     }
 
-    // 已注册为 GcRootHandle 的变量 → 生成 .get() 解引用
-    if (gcRootVarNames_.contains(name)) {
+    // 已注册为 GC 根（类型表命中）的变量 → 生成 .get() 解引用
+    // feature-15 S9-C3：判据统一到 `gcRootTypes_`（原独立名字集已删，登记范围逐点一致）
+    if (gcRootTypes_.count(name) > 0) {
         return name + ".get()";
     }
 
@@ -421,9 +420,7 @@ std::string CodeGenerator::receiverThisSourceExpr(const FunctionGenContext& c) c
     // 取方法入口句柄（GC 会更新其内部值）为源——顺带消除「spawn/闭包定义前已 GC」
     // 的捕获悬垂隐患
     if (!c.methodThisHandle.empty()) {
-        // feature-15 S6-B1（G1）：同 genIdentifier —— `_this` 裸指针直出。
-        if (useFrameRoot(RootGroup::G1) && c.methodThisHandle == "_this")
-            return c.methodThisHandle;
+        // feature-15 S9-C2（形态统一）：同 genIdentifier —— `_this` 已是 FrameSlot，一律 `.get()`
         return c.methodThisHandle + ".get()";
     }
     // 无句柄上下文（接口默认方法 / 视图 this）：C++ 成员函数内 this 直接可见
@@ -687,7 +684,7 @@ std::string CodeGenerator::genListExpr(const ListExpr& e, bool isCoroutine, Func
     //   IIFE 自带 `RootFrame::Scope`（同函数上方注入）⇒ 退出即清槽；产物是**直线代码**
     //   （元素循环是生成期展开，运行期只执行一次）⇒ 槽位不会随元素数在运行期累积。
     //   旧轨 g2=false ⇒ 原句柄声明逐字保留，消费点 `listHandle` 仍解析成 `${var}.get()`。
-    const bool g2 = useFrameRoot(RootGroup::G2);
+    const bool g2 = true;   // S9-C7: 旧轨已删，G2 恒生效
     const std::string listHandle = g2 ? std::string("_raw") : (var + ".get()");
     if (g2)
         oss << "    _rf_" << currentFrameId_ << ".add((aura_rt::GcObject**)&_raw);\n";
@@ -720,25 +717,17 @@ std::string CodeGenerator::genListExpr(const ListExpr& e, bool isCoroutine, Func
             // feature-15 S7-B4（G2 点 #10）：元素值的根化改走帧槽（IIFE 自带 Scope；
             //   生成期展开 ⇒ 直线代码，运行期每元素只 add 一次）。旧轨逐字保留句柄。
             const std::string eh = "_eh" + std::to_string(idx) + "_" + std::to_string(i);
-            if (useFrameRoot(RootGroup::G2)) {
-                oss << "    _rf_" << currentFrameId_ << ".add((aura_rt::GcObject**)&" << vi << ");\n";
-                oss << "    " << listHandle << "->append(" << vi << ");\n";
-            } else {
-                oss << "    aura_rt::GcRootHandle<decltype(" << vi << ")> " << eh << "(" << vi << ");\n";
-                oss << "    " << listHandle << "->append(" << eh << ".get());\n";
-            }
+            (void)eh;   // S9-C7: 旧轨分支已删，名字保留以维持既有编号
+            oss << "    _rf_" << currentFrameId_ << ".add((aura_rt::GcObject**)&" << vi << ");\n";
+            oss << "    " << listHandle << "->append(" << vi << ");\n";
         } else if (deferred) {
             std::string hi = "_eh" + std::to_string(idx) + "_" + std::to_string(i);
+            (void)hi;   // S9-C7: 旧轨分支已删
             oss << "    if constexpr (std::is_convertible_v<decltype(" << vi << "), aura_rt::GcObject*>) {\n";
             // feature-15 S7-B4（G2 点 #11）：保护分支内的根化改走帧槽；`else` 分支不登记
-            //   （与旧轨一致，消除 GcRootHandle<int> 假根）。旧轨逐字保留句柄。
-            if (useFrameRoot(RootGroup::G2)) {
-                oss << "        _rf_" << currentFrameId_ << ".add((aura_rt::GcObject**)&" << vi << ");\n";
-                oss << "        " << listHandle << "->append(" << vi << ");\n";
-            } else {
-                oss << "        aura_rt::GcRootHandle<decltype(" << vi << ")> " << hi << "(" << vi << ");\n";
-                oss << "        " << listHandle << "->append(" << hi << ".get());\n";
-            }
+            //   （与旧轨一致，消除 GcRootHandle<int> 假根）。S9-C7：旧轨分支已删除。
+            oss << "        _rf_" << currentFrameId_ << ".add((aura_rt::GcObject**)&" << vi << ");\n";
+            oss << "        " << listHandle << "->append(" << vi << ");\n";
             oss << "    } else {\n";
             oss << "        " << listHandle << "->append(" << vi << ");\n";
             oss << "    }\n";
@@ -787,7 +776,7 @@ std::string CodeGenerator::genRecordExpr(const RecordExpr& e, bool isCoroutine, 
             << ">(&" << recType << "::_desc);\n";
         // feature-15 S7-B4（G2 点 #12）：record 本体的根化改走帧槽（IIFE 自带 Scope）。
         //   旧轨 g2=false ⇒ 原句柄声明逐字保留，消费点 `recHandle` 仍解析成 `${var}.get()`。
-        const bool g2 = useFrameRoot(RootGroup::G2);
+        const bool g2 = true;   // S9-C7: 旧轨已删，G2 恒生效
         const std::string recHandle = g2 ? std::string("_raw") : (var + ".get()");
         if (g2)
             oss << "    _rf_" << currentFrameId_ << ".add((aura_rt::GcObject**)&_raw);\n";
@@ -1106,7 +1095,7 @@ std::string CodeGenerator::genAnyElemListExpr(const ListExpr& e, bool isCoroutin
     oss << "    auto* _raw = aura_rt::Array<aura_rt::reflect::Any>::make("
         << e.elements.size() << ");\n";
     // feature-15 S7-B4（G2 点 #15）：Any 列表本体的根化改走帧槽（IIFE 自带 Scope）。
-    const bool g2 = useFrameRoot(RootGroup::G2);
+    const bool g2 = true;   // S9-C7: 旧轨已删，G2 恒生效
     const std::string anyListHandle = g2 ? std::string("_raw") : (var + ".get()");
     if (g2)
         oss << "    _rf_" << currentFrameId_ << ".add((aura_rt::GcObject**)&_raw);\n";

@@ -43,9 +43,6 @@ const char* const kSpawnSelfSrc =
     "}\n"
     "fun main(io: Io) { let o: Obj = { n = 3 }; o.run(io) }\n";
 
-constexpr uint32_t kG12   = Aura::RootGroup::G1 | Aura::RootGroup::G2;
-constexpr uint32_t kG124  = kG12 | Aura::RootGroup::G4;
-
 } // namespace
 
 // ------------------------------------------------------------
@@ -53,7 +50,7 @@ constexpr uint32_t kG124  = kG12 | Aura::RootGroup::G4;
 // ------------------------------------------------------------
 TEST(CodeGenG4Track, SpawnCaptureUsesFrameSlot) {
     Aura::DiagnosticEngine diag;
-    auto unit = compileSource(kSpawnCaptureSrc, diag, "main", {}, kG124);
+    auto unit = compileSource(kSpawnCaptureSrc, diag, "main", {});
     ASSERT_FALSE(diag.hasErrors());
     // 形参承载裸值（不再传 GcRootHandle 副本）
     EXPECT_CONTAINS(unit.impl, "[](auto _sp_cap_b)");
@@ -66,15 +63,25 @@ TEST(CodeGenG4Track, SpawnCaptureUsesFrameSlot) {
 }
 
 // ------------------------------------------------------------
-// G4-2 双轨判别：G4 关闭（G1|G2）⇒ 回到「形参原名 + 无帧槽」旧形态
+// G4-2（S9-C7 改写）：原意图「G4 关闭（kG12）⇒ spawn 捕获回旧形态 `[](auto b)`」。
+//   组位选择器已删，G4 不再可关。现改为：`frameRoots=false` 下产物与默认**逐字相同**，
+//   且帧槽化照常在场、旧形参形态不出现 ⇒ 锁死「G4 帧槽化已成唯一路径」。
 // ------------------------------------------------------------
-TEST(CodeGenG4Track, SpawnCaptureWithoutG4KeepsOldForm) {
+TEST(CodeGenG4Track, SpawnCaptureIgnoresFrameRootsSwitch) {
+    Aura::DiagnosticEngine diagDef;
+    auto defUnit = compileSource(kSpawnCaptureSrc, diagDef, "main", {});
+    ASSERT_FALSE(diagDef.hasErrors());
+    EXPECT_CONTAINS(defUnit.impl, "_sp_cap_b");
+    EXPECT_CONTAINS(defUnit.impl, "FrameSlot<decltype(_sp_cap_b)>");
+
     Aura::DiagnosticEngine diag;
-    auto unit = compileSource(kSpawnCaptureSrc, diag, "main", {}, kG12);
+    Aura::CodeGenConfig legacyCfg;
+    legacyCfg.frameRoots = false;                    // 已删开关的残留字段
+    auto unit = compileSource(kSpawnCaptureSrc, diag, "main", legacyCfg);
     ASSERT_FALSE(diag.hasErrors());
-    EXPECT_NOT_CONTAINS(unit.impl, "_sp_cap_b");
-    EXPECT_NOT_CONTAINS(unit.impl, "FrameSlot<decltype(_sp_cap_b)>");
-    EXPECT_CONTAINS(unit.impl, "[](auto b)");
+    EXPECT_TRUE(unit.impl == defUnit.impl);
+    EXPECT_CONTAINS(unit.impl, "_sp_cap_b");
+    EXPECT_NOT_CONTAINS(unit.impl, "[](auto b)");
 }
 
 // ------------------------------------------------------------
@@ -82,7 +89,7 @@ TEST(CodeGenG4Track, SpawnCaptureWithoutG4KeepsOldForm) {
 // ------------------------------------------------------------
 TEST(CodeGenG4Track, SpawnReceiverUsesFrameSlot) {
     Aura::DiagnosticEngine diag;
-    auto unit = compileSource(kSpawnSelfSrc, diag, "main", {}, kG124);
+    auto unit = compileSource(kSpawnSelfSrc, diag, "main", {});
     ASSERT_FALSE(diag.hasErrors());
     EXPECT_CONTAINS(unit.impl, "_sp_this_raw = ");
     EXPECT_CONTAINS(unit.impl,
@@ -94,19 +101,25 @@ TEST(CodeGenG4Track, SpawnReceiverUsesFrameSlot) {
 }
 
 // ------------------------------------------------------------
-// G4-4 红线：`--no-frame-roots`（frameRoots=false）⇒ 即使 rootGroups 含 G4 也不生效
+// G4-4 红线（S9-C7 改写）：原意图「`frameRoots=false`（无帧根表）⇒ 帧槽化整体关闭」。
+//   开关已删、`emitRootFrame()` 无 gate ⇒ 设 false 也产新形态。现改为 receiver 型
+//   （kSpawnSelfSrc）的对照：设 false 与默认产物**逐字相同**，且 `_sp_this_f` 帧槽
+//   仍在场、旧 `GcRootHandle<Obj*>` 形态不出现 ⇒ 锁死 gate 不复活。
 // ------------------------------------------------------------
-TEST(CodeGenG4Track, NoFrameRootsDisablesG4) {
+TEST(CodeGenG4Track, FrameRootsSwitchDoesNotDisableReceiverSlot) {
+    Aura::DiagnosticEngine diagDef;
+    auto defUnit = compileSource(kSpawnSelfSrc, diagDef, "main", {});
+    ASSERT_FALSE(diagDef.hasErrors());
+
     Aura::DiagnosticEngine diag;
     Aura::CodeGenConfig legacyCfg;
-    legacyCfg.frameRoots = false;
-    legacyCfg.rootGroups = kG124;
-    auto unit = compileSource(kSpawnCaptureSrc, diag, "main", legacyCfg);
+    legacyCfg.frameRoots = false;                    // 已删开关的残留字段
+    auto unit = compileSource(kSpawnSelfSrc, diag, "main", legacyCfg);
     ASSERT_FALSE(diag.hasErrors());
-    EXPECT_NOT_CONTAINS(unit.impl, "_sp_cap_b");
-    EXPECT_NOT_CONTAINS(unit.impl, "FrameSlot<");
-    EXPECT_NOT_CONTAINS(unit.impl, "_rf_");
-    EXPECT_CONTAINS(unit.impl, "[](auto b)");
+    EXPECT_TRUE(unit.impl == defUnit.impl);
+    EXPECT_CONTAINS(unit.impl, "_sp_this_raw = ");
+    EXPECT_CONTAINS(unit.impl, "FrameSlot<decltype(_sp_this_raw)> _sp_this_f(_rf_");
+    EXPECT_NOT_CONTAINS(unit.impl, "_sp_this = aura_rt::GcRootHandle<Obj*>(");
 }
 
 // ------------------------------------------------------------
