@@ -133,6 +133,9 @@ void SemAnalyzer::checkSyncForStmt(const SyncForStmt& stmt) {
         ScopedValue<bool> g(insideSync_, true);
         if (stmt.body) checkBlock(*stmt.body);
     }
+    // bug-143（方案甲）：在 exitScope **之前**检测「对 sync for 之外的值类型变量赋值」。
+    //   此刻 body 内声明的局部已出作用域 ⇒ `lookup` 只可能命中外层（再加 innerDecls 双保险）。
+    if (stmt.body) checkSyncForOuterValueWrite(stmt);
     symtab_.exitScope();
 }
 
@@ -743,6 +746,112 @@ void SemAnalyzer::checkLockStmt(const LockStmt& stmt) {
     // 进入 lock 块：设置标志，检查 body
     ScopedValue<bool> g(inLockBlock_, true);
     if (stmt.body) checkBlock(*stmt.body);
+}
+
+// ============================================================
+// bug-143（方案甲）—— `sync for` 体内写「外层**值类型**变量」⇒ 编译期 error
+//
+// 事实（scripts/_bug14x_probe/p143_syncfor 实测）：循环体被编译成
+//     `requireSync()->addTask([](auto x, auto acc) { acc = acc + x; }(x, acc))`
+//   —— 外层自由变量一律作为 **按值 lambda 形参**传入 ⇒ 体内 `acc = ...` 改的是副本，
+//   任务结束即丢弃 ⇒ 静默错值（实测 acc1=0 / acc2=0，期望 36 / 72），无诊断无告警。
+//
+// 本函数定位：**把静默错值变成明确的编译期诊断**（方案甲 = 止血）。
+//   不做生成层修复（引用捕获 + 写回 + 并发同步语义 = 方案乙，需动语言定义，另立项）。
+//
+// 边界（由调研报告实测确定；**误伤合法代码比 bug 本身更糟**）：
+//   · 拒绝 —— 对**值类型**外层变量的**裸标识符重新绑定**（`acc = acc + x`）：
+//       PrimSemType（Int/Float/Bool，**String 除外** —— 它是 GcString* 指针）
+//       与 EnumSemType（enum 是值壳，与 CodeGen 的 enum 接收者门同口径）。
+//   · 放行 —— **record 字段 / 下标 / 成员写**（`box.v = ...`、`arr[i] = ...`）：
+//       经指针改的是**同一个堆对象**，写入真实生效（实测 p143b：box=10 正确）。
+//       本函数只收集「target 是裸 Identifier」的赋值 ⇒ 这类写法天然不进检查集。
+//   · 放行 —— string / record / list / optional 等**指针类型**变量（简报要求；重新绑定
+//       指针虽同样会丢，但为避免误伤留方案乙统一处理 —— 见回报「遗留」）。
+//   · 放行 —— 普通 `for` + 内层 `sync` 块：不经过本函数（实测 acc=20 正确）。
+//   · **嵌套 `sync for` 的外层写同样丢**（实测 p143f acc=0）⇒ 收集器**下潜**嵌套体。
+//   · `sync thread for`（stmt.isThread）：真线程语义，本批**不判定**（未实测，宁漏勿误）。
+//
+// 「是否外层变量」判定（双重保证，防误报局部）：
+//   1. 本函数在 `checkBlock` **之后**调用 ⇒ body 局部已出作用域，`lookup` 只可能命中外层；
+//   2. 再显式减去 body 内声明名集合（`DeclaredNameCollector`，含嵌套 for / sync for 的 itemName）。
+// ============================================================
+namespace {
+
+// `sync for` 体内「裸标识符赋值目标」收集器（只认 `name = ...`；字段/下标写不收集）。
+// ⚠️ 必须 **Stmt-only**：`StmtWalker<V>` 要求 V 对所有**语句**节点都有 `visit` 重载，
+//    而 `ExprWalker<V>` 同样要求覆盖所有**表达式**节点 ⇒ 故不提供 `collectExpr`
+//    （与 AstWalk.h:322 `AssignTargetCollector` 同款取舍，它同样只扫语句层）。
+//    桥接集合照抄 `AssignTargetCollector`，仅两处差异：
+//      · `visit(AssignExpr)` 把裸名**收集进 set**（它只匹配单个 targetName）；
+//      · `visit(SyncForStmt)` **下潜**（嵌套 sync for 的外层写实测同样丢，见 p143f）。
+struct SyncForBareAssignCollector {
+    std::set<std::string>& out;
+    bool collectStmt(const Stmt& st) { return StmtWalker<SyncForBareAssignCollector>::walk(st, *this); }
+
+    bool visit(const AssignExpr& n, SyncForBareAssignCollector& /*self*/) {
+        if (auto* id = dynamic_cast<const Identifier*>(n.target.get())) out.insert(id->name);
+        return false;   // 字段/下标/成员写不进集合 ⇒ 视为合法（实测写入真实生效）
+    }
+    bool visit(const BlockStmt& n, SyncForBareAssignCollector& self) { for (auto& ss : n.stmts) if (ss) self.collectStmt(*ss); return false; }
+    bool visit(const IfStmt& n, SyncForBareAssignCollector& self) { if (n.thenBranch) self.collectStmt(*n.thenBranch); if (n.elseBranch) self.collectStmt(*n.elseBranch); for (const auto& [condition, body] : n.elseIfs) if (body) self.collectStmt(*body); return false; }
+    bool visit(const WhileStmt& n, SyncForBareAssignCollector& self) { if (n.body) self.collectStmt(*n.body); return false; }
+    bool visit(const ForStmt& n, SyncForBareAssignCollector& self) { if (n.body) self.collectStmt(*n.body); return false; }
+    bool visit(const LoopStmt& n, SyncForBareAssignCollector& self) { if (n.body) self.collectStmt(*n.body); return false; }
+    bool visit(const TryCatchStmt& n, SyncForBareAssignCollector& self) { if (n.tryBody) self.collectStmt(*n.tryBody); if (n.catchBody) self.collectStmt(*n.catchBody); return false; }
+    bool visit(const SyncStmt& n, SyncForBareAssignCollector& self) { if (n.body) self.collectStmt(*n.body); return false; }
+    bool visit(const SpawnStmt& n, SyncForBareAssignCollector& self) { if (n.callExpr) return false; for (auto& sb : n.body) if (sb) self.collectStmt(*sb); return false; }
+    bool visit(const MatchStmt& n, SyncForBareAssignCollector& self) { for (const auto& [pattern, body] : n.cases) if (body) { if (auto* cb = dynamic_cast<const BlockStmt*>(body.get())) self.collectStmt(*cb); else if (auto* ae = dynamic_cast<const AssignExpr*>(body.get())) self.visit(*ae, self); } return false; }
+    bool visit(const ExprStmt& n, SyncForBareAssignCollector& self) { if (auto* ae = dynamic_cast<const AssignExpr*>(n.expr.get())) self.visit(*ae, self); return false; }
+    bool visit(const ReturnStmt&, SyncForBareAssignCollector&) { return false; }
+    bool visit(const ThrowStmt&, SyncForBareAssignCollector&) { return false; }
+    bool visit(const LetDecl&, SyncForBareAssignCollector&) { return false; }
+    bool visit(const ConstDecl&, SyncForBareAssignCollector&) { return false; }
+    bool visit(const BreakStmt&, SyncForBareAssignCollector&) { return false; }
+    bool visit(const ContinueStmt&, SyncForBareAssignCollector&) { return false; }
+    // 嵌套 sync for：**下潜**（AssignTargetCollector 此处 return false，用途不同故不同款）
+    bool visit(const SyncForStmt& n, SyncForBareAssignCollector& self) { if (n.body) for (auto& x : n.body->stmts) if (x) self.collectStmt(*x); return false; }
+};
+
+// 「体内写入会丢失」的值类型判据（**保守白名单**：宁漏勿误）。
+bool isSyncForOuterValueType(const SemType& t) {
+    if (auto* p = dynamic_cast<const PrimSemType*>(&t))
+        return p->kind != PrimSemType::String;   // string = GcString* 指针 ⇒ 放行
+    return dynamic_cast<const EnumSemType*>(&t) != nullptr;
+}
+
+} // namespace
+
+void SemAnalyzer::checkSyncForOuterValueWrite(const SyncForStmt& stmt) {
+    if (stmt.isThread || !stmt.body) return;
+
+    std::set<std::string> innerDecls;
+    {
+        DeclaredNameCollector dnc{innerDecls};
+        for (auto& x : stmt.body->stmts) if (x) dnc.collectStmt(*x);
+    }
+
+    std::set<std::string> bare;
+    {
+        SyncForBareAssignCollector bac{bare};
+        for (auto& x : stmt.body->stmts) if (x) bac.collectStmt(*x);
+    }
+
+    for (const auto& nm : bare) {
+        if (nm == stmt.itemName) continue;      // 循环变量本身
+        if (innerDecls.count(nm)) continue;     // body 内声明（含嵌套 for / sync for 的 itemName）
+        Symbol* sym = symtab_.lookup(nm);
+        if (!sym || sym->kind != SymKind::Variable || !sym->type) continue;
+        if (!isSyncForOuterValueType(*sym->type)) continue;
+        error(stmt,
+              "'" + nm + "' is declared outside this 'sync for' and has value type '"
+              + sym->type->toString() + "'; the loop body runs as an async task, and "
+              "value-type outer variables are captured **by value**, so writes inside the "
+              "body are NOT propagated back (silently lost). Use a record field instead "
+              "(e.g. `let box: Box = { v = 0 }` then `box.v = box.v + x`), an explicit "
+              "container (e.g. append to a list), or a plain `sync` block instead of "
+              "'sync for'.");
+    }
 }
 
 } // namespace Aura

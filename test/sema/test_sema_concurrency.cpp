@@ -131,6 +131,47 @@ TEST(SemaConcurrency, BreakOutOfSyncFor) {
 }
 
 // ============================================================
+// bug-143：`sync for` 体内写「外层值类型」变量 ⇒ 编译期 error
+//
+// 事实：循环体被编译成 `addTask([](auto x, auto acc){...}(x, acc))` —— 外层自由变量
+//   按 **值** 形参传入 ⇒ 体内写入改的是副本、不回传（改前实测 acc=0 而非 36，静默错值）。
+// 边界（调研报告实测）：只拒**值类型**；record 字段 / GC 指针 / 普通 for+sync 放行。
+// ============================================================
+TEST(SemaConcurrency, SyncForRejectsOuterValueWrite) {
+    Aura::DiagnosticEngine diag;
+    analyzeSource(
+        "fun main(io: Io) { let a = [1, 2, 3]; let acc = 0;"
+        " sync for x in a { acc = acc + x } }",
+        diag);
+    EXPECT_TRUE(diag.hasErrors());
+    EXPECT_TRUE(hasErrorContaining(diag, "is declared outside this 'sync for'"));
+    // 诊断必须说清「值类型按值捕获、写入不回传」这个原因
+    EXPECT_TRUE(hasErrorContaining(diag, "captured **by value**"));
+    EXPECT_TRUE(hasErrorContaining(diag, "NOT propagated back"));
+}
+
+// 反例放行：record 字段写经指针改同一堆对象 ⇒ 写入**真实生效**（实测 box=10），必须放行。
+TEST(SemaConcurrency, SyncForAllowsOuterRecordFieldWrite) {
+    Aura::DiagnosticEngine diag;
+    analyzeSource(
+        "type Box = { v: int }"
+        " fun main(io: Io) { let a = [1, 2, 3]; let box: Box = { v = 0 };"
+        " sync for x in a { box.v = box.v + x } }",
+        diag);
+    EXPECT_FALSE(diag.hasErrors());
+}
+
+// 反例放行：只读外层 GC 指针变量（string）⇒ 无写入、无诊断。
+TEST(SemaConcurrency, SyncForAllowsOuterGcPointerRead) {
+    Aura::DiagnosticEngine diag;
+    analyzeSource(
+        "fun main(io: Io) { let a = [1, 2, 3]; let s = \"hi\";"
+        " sync for x in a { io.println(s + str(x)) } }",
+        diag);
+    EXPECT_FALSE(diag.hasErrors());
+}
+
+// ============================================================
 // lock 规则
 // ============================================================
 TEST(SemaConcurrency, LockNotMutex) {

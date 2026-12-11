@@ -315,6 +315,12 @@ private:
     void checkTryCatchStmt(const TryCatchStmt& stmt);
     void checkSyncStmt(const SyncStmt& stmt);
     void checkSyncForStmt(const SyncForStmt& stmt);
+    // bug-143（方案甲）：拒绝「sync for 体内对**外层值类型**变量的直接赋值」——
+    //   循环体是异步任务、值类型外层变量按值捕获 ⇒ 体内写入静默丢失。
+    //   单独成函数的原因：需复用 StmtSync.cpp 里 `DeclaredNameCollector`（定义在
+    //   checkSyncForStmt **之后**），放在 checkSyncForStmt 内会因定义顺序无法引用。
+    //   边界（只拒值类型；record 字段 / GC 指针 / 普通 for+sync 一律放行）见实现处注释。
+    void checkSyncForOuterValueWrite(const SyncForStmt& stmt);
     void checkSpawnStmt(const SpawnStmt& stmt);
     // ============ feature-14 P3：spawn 约束改「函数级可达性」 ============
     //
