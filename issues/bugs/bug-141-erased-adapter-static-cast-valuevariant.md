@@ -3,7 +3,7 @@ type: bug_report
 module: src/CodeGen（函数值物化 / erased 适配器）
 sub_module: `<fun>_mat_*` 表的 `__adapt` 对非堆返回类型做 `static_cast<GcObject*>`
 status:
-  - pending_fix
+  - fixed
 severity:
   - high
 discover_date: 2026-12-10
@@ -86,4 +86,18 @@ return CallArg::of(static_cast<GcObject*>(__t->invoke(...)));
 
 ## 4. 状态
 
-`pending_fix`。复现件：在 `.test/perf_suite.aura` 里恢复 `fun maybe(x: int) -> int | None` 即可。
+`fixed`（2026-12-11，提交 `47d25d6`）。
+
+修复方式（方案甲：上层拦门）：在 `src/CodeGen/CodeGen.cpp:658-692` 新增与 enum 门同构的门 ——
+返回类型是「全部变体都是值类型」的 union ⇒ **不生成物化 thunk**（`continue`），表项由
+`pruneUnmaterialized` 降级（`materialize` 渲染 `nullptr`）。判据复用 `isUnionHeapVariant`
+（= `isHeapSemType || isIfaceView`，与 `mapSemType` 选 `Variant*`/`ValueVariant` 同一谓词）。
+
+降级后该函数**不能**作函数值/反射调用（与 enum 方法值的既有语言限制同款），但不再阻断编译。
+
+- 矩阵：`int|None`/`float|None`/`bool|None` ❌→✅；`string|int`/`string`/`int|string|bool`/`Optional<int>` 保持 ✅
+- `.test/perf_suite.aura` 加回该函数后能编过；`aura_tests` 2020/2020/0；harness PASS=21；used 6/6
+
+**遗留**：方案乙（`CallArg` 支持纯值变体 union 的内联承载，使其真能作函数值）需动 ABI
+（`callable.h` 加 `Kind::ValBytes` + 内联缓冲 ≥16 字节），且 `erasedRetToCallArg` /
+`erasedSlotToParam` / `erasedResultUnpack` / `erasedKindName` **四处必须同步改**，建议单独立项。

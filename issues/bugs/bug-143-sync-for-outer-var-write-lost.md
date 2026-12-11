@@ -3,7 +3,7 @@ type: bug_report
 module: src/CodeGen（sync for 的闭包捕获与写回）
 sub_module: `sync for` 体内修改外层变量不生效
 status:
-  - pending_fix
+  - fixed
 severity:
   - medium
 discover_date: 2026-12-10
@@ -63,3 +63,32 @@ fun bench_syncfor(io: Io) {
 ## 5. 状态
 
 `pending_fix`。复现件：`.test/perf_suite.aura` 的 `bench_syncfor`。
+
+---
+
+## 6. 修复记录（2026-12-11，提交 `d39dfe6`）
+
+**修复方式（方案甲：止血为编译期诊断）**：新增 `SemAnalyzer::checkSyncForOuterValueWrite()`
+（`src/Sema/Checker/StmtSync.cpp:753-838`），在 `checkBlock` 之后、`exitScope` 之前调用 ——
+此时 body 局部已出作用域，`lookup()` 只可能命中外层变量，再叠 `innerDecls` 双保险。
+
+诊断**只拦值类型外层写**，以下全部放行（实测确认，误伤比 bug 更糟）：
+- 改 **record 字段** `box.v = ...` —— 指针按值传但指向同一堆对象，**写入真实生效**
+- 改 GC 指针变量、只读外层 GC 变量
+- 普通 `for` + 内层 `sync` 块
+- 嵌套 `sync for` 改外层值 ⇒ **同样报错**（实测同样丢写）
+
+诊断消息含三要素：外层+值类型（带实际类型名）／异步任务按值捕获故写入不回传／三条改法。
+
+**同步改动**：`.test/perf_suite.aura` 的 `bench_syncfor` 原写法正是改外层值类型，
+改为 record 字段累加 ⇒ 输出 `[P12 syncfor] acc=` 从 **0**（错）变为 **72**（正确）。
+
+**验证**：`p143_syncfor` / `p143f_nested` 报 2 errors；`p143b2_record_only` 放行且 `box=10`；
+`p143e_for_then_sync` 放行且 `acc=20`；`aura_tests` 2020 → **2023/2023/0**（新增 3 条
+`SemaConcurrency.*`）；harness PASS=21；used 6/6。
+
+**未做（方案乙，另立项）**：引用捕获 + 写回 + 并发同步。多任务并发写同一变量须先定义语义
+（atomic / 每任务局部+归并 / 显式 reduce）；写回值若是指针需根化；写回时机须在 `wait_all` 之后。
+
+**已知未覆盖（宁漏勿误）**：指针变量的重新绑定（`s = "x"`）同样会丢但本批放行；
+`sync thread for` 未判定；嵌套赋值（`let x = (acc = 1)`）不扫。
