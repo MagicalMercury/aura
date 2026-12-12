@@ -851,3 +851,38 @@ TEST(CodeGenCrossModule, LocalRecordToLocalInterfaceUnaffected) {
     }
     std::filesystem::remove_all(dir);
 }
+
+// ============================================================
+// ⑮ bug-156：`path.join` 的**字符串形参**必须包 `aura_rt::path::new_`
+//   修复前：`path.join("x", "y")` ⇒ `path::join(GcString*, GcString*)`，
+//   而 `runtime/builtin/path.h` 的 join 重载**首参恒为 `const Path&`**
+//   ⇒ g++ `no matching function`。bug-38 的包装原来只服务 **Io 方法**，
+//   `path.*` 是 builtin **模块**函数（走 `::` 通路）⇒ 从未覆盖。
+//   判据：形参 Path + 实参 string ⇒ 包 `path::new_`；Path 实参**不得**再包一层
+//   （双重包装会生成 `path::new_(p)` ⇒ 同样无匹配重载）。
+// ============================================================
+TEST(CodeGenCrossModule, PathJoinStringArgWrapped) {
+    auto dir = cmfTempDir();
+    std::string entry = writeCmFile(dir, "modB.aura",
+        "import path\n"
+        "fun main(io: Io) {\n"
+        "    let p = path.new(\"/tmp\")\n"
+        "    let a = path.join(\"x\", \"y\")\n"          // 字符串首参：必须包
+        "    let b = path.join(p, \"docs\")\n"          // Path 首参：不得包
+        "    io.println(a.to_string() + b.to_string())\n"
+        "}\n");
+    Aura::DiagnosticEngine diag;
+    auto units = compileModuleGraph(entry, diag);
+    EXPECT_FALSE(diag.hasErrors());
+    const Aura::CompileUnit* b = unitOf(units, "modB");
+    EXPECT_TRUE(b != nullptr);
+    if (b) {
+        // 字符串首参被包装 ⇒ 实参物化成 `_a0_0` 后是 `aura_rt::path::new_(intern_string("x"))`
+        //（`path.new("/tmp")` 的产物是 `intern_string("/tmp")`，两者可区分）
+        EXPECT_TRUE(has(b->impl, "aura_rt::path::new_(aura_rt::intern_string(\"x\"))"));
+        // Path 实参不得再包一层
+        EXPECT_FALSE(has(b->impl, "aura_rt::path::new_(p)"));
+        EXPECT_FALSE(has(b->impl, "aura_rt::path::new_(p.get())"));
+    }
+    std::filesystem::remove_all(dir);
+}

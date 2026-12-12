@@ -388,15 +388,48 @@ std::string CodeGenerator::genMethodCall(const MethodCallExpr& e, bool isCorouti
     // 隐式转换）。内置 Io 方法参数 Sema 不做 isAssignable 检查（仅 inferExpr），字符串
     // 直传 Path 形参会生成 GcString* → 无法转 const Path& 坏 C++。包装后为 Path 值
     // （非 GC），以 nullptr 标记非堆使 genGcRootedArgs 不生成 GcRootHandle 包裹。
-    auto ioPathWrap = [&](size_t i, const std::string& expr, const SemType* argTy)
+    // ---- bug-156：判据从「Io 方法」扩到「**builtin 模块函数**的 Path 形参」----
+    //   反例（修复前）：`path.join("x", "y")` ⇒ 产物 `path::join(GcString*, GcString*)`，
+    //   而 `runtime/builtin/path.h` 的 join 重载**首参恒为 `const Path&`**
+    //   （`:93-105` 的四个 + `:119-127` 两个 GcString* 尾参版）⇒ g++ 无匹配重载。
+    //   `path.*` 是 builtin **模块**函数，走 `::` 通路（genMethodCall 的 isNs 分支），
+    //   不经过 Io 的判据 ⇒ bug-38 的包装从未覆盖它。
+    //   判据与 Io 同源：查注册表的形参类型名；只包「形参 Path + 实参 string」的组合
+    //   （`join(Path, string)` 的第二参、`join(Path, Path)` 的两个 Path、`path.new(string)`
+    //   的 string 形参都不受影响 ⇒ 逐字节不变）。
+    auto pathArgWrap = [&](size_t i, const std::string& expr, const SemType* argTy)
         -> std::pair<std::string, const SemType*> {
+        bool isPathParam = false;
         if (isIoCall) {
             if (auto* entry = BuiltinRegistry::get().findMethod("Io", e.method,
-                    static_cast<int>(e.args.size())); entry && i < entry->params.size() && entry->params[i].typeName == "Path") {
-                if (auto* p = dynamic_cast<const PrimSemType*>(argTy))
-                    if (p->kind == PrimSemType::String)
-                        return {"aura_rt::path::new_(" + expr + ")", nullptr};
+                    static_cast<int>(e.args.size())); entry && i < entry->params.size() && entry->params[i].typeName == "Path")
+                isPathParam = true;
+        }
+        if (!isPathParam) {
+            // builtin 模块名/别名 → 真实模块名（`import path as p` 的 `p.join` 同样覆盖）
+            if (auto* oid = dynamic_cast<const Identifier*>(e.object.get())) {
+                std::string mod;
+                for (const auto& imp : imports_)
+                    if (imp.isBuiltin && (imp.modName == oid->name || imp.alias == oid->name)) {
+                        mod = imp.modName;
+                        break;
+                    }
+                if (!mod.empty()) {
+                    // ⚠️ findFunction 按「名字 + 实参个数」选条目：`path.join` 有两个 2 参重载
+                    //   （`(Path, string)` / `(Path, Path)`），返回注册顺序第一个。这里只用它
+                    //   **判定第 i 个形参是不是 Path**；对 `(Path, Path)` 的第 2 参，
+                    //   实参类型是 Path（非 String）⇒ 下面的 String 判定不成立 ⇒ 不包装。
+                    if (auto* fn = BuiltinRegistry::get().findFunction(mod + "." + e.method,
+                            static_cast<int>(e.args.size()));
+                        fn && i < fn->params.size() && fn->params[i].typeName == "Path")
+                        isPathParam = true;
+                }
             }
+        }
+        if (isPathParam) {
+            if (auto* p = dynamic_cast<const PrimSemType*>(argTy))
+                if (p->kind == PrimSemType::String)
+                    return {"aura_rt::path::new_(" + expr + ")", nullptr};
         }
         return {expr, argTy};
     };
@@ -411,7 +444,7 @@ std::string CodeGenerator::genMethodCall(const MethodCallExpr& e, bool isCorouti
         std::vector<std::pair<std::string, const SemType*>> syncArgs;
         for (size_t i = 0; i < e.args.size(); ++i) {
             auto [wexpr, wtype] =
-                ioPathWrap(i, genExpr(*e.args[i], false, c), e.args[i]->inferredType);
+                pathArgWrap(i, genExpr(*e.args[i], false, c), e.args[i]->inferredType);
             syncArgExprs.push_back(wexpr);
             syncArgs.emplace_back(wexpr, wtype);
         }
@@ -1048,7 +1081,7 @@ std::string CodeGenerator::genMethodCall(const MethodCallExpr& e, bool isCorouti
         // 不能作为表达式求值（不能 `const auto& x = (path);`），必须直接用 obj 名字生成 obj::method(...)
         std::vector<std::pair<std::string, const SemType*>> ioArgs;
         for (size_t i = 0; i < mArgExprs.size(); ++i) {
-            auto [wexpr, wtype] = ioPathWrap(i, mArgExprs[i], mArgType(i));
+            auto [wexpr, wtype] = pathArgWrap(i, mArgExprs[i], mArgType(i));
             ioArgs.emplace_back(wexpr, wtype);
         }
         return genGcRootedArgs(ioArgs, buildRawCall(), isCoroutine, c);

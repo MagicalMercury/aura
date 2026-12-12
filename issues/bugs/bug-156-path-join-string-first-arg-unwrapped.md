@@ -3,7 +3,7 @@ type: bug_report
 module: src/CodeGen（builtin 模块函数的形参适配）
 sub_module: `path.join("a", "b")` 的**字符串首参**不过 Path 包装 ⇒ `path::join(GcString*, GcString*)` 无重载
 status:
-  - pending_fix
+  - fixed
 severity:
   - low
 discover_date: 2026-12-12
@@ -17,7 +17,7 @@ tags:
   - bad-cpp
 ---
 
-# [ ] bug-156 —— `path.join` 的字符串首参缺 Path 包装（产物无匹配重载）
+# [x] bug-156 —— `path.join` 的字符串首参缺 Path 包装（产物无匹配重载）
 
 > **一句话摘要**：`path.join("x", "y")` 生成的 C++ 是
 > `path::join(aura_rt::GcString*&, aura_rt::GcString*&)`，而 `runtime/builtin/path.h`
@@ -83,4 +83,68 @@ io.println(aura_rt::concat(..., path::join(_a0_0, _a0_1)));   // 两个 GcString
 - `scripts/_bug14x_probe/b154_call_path2.aura`（好形态对照：`join_path=/tmp\docs`）
 
 ---
-**当前状态**：`2026-12-12` 已登记，**pending_fix**
+
+## 8. 修复记录（2026-12-12，批 3）
+
+### 8.1 改动（1 文件 / 1 处，按主人裁定的方向 ①）
+
+`src/CodeGen/ExprMethodCall.cpp`：把 bug-38 的 `ioPathWrap` lambda 扩成 `pathArgWrap`
+（3 个调用点同步改名），判据从「**Io 方法**的 Path 形参」扩到
+「**builtin 模块函数**的 Path 形参」：
+
+```cpp
+bool isPathParam = false;
+if (isIoCall) { /* bug-38 既有面：findMethod("Io", method, argc) */ }
+if (!isPathParam) {
+    if (auto* oid = dynamic_cast<const Identifier*>(e.object.get())) {
+        std::string mod;                       // 别名 → 真实模块名（`p.join` 同样覆盖）
+        for (const auto& imp : imports_)
+            if (imp.isBuiltin && (imp.modName == oid->name || imp.alias == oid->name)) { mod = imp.modName; break; }
+        if (!mod.empty())
+            if (auto* fn = BuiltinRegistry::get().findFunction(mod + "." + e.method, argc);
+                fn && i < fn->params.size() && fn->params[i].typeName == "Path")
+                isPathParam = true;
+    }
+}
+if (isPathParam && argTy 是 PrimSemType::String)
+    return {"aura_rt::path::new_(" + expr + ")", nullptr};   // nullptr = 非堆，不包 GcRootHandle
+```
+
+### 8.2 为什么判据这样写才安全（三个精确边界）
+
+1. **只包「形参 Path + 实参 string」**：`path.join(p, "docs")` 的第 1 参实参是 Path
+   （`RecordSemType`/值类型，不是 `PrimSemType::String`）⇒ 不包；`path.join(p, q)` 两参都是 Path ⇒ 不包；
+   `path.new("...")` 的形参是 `string`（不是 `Path`）⇒ 不包（且 runtime 有 `new_(GcString*)` 重载）。
+2. **`findFunction` 的重载不确定性不影响正确性**：`path.join` 有两个 2 参重载
+   （`(Path, string)` / `(Path, Path)`），`findFunction` 返回注册顺序第一个（`(Path, string)`）。
+   它只用来判「第 i 个形参是不是 Path」；对 `(Path, Path)` 形态的第 2 参，实参类型是 Path
+   ⇒ 下面的 `PrimSemType::String` 判定不成立 ⇒ 不包装（正是想要的）。
+3. **`nullptr` 的第二返回值必须保留**：Path 是值类型（非 GC），标 nullptr 才不会生成
+   `GcRootHandle`（bug-38 的既有约定）。
+
+### 8.3 判据（全部实测，2026-12-12）
+
+| 形态 | 期望 | 实测 |
+| :--- | :--- | :--- |
+| `path.join("x", "y")`（字符串首参） | 编译通过 + 结果 `x\y` | ✅ `call_path=x\y` |
+| `path.join(path.new("/tmp"), "docs")`（Path 首参） | **不回归** `/tmp\docs` | ✅ `join_path=/tmp\docs` |
+| 新增单测 `PathJoinStringArgWrapped` | 产物 `aura_rt::path::new_(aura_rt::intern_string("x"))` 命中；`path::new_(p)` **不出现**（不双重包装） | ✅ |
+
+### 8.4 修复前后产物对照（正控）
+
+```cpp
+// 旧编译器（修复前）：       return path::join(_a0_0, _a0_1);
+// 新编译器（修复后）：   const auto& _a0_0 = (aura_rt::path::new_(aura_rt::intern_string("x")));
+//                       return path::join(_a0_0, _a0_1);
+```
+（`path::new_` 会被实参物化逻辑提升成局部变量 ⇒ 单测断言要匹配 `aura_rt::path::new_(aura_rt::intern_string("x"))`
+而不是 `path::join(aura_rt::path::new_(` —— 第一次写断言时踩过，属**产物形态与直觉不符**的坑。）
+
+### 8.5 回归
+
+`aura_tests` **2051/2051**（2050 + 本缺陷 1 个用例）；`used` 1-6 **ok=6 bad=0**；
+产物 md5 **22/22**；`example/test.aura` md5 不变；
+跨模块 `m3`/`m5`/`m6b`/`mlegacy_b` 与旧编译器现场产物 **24/24 文件逐字节相同**（A/B 对照）。
+
+---
+**当前状态**：`2026-12-12` **已修复**（`ioPathWrap` → `pathArgWrap`，判据扩到 builtin 模块函数）
