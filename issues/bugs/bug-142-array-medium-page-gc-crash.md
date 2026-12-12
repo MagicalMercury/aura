@@ -3,7 +3,7 @@ type: bug_report
 module: runtime/gc（中页引用更新）+ CodeGen（Array 提升）
 sub_module: `updateMediumPageReferences` 遍历记忆集/引用时解引用垃圾指针
 status:
-  - pending_fix
+  - fixed
 severity:
   - high
 discover_date: 2026-12-10
@@ -18,7 +18,7 @@ tags:
   - crash
 ---
 
-# [ ] bug-142 —— `collect()` 产生的大 `Array` 进入中页后，GC 更新引用时访问违例
+# [x] bug-142 —— `collect()` 产生的大 `Array` 进入中页后，GC 更新引用时访问违例
 
 > **一句话摘要**：`range(0, N).map(…).filter(…).collect()` 生成的 `Array`，当元素数达到
 > 某个量级（N=100000 ⇒ len≈33334）时，一次 major GC 在
@@ -173,6 +173,97 @@ worktree 用完即删（`git worktree list` 只剩主工作区）；旧构建留
 - 用 `p142_min_f` 作为最小复现件继续定位 `rememberedSet_` / 中页引用记录的写入侧；
 - `.test/perf_suite.aura` 的 `bench_iter` 在修复前**不要**按 bug-142 放开到 100000；
 - `p142_big_array` 应作为「假阴性反例」保留，提醒后续复盘「塞进 main 会改变结论」。
+
+---
+
+## 7. 修复记录（2026-12-12，方案 C）
+
+### 7.1 根因（一句话）
+
+`rememberedSet_` 会**合法地**存着「本轮已被 sweep 判死」的对象 —— `writeBarrier`
+（`safepoint.cpp:52`）在它们还活着时写入（old 对象持有 young 引用），之后它们才失根死亡；
+而 `sweepPhaseAll` 在**页已回收之后**才跑 `updateMediumPageReferences`
+（`mark_sweep.cpp:619`），后者仍遍历记忆集并 `obj->forwarded()` ⇒ 访问已归还的中页 ⇒ UAF。
+
+**不是**「漏根导致迭代器被提前回收」（对象是正常死亡），**不是** H2 的「地址未更新」
+（正控 3 保留原地址更新逻辑、只过滤死对象即可通过）。
+
+### 7.2 方案裁决
+
+| 方案 | 内容 | 结论 |
+| :--- | :--- | :--- |
+| **C（采用）** | `sweepPhaseAll` 内部、任何释放动作之前、`marked()` 仍有效时清掉记忆集里的未标记条目 | ✅ 唯一完整修法 |
+| B | `majorGc()` 里把 `rememberedSet_.clear()` 提到 `sweepPhaseAll()` 之前 | ❌ 只修 major 路径 |
+| A | `updateMediumPageReferences` 遍历时用本轮存活集合过滤 | ❌ 每次 major 建 O(活对象数) 的 `std::set`，大堆下不划算 |
+
+**否决 B 的硬理由**：`sweepPhaseAll()` **不是 major 专用** ——
+`grep -rn "sweepPhaseAll()" runtime/` 显示两个调用点：
+`mark_sweep.cpp:55`（`majorGc`）与 **`parallel_mark.cpp:225`（并发标记 `finalizeMarking`）**。
+只在 `majorGc()` 里提前 clear ⇒ 并发路径保留同一个 UAF。
+
+### 7.3 改动（唯一文件：`runtime/gc/mark_sweep.cpp`）
+
+位置：`sweepPhaseAll()` 内，「3. 调用 finalizer」之后、「3.5 释放未标记的 LOS 对象」之前
+（**任何释放动作之前**，且**在「清除存活对象 marked 标志」之前** —— 之后 `marked()` 恒 false）。
+
+```cpp
+    // 3.4 清理记忆集中的死对象（bug-142 根治）
+    {
+        std::lock_guard<std::mutex> lk(rememberedSetM_);
+        std::erase_if(rememberedSet_, [](GcObject* o) { return !o || !o->marked(); });
+    }
+```
+
+三条位置约束（缺一即失效）：① 任何释放动作之前；② 清 marked 之前；③ 持 `rememberedSetM_`
+（`writeBarrier` 会并发 insert）。
+
+**未改动** `updateMediumPageReferences` 的地址更新（`compact.cpp:1008-1015`）——
+minor / 并发路径（`parallel_mark.cpp:220/231`、`safepoint.cpp:185/268`）仍需要它。
+
+### 7.4 判据实测
+
+| 类别 | 判据 | 结果 |
+| :--- | :--- | :--- |
+| 缺陷 | `p142_min_f` | **rc=0 ×5**（原 3/3 崩） |
+| 缺陷 | `p142_orig`（§1 原文） | **rc=0 ×5**（原 3/3 崩） |
+| 对照 | `p142_n20000` / `p142_big_array` / `p142_min_a/c/d` | 全部 rc=0（与修复前一致） |
+| 回归 | `aura_tests` | **2029 / 2029 / 0** |
+| 回归 | `used/1..6` | **6/6**（`ok=6 bad=0`） |
+| 回归 | 产物 md5 基线 | **22/22**（`baseline.json` 逐字节） |
+| 回归 | 差分 harness | **PASS=21 DIFF=0 TIMEOUT=0** |
+| 回归 | `perf_suite` | cpp md5 不变（`53c50f8b…`）；**n 放开到 100000 后 3/3 rc=0**（`[P6 iter] len=33334` / P11 / P12 / ALL DONE） |
+| 并发 | `parallel_mark.cpp:225` 路径 | 新增 `p142_concurrent2.aura`（`sync thread(max=4)` + 分配压力 + `gc_force`）；gdb 断点**命中** `finalizeMarking`（栈 `startConcurrentGc ← safepoint`）；3/3 rc=0，不死锁不崩 |
+| 单测 | — | **未加**（见 §7.5） |
+
+**并发路径的诚实说明**：同一个并发探针用**未修库**跑也是 rc=0 —— 即该探针**没有**复现出
+并发路径的崩溃（规模/时序不足以让「记忆集死对象 + 中页归还」同时成立）。
+因此「该路径存在同一缺陷」的依据是**代码同源性**（两个调用点调用同一个 `sweepPhaseAll()`，
+修复落在函数内部控制流内），而非探针反证。断点命中证明**路径被覆盖**、**加了锁不死锁**。
+
+### 7.5 单测：未能添加（如实说明）
+
+无法在 C++ 单测里稳定构造本 UAF：它需要**同时**满足
+① 对象经 minor GC 晋升为 old（依赖分配量/晋升时机）、② `writeBarrier` 在它们存活时写入记忆集、
+③ 该批对象在下次 major GC 前失根、④ 中页 compact 把页归还 —— 四者都依赖大分配与 GC 轮次，
+单测里只能靠「跑几十轮 + 数十 MB 分配」碰运气，无法作为稳定断言。
+⇒ 以探针 `p142_min_f`（10 行）为最小复现件，复现步骤见 §6.4 / 本 §7.4；
+单测层面由既有的 `aura_tests_rt`（GC 相关 2029 条）守住回归。
+
+### 7.6 `.test` 规模放开
+
+- `.test/perf_suite.aura`：`bench_iter` 的 `n` 20000 → **100000**（笔记验证过的规模）+ 头注同步；
+- `.test/README.md`：「已知限制」表 → 「历史规模限制（均已解除）」，同时消除 `bench_concurrent`
+  那行的文档滞后（`perf_suite` 早就是 20000，`bug-144` 已修）；
+- **只改规模与注释，未做任何调参/性能优化**。
+
+### 7.7 遗留
+
+1. **并发路径缺一个能真正重现它的探针**（现有 `p142_concurrent2` 只能证明「路径被覆盖且不死锁」）。
+   若要补，方向是让「old 代 ≥ 8MB 且 young 接近空」以命中 `pendingGcKind_ == 2` 的判定条件
+   （`safepoint.cpp:551-563`），再配合 `sync thread` 的分配压力。
+2. `updateMediumPageReferences` 里对 `rememberedSet_` 的地址更新在 **major 路径上是白做的**
+   （`majorGc:58` 紧接着 clear）—— 属另一个优化话题，本批未动。
+3. 未做 ASAN/TSan 复核（`ASAN_Test.ps1` 会毁 `runtime/build`，禁用）。
 
 ### 6.7 Lead 独立复核（2026-12-12）
 

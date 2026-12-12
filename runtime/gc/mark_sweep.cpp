@@ -567,6 +567,28 @@ void GcHeap::sweepPhaseAll() {
             });
     }
 
+    // 3.4 清理记忆集中的死对象（bug-142 根治）
+    //   缺陷：`rememberedSet_` 会**合法地**存着「本轮已判死」的对象 —— writeBarrier
+    //   （safepoint.cpp:52）在它们还活着时写入（old 对象持有 young 引用），之后它们才失根
+    //   死亡。若不在释放动作之前清掉，下面的 LOS release / compactMediumPages /
+    //   sweepLargePages 会把它们所在的中页搬走并归还（munmap），而本函数末尾（:619）的
+    //   `updateMediumPageReferences` 仍会遍历记忆集并调 `obj->forwarded()` ⇒ 访问已归还
+    //   的页 ⇒ 0xC0000005（实测崩在第 8 个条目，见 bug-142 笔记 §6/§7）。
+    //   位置约束（三条，缺一即失效）：
+    //     · 必须在**任何释放动作之前**（:570 的 LOS release 之前）—— 之后对象内存可能已消失；
+    //     · 必须在「清除存活对象 marked 标志」（:581）之前 —— 之后 marked() 恒为 false，
+    //       无法再区分存活/死亡；
+    //     · 必须持 `rememberedSetM_` —— writeBarrier 会并发 insert（旧码本函数内对
+    //       rememberedSet_ 无锁读写，只因主线程 STW 才「侥幸」安全；本处写入必须显式加锁）。
+    //   收益面：`sweepPhaseAll` 的**两个**调用点（mark_sweep.cpp:55 的 majorGc、
+    //     parallel_mark.cpp:225 的并发标记）同时被修好 —— 这正是选「在 sweepPhaseAll 内部
+    //     清理」而非「在 majorGc 里提前 clear」的原因（后者只能修 major 路径）。
+    //   复杂度：O(记忆集大小)；只走 major / 并发标记路径（minor GC 不调用本函数）。
+    {
+        std::lock_guard<std::mutex> lk(rememberedSetM_);
+        std::erase_if(rememberedSet_, [](GcObject* o) { return !o || !o->marked(); });
+    }
+
     // 3.5 释放未标记的 LOS 对象（串行——los_.release 线程安全未确认，保守）
     //     必须在 finalizer 之后（finalizer 可能访问对象字段）
     //     必须在清除 marked 标志之前（用 marked 区分存活/死亡）

@@ -172,6 +172,23 @@ worktree 用完即删；旧构建留存 `scripts/_tmp/oldbuild/{aurac_9cc316f.ex
 - 若后续要做 ASAN/TSan 复核：**禁止** `ASAN_Test.ps1`（它会 `Remove-Item -Recurse` 整个
   `runtime/build` 并重配成 ASAN，会毁掉回归基线）—— 须在**独立目录** `runtime/build-asan` 里配置。
 
+### 6.7 bug-142 修复后的复核（2026-12-12，同日）
+
+bug-142（记忆集死对象 UAF）修复并全量回归通过后，用**同一个修复后的 runtime** 重跑本笔记
+§6.2 的两个关键探针：
+
+| 探针 | 修复前（HEAD `137e8ae`） | **142 修复后** |
+| :--- | :--- | :--- |
+| `p140_orig`（§1 原文复刻） | rc=0 | **rc=0** |
+| `p140_after142`（`bench_iter(n=100000)` 前置 + `bench_optional`） | rc=0 | **rc=0** |
+
+⇒ **仍不复现**。结论建议（**是否关闭由 Lead 决定，本笔记 status 未改**）：
+- 本笔记「当初把触发 GC 的那次分配误读成崩源对象」的判断未变（`Optional<int>::desc()` 仍是零 GC 字段）；
+- 同时 141/142 那条「记忆集死对象」根因已被独立证实并修好，**而本笔记的复现路径仍然不崩**
+  ⇒ 进一步支持「140 是一个不存在的缺陷（或早已随某次无记录改动消失），应关闭为
+  `invalid`/`cannot_reproduce` 并保留本条复核记录」；
+- 保持 `cannot_reproduce` 现状直到 Lead 裁决。
+
 ### 6.7 Lead 独立复核（2026-12-12）
 
 在 HEAD `137e8ae` 上独立复跑 §6.2 的五个探针，**每个 2 轮**，全部 `rc=0`：
