@@ -442,6 +442,57 @@ bool ModuleManager::isKnownBuiltin(const std::string& name) {
 }
 
 // ============================================================
+// bug-118 §1.3：解析被 import 的模块时，把 DiagnosticEngine 的「当前文件 + 源码视图」
+// 临时切到该模块，析构时**还原**。
+//
+// 现象（修前实测）：`e1_main.aura` import 了语法有错的 `e1_bad.aura`（第 4 行 `let x = = 5`），
+// 报错却是 `e1_main.aura:4:13` + 片段 `io.println("hi")` —— 文件/片段来自入口，
+// 行列号来自模块（三者错位）。
+// 根因：`parseModule` / `scanDeclarations` 复用成员 `diag_`，`readFile` 后既不
+// `setFileName` 也不 `setSourceView`；而 sema/codegen 是每模块独立引擎（见 main.cpp 同段注释）。
+//
+// ⚠️ 必须 RAII 还原：`parseModule` 返回后，后续针对**入口文件**的诊断仍要指向入口
+// （红线自查项）。保存/还原成对出现在构造/析构里，避免任何提前 return 漏还原。
+// ⚠️ 打印侧的片段不依赖还原：`DiagnosticEngine::report` 已把该行源码快照进
+// `Diagnostic::sourceLine`，`print` 优先用它（否则还原后取行必串到入口文件）。
+// ============================================================
+namespace {
+// bug-118 §1.3：诊断显示用路径 —— 尽量相对化到 cwd（与入口 `opts.inputPath` 同风格，
+// 输出 `scripts\_ci_probe\e1_bad.aura` 而不是 `D:\you\Aura\scripts\...`）。
+// ⚠️ 一律用 error_code 版本：本文件是 bug-109 的 fs 桥，异常外溢曾是 rc=127 崩溃根因；
+//    任何失败都回落绝对路径（显示丑一点，但绝不炸）。
+std::string relativizeForDiag(const std::string& absPath) {
+    std::error_code ec;
+    const std::filesystem::path rel =
+        std::filesystem::relative(fsPath(absPath), std::filesystem::current_path(), ec);
+    if (ec || rel.empty()) return absPath;
+    return pathString(rel);
+}
+
+class ModuleDiagScope {
+public:
+    ModuleDiagScope(DiagnosticEngine& diag, const std::string& file, std::string_view source)
+        : diag_(diag), savedFile_(diag.fileName()), savedSource_(diag.sourceView()) {
+        diag_.setFileName(file);
+        diag_.setSourceView(source);
+    }
+    ~ModuleDiagScope() {
+        diag_.setFileName(savedFile_);
+        diag_.setSourceView(savedSource_);
+    }
+    ModuleDiagScope(const ModuleDiagScope&)            = delete;
+    ModuleDiagScope& operator=(const ModuleDiagScope&) = delete;
+    ModuleDiagScope(ModuleDiagScope&&)                 = delete;
+    ModuleDiagScope& operator=(ModuleDiagScope&&)      = delete;
+
+private:
+    DiagnosticEngine& diag_;
+    std::string       savedFile_;
+    std::string       savedSource_;
+};
+}  // namespace
+
+// ============================================================
 // 解析模块
 // ============================================================
 ModuleInfo ModuleManager::parseModule(const std::string& sourcePath) const {
@@ -456,6 +507,9 @@ ModuleInfo ModuleManager::parseModule(const std::string& sourcePath) const {
         diag_.error(0, 0, sourcePath + ": cannot read file");
         return info;
     }
+
+    // bug-118 §1.3：本模块内的解析诊断归属到**它自己的文件**（析构自动还原入口上下文）
+    ModuleDiagScope diagScope(diag_, relativizeForDiag(info.sourcePath), source);
 
     // 词法 + 语法分析（一次完整解析，AST 常驻）
     Lexer lexer(source);
@@ -648,6 +702,9 @@ DeclUnit ModuleManager::scanDeclarations(const std::string& sourcePath) const {
         diag_.error(0, 0, sourcePath + ": cannot read file");
         return unit;
     }
+
+    // bug-118 §1.3：声明级扫描的诊断同样要归属到本模块（析构还原入口上下文）
+    ModuleDiagScope diagScope(diag_, relativizeForDiag(unit.sourcePath), source);
 
     // 词法 + 声明级语法分析（AST 仅局部持有，不做常驻）
     Lexer lexer(source);

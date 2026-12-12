@@ -48,6 +48,41 @@ std::string writeAura(const std::string& dir, const std::string& name,
 } // namespace
 
 // ============================================================
+// bug-118 §1.3：被 import 模块的语法错误必须归属到**它自己的文件**，且只报一条
+//   修前：`parseModule` / `scanDeclarations` 复用入口的 diag 但不切 fileName/sourceView
+//   ⇒ 报错指向入口文件、片段取自入口源码（行列号却是模块的）；且同一处被解析两次
+//   （`let x = = 5`：initializer 解析失败不消费冲突 token ⇒ 残片被当新语句再解析）
+//   ⇒ 同一错误输出两遍。
+//   修后：模块上下文 RAII 切换 + 还原；`report` 快照该行源码（打印不再依赖当前视图）；
+//   同位置同消息去重。
+// ============================================================
+TEST(Module, ImportedModuleSyntaxErrorAttributedToModuleFile) {
+    auto dir = makeTempDir();
+    writeAura(dir, "bad.aura", "fun bad() -> int {\n    let x = = 5\n    return x\n}\n");
+    const std::string mainPath = writeAura(dir, "main.aura",
+        "import \"bad.aura\"\n\nfun main(io: Io) {\n    let a = 1\n    io.println(str(a))\n}\n");
+
+    Aura::DiagnosticEngine diag;
+    Aura::ModuleManager mgr(diag);
+    EXPECT_FALSE(mgr.loadAll(mainPath));
+
+    // ① 同一错误只出现一次（去重，不是丢诊断）
+    EXPECT_EQ(diag.errorCount(), 1);
+    // ② 归属到**模块文件**，而不是入口文件
+    bool found = false;
+    for (const auto& d : diag.diagnostics()) {
+        if (d.message.find("expected expression") == std::string::npos) continue;
+        found = true;
+        EXPECT_TRUE(d.file.size() >= 8 && d.file.compare(d.file.size() - 8, 8, "bad.aura") == 0);
+        EXPECT_TRUE(d.file.find("main.aura") == std::string::npos);
+        // ③ 片段是模块那一行（打印时用的是 report 快照，不受之后还原影响）
+        EXPECT_TRUE(d.sourceLine.find("let x = = 5") != std::string::npos);
+    }
+    EXPECT_TRUE(found);
+    fs::remove_all(dir);
+}
+
+// ============================================================
 // 文件工具函数
 // ============================================================
 TEST(Module, StemOf) {

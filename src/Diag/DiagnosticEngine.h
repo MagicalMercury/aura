@@ -33,6 +33,9 @@ public:
     // source_ 变更后需失效行偏移缓存，下次 getSourceLine 重建
     void setSourceView(std::string_view source) { source_ = source; lineOffsetsBuilt_ = false; }
     void setFileName(const std::string& name) { fileName_ = name; }
+    // bug-118 §1.3：多文件编译时按模块切换「当前文件 / 源码视图」，需要先取出旧值以便还原
+    [[nodiscard]] const std::string& fileName() const { return fileName_; }
+    [[nodiscard]] const std::string& sourceView() const { return source_; }
 
     void print(std::ostream& os) const;
     // 将 other 的诊断并入本引擎（多线程任务结果汇总；不截断，保留全部已记录错误）

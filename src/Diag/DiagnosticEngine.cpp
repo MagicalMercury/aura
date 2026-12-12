@@ -8,6 +8,19 @@ namespace Aura {
 // report — 核心入口
 // ============================================================
 void DiagnosticEngine::report(const Diagnostic& diag) {
+    // bug-118 §1.3：**同位置 + 同消息**的重复诊断只保留第一条（去重，不是丢弃诊断）。
+    // 实测来源（gdb 抓的两条栈，位置/消息逐字相同）：
+    //   #1 parseLetOrConstDeclBody → parseExpr（`let x = = 5` 的 initializer 解析失败）
+    //   #2 parseExprStmt           → parseExpr（残片 `= 5` 被语句层当成新语句再解析一次）
+    // 原因是 initializer 解析失败时**不消费**冲突 token，语句层继续把残片当新语句 ⇒ 同一
+    // token 位置报两条完全相同的错。两条都是真诊断，故去重而非删除某一方。
+    for (const auto& d : diags_) {
+        if (d.range.line == diag.range.line && d.range.colStart == diag.range.colStart
+            && d.severity == diag.severity && d.code == diag.code
+            && d.message == diag.message && d.file == fileName_) {
+            return;
+        }
+    }
     if (diag.severity == DiagSeverity::Error) {
         if (errorCount_ >= maxErrors_) return;
         errorCount_++;
@@ -16,6 +29,8 @@ void DiagnosticEngine::report(const Diagnostic& diag) {
     }
     diags_.push_back(diag);
     diags_.back().file = fileName_;   // 快照所属文件（并行任务 merge 后能定位模块）
+    // bug-118 §1.3：同时快照**该行源码**——打印时 source_ 可能已被还原成别的文件
+    diags_.back().sourceLine = getSourceLine(diag.range.line);
 
     // 维护兼容旧 API 的纯文本消息列表
     std::ostringstream oss;
@@ -113,7 +128,11 @@ void DiagnosticEngine::print(std::ostream& os) const {
             os << "  --> line " << diag.range.line << ":" << diag.range.colStart << "\n";
 
         // --- 源码行 ---
-        if (auto srcLine = getSourceLine(diag.range.line); !srcLine.empty()) {
+        // bug-118 §1.3：优先用 report 时快照的行（多模块编译时 source_ 已还原成入口文件，
+        // 此处若现取必然串行到别的文件的第 N 行）；未快照的旧诊断回落到当前视图。
+        if (const std::string srcLine = !diag.sourceLine.empty() ? diag.sourceLine
+                                                                 : getSourceLine(diag.range.line);
+            !srcLine.empty()) {
             os << "   |\n";
             os << diag.range.line << " | " << srcLine << "\n";
             os << "   | ";

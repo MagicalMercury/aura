@@ -84,6 +84,9 @@ struct Diagnostic {
     std::string  fixHint;         // 可选的修复建议
     std::vector<Diagnostic> notes; // 附注（暂未使用，预留）
     std::string  file = {};       // 所属文件（report 时快照 fileName_；多模块并行诊断归属）
+    // report 时**快照**的该行源码文本（bug-118 §1.3）：`print()` 不再依赖「当前 source_」——
+    // 多模块编译时 source_ 早已还原成入口文件，若打印时才取行，模块诊断的片段必错位。
+    std::string  sourceLine = {};
 };
 
 } // namespace Aura

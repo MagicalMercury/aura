@@ -1,0 +1,143 @@
+---
+type: bug_report
+module: src/Parser（ExprParser.cpp / DeclParser.cpp）
+sub_module: `#name{` 元数据构造的前瞻判据
+status:
+  - pending_fix
+severity:
+  - high
+discover_date: 2026-12-12
+discovered_by: plan/COMPILER_ISSUES.md §3（外部 Linux Release 构建实测）+ Lead 本机复现
+related_issues:
+  - bug-118（同一报告的 §2 E3：解析失败后的级联放大）
+tags:
+  - parser
+  - metadata
+  - ambiguity
+  - compile-time
+  - diagnostics
+---
+
+# [ ] bug-157 —— `#const N = 3` 之后的 `#N {` 被无条件当作元数据构造，合法代码解析失败
+
+> **一句话摘要**：只要 token 流出现 `# IDENT {`，`parseHashExpr` 就无条件按元数据构造
+> `#Tag{ f = v }` 解析，无法与「编译期常量引用 `#N` + 语句块 `{`」区分 ⇒
+> `if a != #N { ... }` 这种完全合法的写法报 `expected '=' in metadata field (got ".")`。
+
+## 1. 调研背景与发现
+
+- **发现时间**：2026-12-12（`plan/COMPILER_ISSUES.md` §3 由外部 Linux 构建实测报告；Lead 用最小件本机复现）
+- **触发场景**：编译期常量出现在**语句块前**的表达式位置——`if` / `while` 条件为编译期常量：
+  ```aura
+  #const N = 3
+  fun main(io: Io) {
+      let a = 1
+      if a != #N { io.println("ne") } else { io.println("eq") }
+  }
+  ```
+- **影响范围**：凡「`#CONST` 作为条件表达式的右操作数、紧跟 `{`」的**运行期**代码都编不过。
+  因为是纯语法层歧义，加括号 `(#N)` 即可绕过——但用户不会预期要绕过。
+- **旁证**：报告方项目 `ct_report` 已被迫在 `tables.aura` / `main.aura` 里加括号规避。
+
+## 2. 根因分析（Root Cause Analysis）
+
+### 2.1 代码路径追踪
+
+- **Parser 端（语句/表达式位）**：`src/Parser/ExprParser.cpp:498-499`
+  ```cpp
+  if (peekAt(1).type == TokType::Identifier && peekAt(2).type == TokType::LBrace)
+      return parseMetaSuffix(parseMetaConstructAfterHash(), hashTok);   // #X{...}
+  ```
+  只判「`#` + Identifier + `{`」就进构造分支，**不看 `{` 里面是什么**。
+- **Parser 端（声明前缀位）**：`src/Parser/DeclParser.cpp:206` 同款无条件判据
+  （声明位 `#N {` 较罕见，但判据应保持同源）。
+- **构造本身**：`src/Parser/DeclParser.cpp:235-253` `parseMetaConstructAfterHash()`
+  按 `IDENT = expr, ...` 循环 ⇒ 遇到 `io`（Identifier）后要 `=`，得到 `.` ⇒ 报
+  `expected '=' in metadata field (got ".")`。
+- **级联**：构造分支失败后 `parseBlock` 无法回到「`#N` 裸名 + 块」的解释，继续吐出
+  `expected expression` / `expected '{' (got "else")`（见 bug-118 §1.3 同类问题）。
+
+### 2.2 关键逻辑细节
+
+- `#` 的其它形态都已单独分支且互不冲突：
+  `#(` → EvalExpr（:480）、`#{` → EvalBlockExpr（:490）、`#f(` → 编译期调用（:501）、
+  `#f<` → 泛型调用前瞻（:505）、裸名 → `MetaValueRefExpr`（:508）。
+- **只有 `#name{` 这一格靠「后随 `{`」硬猜**。
+- 真正的元数据构造形态是封闭的（`DeclParser.cpp:242-251`）：`{}` 或 `{ IDENT = expr, ... }`
+  ⇒ 字段表前瞻可区分大部分形态。
+- **但纯前瞻不够**：`if 1 != #N { }`（空块）会被前瞻误判成空构造 `#N{}`，
+  `while a < #N { a = a + 1 }`（块首赋值）会被误判成字段表 ⇒ 还必须叠加**位置判据**（见 §5.1：
+  `{` 是不是语句体由位置决定），这与 record 字面量已经采用的
+  「`suppressNamedRecordLiteral_` + 前瞻」配对完全同构。
+
+## 3. 影响范围（Scope）
+
+- **受影响**：`if/while/for ... #CONST {`、`let x = #N { ... }` 等一切「`#名字` 后紧跟块」的合法代码。
+- **不受影响**：真正的元数据构造 `#Column{ title = "x" }`、空构造 `#Tag{}`、`#(...)`、`#{...}`、
+  `#f(...)`、裸 `#N`（不跟 `{`）。
+
+## 4. 实测复现矩阵（Validation Matrix）
+
+| 测试文件 | 测试场景描述 | 预期结果（修复后） | 当前实际结果（修复前） | 状态/备注 |
+| :--- | :--- | :--- | :--- | :--- |
+| `scripts/_ci_probe/p3_hash_const.aura` | `if a != #N { ... } else { ... }` | 编过，运行输出 `ne` | ❌ 3 条解析错误（首条误导） | 复现 |
+| `scripts/_ci_probe/p3b_stmt_headers.aura` | `if` + `while a < #N { a = a + 1 }` + `for` + 第二个 `if` | 编过，输出 `3`/`1`/`2`/`good` | ❌ 7 条解析错误 | 复现（`while` 是层①决定性用例） |
+| `scripts/_ci_probe/p3c_empty_block.aura` | `if 1 != #N { }`（**空块**） | 编过，输出 `ok` | ❌ 1 条 `expected '{' (got "io")`（`#N{}` 被当空构造吞掉） | 复现（纯前瞻救不了） |
+| 同上（加括号 `(#N)`） | `if a != (#N) { ... }` | 编过 | ✅ 编过 | 绕过路径 |
+| `#Column{ title = "x" }`（既有单测） | 真元数据构造 | 编过 | ✅ | 不误伤 |
+| `#Tag{}`（空构造） | 空元数据构造 | 编过 | ✅ | **前瞻必须保留此形态** |
+| `#N`（不跟 `{`） | 裸编译期常量 | 编过 | ✅ | 不误伤 |
+
+## 5. 修复方案（Fix Plan）
+
+> 2026-12-12 业主补充判据：「在 `{}` 内不可能出现 `#name{ Ident = xxx }`」——`{` 是不是**语句体**
+> 由**位置**决定，不由 `{` 里有什么决定。项目里已有逐字同构的先例，必须复用。
+
+- **修复位置**：`src/Parser/ExprParser.cpp:498-499`（主）；`src/Parser.h` + 五个语句头设置点（层①）；
+  `src/Parser/DeclParser.cpp:206`（声明前缀位，**保持现状 + 注释说明**）。
+
+### 5.1 层①：位置抑制（主判据）
+
+- **先例**：`suppressNamedRecordLiteral_`（bug #5，`src/Parser.h:263-268`）——「语句头抑制」：
+  `parseIfStmt` / `parseWhileStmt` / `parseForStmt` / `parseSyncForRest` / `else if`
+  在**语句头表达式**位置置位，防止 `Ident { Ident =`（record 字面量体）与语句体同形
+  （`used/5.aura` 的 `for v in ch26 { v26 = v }` 回归红线）。
+- **做法**：同一批 save/restore 点对 `#name{` 也生效 ⇒ 语句头位置的 `#name` **一律**落回裸名。
+- **配套前瞻**：`ExprParser.cpp:294-317` 里 record 字面量是「位置抑制 + 前瞻（`{ Ident =` / `{}`）」
+  配对；`#name{` 分支（`:498`）只是**漏了这对门禁**，补齐即可。
+
+### 5.2 层②：字段表前瞻（辅判据，兜底）
+
+未被层①抑制时：`peekAt(3)==Identifier && peekAt(4)==Assign` 或 `peekAt(3)==RBrace` ⇒ 构造；
+其余 ⇒ 裸名。**必须保留 `#Tag{}` 空构造**（`test_by_predicate.cpp` 的 `#H{}` 等十几处依赖）。
+
+### 5.3 歧义残留：**预期归零**
+
+- `#N {}`（空块）：纯前瞻会误判成空构造；层①在语句头拦下 ⇒ 正确。
+- `#N { x = 5 }`（块首赋值）：纯前瞻会误判成字段表；层①拦下 ⇒ 正确。
+- 实施后若仍有残留，必须列出「哪个语句的语句头没置位」，不得隐瞒。
+
+### 5.4 声明前缀位
+
+`DeclParser.cpp:206` 的 `t2 == LBrace` 只在**声明位置**触发（`#Tag{...}` 贴声明），
+**不存在**「`#N` + 语句块」歧义 ⇒ 保持现状 + 加注释，不为对称乱改。
+
+### 5.5 级联抑制
+
+本 bug 修复后该用例不再报错，级联自然消失；**其它**解析失败仍会级联（属 bug-118 的 E3 条目，另案）。
+
+## 6. 回归验证清单（Regression Checklist）
+
+- [ ] `p3_hash_const.aura` 编过且运行输出 `ne`
+- [ ] 元数据构造全量单测（`#Tag{...}` / `#Tag{}` / 注解器族）保持绿
+- [ ] `aura_tests` 全量基线不下降
+- [ ] `example/used/1-6.aura` 全量回归
+- [ ] `example/test.aura` md5 不变
+
+## 7. 附加资源与产物
+
+- **复现目录**：`scripts/_ci_probe/`（`p3_hash_const.aura`）
+- **来源报告**：`plan/COMPILER_ISSUES.md` §3
+
+---
+**当前状态**：2026-12-12 调研完成（待修复）
