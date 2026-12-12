@@ -3,7 +3,7 @@ type: bug_report
 module: runtime（channel / 协程事件循环）
 sub_module: `sync { spawn producer; spawn consumer }` 中容量满时的阻塞 `send` —— Windows 死锁 / Linux 静默 exit(0)
 status:
-  - pending_fix
+  - fixed
 severity:
   - critical
 discover_date: 2026-12-10
@@ -176,3 +176,64 @@ task<void> wait_all() {
 复现件：`.test/perf_suite.aura` 的 `bench_concurrent`（把 `n` 调回 20000）；
 本批探针：`scripts/_bug14x_probe/p144_channel.aura`（Windows 死锁）、
 `scripts/_bug14x_probe/p144b_consumer_first.aura`（对称形态：consumer 先跑，空 channel 阻塞 receive，Windows 亦死锁）。
+
+---
+
+## 7. 修复记录（2026-12-12，提交 `8f5709d` · **根治**）
+
+### 7.1 根因更正（推翻上一轮调研）
+
+上一轮把根因指向 `thread_channel.h` 的忙等是**错的**：`p144_channel` 用的是协程 `channel<T>`
+（`builtin/channel.h`），其 `send`/`receive` **本来就是真挂起**（`send_awaiter`/`recv_awaiter`）。
+真实缺口三处：
+
+1. **`sync_context.h:153-162`** —— `wait_all` 串行 `co_await tasks[i]` ⇒ `tasks[1..]` **从未提交**，
+   consumer 永不启动；
+2. **`channel.h:36-50` `try_flush`** —— 只在「sender + receiver **同时**挂起」时配对；
+   producer 有 buffer 空间时直接 push、**不唤醒已挂起的 receiver** ⇒ consumer 永远等不到；
+3. **`channel.h:66/86` `await_suspend`** —— 挂起后**再没有任何一方触发配对** ⇒ 永久挂起。
+
+### 7.2 方案（混合：并发驱动 + 配对唤醒 + 退出兜底）
+
+- **`task.h:315-333`** 新增 `yield_now()`（`yield_awaiter`）。依据：`task.h:215-228` 的
+  `await_suspend` 返回 handle（对称转移）⇒ `co_await t` 必然是「把 t 跑完」语义，
+  **无法**在 `wait_all` 里插「切下一个」⇒ 只能靠让出式轮转。`sync_context.h:143-146`
+  原文就写着「runtime 里没有任何『让出一次』awaiter」，这是补上那个缺口。
+- **`sync_context.h:153-230`** `wait_all` 并发化：有事件循环才并发（测试直接 `resume()`、
+  `sync thread` worker 线程必须回退串行，否则永远挂起）；全量提交 + `co_await yield_now()`
+  轮转 + 每轮重读 size（等待期间追加的任务也提交）；每 1024 轮取时钟实现 **30s 死锁诊断**。
+- **`channel.h`** 三处：`try_flush(skip)` 禁止 resume 自己（UB）、buffer 有数据时唤醒挂起 receiver、
+  `await_suspend` 改 `bool` 并把配对提前到挂起前（已配对则 `return false` 不挂起）。
+- **`task.cpp`** 退出兜底：`if (!handle.done())` ⇒ stderr 诊断 + `std::exit(1)`，不再静默 `return 0`。
+
+**不是「把死锁换成忙等」**：`yield_now` 是挂起（不占线程）——正常场景 27–39ms 完成，
+死锁场景 30s 后**报错退出**（rc=1），不是无限自旋。
+
+### 7.3 验证
+
+| 场景 | 结果 |
+|---|---|
+| `p144_channel`（20k > cap 4096） | `recv=20000 sum=199990000` / `done` / rc=0（原 45s 零输出） |
+| `p144b_consumer_first` | `sum=4950` / `done` / rc=0 |
+| **真死锁 `p144c_real_deadlock`** | 30s 后 rc=1 + `sync: deadlock detected — tasks are still suspended after 30s…`，指出出错行 |
+| `aura_tests` | 2023 / 2023 / 0 |
+| harness 三组 | PASS=21 |
+| `used/1..6` | 6/6 |
+| `perf_suite` `P11 channel` | 规模**放开 2000 → 20000**：`recv=20000 sum=199990000`；`P12 acc=72` 不变 |
+
+### 7.4 遗留（另立项）
+
+- `bounded_sync::wait_all`（`sync.h:71-81`）仍串行 —— `sync for`/`sync(max=N)` 任务彼此独立、
+  无 channel 互等，串行不死锁；并发化要重做 slot 晋升语义，风险 > 收益。
+- `activeCoroutines` 恒为 0（CodeGen 无写入方）⇒ U5 的「等计数归零」未启用。
+- `thread_channel.h` 忙等仍在（`sync thread` 场景跑在独立线程，阻塞无害）。
+- **Linux 分支未实测**（本机 Windows），仅代码审查 + 退出兜底保证。
+- 死锁超时固定 30s；如需可配置建议 `AURA_SYNC_DEADLOCK_TIMEOUT_MS`。
+
+### 7.5 附：一次事故与恢复
+
+实施中按原计划跑 `ASAN_Test.ps1`，其 Step 2 清空 `runtime/build` 并重配为 ASAN，中途取消后
+目录只剩 `CMakeFiles`（`CMakeCache.txt` 与 `libaura_rt.a` 丢失）。**未使用 `Remove-Item`**，
+而是原地 `cmake -S runtime -B runtime/build` 复用已写入的 Cache 恢复（常规模式，`ENABLE_ASAN=OFF`），
+并用恢复后的库完整复验。**教训**：ASAN 请用独立目录 `runtime/build-asan`，绝不碰 `runtime/build`；
+且**死锁类缺陷 ASAN 本就查不出来**（ASAN 查内存错误，死锁需 TSan 或超时检测）。
