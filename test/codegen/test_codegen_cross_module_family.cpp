@@ -344,7 +344,63 @@ TEST(CodeGenCrossModule, NonAliasedImportFunctionValue) {
 }
 
 // ============================================================
-// ⑦ 同上（红线）：**局部变量遮蔽**同名导入函数时**不许**加前缀
+// ⑥b bug-149：**别名** import 的函数名作为值被取用（`let f = a.twice`）
+//   修复前**两层**都缺：
+//     · Sema `inferMemberAccess` 没有导入别名分支 ⇒ object 是 alias 占位符号
+//       （`Variable` + `belongsToModule` + `ErrorSemType`，SemAnalyzer.cpp:404-411）
+//       ⇒ 一路落到函数末尾静默 ErrorSemType ⇒ let 的 containsErrorElement 提交点
+//       报出 bug-123 的**列表**兜底文案（`[int] = []`，与函数值无关）。
+//     · 即使带标注绕过 Sema（标注提供期望类型），CodeGen 的
+//       `genFnRefCallableObjValue` 只认 record 方法值 ⇒ 回退 `genMemberAccess`
+//       ⇒ 生成 `a->twice`（坏 C++）。
+//   本用例断言产物：必须走 `__fnval_N`（CallableObj 包装）且转发到 `a::twice()`。
+// ============================================================
+TEST(CodeGenCrossModule, AliasedImportFunctionValue) {
+    auto dir = cmfTempDir();
+    writeCmFile(dir, "modA.aura", kLibFn);
+    std::string entry = writeCmFile(dir, "modB.aura",
+        "import \"modA.aura\" as a\n"
+        "fun main(io: Io) {\n"
+        "    let f = a.twice\n"                       // 无标注：Sema 必须能推断出 FuncSemType
+        "    let g: fun(int) -> int = a.twice\n"      // 带标注：CodeGen 必须包装成 CallableObj
+        "    io.println(str(f(3)) + str(g(4)))\n"
+        "}\n");
+    Aura::DiagnosticEngine diag;
+    auto units = compileModuleGraph(entry, diag);
+    EXPECT_FALSE(diag.hasErrors());
+    // 诊断面回归：修复前的误导文案（bug-123 的列表兜底）不得再出现
+    EXPECT_FALSE(diagMentions(diag, "cannot infer element type from initializer"));
+    const Aura::CompileUnit* b = unitOf(units, "modB");
+    EXPECT_TRUE(b != nullptr);
+    if (b) {
+        EXPECT_TRUE(has(b->impl, "a::twice(a0)"));     // 包装体转发到别名命名空间
+        EXPECT_FALSE(has(b->impl, "a->twice"));        // 修复前的成员访问坏形态
+        EXPECT_FALSE(has(b->impl, "= a::twice;"));     // 裸限定名（未包装成 CallableObj）
+    }
+    std::filesystem::remove_all(dir);
+}
+
+// ============================================================
+// ⑥c bug-149 诊断面：别名命名空间的**拼错成员**要给「模块无此导出符号」，
+//   而不是漏到 let 的列表兜底文案（与调用形态 `a.nope()` 的文案同一句）。
+// ============================================================
+TEST(CodeGenCrossModule, AliasedImportMissingMemberDiagnostic) {
+    auto dir = cmfTempDir();
+    writeCmFile(dir, "modA.aura", kLibFn);
+    std::string entry = writeCmFile(dir, "modB.aura",
+        "import \"modA.aura\" as a\n"
+        "fun main(io: Io) {\n"
+        "    let f = a.nope\n"
+        "    io.println(str(f(3)))\n"
+        "}\n");
+    Aura::DiagnosticEngine diag;
+    (void)compileModuleGraph(entry, diag);
+    EXPECT_TRUE(diag.hasErrors());
+    EXPECT_TRUE(diagMentions(diag, "module 'a' has no exported symbol 'nope'"));
+    std::filesystem::remove_all(dir);
+}
+
+
 //   判据二重：① 静态类型不是函数类型（int）⇒ 不命中归属查询。
 //   （若只按名字判，`let twice = 5` 会被误加前缀 ⇒ 坏 C++。）
 // ============================================================

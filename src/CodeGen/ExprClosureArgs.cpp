@@ -1,6 +1,9 @@
 #include "CodeGen.h"
 #include "../Sema/BuiltinRegistry.h"
 #include "../Sema/SemType.h"
+// bug-149：别名 import 成员值的判据要读 `CodeGenImport::exports->funcs/ctors`
+//（CodeGen.h 对 ModuleExports 只有前置声明 ⇒ 必须拿到完整定义，与 CodeGen.cpp 同源）。
+#include "../Module/ModuleManager.h"
 #include <algorithm>
 #include <functional>
 #include <sstream>
@@ -231,9 +234,17 @@ std::string CodeGenerator::genErasedWrap(const ErasedWrapSpec& spec) {
         } else {
             // 零捕获：转发具名函数 / 构造器
             // bug-147 遗留：`fnNs` 非空（非别名 import）时拼 `ns::` + safeName(name)
+            // bug-149：kind2（构造器引用）也要带 `fnNs::` —— 别名 import 的构造器值
+            //   `let k = lib.Box` 的 C++ 转发名是 `lib::Box_ctor`（依赖模块为 record 生成
+            //   静态工厂，与调用形态 `lib.Box(7)` → `lib::Box_ctor(7)` 同源，
+            //   见 ExprMethodCall.cpp:1006-1012）。kind2 原只由本模块 record 名命中
+            //   （`registeredTypes_`），`fnNs` 恒空 ⇒ 加前缀是纯扩展、零回归。
+            //   （注：别名 ctor 值目前在 Sema 侧还不可达 —— 符号被抢占，见 bug-152；
+            //    本处改动是让 CodeGen 面在 Sema 修好后无需二次改动。）
+            const std::string nsFwd = spec.fnNs.empty() ? "" : spec.fnNs + "::";
             std::string fwd = spec.kind == 2
-                ? safeName(spec.fnCppName) + "_ctor"
-                : (spec.fnNs.empty() ? "" : spec.fnNs + "::") + namedFnCppName(spec.fnCppName);
+                ? nsFwd + safeName(spec.fnCppName) + "_ctor"
+                : nsFwd + namedFnCppName(spec.fnCppName);
             oss << indentStr() << "static " << retCpp << " __invoke(" << base
                 << "* __self";
             for (size_t i = 0; i < paramCpp.size(); ++i)
@@ -388,9 +399,11 @@ std::string CodeGenerator::genCallableObjValueWrap(const ErasedWrapSpec& spec) {
         indentLevel_--;
         oss << indentStr() << "}\n";
     } else {
-        const std::string fwd = spec.kind == 2 ? safeName(spec.fnCppName) + "_ctor"
-                                         : (spec.fnNs.empty() ? "" : spec.fnNs + "::")
-                                           + namedFnCppName(spec.fnCppName);
+        // bug-149：kind2 同样带 `fnNs::`（别名 import 的构造器值 = `lib::Box_ctor`），
+        //   与上方 genErasedWrap 的同一处拼接保持**逐字同构**（两处都必须改）。
+        const std::string nsFwd = spec.fnNs.empty() ? "" : spec.fnNs + "::";
+        const std::string fwd = spec.kind == 2 ? nsFwd + safeName(spec.fnCppName) + "_ctor"
+                                         : nsFwd + namedFnCppName(spec.fnCppName);
         oss << indentStr() << "static " << retCpp << " __invoke(" << base << "* __self";
         for (size_t i = 0; i < paramCpp.size(); ++i)
             oss << ", " << paramCpp[i] << " a" << i;
@@ -596,6 +609,41 @@ std::string CodeGenerator::genFnRefCallableObjValue(const ASTNode& init, Functio
         }
         else return "";
     } else if (auto* ma = dynamic_cast<const MemberAccessExpr*>(&init)) {
+        // ---- bug-149：别名 import 的**命名空间成员作为值**（`let f = lib.double` /
+        //   `let k = lib.Box`）----
+        //   调用形态 `lib.double(3)` / `lib.Box(7)` 是 MethodCallExpr，走 genMethodCall 的
+        //   `::` 通路（ExprMethodCall.cpp:519-570 / 1006-1012），从不经过这里；而本函数
+        //   此前只认「record 方法值」（下面那个 RecordSemType 分支）⇒ 别名成员落到末尾
+        //   `return ""`，调用方回退 genExpr ⇒ genMemberAccess 生成 `lib->double_`
+        //   （Sema 修好类型后即可暴露的坏 C++，与 bug-147 §9.2 修的非别名形态同源）。
+        //   判据：object 是**生成期命名空间集合**里的名字（`importNsNames_`：别名或非别名
+        //   模块名，CodeGen.cpp:428-434）+ 该成员在该 import 的 exports 里确有函数/构造
+        //   ⇒ 与 Sema（inferMemberAccess 的别名分支，产出 FuncSemType）合起来是双通道；
+        //   `init.inferredType` 已在函数入口断言为 FuncSemType，影子变量不会进来。
+        //   C++ 形态：`namespace lib = aura_mod_<mod>;` 已由 CodeGen.cpp:430-435 生成，
+        //   所以 `lib::double_` / `lib::Box_ctor` 直接可用。
+        if (auto* mid = dynamic_cast<const Identifier*>(ma->object.get())) {
+            if (importNsNames_.contains(mid->name)) {
+                for (const auto& imp : imports_) {
+                    if (imp.isBuiltin || !imp.exports || imp.alias != mid->name) continue;
+                    if (imp.exports->funcs.contains(ma->member)) {
+                        sp.kind = 1;
+                        sp.fnNs = mid->name;
+                        sp.fnCppName = ma->member;
+                    } else if (imp.exports->ctors.contains(ma->member)) {
+                        sp.kind = 2;              // `_ctor` 静态工厂转发
+                        sp.fnNs = mid->name;      // kind2 的拼接处已带 fnNs（见 :392 一带）
+                        sp.fnCppName = ma->member;
+                    } else {
+                        continue;
+                    }
+                    return genCallableObjValueWrap(sp);
+                }
+                // 别名命名空间但该成员不是导出函数/构造（类型名 / 拼错）→ 保持原样：
+                // 交给下游（genMemberAccess / Sema）的既有报错面，不在本函数造二次语义。
+                return "";
+            }
+        }
         auto* ro = ma->object && ma->object->inferredType
             ? dynamic_cast<const RecordSemType*>(ma->object->inferredType) : nullptr;
         if (!ro) return "";

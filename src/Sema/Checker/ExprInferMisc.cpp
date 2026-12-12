@@ -33,6 +33,51 @@ std::unique_ptr<SemType> SemAnalyzer::inferMemberAccess(const MemberAccessExpr& 
             }
         }
     }
+    // ---- bug-149：别名 import 的**命名空间成员作为值**取用（`let f = lib.double`）----
+    //   🔴 为什么此前完全缺失：调用形态 `lib.double(3)` 是 MethodCallExpr，走
+    //      inferMethodCall 的 import 命名空间分支（CallInfer.cpp:566-595，直接
+    //      `lookupGlobal("lib.double")` 并校验实参），**从不经过本函数**；而 MemberAccess
+    //      形态此前没有任何分支认「导入别名」——object 是 importExports 注册的占位符号
+    //      （`kind=Variable` + `belongsToModule=alias` + `type=ErrorSemType`，
+    //      SemAnalyzer.cpp:404-411）⇒ 一路落到本函数末尾「接口类型或其他」的静默
+    //      `ErrorSemType` ⇒ 被 let 的 containsErrorElement 提交点拦截，报出 bug-123 的
+    //      **列表**兜底文案（`[int] = []`，与函数值毫无关系，极具误导性）。
+    //   🔴 判据同源：`belongsToModule` 只由 importExports 的别名注册写入（全仓唯一写入点
+    //      SemAnalyzer.cpp:408），且 inferMethodCall 的调用形态用**同一句**判据
+    //      （CallInfer.cpp:569）⇒ 取值面与调用面口径一致。作用域敏感：局部影子
+    //      `let lib = ...` 时 lookup 先命中局部符号（belongsToModule 为空）⇒ 不进本分支。
+    //   ⚠️ 只处理**函数/方法**（含「ctor 的 Function 符号确实存在」的形态）。别名 ctor 当前
+    //      被 types 段的同名 TypeAlias 抢占、Function 符号并未注册成功（独立缺陷 bug-152），
+    //      所以 `let k = lib.Box` 仍走本分支之外的静默路径 —— 不在本缺陷范围。
+    //      类型名成员（`lib.Pt`）**故意不动**：跨模块 enum 变体访问 `lib.Color.Red` 的
+    //      object 正是 `lib.Color`，此处置干净报错会把一个**合法写法**判死
+    //      （该形态当前由 CodeGen 侧缺陷影响，属独立议题，见 bug-151）。
+    if (auto* id = dynamic_cast<const Identifier*>(e.object.get())) {
+        auto* objSym = symtab_.lookup(id->name);
+        if (objSym && !objSym->belongsToModule.empty()) {
+            auto* imported = symtab_.lookupGlobal(id->name + "." + e.member);
+            if (imported && (imported->kind == SymKind::Function
+                             || imported->kind == SymKind::Method)) {
+                // 与 inferIdentifier 的 Function 分支同构（ExprInfer.cpp:167-174）：
+                // 符号表里已有完整签名 ⇒ 直接物化 FuncSemType 供一等化消费。
+                auto ft = std::make_unique<FuncSemType>();
+                for (auto& p : imported->params)
+                    ft->paramTypes.push_back(p.type ? p.type->clone() : ErrorSemType::make());
+                ft->returnType = imported->type ? imported->type->clone() : NoneSemType::make();
+                ft->throws = imported->throws;
+                return ft;
+            }
+            if (!imported) {
+                // 拼错的成员：与调用形态同款文案（CallInfer.cpp:592），不再静默
+                // 漏到「列表元素类型」兜底（那是本缺陷最误导的一面）。
+                error(e, "module '" + id->name + "' has no exported symbol '"
+                         + e.member + "'");
+                return ErrorSemType::make();
+            }
+            // 其余种类（TypeAlias / Interface 类型名）保持既有静默路径：
+            // 由下游（enum 变体访问 / 类型位置）自行判定，本缺陷不介入。
+        }
+    }
     auto objType = inferExpr(*e.object);
     if (auto* rec = dynamic_cast<const RecordSemType*>(objType.get())) {
         for (auto& f : rec->fields) {
