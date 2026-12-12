@@ -1,4 +1,5 @@
 #include "Sema/SemAnalyzer.h"
+#include "../BuiltinRegistry.h"
 
 namespace Aura {
 
@@ -63,6 +64,58 @@ std::unique_ptr<SemType> SemAnalyzer::inferMemberAccess(const MemberAccessExpr& 
         error(e, "enum type '" + variantEnum->name + "' has no variant '" + e.member + "'");
         return ErrorSemType::make();
     }
+    // ---- bug-154：**内置模块**的成员作为值（`let f = math.sqrt` / `let f = m.sqrt`）----
+    //   内置模块名/别名**不在符号表**（`importExports` 只管用户模块；builtin 的解析在
+    //   inferMethodCall 里直接查 BuiltinRegistry，见 CallInfer.cpp:597-631）⇒ 若不管，
+    //   `inferExpr(object)` 会先报 `undefined identifier 'math'` —— 而模块明明导入了，
+    //   这条文案纯属误导。
+    //   ⇒ 在 object 推断**之前**拦截，把成员解析成 builtin 全局函数的 `FuncSemType`
+    //   （CodeGen 侧的转发名与调用形态**同源**：`<模块或别名>::<member>`，
+    //   即 `.cpp` 顶部的 `namespace math = aura_rt::math;`）。
+    //   ⚠️ 只支持「参数/返回类型全具体」的**唯一**条目：
+    //     · builtin 注册表按 (全名, 实参个数) 选重载，而「作为值」没有实参 ⇒ 重载无法消歧；
+    //     · 泛型参数（`[T]` / `T`）无法物化成具体签名 ⇒ CodeGen 侧也包装不了。
+    //   两种情况都直接报**准确**诊断（不静默、不生成坏 C++），这正是本缺陷的兜底边界。
+    if (auto* id = dynamic_cast<const Identifier*>(e.object.get())) {
+        std::string builtinMod;
+        if (auto aliasIt = builtinModuleAliases_.find(id->name);
+            aliasIt != builtinModuleAliases_.end())
+            builtinMod = aliasIt->second;
+        else if (BuiltinRegistry::get().hasModulePrefix(id->name))
+            builtinMod = id->name;
+        if (!builtinMod.empty()) {
+            const std::string fq = builtinMod + "." + e.member;
+            const auto cands = BuiltinRegistry::get().listFunctions(fq);
+            if (cands.empty()) {
+                error(e, "module '" + builtinMod + "' has no exported symbol '"
+                         + e.member + "'");
+                return ErrorSemType::make();
+            }
+            if (cands.size() > 1) {
+                error(e, "builtin function '" + fq + "' is overloaded; its value form is "
+                         "not supported — call it directly");
+                return ErrorSemType::make();
+            }
+            const auto* fn = cands.front();
+            auto ft = std::make_unique<FuncSemType>();
+            bool concrete = true;
+            for (auto& p : fn->params) {
+                auto pt = semTypeFromAuraName(p.typeName);
+                if (dynamic_cast<const ErrorSemType*>(pt.get())) concrete = false;
+                ft->paramTypes.push_back(std::move(pt));
+            }
+            auto rt = semTypeFromBuiltinReturn(fn->returns);
+            if (dynamic_cast<const ErrorSemType*>(rt.get())) concrete = false;
+            ft->returnType = std::move(rt);
+            ft->throws = fn->throws;
+            if (!concrete) {
+                error(e, "builtin function '" + fq + "' has a generic parameter; its value "
+                         "form is not supported — call it directly");
+                return ErrorSemType::make();
+            }
+            return ft;
+        }
+    }
     // ---- bug-149：别名 import 的**命名空间成员作为值**取用（`let f = lib.double`）----
     //   🔴 为什么此前完全缺失：调用形态 `lib.double(3)` 是 MethodCallExpr，走
     //      inferMethodCall 的 import 命名空间分支（CallInfer.cpp:566-595，直接
@@ -103,6 +156,22 @@ std::unique_ptr<SemType> SemAnalyzer::inferMemberAccess(const MemberAccessExpr& 
                 error(e, "module '" + id->name + "' has no exported symbol '"
                          + e.member + "'");
                 return ErrorSemType::make();
+            }
+            // ---- bug-152：别名 import 的**构造函数**作为值（`let k = lib.Box`）----
+            //   别名 ctor 在符号表里的形态是「TypeAlias + ctorDeclared」（`importExports`
+            //   的 ctor 段与 types 段共用同一个 TypeAlias 符号，见 SemAnalyzer.cpp 的
+            //   ctorSymName 合并）⇒ 与 `inferIdentifier` 的 TypeAlias 分支
+            //   （ExprInfer.cpp:179-192）**同构**地物化 ctor 签名的 FuncSemType。
+            //   非 ctor 的普通类型名**不在此列**（继续走下面的静默路径，理由见下方注释）。
+            if (imported->kind == SymKind::TypeAlias && imported->ctorDeclared) {
+                auto ft = std::make_unique<FuncSemType>();
+                for (auto& p : imported->ctorParams)
+                    ft->paramTypes.push_back(p.type ? p.type->clone() : ErrorSemType::make());
+                const SemType* ret = imported->ctorReturnType ? imported->ctorReturnType.get()
+                                                             : imported->type.get();
+                ft->returnType = ret ? ret->clone() : NoneSemType::make();
+                ft->throws = imported->throws;
+                return ft;
             }
             // 其余种类（TypeAlias / Interface 类型名）保持既有静默路径：
             // 由下游（enum 变体访问 / 类型位置）自行判定，本缺陷不介入。

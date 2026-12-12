@@ -636,6 +636,21 @@ std::string CodeGenerator::genFnRefCallableObjValue(const ASTNode& init, Functio
         //   C++ 形态：`namespace lib = aura_mod_<mod>;` 已由 CodeGen.cpp:430-435 生成，
         //   所以 `lib::double_` / `lib::Box_ctor` 直接可用。
         if (auto* mid = dynamic_cast<const Identifier*>(ma->object.get())) {
+            // ---- bug-154：**内置模块**的成员作为值（`let f = math.sqrt` / `m.sqrt`）----
+            //   与用户模块别名成员同构：CodeGen 在 .cpp 顶部为 builtin 生成
+            //   `namespace math = aura_rt::math;`（无别名）或 `namespace m = aura_rt::math;`
+            //   （有别名，CodeGen.cpp:419-435）⇒ 转发名就是 `math::sqrt` / `m::sqrt`，
+            //   与调用形态 `math.sqrt(9.0)` 生成的 C++ 名**逐字相同**（同一条 `::` 通路）。
+            //   ⚠️ 必须先于下面「用户模块别名」的循环：那里以 `imp.exports` 非空为前提，
+            //   builtin 的 exports 恒为 nullptr（`importExports` 不处理 builtin）。
+            for (const auto& imp : imports_) {
+                if (!imp.isBuiltin) continue;
+                if (mid->name != imp.modName && mid->name != imp.alias) continue;
+                sp.kind = 1;
+                sp.fnNs = mid->name;
+                sp.fnCppName = ma->member;
+                return genCallableObjValueWrap(sp);
+            }
             if (importNsNames_.contains(mid->name)) {
                 for (const auto& imp : imports_) {
                     if (imp.isBuiltin || !imp.exports || imp.alias != mid->name) continue;

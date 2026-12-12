@@ -212,6 +212,16 @@ public:
         return false;
     }
 
+    // bug-154：按**全名**列出所有重载条目（不按实参个数过滤）。
+    //   为什么需要：`findFunction` 必须给 argCount 才能选重载，而「内置函数作为值」
+    //   （`let f = math.sqrt`）没有实参 ⇒ 需要先拿到候选全集，再由调用方判「唯一」。
+    std::vector<const BuiltinGlobalFn*> listFunctions(const std::string& name) const {
+        std::vector<const BuiltinGlobalFn*> out;
+        for (auto& f : functions_)
+            if (f.name == name) out.push_back(&f);
+        return out;
+    }
+
     // 内置接口声明（interfaces.aurai），SemAnalyzer::declareTopLevel 注册符号用
     const std::vector<std::unique_ptr<InterfaceDecl>>& auraiInterfaces() const {
         return auraiInterfaces_;

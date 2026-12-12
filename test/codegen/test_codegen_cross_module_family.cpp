@@ -519,6 +519,89 @@ TEST(CodeGenCrossModule, NonAliasedImportCtorValue) {
     std::filesystem::remove_all(dir);
 }
 
+// ============================================================
+// ⑥h bug-152：**别名** import 的构造函数作为值（`let k = a.C`）
+//   修复前（**Sema 侧**，与 ⑥g 的 CodeGen 断点不同）：`types` 段先把 `a.C` 注册成
+//   TypeAlias，ctors 段的 `importFuncSymbol("a.C")` 被 `defineGlobal` 以「不同种类」
+//   拒绝 ⇒ 符号上 `ctorDeclared=false` ⇒ bug-149 的别名成员分支（只认 Function/Method）
+//   不介入 ⇒ 静默 `ErrorSemType` ⇒ 报 bug-123 的**列表**兜底文案。
+//   修复后：ctor 段改为合并进 `qualified(name)` 的 TypeAlias + 别名分支补「TypeAlias +
+//   ctorDeclared ⇒ FuncSemType(ctor 签名)」⇒ kind2 `_ctor` 转发。
+//   ⚠️ C++ 类型是 `a::C*`（alias 形态，impl 侧的 `namespace a = aura_mod_modA;` 可见）。
+// ============================================================
+TEST(CodeGenCrossModule, AliasedImportCtorValue) {
+    auto dir = cmfTempDir();
+    writeCmFile(dir, "modA.aura", kLibCtor);
+    std::string entry = writeCmFile(dir, "modB.aura",
+        "import \"modA.aura\" as a\n"
+        "fun main(io: Io) {\n"
+        "    let k = a.C\n"
+        "    let b = k(7)\n"
+        "    io.println(str(b.v))\n"
+        "}\n");
+    Aura::DiagnosticEngine diag;
+    auto units = compileModuleGraph(entry, diag);
+    EXPECT_FALSE(diag.hasErrors());
+    // 诊断面：修复前那条误导文案（列表兜底）不得再出现
+    EXPECT_FALSE(diagMentions(diag, "cannot infer element type from initializer"));
+    const Aura::CompileUnit* b = unitOf(units, "modB");
+    EXPECT_TRUE(b != nullptr);
+    if (b) {
+        EXPECT_TRUE(has(b->impl, "CallableObj<a::C*, int32_t>*"));
+        EXPECT_TRUE(has(b->impl, "a::C_ctor(a0)"));           // kind2 `_ctor` 转发
+        EXPECT_FALSE(has(b->impl, "a->C_ctor"));              // 修复前的成员访问坏形态
+    }
+    std::filesystem::remove_all(dir);
+}
+
+// ============================================================
+// ⑥i bug-154：**内置模块**的成员作为值（`let f = m.sqrt`）
+//   修复前：builtin 模块名/别名**不在符号表**（`importExports` 只管用户模块）⇒
+//   `inferIdentifier("m")` 报 `undefined identifier 'm'` —— 模块明明导入了，纯误导。
+//   修复后：Sema 物化 FuncSemType（唯一且全具体）+ CodeGen kind1 转发
+//   `<模块/别名>::<member>`（与调用形态同一个 C++ 名）。
+// ============================================================
+TEST(CodeGenCrossModule, BuiltinModuleMemberAsValue) {
+    auto dir = cmfTempDir();
+    std::string entry = writeCmFile(dir, "modB.aura",
+        "import math as m\n"
+        "fun main(io: Io) {\n"
+        "    let f = m.sqrt\n"
+        "    io.println(str(f(9.0)))\n"
+        "}\n");
+    Aura::DiagnosticEngine diag;
+    auto units = compileModuleGraph(entry, diag);
+    EXPECT_FALSE(diag.hasErrors());
+    EXPECT_FALSE(diagMentions(diag, "undefined identifier"));
+    const Aura::CompileUnit* b = unitOf(units, "modB");
+    EXPECT_TRUE(b != nullptr);
+    if (b) {
+        EXPECT_TRUE(has(b->impl, "m::sqrt(a0)"));                    // kind1 转发（别名形态）
+        EXPECT_TRUE(has(b->impl, "CallableObj<double, double>*"));   // Aura float → double
+        EXPECT_FALSE(has(b->impl, "m->sqrt"));                       // 通用成员访问坏形态
+    }
+    std::filesystem::remove_all(dir);
+}
+
+// ============================================================
+// ⑥j bug-154 诊断面：builtin 模块的**拼错成员**要给模块级文案，
+//   而不是 `undefined identifier '<别名>'`（那会让人以为模块没导入）。
+// ============================================================
+TEST(CodeGenCrossModule, BuiltinModuleMemberMissingDiagnostic) {
+    auto dir = cmfTempDir();
+    std::string entry = writeCmFile(dir, "modB.aura",
+        "import math as m\n"
+        "fun main(io: Io) {\n"
+        "    let f = m.nope\n"
+        "    io.println(str(f(9.0)))\n"
+        "}\n");
+    Aura::DiagnosticEngine diag;
+    (void)compileModuleGraph(entry, diag);
+    EXPECT_TRUE(diag.hasErrors());
+    EXPECT_TRUE(diagMentions(diag, "module 'math' has no exported symbol 'nope'"));
+    std::filesystem::remove_all(dir);
+}
+
 
 // ============================================================
 // ⑦ 同上（红线）：**局部变量遮蔽**同名导入函数时**不许**加前缀

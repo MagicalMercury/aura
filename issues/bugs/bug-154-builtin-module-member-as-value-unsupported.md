@@ -3,7 +3,7 @@ type: bug_report
 module: src/Sema（表达式推断）
 sub_module: **内置模块**的成员作为值取用（`let f = math.sqrt` / `let f = m.sqrt`）—— 别名与非别名都报 `undefined identifier`
 status:
-  - pending_fix
+  - fixed
 severity:
   - low
 discover_date: 2026-12-12
@@ -16,7 +16,7 @@ tags:
   - missing-feature
 ---
 
-# [ ] bug-154 —— 内置模块成员作为值整体未支持（`math.sqrt` / `m.sqrt` 都 `undefined identifier`）
+# [x] bug-154 —— 内置模块成员作为值整体未支持（`math.sqrt` / `m.sqrt` 都 `undefined identifier`）
 
 > **一句话摘要**：`let f = math.sqrt` 报 `undefined identifier 'math'`；
 > 写成 `import math as m` 之后的 `let f = m.sqrt` 报 `undefined identifier 'm'`。
@@ -96,6 +96,88 @@ error: undefined function 'f'
 ## 6. 复现探针
 
 - `scripts/_bug14x_probe/b149_builtin_alias.aura` / `b149_builtin_plain.aura`
+  / `b154_call_plain.aura` / `b154_call_alias.aura`（调用形态回归）/ `b154_abs_value.aura`
 
 ---
-**当前状态**：`2026-12-12` 已登记，**pending_fix**（bug-149 批次只登记不修）
+
+## 8. 修复记录（2026-12-12，批 2）—— **做完整版**（未停在诊断层）
+
+### 8.1 工程量评估（先评估后动手，结论：可控）
+
+| 需要的零件 | 现状 | 结论 |
+| :--- | :--- | :--- |
+| builtin 的 C++ 名 | `.cpp` 顶部已生成 `namespace math = aura_rt::math;`（`CodeGen.cpp:419-435`），调用形态走 `::` ⇒ 转发名与调用**逐字同源** | ✅ 无需新映射 |
+| runtime 实际符号 | `runtime/builtin/math.h:23` `inline double sqrt(double)` 在 `aura_rt::math` | ✅ 直接可用 |
+| 函数签名 → SemType | `semTypeFromAuraName(typeName)`（参数）+ `semTypeFromBuiltinReturn(returns)`（返回）都已存在 | ✅ 复用 |
+| 重载消歧 | `findFunction` 按**实参个数**选条目，而「作为值」没有实参 | ⚠️ 需新增「按全名列候选」接口 |
+| 泛型参数（`[T]`/`T`） | 注册表只存类型名字符串 | ⚠️ 无法物化 ⇒ 给明确诊断 |
+
+⇒ 结论：完整实现约 80 行，**做完整版**；只剩「重载 / 泛型」两种不可支持面给诊断。
+
+### 8.2 改动（3 文件）
+
+1. **`src/Sema/BuiltinRegistry.h`**：新增
+   `std::vector<const BuiltinGlobalFn*> listFunctions(const std::string& name)` ——
+   按全名列**所有**重载条目（`findFunction` 必须给 argCount，作为值给不出）。
+2. **`src/Sema/Checker/ExprInferMisc.cpp`**（`inferMemberAccess`，在 bug-149 的别名分支**之前**）：
+   - 判据：`e.object` 是 Identifier，且 `builtinModuleAliases_` 命中（`import math as m`）
+     或 `BuiltinRegistry::hasModulePrefix(name)`（非别名 `import math`）；
+   - 取 `listFunctions("<模块>.<member>")`：
+     - 0 个 ⇒ `module '<mod>' has no exported symbol '<member>'`（模块级文案，
+       不再是误导的 `undefined identifier`）；
+     - >1 个 ⇒ `builtin function '<fq>' is overloaded; its value form is not supported — call it directly`；
+     - 1 个 ⇒ 用 `semTypeFromAuraName` / `semTypeFromBuiltinReturn` 物化 `FuncSemType`；
+       任一参数/返回转不出（泛型/未知）⇒ `builtin function '<fq>' has a generic parameter;
+       its value form is not supported — call it directly`（**绝不静默、绝不产坏 C++**）。
+   - ⚠️ 位置必须在 `inferExpr(*e.object)` **之前**：否则 `inferIdentifier("math")` 会先报
+     `undefined identifier 'math'`（模块明明导入了，纯误导）。
+   - 用 `builtinModuleAliases_` 而不是符号表：builtin 模块名/别名**根本不是符号**
+     （`importExports` 只管用户模块）。
+3. **`src/CodeGen/ExprClosureArgs.cpp`**（`genFnRefCallableObjValue` 的 MemberAccess 分支）：
+   在「用户模块别名成员」循环**之前**加 builtin 分支 ——
+   `imp.isBuiltin && (object 名 == imp.modName || == imp.alias)` ⇒ kind1 转发
+   `sp.fnNs = 该名`，产物 `<math|m>::sqrt(a0)`（与调用形态同一个 C++ 名）。
+   必须先于此前的循环：那里以 `imp.exports` 非空为前提，builtin 的 exports 恒为 nullptr。
+
+### 8.3 判据（全部实测，2026-12-12）
+
+| 形态 | 期望 | 实测 |
+| :--- | :--- | :--- |
+| `import math as m` + `let f = m.sqrt` → `f(9.0)` | 3 | ✅ `bsqrt=3` |
+| `import math` + `let f = math.sqrt` → `f(9.0)` | 3 | ✅ `bsqrt_plain=3` |
+| **调用形态不回归**：`math.sqrt(16.0)` | 4 | ✅ `call_plain=4` |
+| **调用形态不回归**：`m.sqrt(25.0)` | 5 | ✅ `call_alias=5` |
+| `let f = m.abs` → `f(-3.0)`（abs 也是具体签名） | 3 | ✅ `abs=3` |
+| `m.nope`（拼错成员） | 模块级文案 | ✅ 单测 `BuiltinModuleMemberMissingDiagnostic` |
+| 新增单测 `BuiltinModuleMemberAsValue` | `m::sqrt(a0)` + `CallableObj<double, double>*` + 不含 `m->sqrt` | ✅ |
+
+### 8.4 未覆盖面（如实记录，防御已就位但无样例可测）
+
+- **重载诊断**与**泛型诊断**两分支已实现，但**缺可实测的样例**：
+  - 重载 builtin 的样例只找到 `sync.Channel`（两个重载：`(cap:int)` / `()`，且返回
+    `sync.Channel<T>` 泛型）；而 `import sync` 不是合法模块名（`sync` 是关键字，
+    parser 直接报 `expected string literal or identifier after 'import'`）⇒ 构造不出探针。
+  - 结论：这两条分支保持「防御性实现 + 代码评审可见」，但要真正覆盖需要先弄清
+    `sync.Channel` 的导入名（可能是 `channel` + 全名 `sync.Channel` 的组合），属**测试补强**任务，
+    不影响本缺陷的可支持面。
+- 支持面边界：只有「**唯一** 且参数/返回**全具体**」的 builtin 函数可作为值。
+  这是设计选择（不给坏 C++），不是遗漏。
+
+### 8.5 ⚠️ 顺带发现的**独立**既有缺陷（已登记 bug-156，不在本批）
+
+`path.join("x", "y")`（字符串首参）⇒ 产物 `path::join(GcString*, GcString*)`，而
+`runtime/builtin/path.h:93-126` 的 join 重载**首参恒为 `const Path&`** ⇒ g++ 无匹配重载。
+判定依据：该调用走 `MethodCallExpr`（不经本缺陷改的两条路径）；首参是 Path 的形态
+（`path.join(path.new("/tmp"), "docs")` ⇒ `/tmp\docs`）正常；本批 A/B 24/24 逐字节相同。
+⇒ 见 **bug-156**（修复方向：把 bug-38 的 `ioPathWrap` 判据从「Io 方法」扩展到
+「形参类型是 `Path` 的 builtin 函数」）。
+
+### 8.6 回归
+
+`aura_tests` **2050/2050**（2048 + 本缺陷 2 个用例）；`used` 6/6；产物 md5 **22/22**；
+`example/test.aura` md5 不变；`mfnv_*` 四探针不变；跨模块 `m3`/`m5`/`m6b`/`mlegacy_b`
+与旧编译器现场产物 **24/24 文件逐字节相同**（A/B；另用旧编译器复核 `b149_builtin_alias`
+仍报 `undefined identifier 'm'` ⇒ 正控成立）。
+
+---
+**当前状态**：`2026-12-12` **已修复**（完整版：builtin 成员值可一等化；重载/泛型给明确诊断）

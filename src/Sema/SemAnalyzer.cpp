@@ -363,25 +363,42 @@ void SemAnalyzer::importExports(const std::string& alias, const ModuleExports& e
     //      `undefined function 'C'`。
     //   ⚠️ 别名形态（alias 非空）**一字不改**：符号名是独立的 `lib.C`（不与类型符号撞名），
     //      且 CallInfer 的 import 命名空间分支按 Function 符号查 `lib.C` 已完成校验。
+    //   🔴 bug-152（2026-12-12）：上面那句「别名不撞名」**不成立** —— `exports.types` 段
+    //      早已把 `alias + "." + name`（即 `lib.Box`）注册成 TypeAlias 了 ⇒ 这里的
+    //      `importFuncSymbol("lib.Box")` 同样撞「不同种类」⇒ 被 `defineGlobal` 拒绝
+    //      ⇒ `ctorDeclared/ctorParams/ctorReturnType` **从未落到符号上** ⇒
+    //      `let k = lib.Box`（构造器**作为值**）在 bug-149 的别名成员分支里只看到一个
+    //      「没有 ctor 信息的 TypeAlias」⇒ 静默 `ErrorSemType` ⇒ bug-123 的列表兜底文案。
+    //      ⇒ 合并分支改为**两种形态共用**，目标符号名统一取 `qualified(name)`。
+    //      ✅ 调用形态零影响：`lib.Box(7)` 命中的本来就是 TypeAlias
+    //      （`CallInfer.cpp:573-574` 直接 `return imported->type->clone()`），
+    //      补 ctor 信息不改变该分支的行为。
+    //      ⚠️ ctorParams / ctorReturnType **要** qualify（别名形态 ⇒ `lib::Box`），与 types 段
+    //      对 `sym.type` 的处理（`:327`）同口径。实测依据：不 qualify 时 canonicalName 是
+    //      导出侧裸名 `Box`，而消费它的 CodeGen `recordCppName` 对**别名** import 要求入参
+    //      已带 `alias::` 前缀（`importedRecordNs` 按 `imp.alias != alias` 匹配）⇒ 补不上
+    //      ⇒ 仍生成 `CallableObj<Box*, …>` 坏 C++。ctor 签名只用于「函数值物化」，产物恒在
+    //      函数体（impl 侧，`namespace lib = aura_mod_x;` 可见）⇒ `lib::Box` 合法。
     for (auto& [name, f] : exports.ctors) {
-        if (alias.empty()) {
-            if (Symbol* tsym = symtab_.lookupGlobal(name);
-                tsym && tsym->kind == SymKind::TypeAlias) {
-                tsym->ctorParams.clear();
-                for (auto& p : f.params) {
-                    SymParam sp;
-                    sp.name = p.name;
-                    sp.type = p.type ? p.type->clone() : nullptr;
-                    if (p.defaultExpr) { sp.defaultExpr = p.defaultExpr->clone(); sp.hasDefault = true; }
-                    tsym->ctorParams.push_back(std::move(sp));
-                }
-                tsym->ctorReturnType = f.returnType ? f.returnType->clone() : nullptr;
-                tsym->throws = f.throws;
-                tsym->ctorDeclared = true;   // 无参构造函数 params 为空，须独立标志
-                continue;
+        const std::string ctorSymName = qualified(name);
+        if (Symbol* tsym = symtab_.lookupGlobal(ctorSymName);
+            tsym && tsym->kind == SymKind::TypeAlias) {
+            tsym->ctorParams.clear();
+            for (auto& p : f.params) {
+                SymParam sp;
+                sp.name = p.name;
+                sp.type = p.type ? p.type->clone() : nullptr;
+                if (sp.type) qualifyRecordTypes(sp.type, alias);
+                if (p.defaultExpr) { sp.defaultExpr = p.defaultExpr->clone(); sp.hasDefault = true; }
+                tsym->ctorParams.push_back(std::move(sp));
             }
+            tsym->ctorReturnType = f.returnType ? f.returnType->clone() : nullptr;
+            if (tsym->ctorReturnType) qualifyRecordTypes(tsym->ctorReturnType, alias);
+            tsym->throws = f.throws;
+            tsym->ctorDeclared = true;   // 无参构造函数 params 为空，须独立标志
+            continue;
         }
-        importFuncSymbol(qualified(name), f, alias);
+        importFuncSymbol(ctorSymName, f, alias);
     }
     for (auto& [name, f] : exports.funcs) importFuncSymbol(qualified(name), f, alias);
     // 跨模块 record 方法：导入到 importedMethods_（key = 限定 canonicalName，如

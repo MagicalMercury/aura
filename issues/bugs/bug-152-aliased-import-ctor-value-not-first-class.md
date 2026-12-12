@@ -3,7 +3,7 @@ type: bug_report
 module: src/Sema（importExports 符号注册）
 sub_module: 别名 import 的**构造函数作为值**取用（`let k = lib.Box`）无法一等化 —— 符号被 types 段的 TypeAlias 抢占，ctor 签名丢失
 status:
-  - pending_fix
+  - fixed
 severity:
   - low
 discover_date: 2026-12-12
@@ -19,7 +19,7 @@ tags:
   - function-value
 ---
 
-# [ ] bug-152 —— 别名 import 的构造函数作为值（`lib.Box`）推断失败，ctor 签名被同名 TypeAlias 抢占
+# [x] bug-152 —— 别名 import 的构造函数作为值（`lib.Box`）推断失败，ctor 签名被同名 TypeAlias 抢占
 
 > **一句话摘要**：`let k = lib.Box` 报
 > `cannot infer element type from initializer; add explicit type annotation (e.g. let x: [int] = [])`
@@ -105,4 +105,60 @@ error: undefined function 'k'
 - `scripts/_bug14x_probe/b149_member_lib.aura` / `b149_ctor_value.aura`
 
 ---
-**当前状态**：`2026-12-12` 已登记，**pending_fix**（bug-149 批次只登记不修）
+
+## 8. 修复记录（2026-12-12，批 2）
+
+### 8.1 根因（§3 的推断被实测确认）
+
+`importExports` 的 **types 段**先注册 `alias + "." + name`（`lib.Box`）成 `TypeAlias`，
+**ctors 段**随后对同一名字调 `importFuncSymbol("lib.Box", …)` ⇒ `defineGlobal` 对
+「不同种类」拒绝覆盖 ⇒ 符号上 `ctorDeclared=false` / `ctorParams` 空。
+bug-149 的别名成员分支只认 `SymKind::Function`/`Method` ⇒ 不介入 ⇒ 静默 `ErrorSemType`
+⇒ bug-123 的**列表**兜底文案。
+
+### 8.2 改动（2 文件 / 2 处）
+
+1. **`src/Sema/SemAnalyzer.cpp`**（`importExports` 的 ctor 段）：把原本只服务于
+   「非别名」的「合并到同名 TypeAlias」逻辑改成**两种形态共用** ——
+   目标符号名统一 `qualified(name)`（非别名 = 裸名，别名 = `lib.Box`）：
+   ```
+   Symbol* tsym = symtab_.lookupGlobal(qualified(name));
+   if (tsym && tsym->kind == SymKind::TypeAlias) { 合并 ctorParams/ctorReturnType/ctorDeclared; }
+   else importFuncSymbol(qualified(name), f, alias);
+   ```
+   ✅ 调用形态零影响：`lib.Box(7)` 命中的本来就是 TypeAlias
+   （`CallInfer.cpp:573-574` 直接 `return imported->type->clone()`），补 ctor 信息不改该分支。
+2. **`src/Sema/Checker/ExprInferMisc.cpp`**（bug-149 的别名成员分支）：新增一档
+   「`SymKind::TypeAlias` + `ctorDeclared` ⇒ 物化 ctor 签名的 `FuncSemType`」
+   （与 `inferIdentifier` 的 TypeAlias 分支 `ExprInfer.cpp:179-192` 同构；
+   返回类型取 `ctorReturnType ?: sym.type`）。
+
+### 8.3 ⚠️ 实测纠正：ctor 签名**必须** qualify（与我最初的判断相反）
+
+第一版实现为了「header/impl 双侧合法」故意**不** qualify `ctorParams`/`ctorReturnType`，
+结果：Sema 通过了，但产物仍是 `CallableObj<Box*, int32_t>`（裸名）——
+因为消费它的 `recordCppName`（bug-155）对**别名** import 要求入参已带 `alias::`
+（`importedRecordNs` 按 `imp.alias != alias` 匹配 ⇒ 裸名匹配不上 `alias="lib"` 的 import）。
+⇒ 改为与 types 段（`:327`）同口径 qualify ⇒ canonicalName 变 `lib::Box`
+⇒ `CallableObj<lib::Box*, int32_t>*`。合法性依据：ctor 签名只用于**函数值物化**，
+产物恒在函数体（impl 侧，`namespace lib = aura_mod_x;` 可见）。
+**教训**：`recordCppName` 只补「非别名 import」的前缀，别名形态的前缀必须在 Sema 侧就带好 ——
+两条限定通路（alias 前缀 vs nsName 前缀）不能混用。
+
+### 8.4 判据（全部实测，2026-12-12）
+
+| 形态 | 期望 | 实测 |
+| :--- | :--- | :--- |
+| `let k = lib.Box; k(7)`（**别名 ctor 值**） | 编译通过 + 值 7 | ✅ `ctor=7`，产物 `CallableObj<lib::Box*, int32_t>*` + `lib::Box_ctor(a0)` |
+| `let k = Box; k(7)`（非别名，**不许回归**） | `ctor_plain=7` | ✅ |
+| `lib.Box(7)` 调用形态（**不许回归**） | `methodcall=5` | ✅ |
+| 新增单测 `AliasedImportCtorValue` | 产物断言 + 无列表兜底文案 | ✅ |
+
+### 8.5 回归
+
+`aura_tests` **2048/2048**（2047 + 本缺陷 1 个用例；批 2 合计 2050 见 bug-154 §8）；
+`used` 6/6；产物 md5 **22/22**；`example/test.aura` md5 不变；`mfnv_*` 四探针不变；
+跨模块 `m3`/`m5`/`m6b`/`mlegacy_b` 与旧编译器现场产物 **24/24 文件逐字节相同**（A/B 对照）。
+
+---
+**当前状态**：`2026-12-12` **已修复**（ctor 段两形态共用合并 + 别名分支 ctor 档）
