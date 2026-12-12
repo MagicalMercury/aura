@@ -473,14 +473,20 @@ void CodeGenerator::genForStmt(std::ostream& cpp, const ForStmt& stmt,
         //（IIFE 先 root record 指针：gcConstruct 内 alloc 可能触发 GC）
         if (auto* r = dynamic_cast<const RecordSemType*>(stmt.iterable->inferredType)) {
             std::string recName = r->canonicalName;
-            std::string adName = safeName(recName) + "Iterator";
+            // bug-158：record 的 C++ 名与适配器名都必须过 `recordCppName` 单源。
+            //   修前：非别名 import 时 canonicalName 是裸 `Fib` ⇒ 生成裸 `Fib* _ar` 与
+            //   裸 `FibIterator` ⇒ g++ `'Fib' was not declared in this scope`（实测）。
+            //   别名（`lib.Fib` ⇒ `lib::Fib`，含 `::`）与本模块 record（`registeredTypes_`
+            //   命中）都原样返回 ⇒ 这两类产物逐字节不变。
+            const std::string recCpp = recordCppName(safeName(recName));
+            std::string adName = recCpp + "Iterator";
             writeLine(cpp, "auto _it_raw = [&]() -> auto {");
             // feature-15 S7-B3：本 IIFE 是 S7-B0 审计**漏掉的第 12 处**（见
             //   scripts/f15_s7b0_scan.md），体内含 G2 点 #23 的帧槽登记 ⇒ 必须自带清理守卫，
             //   否则每次求值都 add、只在**外层**块退出时才清（槽位只增不减）。
             //   无帧上下文时返回空串 ⇒ 不生成裸 `_rf_` 引用。
             cpp << iifeScopeGuardStmt("    ");
-            writeLine(cpp, "    " + recName + "* _ar = (" + itExpr + ");");
+            writeLine(cpp, "    " + recCpp + "* _ar = (" + itExpr + ");");
             // feature-15 S7-B3（G2 B 类点 #23）：`_ah` 的根化改走帧槽；唯一消费点
             //   （`gcConstruct` 实参）用裸名 `_ar`。旧轨逐字保留 `_ah` + `.get()`。
             //   （`gcConstruct` 实参）用裸名 `_ar`。S9-C7：旧轨分支已删除。

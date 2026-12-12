@@ -384,7 +384,17 @@ std::string CodeGenerator::genCallExpr(const CallExpr& e, bool isCoroutine,
                 std::string recName = rt->canonicalName;
                 if (auto recIt = interfaceImplementations_.find(recName); recIt != interfaceImplementations_.end()
                     && recIt->second.contains("Stringer")) {
-                    std::string adName = safeName(recName) + "Stringer";
+                    // bug-158：record 部分必须过 `recordCppName` 单源（bug-155 引入的唯一加工点）。
+                    //   别名 import：canonicalName 是 `lib.A` ⇒ safeName 得 `lib::A` ⇒ 含 `::`
+                    //     ⇒ recordCppName 原样返回 ⇒ 产物逐字节不变；
+                    //   非别名 import：canonicalName 是裸 `A` ⇒ 经 `importedRecordNs`
+                    //     （查 `imports_` 的真实 `nsName`，**不硬编码** `aura_mod_`）得
+                    //     `aura_mod_xxx::A` ⇒ 适配器名 `aura_mod_xxx::AStringer`（修前是裸
+                    //     `AStringer` ⇒ g++ `'AStringer' has not been declared`）；
+                    //   本模块 record：两条路径皆原样 ⇒ 产物不变。
+                    //   ⚠️ 接口名片段 `Stringer` 不受模块影响（内置接口，C++ 侧是
+                    //      `aura_rt::Stringer` 的视图族，命名不随模块走）。
+                    std::string adName = recordCppName(safeName(recName)) + "Stringer";
                     std::vector<std::pair<std::string, const SemType*>> stArgs;
                     stArgs.emplace_back(argExprs[0], e.args[0]->inferredType);
                     // P1 视图分派：同比较运算符，适配器由 gcConstruct 分配（{0} 已保护），
@@ -558,9 +568,17 @@ std::string CodeGenerator::genCallExpr(const CallExpr& e, bool isCoroutine,
                         // 先 root record 指针（gcConstruct 内 alloc 可能触发 GC），
                         // gcConstruct 分配适配器，view 返回视图传给接口参数
                         std::string recName = rt->canonicalName;
+                        // bug-158：record 的 C++ 名与适配器名同样过 `recordCppName` 单源
+                        //   （与 str 分支 / for-in Iterator 分支同一加工点）。
+                        //   本模块 record 与别名形态都原样返回 ⇒ 产物逐字节不变。
+                        //   ⚠️ 当前**不可达**于跨模块函数：`fnInterfaceParams_` 只登记本模块
+                        //   函数的接口形参（实测：跨模块 `useShow(a)` 走不到本分支，生成裸
+                        //   实参 ⇒ 由另一条链负责）；此处统一是为了「同一语义一个出口」，
+                        //   避免将来 `fnInterfaceParams_` 扩到跨模块时这里再漏一次。
+                        const std::string recCpp = recordCppName(safeName(recName));
                         std::string adName = (ifaceName == "Iterator")
-                            ? safeName(recName) + "Iterator"
-                            : safeName(recName) + ifaceName;
+                            ? recCpp + "Iterator"
+                            : recCpp + ifaceName;
                         // feature-15 S7-B4（G2 点 #8）：`_ah` 的根化改走帧槽（IIFE 自带 Scope，
                         //   产物直线代码）；消费点（gcConstruct 实参）经 `ahUse` 收口。
                         //   旧轨 g2=false ⇒ 原句柄 + `.get()` 逐字保留。
@@ -568,10 +586,13 @@ std::string CodeGenerator::genCallExpr(const CallExpr& e, bool isCoroutine,
                         const std::string ahUse = g2 ? std::string("_ar") : std::string("_ah.get()");
                         arg = "[&]() -> auto {\n"
                               + iifeScopeGuardStmt("    ")
-                              + "    " + recName + "* _ar = (" + arg + ");\n"
+                              + "    " + recCpp + "* _ar = (" + arg + ");\n"
                               + (g2 ? ("    _rf_" + std::to_string(currentFrameId_)
                                        + ".add((aura_rt::GcObject**)&_ar);\n")
-                                    : ("    aura_rt::GcRootHandle<" + recName + "*> _ah(_ar);\n"))
+                                    // ⚠️ 死分支（`g2` 恒 true，S9-C7 已删旧轨）：这里同样用
+                                    //   `recCpp` 而非裸 `recName` —— 否则旧轨复活时 `_ah` 与
+                                    //   `_ar` 的 record 名不一致（bug-158 的半修形态）。
+                                    : ("    aura_rt::GcRootHandle<" + recCpp + "*> _ah(_ar);\n"))
                               + "    auto* _ad = aura_rt::gcConstruct<" + adName
                               + ">(&" + adName + "::desc(), " + ahUse + ");\n"
                               "    return " + adName + "::view(_ad);\n"

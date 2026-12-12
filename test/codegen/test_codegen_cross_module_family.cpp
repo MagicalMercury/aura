@@ -662,6 +662,108 @@ TEST(CodeGenCrossModule, ImportedComparableImplVisible) {
 //   断言**产物**三件事：接口是值视图（不补 `*`）、适配器来自依赖模块命名空间、
 //   走 record→view IIFE（而不是直接把 record 指针赋给视图）。
 // ============================================================
+// ============================================================
+// ⑯ bug-158（2026-12-12）：非别名 import 的适配器名未限定
+//   `str(a)` 把跨模块 record 装箱成 Stringer 视图，生成
+//   `<Rec>Stringer::view(gcConstruct<<Rec>Stringer>(&<Rec>Stringer::desc(), …))`。
+//   修前：非别名 import 时 canonicalName 就是裸 `A` ⇒ 裸 `AStringer`
+//        ⇒ g++ 三处 `'AStringer' has not been declared`。
+//   修后：record 部分过 `recordCppName` 单源（bug-155）⇒ `aura_mod_modA::AStringer`。
+//   同模块 / 别名形态在该单源里原样返回 ⇒ 产物逐字节不变（产物 md5 22/22 为证）。
+// ============================================================
+TEST(CodeGenCrossModule, NonAliasedImportStrRecordAdapterQualified) {
+    auto dir = cmfTempDir();
+    writeCmFile(dir, "modA.aura",
+        "pub type A = { v: int }\n"
+        "pub fun (self A) A(v: int) { self.v = v }\n"
+        "pub fun (self A impl Stringer) to_string() -> string {\n"
+        "    return \"A(\" + str(self.v) + \")\"\n"
+        "}\n");
+    std::string entry = writeCmFile(dir, "modB.aura",
+        "import \"modA.aura\"\n"
+        "fun main(io: Io) {\n"
+        "    let a = A(1)\n"
+        "    io.println(str(a))\n"
+        "}\n");
+    Aura::DiagnosticEngine diag;
+    auto units = compileModuleGraph(entry, diag);
+    EXPECT_FALSE(diag.hasErrors());
+    const Aura::CompileUnit* b = unitOf(units, "modB");
+    EXPECT_TRUE(b != nullptr);
+    if (b) {
+        // 适配器名三处（view / gcConstruct / desc）都必须带依赖模块命名空间
+        EXPECT_TRUE(has(b->impl, "aura_mod_modA::AStringer::view("));
+        EXPECT_TRUE(has(b->impl, "gcConstruct<aura_mod_modA::AStringer>"));
+        EXPECT_TRUE(has(b->impl, "&aura_mod_modA::AStringer::desc()"));
+        // 反面：不许残留裸 `AStringer::`（修前的坏 C++ 形态）
+        EXPECT_FALSE(has(b->impl, " AStringer::"));
+        EXPECT_FALSE(has(b->impl, "<AStringer>"));
+    }
+    std::filesystem::remove_all(dir);
+}
+
+// ⑯b 别名形态对照：必须逐字是 `a::AStringer`（本批不得改动别名产物）
+TEST(CodeGenCrossModule, AliasedImportStrRecordAdapterUnchanged) {
+    auto dir = cmfTempDir();
+    writeCmFile(dir, "modA.aura",
+        "pub type A = { v: int }\n"
+        "pub fun (self A) A(v: int) { self.v = v }\n"
+        "pub fun (self A impl Stringer) to_string() -> string {\n"
+        "    return \"A(\" + str(self.v) + \")\"\n"
+        "}\n");
+    std::string entry = writeCmFile(dir, "modB.aura",
+        "import \"modA.aura\" as a\n"
+        "fun main(io: Io) {\n"
+        "    let x = a.A(1)\n"
+        "    io.println(str(x))\n"
+        "}\n");
+    Aura::DiagnosticEngine diag;
+    auto units = compileModuleGraph(entry, diag);
+    EXPECT_FALSE(diag.hasErrors());
+    const Aura::CompileUnit* b = unitOf(units, "modB");
+    EXPECT_TRUE(b != nullptr);
+    if (b) {
+        EXPECT_TRUE(has(b->impl, "a::AStringer::view("));
+        EXPECT_TRUE(has(b->impl, "gcConstruct<a::AStringer>"));
+        EXPECT_FALSE(has(b->impl, "aura_mod_modA::AStringer::view("));
+    }
+    std::filesystem::remove_all(dir);
+}
+
+// ⑯c 非别名 import 的 record impl Iterator ⇒ `for-in` 的适配器名与 `_ar` 类型同样要限定
+//   （StmtControl.cpp 的 `for` 生成点；修前生成裸 `Fib* _ar` + 裸 `FibIterator`）
+TEST(CodeGenCrossModule, NonAliasedImportIteratorForInAdapterQualified) {
+    auto dir = cmfTempDir();
+    writeCmFile(dir, "modA.aura",
+        "pub type Fib = { cur: int, lim: int }\n"
+        "pub fun (self Fib) Fib(limit: int) { self.cur = 1\n    self.lim = limit }\n"
+        "pub fun (self Fib impl Iterator<int>) next() -> Optional<int> {\n"
+        "    if self.cur > self.lim { return none() }\n"
+        "    let v = self.cur\n"
+        "    self.cur = self.cur + 1\n"
+        "    return some(v)\n"
+        "}\n");
+    std::string entry = writeCmFile(dir, "modB.aura",
+        "import \"modA.aura\"\n"
+        "fun main(io: Io) {\n"
+        "    for x in Fib(3) {\n"
+        "        io.println(str(x))\n"
+        "    }\n"
+        "}\n");
+    Aura::DiagnosticEngine diag;
+    auto units = compileModuleGraph(entry, diag);
+    EXPECT_FALSE(diag.hasErrors());
+    const Aura::CompileUnit* b = unitOf(units, "modB");
+    EXPECT_TRUE(b != nullptr);
+    if (b) {
+        EXPECT_TRUE(has(b->impl, "aura_mod_modA::FibIterator::view("));
+        EXPECT_TRUE(has(b->impl, "gcConstruct<aura_mod_modA::FibIterator>"));
+        EXPECT_TRUE(has(b->impl, "aura_mod_modA::Fib* _ar"));
+        EXPECT_FALSE(has(b->impl, " Fib* _ar"));
+    }
+    std::filesystem::remove_all(dir);
+}
+
 TEST(CodeGenCrossModule, NonAliasedImportInterfaceView) {
     auto dir = cmfTempDir();
     writeCmFile(dir, "modA.aura", kLibIface);

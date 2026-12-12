@@ -3,7 +3,7 @@ type: bug_report
 module: src/CodeGen（接口视图物化 / 适配器命名）
 sub_module: 非别名 import 的跨模块接口视图 C++ 名限定
 status:
-  - pending_fix
+  - fixed
 severity:
   - high
 discover_date: 2026-12-12
@@ -19,7 +19,7 @@ tags:
   - unqualified-name
 ---
 
-# [ ] bug-158 —— 非别名 import 时跨模块 `str(record)` 生成裸接口视图名，g++ 硬失败
+# [x] bug-158 —— 非别名 import 时跨模块 `str(record)` 生成裸接口视图名，g++ 硬失败
 
 > **一句话摘要**：`import "lib.aura"`（非别名）后对 lib 的 `record` 调 `str(a)`，
 > 生成的 C++ 是 `AStringer::view(aura_rt::gcConstruct<AStringer>(&AStringer::desc(), a))` ——
@@ -114,4 +114,109 @@ tags:
 - **来源报告**：`plan/COMPILER_ISSUES.md` §4 C
 
 ---
-**当前状态**：2026-12-12 调研完成（待修复）
+**当前状态**：2026-12-12 **已修复**（适配器名全部收口到 `recordCppName` 单源；同模块/别名产物零漂移）
+
+---
+
+## 8. 修复记录（2026-12-12）
+
+### 8.1 单源化结论（把 §2.2 的「单源化方向」写实）
+
+`<Rec><Iface>` 适配器名**不再就地拼接**，record 段一律过
+[`CodeGenerator::recordCppName`](src/CodeGen/CodeGen.cpp#L246)（bug-155 引入的唯一加工点）：
+
+```cpp
+std::string adName = recordCppName(safeName(recName)) + "Stringer";
+```
+
+`recordCppName` 的三条分支恰好覆盖全部情形，**不需要**在调用点再判一次：
+
+| 输入 canonicalName | 输出 | 产物 |
+| :--- | :--- | :--- |
+| `lib.A`（别名） | `safeName` → `lib::A` → 含 `::` ⇒ 原样 | **逐字节不变**（`lib::AStringer`） |
+| `A`（非别名跨模块） | 查 `importedRecordNs` ⇒ `aura_mod_xxx::A` | **新增限定**（`aura_mod_xxx::AStringer`） |
+| `A`（本模块） | `registeredTypes_` 命中 ⇒ 原样 | **逐字节不变**（`AStringer`） |
+
+⚠️ `importedRecordNs` 是经 `imports_` 查到的**真实 `nsName`**（模块可有 `module` 声明改名），
+不是硬编码 `aura_mod_` 前缀 —— 满足简报红线 2。
+`safeName` 必须在 `recordCppName` **之前**：`lib.A` 得先变成 `lib::A` 才会走「含 `::` 原样」分支。
+
+### 8.2 七个拼装点的审计表（逐个判断，不留沉默缺口）
+
+| # | 位置 | 形态 | 处置 |
+| :--- | :--- | :--- | :--- |
+| 1 | `ExprCall.cpp:397`（原 :387） | `str(record)` 的 Stringer 适配器 | **改**（本 bug 的坏产出点） |
+| 2 | `StmtControl.cpp:481-482` | `for-in` over `record impl Iterator` 的适配器名 + `_ar` 类型 | **改**（实测跨模块可达且同样坏） |
+| 3 | `ExprCall.cpp:578-579` | 接口**形参**位置（本模块函数）的适配器名 + `_ar` 类型 | **改**（预防性统一；见 8.3 的「当前不可达」说明） |
+| 4 | `UnionBoxing.cpp:155/165` | 接口**标注**物化（`let s: Iface = rec`）的视图名 | **不改**：已是单源（bug-147 L3 直接查 `importedRecordNs`，`recNs` 为空 = 本模块） |
+| 5 | `DeclGen.cpp:533` | **定义侧**（生成 `struct <Rec><Iface>` 本身） | **不改**：该 struct 就长在依赖模块自己的 `namespace aura_mod_x { }` 内，裸名**正确**（C++ 里它就叫 `aura_mod_x::AStringer`，定义处不需要自限定） |
+| 6 | `ExprCall.cpp:592-593` 邻域 | 闭包实现接口的 `<iface>Func::view(...)` | **不改**：`<iface>Func` 是**内置接口族**（`aura_rt::` 命名空间）的闭包适配器，不含 record 段 ⇒ 无模块归属歧义 |
+| 7 | `ExprCall.cpp:392-393` / `:575-577` 等 `adName` 的三次使用 | `::view(` / `gcConstruct<>` / `::desc()` | **随 #1/#2/#3 的 `adName` 变量一起修好**（同一变量，无独立拼装点） |
+
+### 8.3 第二个问题：`ExprCall.cpp:578` 的当前可达性（**结论：不可达**，但要写清）
+
+接口形参位置的装箱由 `fnInterfaceParams_` 驱动，而该表**只登记本模块函数的接口形参**。
+实测（自建探针 `scripts/_tmp/t3/t3_{lib,main}.aura`：`useShow(a)` 跨模块传 `A` 给 `Show` 形参）：
+
+```cpp
+// 实测产物（修前就已是这样）：
+return aura_mod_t3_lib::useShow(_a0_0);      // 裸实参，根本没进装箱分支
+// g++: could not convert '_a0_0' from 'aura_mod_t3_lib::A*' to 'aura_mod_t3_lib::Show'
+```
+
+⇒ 这是**另一个独立缺口**（跨模块函数的接口形参未装箱），不是命名问题，**不在本 bug 范围**。
+本节 #3 的改动因此当前不可达，属于「同一语义一个出口」的预防性统一（不修则将来
+`fnInterfaceParams_` 扩到跨模块时会再漏一次）。**建议单独立 bug 登记该缺口**（本批禁改其它笔记，
+故只在此记录）。
+
+### 8.4 验收探针（探针内容未改动）
+
+```
+e5_main.aura   → A(1)      ← 修前：g++ 三处 'AStringer' has not been declared
+e5a_main.aura  → A(1)      ← 别名对照，未变
+e4_main.aura   → 7         ← 非别名 ctor 对照，未变
+```
+
+产物形态（`str` 分支）：
+```cpp
+// e5（非别名，修复后）
+aura_mod_e5_lib::AStringer::view(aura_rt::gcConstruct<aura_mod_e5_lib::AStringer>(&aura_mod_e5_lib::AStringer::desc(), _a0_0)).to_string()
+// e5a（别名，修复后 —— 与修复前逐字相同）
+lib::AStringer::view(aura_rt::gcConstruct<lib::AStringer>(&lib::AStringer::desc(), _a0_0)).to_string()
+```
+
+**额外验证的第三个形态**（#2 修复）：`scripts/_tmp/t3/t3it_{lib,main}.aura`
+（跨模块 `record impl Iterator<int>` + `for x in Fib(3)`）：
+修前 g++ 报 `'Fib' was not declared` + `'FibIterator' was not declared`（各数处），
+修后输出 `1 / 2 / 3`。
+
+### 8.5 新增单测（`test/codegen/test_codegen_cross_module_family.cpp`，3 条；既有断言零改动）
+
+| 测试 | 断言要点 |
+| :--- | :--- |
+| `NonAliasedImportStrRecordAdapterQualified` | 三处（`::view(` / `gcConstruct<>` / `::desc()`）都是 `aura_mod_modA::AStringer`；**反面**断言无裸 `AStringer` |
+| `AliasedImportStrRecordAdapterUnchanged` | 别名形态必须逐字是 `a::AStringer`，且**不出现** `aura_mod_modA::AStringer` |
+| `NonAliasedImportIteratorForInAdapterQualified` | `aura_mod_modA::FibIterator` + `aura_mod_modA::Fib* _ar`；反面断言无裸 `Fib* _ar` |
+
+### 8.6 回归（真实输出）
+
+- `aura_tests` **2064 / 2064 / 0**（2061 + 3）
+- 产物 md5 基线 **22 / 22**（**同模块 / 别名产物逐字节不变的直接证据**）
+- `used/1..6` **6 / 6**
+- `example/test.aura` md5 `5f1760a5a360f4139d176434775abddd` 不变
+
+### 8.7 红线自查
+
+1. **同模块 / 别名产物逐字节不变**：`md5 22/22` 全 PASS；`AliasedImportStrRecordAdapterUnchanged`
+   与既有 `AliasedImportInterfaceView` / `NonAliasedImportInterfaceView` / `LocalRecordToLocalInterfaceUnaffected`
+   等断言全绿且**一行未改**。
+2. **不硬编码 `aura_mod_`**：全部经 `recordCppName` → `importedRecordNs` → `imports_[].nsName`。
+3. **不动 Sema**：`git status` 无 `src/Sema/`。
+4. **不用 `using` 补丁**：纯命名限定，无新增声明。
+5. **禁碰清单**：`git status` 无 `example/`、无 `scripts/_f15_md5/baseline.json`、无
+   `src/Parser/`、无 `src/Module/`、无 `src/main.cpp`、无其它 bug 笔记。
+
+### 8.8 遗留
+
+- 8.3 的「跨模块函数的接口形参未装箱」是**独立缺口**，建议单独登记（本批只记录不改）。
+- `ExprCall.cpp:578` 的预防性统一当前不可达、无法用探针直验，只由代码同源 + 单测其它两处佐证。
