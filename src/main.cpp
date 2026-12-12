@@ -659,6 +659,10 @@ int compileMultiFile(const CliOptions& opts, bool keepIntermediate, Aura::Diagno
                     ci.nsName   = it->second.nsName;
                     ci.modName  = it->second.moduleName;
                     ci.artifactKey = moduleKeyOfPath(it->second.sourcePath);   // bug-94
+                    // 跨模块缺陷族 145/146/147：打通 Sema→CodeGen 的元信息管道。
+                    //   指向 `ModuleInfo::exports`（Sema 阶段已全部写完、整次编译期常驻）⇒
+                    //   本任务只读；与 `mgr.modules()` 的其它字段同一并发读安全级别。
+                    ci.exports  = &it->second.exports;
                 }
             } else {
                 ci.modName = imp.path; // 内置模块名即命名空间键

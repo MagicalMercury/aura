@@ -105,6 +105,9 @@ compileModuleGraph(const std::string& entry, Aura::DiagnosticEngine& diag) {
                     if (it != mgr.modules().end()) {
                         ci.nsName = it->second.nsName;
                         ci.modName = it->second.moduleName;
+                        // 跨模块缺陷族 145/146/147：与 main.cpp 的 runCgModule 同一填充点
+                        //  （漏填 ⇒ 本测试驱动会退化成「管道断开」的旧形态）
+                        ci.exports = &it->second.exports;
                     }
                 } else {
                     ci.modName = imp.path;

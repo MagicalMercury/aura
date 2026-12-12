@@ -131,6 +131,104 @@ std::string CodeGenerator::resolveFutureVar(const std::string& name, FunctionGen
     return cur;
 }
 
+// ============================================================
+// 跨模块缺陷族 145/146/147：`imports_` 查询（声明见 CodeGen.h）
+// ============================================================
+
+// bug-147：裸名符号归属。非别名 import 的导出符号在 C++ 侧住在 `aura_mod_<mod>` 里，
+//   而 Aura 侧允许裸名引用（`import "lib.aura"` 后直接写 `twice(3)`）⇒ 不加前缀即坏 C++。
+std::string CodeGenerator::importedSymbolNs(const std::string& name) const {
+    if (name.empty()) return {};
+    // ① 本模块优先（简报 §2.1 的第一优先级）：声明级符号名。
+    //    ⚠️ 只查**声明级**集合；局部变量遮蔽导入函数（`let twice = fun …`）那一形态
+    //       到不了这里——callee 的 inferredType 为 `CallableSemType` ⇒ genCallExpr 的
+    //       erasedCallee 分支已提前 return（ExprCall.cpp:296）。
+    if (declaredFunNames_.contains(name)) return {};
+    if (registeredTypes_.contains(name)) return {};   // record / 堆类型名
+    if (interfaceNames_.contains(name)) return {};
+    if (importNsNames_.contains(name)) return {};     // 命名空间别名本身
+    // 本模块 let 绑定的可调用值（闭包 / 方法值 / 协程闭包）——它们可能是**具名**调用
+    // （`let f = fun(x: int) -> int { … }; f(3)`），不能加导入前缀。
+    if (closureTaskVars_.contains(name) || callableObjVars_.contains(name)
+        || uClosureVars_.contains(name) || gcULetVarNames_.contains(name)
+        || coroClosureNames_.contains(name))
+        return {};
+    // ② 别名 import 不参与裸名归属：`alias.name` 是显式限定，走 MethodCallExpr 的
+    //    `::` 既有通路（红线：别名 import 的产物逐字不变）。
+    // ③ 非别名 import：命中即归属其命名空间。取**第一个**匹配 —— 与 Sema
+    //    `importExports` 的 `defineGlobal`（先到先得、后者被拒）同序，保持一致。
+    for (const auto& imp : imports_) {
+        if (imp.isBuiltin || !imp.alias.empty() || !imp.exports) continue;
+        if (imp.exports->funcs.contains(name) || imp.exports->ctors.contains(name)
+            || imp.exports->types.contains(name))
+            return imp.nsName;
+    }
+    return {};
+}
+
+// bug-146（非别名形态）：跨模块构造的命名空间查询。与 `importedSymbolNs` 的分工：
+//   那个答「这个名字在谁的命名空间里」，这个答「这个名字是不是一个**可构造的** record」——
+//   判据只看 `exports->ctors`（Sema 对「有显式构造函数」的 record 才导出 ctor，
+//   SemAnalyzer.cpp:374 的 `sym.ctorDeclared`）⇒ 无构造函数的跨模块 record 不会被
+//   误生成 `ns::C_ctor(...)`（那种形态只能用记录字面量，Aura 语义如此）。
+std::string CodeGenerator::importedCtorNs(const std::string& name) const {
+    if (name.empty()) return {};
+    if (registeredTypes_.contains(name)) return {};   // 本模块 record 的构造优先
+    if (declaredFunNames_.contains(name)) return {};  // 本模块函数名同形（防御）
+    for (const auto& imp : imports_) {
+        if (imp.isBuiltin || !imp.alias.empty() || !imp.exports) continue;
+        if (imp.exports->ctors.contains(name)) return imp.nsName;
+    }
+    return {};
+}
+
+// bug-147（类型名）：非别名 import 的裸类型名 → 完整 C++ 类型名。
+//   与 `importedSymbolNs` 同一优先级；`EnumSemType` 是值类型（壳 struct）⇒ 不补 `*`，
+//   其余（record / 泛型 record）是堆指针 —— 与 mapType 对 `ns.Type` 的既有口径一致
+//   （TypeMap.cpp 的「跨模块类型都是堆指针」）。
+std::string CodeGenerator::importedTypeCppName(const std::string& name) const {
+    if (name.empty()) return {};
+    if (registeredTypes_.contains(name)) return {};   // 本模块类型优先
+    if (interfaceNames_.contains(name)) return {};
+    for (const auto& imp : imports_) {
+        if (imp.isBuiltin || !imp.alias.empty() || !imp.exports) continue;
+        auto tIt = imp.exports->types.find(name);
+        if (tIt == imp.exports->types.end()) continue;
+        const bool isEnumType = tIt->second
+            && dynamic_cast<const EnumSemType*>(tIt->second.get()) != nullptr;
+        return imp.nsName + "::" + name + (isEnumType ? "" : "*");
+    }
+    return {};
+}
+
+// bug-145：跨模块显式 impl 合入 `interfaceImplementations_`。
+//   读点（ExprCall 的 `str(obj)` / ExprBinary 的比较 / StmtControl 的 for-in /
+//   DeclGen 的基类实例化）全部以 **`SemType::canonicalName`** 查键 ⇒ 合入键必须
+//   归一成导入侧的 canonicalName 形态：`alias + "::" + 导出侧键`
+//   （= Sema `importExports` 的 qkey，SemAnalyzer.cpp:308-312，与
+//   `qualifyRecordTypes` 产出的 canonicalName 逐字同构；非别名 import 的 alias 为空
+//   ⇒ 不加前缀，同样与 Sema 一致）。**这是本 bug 最容易做错的一步**。
+void CodeGenerator::collectImportedImpls() {
+    for (const auto& imp : imports_) {
+        if (imp.isBuiltin || !imp.exports) continue;
+        const std::string prefix = imp.alias.empty() ? std::string() : (imp.alias + "::");
+        for (const auto& [key, recs] : imp.exports->impls) {
+            auto& byIface = interfaceImplementations_[prefix + key];
+            for (const auto& rec : recs) {
+                if (rec.iface.empty()) continue;
+                // 接口泛型实参：与本地收集段（本文件 generate() 的 ImplRec 分支）
+                // 同款语义 —— `implTypeArgs` 是依赖模块常驻的 AST，现解析成 C++ 名。
+                // 无实参（Stringer / Comparable 等裸 impl）⇒ 空 vector，与本地一致。
+                std::vector<std::string> argCpp;
+                if (rec.implDecl)
+                    for (auto& ta : rec.implDecl->implTypeArgs)
+                        argCpp.push_back(ta ? mapType(*ta) : "???");
+                byIface[rec.iface] = std::move(argCpp);
+            }
+        }
+    }
+}
+
 CompileUnit CodeGenerator::generate(const Program& program,
                                      const std::string& moduleName,
                                      const std::vector<CodeGenImport>& imports,
@@ -152,6 +250,11 @@ CompileUnit CodeGenerator::generate(const Program& program,
     frameRoots_ = config.frameRoots;
     crossDefaults_ = crossDefaults;   // C5.4: 跨模块函数默认参数表
     crossModuleParamSemTypes_ = crossParamSemTypes;  // bug-06: 跨模块函数形参 SemType 表
+    // 跨模块缺陷族 145/146/147：缓存本单元的 import 表（含 `exports` 只读指针）。
+    //   `imports` 是形参，A 遍之后不再可达；三处修复点（ExprCall 的裸名归属、
+    //   ExprMethodCall 的别名构造、本文件末尾的跨模块 impl 合入）都要查它。
+    imports_ = imports;
+
     CompileUnit unit;
     unit.moduleName = moduleName;
     unit.nsName     = nsName;
@@ -298,6 +401,12 @@ CompileUnit CodeGenerator::generate(const Program& program,
             }
         }
     }
+
+    // ---- bug-145：合入各 import 的显式 impl（跨模块 `impl Stringer/Comparable` 可见性）----
+    //   必须在第一遍（本模块 impl 收集）之后：同一 record 键下本模块的条目已经是
+    //   canonicalName 形态，跨模块条目按 alias 前缀归一后与之同键或独立键，互不覆盖
+    //   （跨模块 record 不可能在本模块再声明一次）。
+    collectImportedImpls();
 
     // ============================================================
     // 🔴 批 6（B2）：**跨模块（导入）enum** 的第一遍装填（change.md §4.9.4-L18）
@@ -562,9 +671,16 @@ CompileUnit CodeGenerator::generate(const Program& program,
 
     // 接口适配器收尾（第三遍 A 之后）：为所有 record × 接口组合生成适配器——
     // 此时所有 record struct 已完整定义，适配器内联方法体可安全解引用 record 方法
+    // 🔴 跨模块缺陷族 145（本批补的必要窄门）：`interfaceImplementations_` 现在**也含**
+    //   各 import 的跨模块 impl（`collectImportedImpls`）——那些 record 的适配器由
+    //   **它自己的模块**生成（impl 声明所在单元），本单元只做**查询**（str/比较/for-in
+    //   的判定）绝不能重复生成：否则本模块 header 里出现 `struct lib::PtStringer`
+    //   （本单元的 .h 没有 `namespace lib = …`，别名只在 .cpp 里）⇒ g++ 直接崩。
+    //   判据 =`registeredTypes_` 只登记**本模块**声明的类型（第一遍 registerTypeName）。
     for (auto* i : allIfaces_) {
         for (auto& [rec, ifaces] : interfaceImplementations_) {
             if (!ifaces.contains(i->name)) continue;
+            if (!registeredTypes_.contains(rec)) continue;   // 跨模块 record：不是本单元的事
             std::string key = rec + i->name;
             if (ifaceAdapterCache_.contains(key)) continue;
             ifaceAdapterCache_.insert(key);

@@ -3,7 +3,7 @@ type: bug_report
 module: src/CodeGen（跨模块符号引用生成）
 sub_module: 非别名 `import "x.aura"` 时所有导入符号生成**裸名**（无 `aura_mod_x::` 前缀）⇒ 坏 C++；`as` 别名则正常
 status:
-  - pending_fix
+  - fixed
 severity:
   - high
 discover_date: 2026-12-12
@@ -18,7 +18,7 @@ tags:
   - invalid-cpp
 ---
 
-# [ ] bug-147 —— 非别名 import 不注入模块命名空间，导入符号全部生成裸名
+# [x] bug-147 —— 非别名 import 不注入模块命名空间，导入符号全部生成裸名
 
 > **一句话摘要**：`import "m5_lib.aura"`（不带 `as`）后调用 `twice(3)`，aurac **Sema 通过**，
 > 但生成的 C++ 是裸 `twice(3)`（而定义在 `aura_mod_m5_lib`）⇒ g++ 报
@@ -86,18 +86,55 @@ tags:
 
 ## 6. 回归验证清单
 
-- [ ] `m5_main`（非别名 + 函数）编过并输出 `x=6`
-- [ ] `m5c_main`（非别名 + 类型）编过并输出 `v=7`
-- [ ] `m4b_main`（非别名 + 构造）编过并输出 `v=7`
-- [ ] `m5b_main`（别名）保持正常
-- [ ] 若采用方案 A：额外测「两个导入模块同名函数」的歧义行为
-- [ ] `used/1-6.aura` + `aura_tests` 全绿（`SemaModules.*` 用例重点）
+- [x] `m5_main`（非别名 + 函数）编过并输出 `x=6`
+- [x] `m5c_main`（非别名 + 类型）编过并输出 `v=7`
+- [x] `m4f_main`（非别名 + 构造，**带显式构造函数**的正确探针）编过并输出 `v=7`
+- [x] `m5b_main`（别名）保持正常（产物逐字节不变）
+- [x] 同名符号歧义不引入（本批采用方案 B，不生成 `using namespace`）
+- [x] `used/1-6.aura` + `aura_tests` 全绿（`SemaModules.*` / `CodeGenCrossModule.*`）
 
 ## 7. 附加资源与产物
 
 - **复现目录**：`scripts/_bug14x_probe/`（`m5_lib.aura` / `m5_main.aura` / `m5b_main.aura` / `m5c_main.aura` / `m4b_main.aura`）
-- **产物证据**：`out_m5/m5_main.aura.cpp:10` = `int32_t x = twice(3);`（裸名）；
+- **产物证据（修复前）**：`out_m5/m5_main.aura.cpp:10` = `int32_t x = twice(3);`（裸名）；
   `out_m5b/m5b_main.aura.cpp:2,10` = `namespace util = aura_mod_m5_lib;` + `util::twice(3)`
 
+## 8. 修复记录（2026-12-12，跨模块缺陷族 145+146+147 同批）
+
+### 8.1 方案选择：§5 的方案 **B**（逐符号加前缀），不采纳 A
+
+- A（产物头部发 `using namespace aura_mod_x;`）改动面最小，但**引入重载集合并/歧义**：
+  两个非别名 import 提供同名函数时语义会静默改变；也与「非别名 import 只是让符号可见、
+  不改变它属于哪个模块」的语义直觉不符。
+- B 需要「符号 → 所属模块」反查 ⇒ 本批的**管道**（`CodeGenImport::exports`）正好提供：
+  该反查不需要 Sema 往 AST 上写标记，直接查各 import 的导出表即可。
+
+### 8.2 落点
+
+| 文件 | 改动 |
+| :--- | :--- |
+| `src/CodeGen/CodeGen.h/.cpp` | `importedSymbolNs(name)`：本模块声明级符号（`declaredFunNames_` / `registeredTypes_` / `interfaceNames_`）→ 空；别名 import → 空；非别名 import 的 `funcs`/`ctors`/`types` 命中 → 返回 `imp.nsName`（**取第一个匹配**，与 Sema `importExports` 的 `defineGlobal` 先到先得同序） |
+| `src/CodeGen/ExprCall.cpp` | `genCallExpr` 的裸名 callee：构造（`importedCtorNs`）→ `ns::T_ctor(…)`；函数（`importedSymbolNs`）→ `ns::fn(…)` |
+| `src/CodeGen/TypeMap.cpp` + `CodeGen.cpp` | `mapNamedType` 末尾接 `importedTypeCppName`：非别名导入的**类型名** → `ns::Type`（record 补 `*`、enum 不补）—— 覆盖 `let c: C = …` 类型标注 |
+
+**优先级**（简报 §2.1）：本模块符号 > 别名 import（`alias.name` 显式，走既有 `::` 通路）> 非别名 import。
+别名 import / 本模块符号 / 无归属 ⇒ 三个查询全返回空串 ⇒ 生成文本**逐字节不变**（由 `f15_md5` 22/22 证）。
+
+**局部变量遮蔽的边界**：`importedSymbolNs` 只排除**声明级**集合 + 本模块 `let` 绑定的可调用值
+（`closureTaskVars_` / `callableObjVars_` / `uClosureVars_` / `gcULetVarNames_` / `coroClosureNames_`）。
+另有兜底：闭包变量调用时 `callee->inferredType` 是 `CallableSemType` ⇒ `genCallExpr` 的
+`erasedCallee` 分支提前 return，根本到不了新逻辑（`ExprCall.cpp:296`）。
+
+### 8.3 实测
+
+| 判据 | 结果 |
+| :--- | :--- |
+| `m5_main`（非别名 + `twice(3)`） | aurac rc=0 → g++ rc=0 → **`x=6`**，产物 `aura_mod_m5_lib::twice(3)` |
+| `m5c_main`（非别名 + 类型标注） | aurac rc=0 → g++ rc=0 → **`v=7`**，产物 `aura_mod_m4_lib::C* c …` |
+| `m4f_main`（非别名 + 构造） | **`v=7`**（见 bug-146 §8） |
+| `m5b_main`（别名） | `util::twice(3)` **逐字节不变** |
+| 产物基线 | `f15_md5` **22/22 PASS**（`p6_b2_multi` 本身就是一个**非别名** import 的多模块样本，6 个产物逐字节不变 —— 说明「无跨模块裸名引用」时新逻辑零影响） |
+| 单测 | `aura_tests` **2029/2029/0**（新增 `CodeGenCrossModule.NonAliasedImportFunctionGetsNamespace` / `AliasedImportFunctionUnchanged`） |
+
 ---
-**当前状态**：`2026-12-12` 调研完成（待修复）
+**当前状态**：`2026-12-12` 已修复（跨模块缺陷族同批：145 + 146 + 147）

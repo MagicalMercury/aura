@@ -313,7 +313,36 @@ void SemAnalyzer::importExports(const std::string& alias, const ModuleExports& e
     auto qualified = [&](const std::string& name) {
         return alias.empty() ? name : (alias + "." + name);
     };
-    for (auto& [name, f] : exports.ctors) importFuncSymbol(qualified(name), f, alias);
+    // ---- bug-146：构造函数导入 ----
+    //   ⚠️ 非别名 import（`import "lib.aura"`，无 `as`）时**不能**走 `importFuncSymbol`：
+    //      构造函数在 Sema 的唯一表示形态是「`TypeAlias` 符号 + `ctorDeclared/ctorParams`」
+    //      （本模块的 `fun (self C) C(...)` 也是经 `Scope::define` **合并到同名 TypeAlias**
+    //      符号上，见 SymbolTable.cpp:17-24）。而此处 `defineGlobal("C", Function)` 会与
+    //      上面 types 段已定义的 `TypeAlias "C"` 撞名 —— `Scope::define` 对「不同种类」
+    //      **拒绝覆盖** ⇒ `ctorDeclared` 丢失 ⇒ 导入侧的裸名 `C(7)` 报
+    //      `undefined function 'C'`。
+    //   ⚠️ 别名形态（alias 非空）**一字不改**：符号名是独立的 `lib.C`（不与类型符号撞名），
+    //      且 CallInfer 的 import 命名空间分支按 Function 符号查 `lib.C` 已完成校验。
+    for (auto& [name, f] : exports.ctors) {
+        if (alias.empty()) {
+            if (Symbol* tsym = symtab_.lookupGlobal(name);
+                tsym && tsym->kind == SymKind::TypeAlias) {
+                tsym->ctorParams.clear();
+                for (auto& p : f.params) {
+                    SymParam sp;
+                    sp.name = p.name;
+                    sp.type = p.type ? p.type->clone() : nullptr;
+                    if (p.defaultExpr) { sp.defaultExpr = p.defaultExpr->clone(); sp.hasDefault = true; }
+                    tsym->ctorParams.push_back(std::move(sp));
+                }
+                tsym->ctorReturnType = f.returnType ? f.returnType->clone() : nullptr;
+                tsym->throws = f.throws;
+                tsym->ctorDeclared = true;   // 无参构造函数 params 为空，须独立标志
+                continue;
+            }
+        }
+        importFuncSymbol(qualified(name), f, alias);
+    }
     for (auto& [name, f] : exports.funcs) importFuncSymbol(qualified(name), f, alias);
     // 跨模块 record 方法：导入到 importedMethods_（key = 限定 canonicalName，如
     // "math::Pair"），供 inferMethodCall record 分支回退查找——否则跨模块 record

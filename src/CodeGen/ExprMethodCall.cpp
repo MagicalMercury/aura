@@ -1001,6 +1001,31 @@ std::string CodeGenerator::genMethodCall(const MethodCallExpr& e, bool isCorouti
     // （参数可能是返回 GC 指针的临时表达式，方法内部可能触发 GC 回收）
     auto buildRawCall = [&]() {
         std::ostringstream raw;
+        if (isNsCtor) {
+            // ---- bug-146：跨模块构造函数 ----
+            //   `lib.C(7)`（lib = import 别名）此前落到下面 else 支 ⇒ `lib->C(7)`
+            //   （`access` 兜底为 `->`）⇒ g++ `expected primary-expression before '->'`。
+            //   正确形态 = `lib::C_ctor(7)`：依赖模块为它的 record 生成了静态工厂
+            //   `C* C_ctor(...)`（DeclFun.cpp:1037 的签名形态），命名空间限定走 `::`。
+            //   ⚠️ 上方 `oss` 里的 isNsCtor 分支是**不被消费的旧模板残留**（:995-1003），
+            //      真正生效的生成只在这里 —— 两处必须保持一致（含泛型实参）。
+            raw << prefix << obj << "::" << safeName(e.method) << "_ctor";
+            if (!expectedTemplateArgs_.empty()) {
+                raw << "<";
+                for (size_t i = 0; i < expectedTemplateArgs_.size(); ++i) {
+                    if (i > 0) raw << ", ";
+                    raw << expectedTemplateArgs_[i];
+                }
+                raw << ">";
+            }
+            raw << "(";
+            for (size_t i = 0; i < mArgExprs.size(); ++i) {
+                if (i > 0) raw << ", ";
+                raw << "{" << i << "}";
+            }
+            raw << ")";
+            return raw.str();
+        }
         if (closureFieldCall) {
             const std::string m = obj + access + safeName(e.method);
             raw << prefix << m << "->invoke(" << m;

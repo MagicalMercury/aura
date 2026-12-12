@@ -426,7 +426,24 @@ std::string CodeGenerator::genCallExpr(const CallExpr& e, bool isCoroutine,
         (void)hasUserCtor;
     }
 
-    std::string calleeExpr = isCtor ? (calleeName + "_ctor") : genExpr(*e.callee, isCoroutine, c);
+    std::string calleeExpr;
+    if (isCtor) {
+        calleeExpr = calleeName + "_ctor";
+    } else {
+        calleeExpr = genExpr(*e.callee, isCoroutine, c);
+        // ---- bug-146（非别名形态）+ bug-147：跨模块裸名调用 ----
+        //   ① 构造：`C(7)`（C 是 import 导出的 record 且有显式构造函数）⇒
+        //      `aura_mod_lib::C_ctor(7)`；② 函数：`twice(3)` ⇒ `aura_mod_lib::twice(3)`。
+        //   两者都由 exports 判定（`importedCtorNs` / `importedSymbolNs`）；
+        //   本模块声明级符号 / 别名 import / 本模块 let 绑定的可调用值 ⇒ 空串 ⇒ 原样。
+        if (!calleeName.empty()) {
+            if (std::string ctorNs = importedCtorNs(calleeName); !ctorNs.empty()) {
+                calleeExpr = ctorNs + "::" + safeName(calleeName) + "_ctor";
+            } else if (std::string impNs = importedSymbolNs(calleeName); !impNs.empty()) {
+                calleeExpr = impNs + "::" + safeName(calleeName);
+            }
+        }
+    }
 
     // 泛型构造函数模板参数：
     // ① N2 调用点显式类型实参 B<int>(...) 最优先（targs 来源=显式实参，mapType 映射

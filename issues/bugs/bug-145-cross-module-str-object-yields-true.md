@@ -3,7 +3,7 @@ type: bug_report
 module: src/CodeGen（str() 的 Stringer 衔接）+ 跨模块接口实现可见性
 sub_module: `interfaceImplementations_` 只收本模块 impl ⇒ 跨模块 `str(对象)` 回退 `string_of(指针)` ⇒ 退化成 bool 输出 "true"
 status:
-  - pending_fix
+  - fixed
 severity:
   - high
 discover_date: 2026-12-12
@@ -19,7 +19,7 @@ tags:
   - silent-wrong-output
 ---
 
-# [ ] bug-145 —— 跨模块 `str(对象)` 输出 `true`（Stringer 实现跨模块不可见 ⇒ 退化到 bool 重载）
+# [x] bug-145 —— 跨模块 `str(对象)` 输出 `true`（Stringer 实现跨模块不可见 ⇒ 退化到 bool 重载）
 
 > **一句话摘要**：模块 A 里 `pub fun (self Pt impl Stringer) to_string()` 实现完好、A 内部 `str(p)` 输出正确；
 > 模块 B `import A as lib` 后对 `lib.Pt` 调 `str(p)` ⇒ 生成 `aura_rt::string_of(p)`（**未走 Stringer 衔接**），
@@ -86,16 +86,70 @@ tags:
 
 ## 6. 回归验证清单
 
-- [ ] `m3_main` 输出恢复 `Pt(7)`
-- [ ] `m3_lib` 内部 `describe` 仍 `Pt(7)`
-- [ ] 本模块内 `str(record)` 不变（`example/used/6.aura` 的 Person 段）
-- [ ] 跨模块 `==`（Comparable）行为核实并补用例
-- [ ] `used/1-6.aura` 全量 + `aura_tests` 全绿
+- [x] `m3_main` 输出恢复 `Pt(7)`
+- [x] `m3_lib` 内部 `describe` 仍 `Pt(7)`
+- [x] 本模块内 `str(record)` 不变（`example/used/6.aura` 的 Person 段）
+- [x] 跨模块 `==`（Comparable）行为核实并补用例（新增 m6 探针，见 §8.4）
+- [x] `used/1-6.aura` 全量 + `aura_tests` 全绿
 
 ## 7. 附加资源与产物
 
 - **复现目录**：`scripts/_bug14x_probe/`（`m3_lib.aura` / `m3_main.aura` / 产物 `out_m3/`）
 - **产物证据**：`out_m3/m3_main.aura.cpp:23` = `return aura_rt::string_of(_a0_0);`
 
+## 8. 修复记录（2026-12-12，跨模块缺陷族 145+146+147 同批）
+
+### 8.1 根因修正（调研期结论不完整）
+
+原 §2 只写「`interfaceImplementations_` 只收本模块 impl」。**实际是三层**：
+
+1. Sema 端 `recordImplIfaces_` **早已**合入依赖模块的 `exports->impls`
+   （`SemAnalyzer.cpp:308-312`，键 = `alias + "::" + key`）—— Sema 完全没有缺口；
+2. `ModuleExports::impls` 一直在，但 `CodeGenImport` **没有符号表字段** ⇒ CodeGen 根本拿不到；
+3. 即便拿到，键必须归一成**导入侧 `SemType::canonicalName`**（`a::Pt`）才能被四个读点
+   （`ExprCall` 的 `str` / `ExprBinary` 的比较 / `StmtControl` 的 for-in / `DeclGen` 的基类实例化）
+   用 `canonicalName` 查中。
+
+⇒ 与 bug-146/147 是**同一条断掉的管道**（`Sema → CodeGen 的元信息管道`）。
+
+### 8.2 落点
+
+| 文件 | 改动 |
+| :--- | :--- |
+| `src/CodeGen/CodeGen.h` | `CodeGenImport::exports`（`const ModuleExports*`，前向声明 + 只读裸指针）；`imports_` 成员；`collectImportedImpls()` |
+| `src/main.cpp` | `runCgModule` 的构造点填 `ci.exports = &it->second.exports;` |
+| `src/CodeGen/CodeGen.cpp` | `generate()` 缓存 `imports_`；第一遍之后调 `collectImportedImpls()`；**接口适配器生成循环加窄门**（`registeredTypes_.contains(rec)`）——跨模块 record 的适配器由其**声明 impl 的模块**生成，本单元只查询，否则本单元 header 出现 `struct a::PtStringer`（本单元 `.h` 没有 `namespace a = …`）⇒ g++ 直接崩 |
+| `test/codegen/*` | 4 处多模块测试驱动的 `CodeGenImport` 构造点同步填 `exports`（与 `main.cpp` 同口径；漏填则测试退化成旧形态）；新增 `test_codegen_cross_module_family.cpp` |
+
+### 8.3 键归一（本 bug 最容易做错的一步）
+
+```cpp
+const std::string prefix = imp.alias.empty() ? std::string() : (imp.alias + "::");
+interfaceImplementations_[prefix + key][rec.iface] = argCpp;
+```
+
+与 Sema `importExports` 的 `qkey = alias + "::" + key` **逐字同构**
+（`SemAnalyzer.cpp:309`），而 `qualifyRecordTypes` 把导入侧的 `canonicalName` 改成
+`alias + "::" + canonicalName`（`SemAnalyzer.cpp:85`）⇒ 合并键 = 读点键。
+
+### 8.4 实测
+
+| 判据 | 结果 |
+| :--- | :--- |
+| `m3_main`（别名 + `str(p)`） | **`str(p)=Pt(7)`** / `direct=Pt(7)` / `iface=Pt(7)`，rc=0（原 `str(p)=true`） |
+| 产物 | `a::PtStringer::view(aura_rt::gcConstruct<a::PtStringer>(…)).to_string()` |
+| **§5 遗留项的 `Comparable` 同族** | 新增 `m6_lib/m6_main`：跨模块 `a < b` / `a == b` / `b >= a` ⇒ `lt=true eq=false ge=true`。⚠️ **本判据必须做 A/B 对照**（Lead 复核，2026-12-12）：只看输出值会得出**错误结论**——**旧版同样打印 `lt=true eq=false ge=true`**，因为 `interfaceImplementations_` 查不到时比较退化成**裸指针比较**（旧版产物 `aura_rt::string_of((a.get() < b.get()))`），而 m6 的先 `a(x=1)` 后 `b(x=3)` 分配序碰巧让指针序与数值序一致。新版产物为 `lib::PtComparable::view(aura_rt::gcConstruct<lib::PtComparable>(&lib::PtComparable::desc(), …)).less(…)` ⇒ **判别力只能看产物，不能只看运行输出**。补充颠倒分配序对照 `m6b_main`（先 `b(x=3)` 后 `a(x=1)`）：新版 `a<b=true` / `b>a=true` / `a==a=true`，旧版指针比较在该顺序下必然给出相反结果。 |
+| 单测 | `aura_tests` **2029/2029/0**（基线 2023 + 本批新增 6 条） |
+| 产物基线 | `f15_md5` 22/22 PASS（10 个单文件样本 + `p7_s4_w16`/`p6_b2_multi` 各 6 个产物**逐字节不变**） |
+| 其余 | harness `PASS=21 DIFF=0`；`used` 6/6；`perf_suite` cpp md5 不变、输出逐行不变 |
+
+### 8.5 遗留
+
+- `interfaceImplementations_` 现在是「本模块 impl ∪ 各 import 的 impl」，**查询面已完整**；
+  但 `DeclGen` 的「基类实例化/适配器生成」依赖的仍是本模块键 —— 若将来要让本模块
+  **派生**跨模块接口适配器（当前 Aura 语义不支持），需要另一套生成位置约定。
+- 跨模块 `impl` 带**泛型实参**（如 `impl Iterator<lib.T>`）的类型实参走 `mapType`，
+  本批只用无实参的 `Stringer`/`Comparable` 验证过；带实参形态未实测。
+
 ---
-**当前状态**：`2026-12-12` 调研完成（待修复）
+**当前状态**：`2026-12-12` 已修复（跨模块缺陷族同批：145 + 146 + 147）

@@ -471,6 +471,17 @@ std::string CodeGenerator::mapNamedType(const std::string& name) {
         return name;
     }
 
+    // ---- bug-147（类型名）：非别名 import 的**裸类型名**归属 ----
+    //   `import "lib.aura"`（无 `as`）后 Aura 允许裸名引用类型（`let c: C = …`），
+    //   但 C++ 侧该类型住在 `aura_mod_lib` 里 ⇒ 不加前缀即 `'C' was not declared`。
+    //   ⚠️ 只在「本模块未声明」时到达此处（上面的 registeredTypes_ / interfaceNames_
+    //      已先查）⇒ 本模块同名类型优先，符合简报 §2.1 的优先级。
+    //   ⚠️ 别名 import 不参与（`alias.Type` 带 namespacePrefix，走 mapType 既有分支）。
+    //   堆/值口径（record 补 `*`、enum 不补）与 mapType 的「跨模块类型都是堆指针」一致，
+    //   判定实现在 CodeGen.cpp（唯一持有 ModuleExports 完整定义处）。
+    if (std::string importedCpp = importedTypeCppName(name); !importedCpp.empty())
+        return importedCpp;
+
     // 未知类型 → 保守返回
     return name;
 }

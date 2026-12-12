@@ -36,6 +36,23 @@ struct ListSemType;
 struct EnumSemType;
 
 // ============================================================
+// 跨模块缺陷族 145/146/147（本批）：依赖模块的导出符号表
+// ------------------------------------------------------------
+// Sema 端**早已**产出全部所需元信息（`ModuleExports`：types / funcs / ctors /
+//   methods / typeWhere / typeParams / impls），但 CodeGen 侧的 `CodeGenImport`
+//   只有 path/alias/modName/nsName/artifactKey —— **拿不到符号表** ⇒ 三个下游后果：
+//   · bug-147 非别名 import 的符号归属丢失 ⇒ 生成裸名 `twice(3)`（g++ 找不到）
+//   · bug-146 跨模块构造：别名形态生成 `lib->C(7)`；非别名形态 Sema 侧 ctor 丢失
+//   · bug-145 跨模块 `impl Stringer/Comparable` 不可见 ⇒ `str(p)` 退化成 `string_of(bool)`
+// ⇒ 只加一个**只读指针**把管道打通（不复制符号表，不改变所有权）。
+// 生命周期：`ModuleManager` 持有 `ModuleInfo::exports`，整次编译期常驻；
+//   与 `impls`/`typeWhere` 存 AST 指针**同一约定**（那些也是编译期常驻、只读）。
+// 并发：多文件模式下每个 `runCgModule` 任务只**读**依赖模块的 exports（Sema 阶段
+//   已全部写完），无写者 ⇒ 与 `mgr.modules()` 并发读同一安全级别。
+// ============================================================
+struct ModuleExports;
+
+// ============================================================
 // PendingMethod — 暂存方法签名，供 genRecordStruct 嵌入 struct
 // ============================================================
 struct PendingMethod {
@@ -118,6 +135,10 @@ struct CodeGenImport {
     //   多文件撞车工程下 = 相对路径 slug；空串 ⇒ 回落裸 stem
     //   （单文件 / 测试路径 / 非撞车工程 ⇒ 行为逐字节不变）
     std::string artifactKey;
+    // ---- 跨模块缺陷族 145/146/147：依赖模块的导出符号表（只读，见文件顶部前向声明处说明）----
+    //   非 builtin 且依赖模块已解析 ⇒ 非空；builtin / 依赖缺失 ⇒ nullptr
+    //   （所有新增消费点都必须先判空，空 ⇒ 行为与改动前逐字节一致）。
+    const ModuleExports* exports = nullptr;
 };
 
 // ============================================================
@@ -1847,6 +1868,40 @@ private:
 
     // 导入的命名空间名集合（路径名 + 别名，用于 genMethodCall 判断是否用 ::）
     std::set<std::string> importNsNames_;
+
+    // ---- 跨模块缺陷族 145/146/147：本单元的 import 表（generate() 入口缓存）----
+    //   `generate()` 的 `imports` 是形参（A 遍用完即失效），而修复点分散在
+    //   ExprCall/ExprMethodCall/CodeGen 的收集段 —— 统一缓存一份供它们查
+    //   `exports`（只读指针，见 CodeGenImport::exports 的说明）。
+    std::vector<CodeGenImport> imports_;
+
+    // bug-147：非别名 import 的**符号归属**查询 —— 名字 `name` 属于某个非别名
+    //   import 的导出表 ⇒ 返回该 import 的 C++ 命名空间名（`aura_mod_<mod>`），
+    //   调用点据此生成 `ns::name`；本模块符号 / 别名 import / 无归属 ⇒ 返回空串。
+    //   ⚠️ 优先级（简报 §2.1）：本模块符号 > 别名 import（`alias.name` 显式）> 非别名。
+    //     本模块判定只覆盖**声明级**集合（函数/类型/接口/内建泛型名）——
+    //     与「局部变量遮蔽导入函数」这一形态的边界见实现处注释。
+    [[nodiscard]] std::string importedSymbolNs(const std::string& name) const;
+
+    // bug-146（非别名形态）：**跨模块构造**查询 —— `name` 是某个非别名 import 的
+    //   导出构造函数名（= 依赖模块的 record 名，且该 record 有显式构造函数）⇒ 返回该
+    //   import 的 C++ 命名空间名，调用点据此生成 `ns::C_ctor(...)`；
+    //   本模块 record（本地构造优先）/ 别名 import / 非构造名 ⇒ 空串。
+    [[nodiscard]] std::string importedCtorNs(const std::string& name) const;
+
+    // bug-147（类型名）：非别名 import 导出的**裸类型名** → 完整 C++ 类型名
+    //   （`aura_mod_lib::C*`；跨模块 enum 是值类型 ⇒ 不补 `*`）。
+    //   本模块未声明才返回非空；否则返回空串 ⇒ 调用点保持既有生成（逐字节不变）。
+    //   ⚠️ 实现放在 CodeGen.cpp —— 那里 **且仅那里** 持有 `ModuleExports` 的完整定义
+    //      （CodeGen.h 只有前向声明），避免每个 TypeMap/Expr* 编译单元都去 include
+    //      ModuleManager.h。
+    [[nodiscard]] std::string importedTypeCppName(const std::string& name) const;
+
+    // bug-145：把各 import 的显式 impl（`exports->impls`）合入
+    //   `interfaceImplementations_`，键归一为**导入侧 SemType 的 canonicalName**
+    //   （= Sema `importExports` 的 `alias + "::" + key`，SemAnalyzer.cpp:308-312）——
+    //   否则合入了也查不到（`str(p)` 仍退化）。
+    void collectImportedImpls();
 
     // channel 类型变量名集合（用于 genMethodCall 的 co_await 判定和 genForStmt 展开）
     std::set<std::string> channelVarNames_;

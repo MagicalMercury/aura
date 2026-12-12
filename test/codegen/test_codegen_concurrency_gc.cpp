@@ -515,6 +515,8 @@ Aura::CompileUnit compileMultiModuleCg(const std::string& entryPath,
             auto it = mgr.modules().find(imp.path);
             if (it == mgr.modules().end()) continue;
             ci.nsName = it->second.nsName; ci.modName = it->second.moduleName;
+            // 跨模块缺陷族 145/146/147：与 main.cpp 的 runCgModule 同一填充点
+            ci.exports = &it->second.exports;
         }
         cgImports.push_back(ci);
         if (imp.isBuiltin) continue;

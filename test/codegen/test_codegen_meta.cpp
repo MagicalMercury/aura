@@ -335,6 +335,8 @@ MultiMetaResult compileMultiModuleWithMeta(const std::string& entryPath,
                 if (it != mgr.modules().end()) {
                     ci.nsName  = it->second.nsName;
                     ci.modName = it->second.moduleName;
+                    // 跨模块缺陷族 145/146/147：与 main.cpp 的 runCgModule 同一填充点
+                    ci.exports = &it->second.exports;
                 }
             } else {
                 ci.modName = imp.path;
