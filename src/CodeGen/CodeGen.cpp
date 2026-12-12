@@ -882,23 +882,26 @@ CompileUnit CodeGenerator::generate(const Program& program,
             //   = 非堆 / 非接口视图 / 非 Any）；语义类型缺失时退化为 `mapSemType` 结果串前缀 ——
             //   与 mapSemType 的「值 union → ValueVariant / 含堆 → Variant*」分流**同源**，
             //   避免引入第二套判据造成分歧。
+            //   ✅ **已由 Scheme B 批 1 解除**（本批）：`CallArg` 补了 16 字节内联槽
+            //      （`Kind::Inline` + `buf[16]`），纯值变体 union 现在可作为 erased 媒介传递
+            //      ⇒ 满足 `isErasedInlineU`（变体全在 Prim/Enum/None 白名单 ⇒ 尺寸 ≤16）的
+            //      类型重新发 thunk；只有**尺寸不可静态判定**的仍走本门。
+            //      上段「不可走 thunk」对**不可内联**的那部分依然成立。
             {
+                // ---- Scheme B 批 1（本批）：纯值变体 union 现在**可以**走 thunk ----
+                //   erased 媒介补了 `CallArg::Inline` 槽（16B 内联拷贝，`ValueVariant`
+                //   无 GC 指针 ⇒ 无需根，见 runtime/builtin/callable.h 的论证）。
+                //   gate 由「一律跳过」收窄为「**不可内联**的纯值 union 才跳过」：
+                //     · 可内联（`isErasedInlineU`：变体全在 Prim/Enum/None 白名单 ⇒ 尺寸 ≤16）
+                //       ⇒ 正常发 thunk（`ExprClosureArgs.cpp` 的 helpers 用**同一判据**生成
+                //       Inline 槽的装/拆箱）；
+                //     · 不可内联（尺寸不可静态判定，如含未绑定泛型）⇒ 仍 `continue`，
+                //       随后被 `pruneUnmaterialized` 降级为 nullptr（渐进放开，绝不生成坏 C++）。
+                //   ⚠️ 判据唯一来源 = `isPureValueUnionType` / `isErasedInlineU`（ExprGen.cpp）：
+                //      发不发 thunk 与生成哪种 CallArg 槽必须同源，否则一边发 thunk、一边按
+                //      Ptr 槽打包 ⇒ kind 校验运行期报错或坏 C++。
                 const SemType* rtSem = sig->returnType.get();
-                bool pureValueUnion = false;
-                if (auto* us = dynamic_cast<const UnionSemType*>(rtSem)) {
-                    pureValueUnion = !us->variants.empty();
-                    for (const auto& v : us->variants) {
-                        if (!v || isUnionHeapVariant(v.get(), nullptr)) {
-                            pureValueUnion = false;
-                            break;
-                        }
-                    }
-                }
-                if (!pureValueUnion && rtSem
-                    && mapSemType(*rtSem).rfind("aura_rt::ValueVariant<", 0) == 0) {
-                    pureValueUnion = true;
-                }
-                if (pureValueUnion) continue;
+                if (isPureValueUnionType(rtSem) && !isErasedInlineU(rtSem)) continue;
             }
 
             // ---- ① save（§9-V3-a 权威清单）----

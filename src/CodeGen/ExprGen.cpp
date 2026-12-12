@@ -226,6 +226,50 @@ bool CodeGenerator::isUnionHeapVariant(const SemType* t,
 }
 
 // ============================================================
+// bug-141 遗留（Scheme B 批 1）：纯值变体 union 的**可内联性**判据
+// ============================================================
+// ① 纯值变体 union（bug-141 gate 原判定的**唯一抽取**，含 mapSemType 兜底）：
+//    `UnionSemType` 且**所有**变体都 `!isUnionHeapVariant`（非堆 / 非接口视图 / 非 Any）；
+//    语义类型缺失时退化为 `mapSemType` 结果串前缀 —— 与 mapSemType 的
+//    「值 union → ValueVariant / 含堆 → Variant*」分流**同源**，不引入第二套判据。
+bool CodeGenerator::isPureValueUnionType(const SemType* t) {
+    if (!t) return false;
+    if (auto* us = dynamic_cast<const UnionSemType*>(t)) {
+        if (us->variants.empty()) return false;
+        for (const auto& v : us->variants)
+            if (!v || isUnionHeapVariant(v.get(), nullptr)) return false;
+        return true;
+    }
+    return mapSemType(*t).rfind("aura_rt::ValueVariant<", 0) == 0;
+}
+
+// ② 可内联（"纯值 union **且**每个变体都是已知的 ≤8 字节值类型"）：
+//    只有它成立，`ValueVariant` 才必然 ≤ 16B（`8(index_) + max(sizeof(Ts))`），
+//    `CallArg::buf[16]` 才装得下（实测 4 种组合均为 16，见
+//    `scripts/_tmp/scheme_b_sizeof.cpp` 的 static_assert）。
+//    变体白名单 = Prim / Enum / None：
+//      · int/float/bool → 4 / 8 / 1 字节（string 是 PrimSemType 但走 GcString*，
+//        已被 ① 的 isUnionHeapVariant 排除，到不了这里）；
+//      · enum 壳 → 4 字节（单 `_Tag` 成员）；
+//      · None → 1 字节。
+//    其它（未绑定 `GenericSemType`、`CallableSemType` 等）尺寸不可静态判定 ⇒ **拒绝**，
+//    该类型仍走旧门（不发 thunk ⇒ pruneUnmaterialized 渲染 nullptr）。
+//    ⇒ 渐进放开：宁可少放一个类型，也绝不生成装不下 / 坏类型的 C++。
+bool CodeGenerator::isErasedInlineU(const SemType* t) {
+    if (!isPureValueUnionType(t)) return false;
+    auto* us = dynamic_cast<const UnionSemType*>(t);
+    if (!us) return true;   // mapSemType 兜底命中：C++ 形态已是 ValueVariant，按名信任
+    for (const auto& v : us->variants) {
+        if (!v) return false;
+        if (dynamic_cast<const PrimSemType*>(v.get())) continue;
+        if (dynamic_cast<const EnumSemType*>(v.get())) continue;
+        if (dynamic_cast<const NoneSemType*>(v.get())) continue;
+        return false;
+    }
+    return true;
+}
+
+// ============================================================
 // 表达式总调度
 // ============================================================
 

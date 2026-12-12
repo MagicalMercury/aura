@@ -25,6 +25,7 @@
 #include "error.h"           // make_runtime_error（erased 校验报错）
 #include <cstddef>
 #include <cstdint>
+#include <cstring>           // Scheme B 批 1：CallArg 内联槽 / inlineAs 的 memcpy
 #include <functional>        // to_std_function 桥
 #include <string_view>
 
@@ -110,20 +111,56 @@ inline CallableObj<U, T>* make_mono_wrap(FCls* f) {
 // ---- 第 3 层：裸 Callable 的 erased 包装 ----
 // erased 调用的参数/结果媒介：栈上多态值（非 GC——指针参数在同步调用
 // 窗口内由调用方生成的 GcRootHandle 保护，见 §3.4 生成模板）。
+//
+// Scheme B 批 1（bug-141 遗留）：新增 **Inline** 槽承载「纯值变体 union」
+//   （`aura_rt::ValueVariant<Ts...>`）。为什么不需要 GC 根、为什么 16 字节够：
+//     · `ValueVariant` 的 static_assert **禁止指针/接口视图变体**（variant.h:133-135）
+//       ⇒ 纯值变体全是值类型，**不含 GC 指针** ⇒ 内联拷贝不需要根、不需要写屏障；
+//     · 尺寸 = `8(index_) + max(sizeof(Ts))`，值类型变体最大 8 字节（int/bool/float/enum）
+//       ⇒ `sizeof ≤ 16`（实测 4 种组合均 16，见 `scripts/_tmp/scheme_b_sizeof.cpp`）。
+//   ⚠️ **复制必须按实际变体大小**（`ValueVariant::variantSizeFor(index)`）：整体按
+//      `sizeof(ValueVariant)` 拷贝会把未激活变体的脏字节一起搬（无害但语义不精确），
+//      反向（按实际变体大小读一个更大对象）才是越界 —— 本槽的写入/读出都用
+//      `sizeof(整个 ValueVariant)`，因此两侧尺寸严格一致。
+//   ⚠️ `sizeof(CallArg)` 由 16 变成 24：它是**编译期同源的内部媒介**（生成的 .cpp 与
+//      `libaura_rt.a` 编译时 include 同一份本头文件），不存在跨版本 ABI 问题。
 struct CallArg {
-    enum class Kind : uint8_t { I64, F64, Ptr, Nonev };
+    enum class Kind : uint8_t { I64, F64, Ptr, Inline, Nonev };
     Kind kind = Kind::Nonev;
     union {
         int64_t  i;      // int/bool
         double   f;      // float
         GcObject* p;     // record/string/list/Optional/Variant/嵌套 callable
+        alignas(8) unsigned char buf[16];   // 纯值 ValueVariant 的内联存储（≤16 B）
     } v{0};
 
     static CallArg of(int64_t x)  { CallArg a; a.kind = Kind::I64;  a.v.i = x; return a; }
     static CallArg of(double x)   { CallArg a; a.kind = Kind::F64;  a.v.f = x; return a; }
     static CallArg of(GcObject* x){ CallArg a; a.kind = Kind::Ptr;  a.v.p = x; return a; }
     static CallArg none()         { CallArg a; a.kind = Kind::Nonev; return a; }
+
+    // 内联槽写入（n 必须 ≤ 16；调用方保证 n == sizeof(整个 ValueVariant)）
+    static CallArg ofInline(const void* src, size_t n) {
+        CallArg a;
+        a.kind = Kind::Inline;
+        std::memcpy(a.v.buf, src, n <= sizeof(a.v.buf) ? n : sizeof(a.v.buf));
+        return a;
+    }
+    const unsigned char* inlineData() const { return v.buf; }
 };
+
+// 内联槽读出（生成代码用）：按 T 的尺寸从 buf 复制出一个值。
+//   ⚠️ 用 memcpy 而不是 `*reinterpret_cast<const T*>(buf)`：后者把 `unsigned char[]`
+//      当 T 对象读，严格标准下属别名违规（且 T 的对齐无法被 buf 的 alignas(8) 保证
+//      超过 8 的情形）。memcpy 两条都不违反。
+template <typename T>
+inline T inlineAs(const CallArg& a) {
+    static_assert(sizeof(T) <= sizeof(a.v.buf),
+                  "CallArg inline slot holds at most 16 bytes");
+    T out{};
+    std::memcpy(&out, a.v.buf, sizeof(T));
+    return out;
+}
 
 // 签名串哈希（内容寻址，跨模块稳定）：sig 形如 "fun(int32_t,aura_rt::GcString*)->int32_t"
 inline uint64_t callable_sig_id(std::string_view sig) {

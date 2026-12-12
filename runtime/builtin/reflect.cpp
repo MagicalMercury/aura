@@ -279,6 +279,13 @@ Any invoke(const Entry& entry, const Array<Any>* args) {
             return Any::of_float(sym->returnType ? sym->returnType : &meta::kBuiltinFloat, result.v.f);
         case CallArg::Kind::Ptr:
             return Any::of_ptr(sym->returnType, result.v.p);
+        case CallArg::Kind::Inline:
+            // Scheme B 批 1：`Inline` 槽承载**纯值变体 union**（`ValueVariant<Ts...>`）——
+            //   `Any` 没有对应表示（布局/描述符都不同），不能静默当标量或指针解读。
+            //   这里给明确运行期错误，而不是让 switch 落到末尾的 "unknown result kind"
+            //   或被编译器当成 UB。
+            throw make_type_error(
+                "reflect.invoke: inline result (pure-value union) is not supported");
         case CallArg::Kind::Nonev:
             return Any::none(sym->returnType ? sym->returnType : &meta::kBuiltinInt);
     }

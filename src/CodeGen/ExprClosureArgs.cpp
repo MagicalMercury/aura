@@ -32,7 +32,13 @@ bool erasedIsPtrCpp(const std::string& t) {
     if (t == "void" || t == "aura_rt::NoneType") return false;
     return true;   // 其余一律 GC 指针（T*/Optional*/Variant*/CallableObj*/auto 保守为指针）
 }
-std::string erasedKindName(const std::string& t, bool isEnum) {
+//   Scheme B 批 1（bug-141 遗留）：又加了一个 `isInlineU` 形参 —— 语义是「该值是
+//   **纯值变体 union**（`aura_rt::ValueVariant<Ts...>`，≤16 字节、无 GC 指针）」。
+//   同样必须由调用点用**同一个 SemType** 算出（`isErasedInlineU(sem)`，CodeGen 成员），
+//   不得在此另造判据：本文件已有 bug-108 的判据分叉教训。
+std::string erasedKindName(const std::string& t, bool isEnum, bool isInlineU) {
+    // Scheme B 批 1：纯值变体 union 走 **Inline** 槽（16 字节内联，无 GC 指针）
+    if (isInlineU) return "aura_rt::CallArg::Kind::Inline";
     // enum 值经 I64 槽承载（与 int/bool 同槽）——必须与下面装/拆箱表达式**同源**
     if (isEnum) return "aura_rt::CallArg::Kind::I64";
     if (t == "double") return "aura_rt::CallArg::Kind::F64";
@@ -40,14 +46,21 @@ std::string erasedKindName(const std::string& t, bool isEnum) {
     return "aura_rt::CallArg::Kind::Ptr";
 }
 // 实参表达式 → CallArg::of 参数（值提升 / GC 指针上转 GcObject* / enum 取 _tag）
-std::string erasedArgToCallArg(const std::string& cppTy, const std::string& expr, bool isEnum) {
+// ⚠️ inlineU 分支要求 `expr` 是**左值**（取地址）：调用点必须先物化临时变量。
+std::string erasedArgToCallArg(const std::string& cppTy, const std::string& expr,
+                               bool isEnum, bool isInlineU) {
+    if (isInlineU)
+        return "aura_rt::CallArg::ofInline(&(" + expr + "), sizeof(" + cppTy + "))";
     if (isEnum) return "(int64_t)((" + expr + ")._tag)";
     if (!erasedIsPtrCpp(cppTy))
         return cppTy == "double" ? "(double)(" + expr + ")" : "(int64_t)(" + expr + ")";
     return "static_cast<aura_rt::GcObject*>(" + expr + ")";
 }
 // 适配函数内：CallArg 槽值 → 目标形参 C++ 值
-std::string erasedSlotToParam(const std::string& cppTy, const std::string& slot, bool isEnum) {
+std::string erasedSlotToParam(const std::string& cppTy, const std::string& slot,
+                              bool isEnum, bool isInlineU) {
+    // Scheme B 批 1：内联槽按 T 尺寸 memcpy 出值（`inlineAs` 内有 static_assert ≤16）
+    if (isInlineU) return "aura_rt::inlineAs<" + cppTy + ">(" + slot + ")";
     if (isEnum) return cppTy + "{static_cast<" + cppTy + "::_Tag>(" + slot + ".v.i)}";
     if (!erasedIsPtrCpp(cppTy)) {
         if (cppTy == "double") return "(" + slot + ".v.f)";
@@ -57,9 +70,14 @@ std::string erasedSlotToParam(const std::string& cppTy, const std::string& slot,
     return "static_cast<" + cppTy + ">(" + slot + ".v.p)";
 }
 // 适配函数内：invoke 返回值 → CallArg（void/None 先执行调用后返回 none）
-std::string erasedRetToCallArg(const std::string& retCpp, const std::string& call, bool isEnum) {
+std::string erasedRetToCallArg(const std::string& retCpp, const std::string& call,
+                               bool isEnum, bool isInlineU) {
     if (retCpp == "void" || retCpp == "aura_rt::NoneType")
         return call + ";\n" + std::string(10, ' ') + "return aura_rt::CallArg::none();";
+    // Scheme B 批 1：纯值变体 union ⇒ 先物化（ofInline 要取地址），再内联拷贝
+    if (isInlineU)
+        return "auto __rv = (" + call + ");\n" + std::string(10, ' ')
+             + "return aura_rt::CallArg::ofInline(&__rv, sizeof(__rv));";
     if (isEnum) return "return aura_rt::CallArg::of((int64_t)((" + call + ")._tag));";
     std::string cast = !erasedIsPtrCpp(retCpp)
         ? (retCpp == "double" ? "(double)(" + call + ")"
@@ -68,7 +86,9 @@ std::string erasedRetToCallArg(const std::string& retCpp, const std::string& cal
     return "return aura_rt::CallArg::of(" + cast + ");";
 }
 // 调用端：invokeErased 返回 CallArg → 期望 C++ 返回类型
-std::string erasedResultUnpack(const std::string& retCpp, const std::string& var, bool isEnum) {
+std::string erasedResultUnpack(const std::string& retCpp, const std::string& var,
+                               bool isEnum, bool isInlineU) {
+    if (isInlineU) return "aura_rt::inlineAs<" + retCpp + ">(" + var + ")";
     if (isEnum) return retCpp + "{static_cast<" + retCpp + "::_Tag>(" + var + ".v.i)}";
     if (retCpp == "int32_t") return "(int32_t)(" + var + ".v.i)";
     if (retCpp == "bool")    return "(bool)(" + var + ".v.i)";
@@ -133,6 +153,13 @@ std::string CodeGenerator::genErasedWrap(const ErasedWrapSpec& spec) {
     paramIsEnum.reserve(sig.paramTypes.size());
     for (auto& p : sig.paramTypes) paramIsEnum.push_back(isEnumValueSemType(p.get()));
     const bool retIsEnum = isEnumValueSemType(sig.returnType.get());
+    // Scheme B 批 1（bug-141 遗留）：**纯值变体 union** 的入参/返回走 `CallArg::Inline`
+    //   槽（16B 内联拷贝）。判据同源（`isErasedInlineU` 吃的是同一批 SemType），
+    //   与上面 enum 的 `isEnumValueSemType` 同款 —— 不允许在 helper 里另造判据。
+    std::vector<bool> paramIsInlineU;
+    paramIsInlineU.reserve(sig.paramTypes.size());
+    for (auto& p : sig.paramTypes) paramIsInlineU.push_back(isErasedInlineU(p.get()));
+    const bool retIsInlineU = isErasedInlineU(sig.returnType.get());
     std::string base = "aura_rt::CallableObj<" + retCpp
         + (paramCpp.empty() ? "" : ", " + erasedJoin(paramCpp, ", ")) + ">";
     std::string basePtr = base + "*";   // CallableObj 值 = GC 堆指针
@@ -256,7 +283,7 @@ std::string CodeGenerator::genErasedWrap(const ErasedWrapSpec& spec) {
     // 校验：argc + 逐参 kind
     oss << indentStr() << "if (__n != " << paramCpp.size();
     for (size_t i = 0; i < paramCpp.size(); ++i)
-        oss << " || __v[" << i << "].kind != " << erasedKindName(paramCpp[i], paramIsEnum[i]);
+        oss << " || __v[" << i << "].kind != " << erasedKindName(paramCpp[i], paramIsEnum[i], paramIsInlineU[i]);
     std::string sigText = "(";
     for (size_t i = 0; i < paramCpp.size(); ++i) {
         if (i > 0) sigText += ", ";
@@ -279,10 +306,10 @@ std::string CodeGenerator::genErasedWrap(const ErasedWrapSpec& spec) {
         : "__t->invoke(__t";
     for (size_t i = 0; i < paramCpp.size(); ++i) {
         if (spec.kind != 4 || i > 0) call += ", ";
-        call += erasedSlotToParam(paramCpp[i], "__v[" + std::to_string(i) + "]", paramIsEnum[i]);
+        call += erasedSlotToParam(paramCpp[i], "__v[" + std::to_string(i) + "]", paramIsEnum[i], paramIsInlineU[i]);
     }
     call += ')';
-    oss << indentStr() << erasedRetToCallArg(retCpp, call, retIsEnum) << "\n";
+    oss << indentStr() << erasedRetToCallArg(retCpp, call, retIsEnum, retIsInlineU) << "\n";
     indentLevel_--;
     oss << indentStr() << "}\n";
     indentLevel_--;
@@ -493,6 +520,16 @@ std::string CodeGenerator::genErasedInvoke(
     std::vector<std::string> packs;
     for (size_t i = 0; i < args.size(); ++i) {
         const std::string& cppTy = args[i].cppType;
+        // Scheme B 批 1（bug-141 遗留）：纯值变体 union 实参 ⇒ **Inline** 槽。
+        //   ① 先物化成局部变量（`ofInline` 要取地址，右值如 `match` 结果不能取址）；
+        //   ② **不**包 `GcRootHandle`：ValueVariant 无 GC 指针（variant.h 的 static_assert
+        //      禁止指针变体）⇒ 不会被 compact 搬移，根无意义且 `GcRootHandle<值类型>` 编不过。
+        if (isErasedInlineU(args[i].sem)) {
+            const std::string cv = "__cv_" + std::to_string(n) + "_" + std::to_string(i);
+            oss << indentStr() << "auto " << cv << " = (" << args[i].text << ");\n";
+            packs.push_back(erasedArgToCallArg(cppTy, cv, false, true));
+            continue;
+        }
         if (const bool isEnum = isEnumValueSemType(args[i].sem); !isEnum && erasedIsPtrCpp(cppTy) && !cppTy.empty() && cppTy != "auto") {
             std::string hn = "__ca_" + std::to_string(n) + "_" + std::to_string(i);
             // s6-fix2：右值实参（`c("z")` 的 intern_string(...) / 调用返回的堆值）不能
@@ -507,7 +544,7 @@ std::string CodeGenerator::genErasedInvoke(
                             + hn + ".get()))");
         } else {
             packs.push_back("aura_rt::CallArg::of("
-                            + erasedArgToCallArg(cppTy, args[i].text, isEnum) + ")");
+                            + erasedArgToCallArg(cppTy, args[i].text, isEnum, false) + ")");
         }
     }
     oss << indentStr() << "aura_rt::CallArg __av_" << n << "[] = { ";
@@ -522,7 +559,7 @@ std::string CodeGenerator::genErasedInvoke(
     if (retCpp != "void")
         oss << indentStr() << "return "
             << erasedResultUnpack(retCpp, "__r_" + std::to_string(n),
-                                  isEnumValueSemType(retTy)) << ";\n";
+                                  isEnumValueSemType(retTy), isErasedInlineU(retTy)) << ";\n";
     else
         oss << indentStr() << "(void)__r_" << n << ";\n";
     indentLevel_--;

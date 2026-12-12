@@ -127,6 +127,35 @@ let s = some(v)                     // 显式构造 Optional<T>
 - initializer 本身已是 `Optional` 值（变量引用 / 函数或方法调用返回 `Optional<T>`，如 `ch.receive()`）→ 直接引用，不重复装箱。
 - 分支体内分配内存触发 GC/compact 时，`match` 分支绑定值由 `GcRootHandle` 保护，始终安全（见 §9）。
 
+**纯值联合作为函数返回值时可一等化**（2026-12-12 起，此前该限制存在过）：
+
+```aura
+fun pick(b: bool) -> int | None {
+    if b { return 1 }
+    return none()
+}
+
+fun main(io: Io) {
+    let f = pick                              // ✅ 取函数值
+    let g: fun(bool) -> int | None = pick     // ✅ 带类型标注同样可以
+    let a = f(true)                           // int | None
+    // ... match a { int x => ...; None => ... }
+}
+```
+
+- **媒介**：erased 调用（`CallableErased`）的参数/结果槽 `CallArg` 为此增加了 **16 字节内联槽**
+  （`CallArg::Kind::Inline`）。纯值变体联合在 C++ 侧是 `aura_rt::ValueVariant<Ts...>`，
+  其 `static_assert` **禁止指针/接口视图变体** ⇒ 变体全是值类型、**不含 GC 指针** ⇒
+  内联拷贝不需要 GC 根，也不会被 compact 搬移。
+- **16 字节上界**：`sizeof(ValueVariant) = 8(index_) + max(sizeof(Ts))`，值类型变体（`int`/`float`/`bool`/enum 壳/`None`）
+  最大 8 字节 ⇒ 恒 **≤ 16**。
+- **仍走旧门（降级 `nullptr`）的形态**：变体尺寸**不可静态判定**的纯值联合（典型：含未绑定泛型 `T` 的
+  `T | None`）——这里宁可少放一个类型，也不生成装不下的槽位；该函数取函数值仍得到空可调用值。
+- **仍不支持**：enum **接收者**的方法值（`let m = color.method`）。enum 是值类型接收者，
+  物化 thunk 模板逐字假定指针接收者 —— 与上面的返回值限制**不同族**，另见 `issues/bugs/bug-108`。
+- 实现面：给 `CallArg` 加槽（`runtime/builtin/callable.h`）+ CodeGen 的装/拆箱判据
+  （`isErasedInlineU`，与 thunk gate 同一判据来源）。
+
 ### Optional<T> 创建详解（2026-08-22）
 
 `Optional<T>` 是 GC 堆上的可选值封装（运行时 `aura_rt::Optional<T>*`），共有三种创建方式：

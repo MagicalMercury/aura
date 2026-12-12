@@ -694,6 +694,18 @@ private:
     [[nodiscard]] bool isUnionHeapVariant(const SemType* t,
                                           const std::vector<std::string>* tParams = nullptr) const;
 
+    // bug-141 遗留（Scheme B 批 1）：纯值变体 union 的**可内联性**判据（实现：ExprGen.cpp）。
+    //   ① `isPureValueUnionType` —— bug-141 gate 原判定的**唯一抽取**：`UnionSemType` 且所有
+    //      变体都 `!isUnionHeapVariant`；语义类型缺失时用 `mapSemType` 的
+    //      `aura_rt::ValueVariant<` 前缀兜底（与 mapSemType 的值/堆 union 分流同源）。
+    //   ② `isErasedInlineU` —— ① 且每个变体都是已知 ≤8 字节值类型（Prim / Enum / None）
+    //      ⇒ `ValueVariant` 必然 ≤16B ⇒ 能放进 `CallArg` 的 16 字节内联槽。
+    //   ⚠️ `CodeGen.cpp` 的 thunk gate（发不发 thunk）与 `ExprClosureArgs.cpp` 的装/拆箱
+    //   helper（生成哪种 CallArg 槽）**必须**共用这两个判据 —— 两边口径一旦分叉，
+    //   就会一边发 thunk、一边按 Ptr 槽打包（kind 校验必报运行时错 / 生成坏 C++）。
+    [[nodiscard]] bool isPureValueUnionType(const SemType* t);
+    [[nodiscard]] bool isErasedInlineU(const SemType* t);
+
     // bug-14/29/30/55：未绑定泛型判定——GenericSemType 且 resolvedName 空（未实例化
     // 模板参数，如泛型方法/函数体内的 T），且非内置 Iterator 视图。此类类型实例化前
     // 无法静态判断是否为 GC 指针（T 可实例化为 int 等值类型或 record/GcString*/

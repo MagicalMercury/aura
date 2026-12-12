@@ -6,6 +6,7 @@
 // ============================================================
 #include "framework/test_framework.h"
 #include "framework/test_helpers.h"
+#include "CodeGen/MetaCollect.h"   // Scheme B 批 1：thunk 面断言需注入 MetaCollector（见下 helper）
 
 #include <filesystem>
 #include <fstream>
@@ -1661,4 +1662,117 @@ TEST(CodeGen, Bug134SameNameCoroClosureSignalDoesNotLeakAcrossFunctions) {
     EXPECT_NOT_CONTAINS(bBody, "run_to_completion_value(d(");
     EXPECT_NOT_CONTAINS(bBody, "co_await d(");
     EXPECT_NOT_CONTAINS(bBody, "d.get()");
+}
+
+// ============================================================
+// Scheme B 批 1 的 thunk 面断言**必须**注入 MetaCollector：
+//   本目录的 `compileSource`（test_helpers.h）显式传 `NullMetadata` ⇒ **不发射任何 thunk**
+//   ⇒ 任何 `_aura_mat_*` / `CallArg::Kind::Inline` 断言在它下面恒不可能成立（假绿）。
+//   这里复刻 `test_codegen_enum.cpp` 的 `enumThunkGen` 最小形态（同一个 generate 9 参调用）。
+// ============================================================
+namespace {
+
+struct MetaThunkOut {
+    Aura::CompileUnit                   unit;
+    std::unique_ptr<Aura::MetaCollector> meta;
+    bool                                ok = false;
+};
+
+MetaThunkOut metaThunkGen(const std::string& src, Aura::DiagnosticEngine& diag) {
+    MetaThunkOut out;
+    diag.setSourceView(src);
+    diag.reset();
+    Aura::ModuleManager mgr(diag);
+    mgr.loadBuiltinAurai();
+    Aura::Lexer lexer(src);
+    auto tokens = lexer.scanAll();
+    Aura::Parser parser(std::move(tokens), diag);
+    auto program = parser.parse();
+    if (!program) return out;
+    loadImportedBuiltins(mgr, *program);
+    // ⚠️ SemAnalyzer 必须存活到 generate 返回（AST inferredType 指向它的 typeStore_）。
+    Aura::SemAnalyzer sema(diag);
+    (void)sema.analyze(*program);
+    if (diag.hasErrors()) return out;
+    Aura::CodeGenConfig cfg;
+    out.meta = std::make_unique<Aura::MetaCollector>(
+        "", Aura::ModuleManager::sanitizeId("main"));
+    Aura::CodeGenerator cg(diag);
+    out.unit = cg.generate(*program, "main", {}, "", cfg, {}, {}, "",
+                           Aura::MetadataSink::of(out.meta.get()));
+    out.ok = true;
+    return out;
+}
+
+}   // namespace
+
+// ============================================================
+// Scheme B 批 1（bug-141 遗留）：**纯值变体 union 返回值的函数**可以一等化
+//   修复前：`CodeGen.cpp` 的 bug-141 gate 对「纯值变体 union 返回值」一律 `continue`
+//   （不发 thunk）⇒ 函数值表项被 `pruneUnmaterialized` 降级成 `nullptr`。
+//   修复后：thunk 照发，erased 媒介用 `CallArg::Kind::Inline` 槽承载
+//   `aura_rt::ValueVariant<...>`（16 字节内联，无 GC 指针 ⇒ 无需根）。
+//   断言的是**产物三件事**：thunk 真的发射 / 打包走 ofInline / 拆箱走 inlineAs。
+// ============================================================
+TEST(CodeGen, PureValueUnionFnValueUsesInlineCallArgSlot) {
+    Aura::DiagnosticEngine diag;
+    auto r = metaThunkGen(
+        "fun pick(b: bool) -> int | None {\n"
+        "    if b { return 1 }\n"
+        "    return none()\n"
+        "}\n"
+        "fun main(io: Io) {\n"
+        "    let f = pick\n"                                  // ① 无标注形态
+        "    let g: fun(bool) -> int | None = pick\n"          // ② 带标注形态
+        "    let c: Callable = pick\n"                         // ③ erased 媒介（真走 genErasedInvoke）
+        "    let a = f(true)\n"
+        "    let b = g(false)\n"
+        "    let d = c(true)\n"
+        "    match a {\n"
+        "        int x => { io.println(\"a=\" + str(x)) }\n"
+        "        None => { io.println(\"a=none\") }\n"
+        "    }\n"
+        "    match b {\n"
+        "        int y => { io.println(\"b=\" + str(y)) }\n"
+        "        None => { io.println(\"b=none\") }\n"
+        "    }\n"
+        "    match d {\n"
+        "        int z => { io.println(\"d=\" + str(z)) }\n"
+        "        None => { io.println(\"d=none\") }\n"
+        "    }\n"
+        "}\n",
+        diag);
+    ASSERT_TRUE(r.ok);
+    EXPECT_FALSE(diag.hasErrors());
+    const std::string all = r.unit.header + r.unit.impl;
+    // ① 一等化真的发生（thunk 被发射，不再被 bug-141 gate 降级 nullptr）
+    EXPECT_CONTAINS(all, "_aura_mat_main_0(const aura_rt::CallArg* recv)");
+    // ② thunk 内的**返回打包**走内联槽（先物化 __rv 再取址；不是 Ptr 槽的 static_cast<GcObject*>）
+    EXPECT_CONTAINS(all, "aura_rt::CallArg::ofInline(&__rv, sizeof(__rv))");
+    EXPECT_NOT_CONTAINS(all, "static_cast<aura_rt::GcObject*>(__t->invoke");
+    // ③ erased 调用点的**结果拆箱**走 inlineAs（按 T 尺寸 memcpy，含 static_assert ≤16）
+    //    ⚠️ 形参侧的 `Kind::Inline` / `inlineAs` 分支已实现，但当前**不可达**：
+    //       CodeGen 的 thunk 构造对**形参**拿不到 SemType（Sema 不回写形参 TypeExpr 的
+    //       inferredType，见 CodeGen.cpp 的 `semTypeOfDeclType` 注释）⇒ "union 形参" 的函数
+    //       根本不物化 thunk。等形参 SemType 通道补齐后该分支自动生效（本批不扩围）。
+    EXPECT_CONTAINS(all, "aura_rt::inlineAs<aura_rt::ValueVariant<");
+}
+
+// ============================================================
+// Scheme B 批 1（回退判据）：变体尺寸**不可静态判定**的纯值 union（含未绑定泛型 T）
+//   必须**仍走旧门** —— 不发 thunk、不生成 Inline 槽（渐进放开，绝不生成装不下的 C++）。
+//   ⚠️ 只断言产物（本形态的函数体自身有 bug-55 同族的 `make_variant<auto>` 既有缺陷，
+//      不在本批范围；这里要锁的是「gate 没有对不可内联类型放行」）。
+// ============================================================
+TEST(CodeGen, GenericPureValueUnionFnValueStaysDematerialized) {
+    Aura::DiagnosticEngine diag;
+    auto r = metaThunkGen(
+        "fun first<T>(x: T) -> T | None { return none() }\n"
+        "fun main(io: Io) { io.println(\"ok\") }\n",
+        diag);
+    ASSERT_TRUE(r.ok);
+    EXPECT_FALSE(diag.hasErrors());
+    const std::string all = r.unit.header + r.unit.impl;
+    EXPECT_NOT_CONTAINS(all, "aura_rt::CallArg::ofInline(");
+    EXPECT_NOT_CONTAINS(all, "aura_rt::inlineAs<");
 }
