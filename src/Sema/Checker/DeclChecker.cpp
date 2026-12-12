@@ -458,6 +458,27 @@ void SemAnalyzer::declareDecl(const Decl& decl) {
             SymParam sp;
             sp.name = p.name;
             sp.type = p.type ? resolveType(*p.type) : ErrorSemType::make();
+            // bug-141 Scheme B 残余（形参侧，方案 B′）：把 Sema 已解析的形参语义类型回写到
+            // 注解 TypeExpr，供 CodeGen 生成 thunk 签名时读取（单一信息源，CodeGen 只消费）。
+            // 排除两类「没有可直接映射的实体类型信息」的注解：
+            //   · NamedType —— 其路径由 semTypeOfDeclType 的既有分支负责，回写会与既有
+            //     行为重复判定；
+            //   · 含未绑定泛型的任意类型（`<T>` / `[T]` / `T | None` / `fun(T) -> T` …）——
+            //     判据 = Sema 侧唯一权威谓词 containsUnboundGenericParam（ExprInfer.cpp:813，
+            //     递归覆盖 Generic/List/Optional/Union/Func/Record/Any），**不逐个类型枚举**。
+            //     实测（scripts/_bug14x_probe/b141p_{list,union,fun,opt}.aura）：
+            //       · 只按「非 NamedType 且非 GenericTypeRef」放行时，`<T>` 会产出**恒返回
+            //         nullptr 的占位 thunk**，把 reflect 的「symbol is not materializable」
+            //         漂移成「materialize returned null」；`[T]` / `fun(T) -> T` 同样产占位
+            //         thunk；`T | None` 更直接产出**坏 C++**（`Variant<auto, NoneType>*`——
+            //         未绑定泛型在 mapSemType 里渲染成字面量 `auto`）；
+            //       · 换成 containsUnboundGenericParam 后四种形态全部与基线一致（无 thunk），
+            //         且它同时覆盖 `<T>`（解析为裸 GenericSemType ⇒ 谓词为真，实测零漂移）。
+            if (p.type && sp.type && !dynamic_cast<const NamedType*>(p.type.get())
+                && !containsUnboundGenericParam(sp.type.get())) {
+                typeStore_.push_back(sp.type->clone());
+                const_cast<TypeExpr*>(p.type.get())->inferredType = typeStore_.back().get();
+            }
             if (p.defaultExpr) { sp.defaultExpr = p.defaultExpr->clone(); sp.hasDefault = true; }
             sym.params.push_back(std::move(sp));
         }
@@ -503,6 +524,13 @@ void SemAnalyzer::declareDecl(const Decl& decl) {
             SymParam sp;
             sp.name = p.name;
             sp.type = p.type ? resolveType(*p.type) : ErrorSemType::make();
+            // bug-141 Scheme B 残余（形参侧，方案 B′）：同 FunDecl —— 排除 NamedType /
+            // 含未绑定泛型的类型后回写（判据与理由见 FunDecl 处注释）
+            if (p.type && sp.type && !dynamic_cast<const NamedType*>(p.type.get())
+                && !containsUnboundGenericParam(sp.type.get())) {
+                typeStore_.push_back(sp.type->clone());
+                const_cast<TypeExpr*>(p.type.get())->inferredType = typeStore_.back().get();
+            }
             if (p.defaultExpr) { sp.defaultExpr = p.defaultExpr->clone(); sp.hasDefault = true; }
             sym.params.push_back(std::move(sp));
         }

@@ -1751,11 +1751,75 @@ TEST(CodeGen, PureValueUnionFnValueUsesInlineCallArgSlot) {
     EXPECT_CONTAINS(all, "aura_rt::CallArg::ofInline(&__rv, sizeof(__rv))");
     EXPECT_NOT_CONTAINS(all, "static_cast<aura_rt::GcObject*>(__t->invoke");
     // ③ erased 调用点的**结果拆箱**走 inlineAs（按 T 尺寸 memcpy，含 static_assert ≤16）
-    //    ⚠️ 形参侧的 `Kind::Inline` / `inlineAs` 分支已实现，但当前**不可达**：
-    //       CodeGen 的 thunk 构造对**形参**拿不到 SemType（Sema 不回写形参 TypeExpr 的
-    //       inferredType，见 CodeGen.cpp 的 `semTypeOfDeclType` 注释）⇒ "union 形参" 的函数
-    //       根本不物化 thunk。等形参 SemType 通道补齐后该分支自动生效（本批不扩围）。
+    //    ⚠️ 形参侧的 `Kind::Inline` / `inlineAs` 分支此前**不可达**：CodeGen 的 thunk 构造对
+    //       **形参**拿不到 SemType（Sema 不回写形参 TypeExpr 的 inferredType，见 CodeGen.cpp
+    //       的 `semTypeOfDeclType` 注释）⇒ "union 形参" 的函数根本不物化 thunk。
+    //       bug-141 §5（形参侧，方案 B′）已把该通道补齐 ⇒ 本断言锁的是**返回值**拆箱，
+    //       形参侧由下方 `UnionParamFnValueUsesInlineCallArgSlot` 独立锁定。
     EXPECT_CONTAINS(all, "aura_rt::inlineAs<aura_rt::ValueVariant<");
+}
+
+// ============================================================
+// bug-141 §5（形参侧，方案 B′）：**纯值变体 union 形参**的函数现在也可一等化
+//   修复前：Sema 不回写形参 TypeExpr 的 `inferredType` ⇒ CodeGen 的 `semTypeOfDeclType`
+//   对 `int | None` 拿不到 SemType ⇒ `sigOk=false` ⇒ 不发 thunk（形参侧 Inline 分支不可达）。
+//   修复后：Sema 在 FunDecl / MethodDecl 的形参解析处，把「非 NamedType 且**不含未绑定
+//   泛型**」的注解解析结果回写到 `TypeExpr::inferredType` ⇒ thunk 签名可静态构造 ⇒
+//   形参装/拆箱走 `CallArg::Kind::Inline`。
+//   断言仍然是**产物三件事**：thunk 发射 / 形参拆箱走 inlineAs / 签名类型是 ValueVariant。
+// ============================================================
+TEST(CodeGen, UnionParamFnValueUsesInlineCallArgSlot) {
+    Aura::DiagnosticEngine diag;
+    auto r = metaThunkGen(
+        "fun consume(v: int | None) -> int {\n"
+        "    match v {\n"
+        "        None => { return 0 }\n"
+        "        int x => { return x }\n"
+        "    }\n"
+        "}\n"
+        "fun main(io: Io) {\n"
+        "    let c: Callable = consume\n"                     // erased 媒介（真走 genErasedInvoke）
+        "    let d = c(1)\n"
+        "    io.println(\"d=\" + str(d))\n"
+        "}\n",
+        diag);
+    ASSERT_TRUE(r.ok);
+    EXPECT_FALSE(diag.hasErrors());
+    const std::string all = r.unit.header + r.unit.impl;
+    // ① thunk 真的发射（bug-141 §5 之前这里是 nullptr ⇒ 无 thunk）
+    EXPECT_CONTAINS(all, "_aura_mat_main_0(const aura_rt::CallArg* recv)");
+    // ② 形参的 erased 拆箱走内联槽（ValueVariant 无 GC 指针 ⇒ 无需根）
+    EXPECT_CONTAINS(all, "aura_rt::inlineAs<aura_rt::ValueVariant<int32_t, aura_rt::NoneType>>");
+    // ③ 签名里 union 形参按纯值变体渲染（不是 ValueVariant 以外的堆形态）
+    EXPECT_CONTAINS(all, "aura_rt::ValueVariant<int32_t, aura_rt::NoneType>");
+}
+
+// ============================================================
+// bug-141 §5 边界（负例，锁住「统一判据」不被绕过）：
+//   形参类型**含未绑定泛型**时，Sema 不回写其 SemType ⇒ CodeGen 的 sigOk 不成立 ⇒
+//   **一个占位 thunk 都不发**（符号表 materialize 恒 nullptr）。
+//   ⚠️ 判据必须是 `containsUnboundGenericParam`（递归覆盖 List/Union/Func/Optional…），
+//      不能只排除 `NamedType` / `GenericTypeRef`：实测（scripts/_bug14x_probe/b141p_*.aura）
+//      按「只排除那两个形态」放行时，`[T]` / `fun(T) -> T` 会产出**恒返回 nullptr 的占位
+//      thunk**（reflect 错误文案从 "symbol is not materializable" 漂移成
+//      "materialize returned null"），而 `T | None` 直接产出**坏 C++**
+//      （`Variant<auto, NoneType>*` —— 未绑定泛型在 mapSemType 里渲染成字面量 auto）。
+// ============================================================
+TEST(CodeGen, GenericParamShapesStayDematerialized) {
+    Aura::DiagnosticEngine diag;
+    auto r = metaThunkGen(
+        "fun fList<T>(x: [T]) -> int { return 0 }\n"
+        "fun fUnion<T>(x: T | None) -> int { return 0 }\n"
+        "fun fFn<T>(g: fun(T) -> T) -> int { return 0 }\n"
+        "fun fOpt<T>(x: Optional<T>) -> int { return 0 }\n"
+        "fun main(io: Io) { io.println(\"ok\") }\n",
+        diag);
+    ASSERT_TRUE(r.ok);
+    EXPECT_FALSE(diag.hasErrors());
+    const std::string all = r.unit.header + r.unit.impl;
+    // 四种「含未绑定泛型」的形参形态一律不物化（既不产占位 thunk，也不填符号表指针）
+    EXPECT_NOT_CONTAINS(all, "_aura_mat_main_");
+    EXPECT_NOT_CONTAINS(all, "&_aura_mat_");
 }
 
 // ============================================================
