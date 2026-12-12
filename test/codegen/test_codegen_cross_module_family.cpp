@@ -831,6 +831,77 @@ TEST(CodeGenCrossModule, AliasedImportFuncIfaceParamBoxed) {
     std::filesystem::remove_all(dir);
 }
 
+// ============================================================
+// ⑱ bug-160（2026-12-12）：跨模块**方法**的接口形参从不装箱（bug-159 的函数侧已修）
+//   `lib` 的 `pub fun (self Box) give(s: Show)`，main 里 `b.give(a)` 修前生成裸实参
+//   `_a0_0->give(_a0_1)` ⇒ g++ `cannot convert 'A*' to 'Show'`。
+//   根因：`methodInterfaceParams_` 只登记本模块方法（DeclFun 的 regIface），
+//   `extractExports` 从未导出方法侧接口形参表。
+//   修后：`ModuleExports::methodIfaceParams`（纯新增）经 `collectImportedMethodIfaceParams`
+//   并入 `methodInterfaceParams_`；消费面仍是 bug-159 建立的 `ifaceParams`（未推翻）。
+//   键形态（打点实测）：跨模块 record 的**方法调用** `isNs=0`，`recvTypeKey` 非别名 = `Box`、
+//   别名 = `lib::Box` ⇒ 键归一只在导入侧做一处（加 `<alias>::` 前缀）。
+// ============================================================
+TEST(CodeGenCrossModule, NonAliasedImportMethodIfaceParamBoxed) {
+    auto dir = cmfTempDir();
+    writeCmFile(dir, "modA.aura",
+        "pub interface Show { show() -> string }\n"
+        "pub type A = { v: int }\n"
+        "pub fun (self A) A(v: int) { self.v = v }\n"
+        "pub fun (self A impl Show) show() -> string { return \"A(\" + str(self.v) + \")\" }\n"
+        "pub type Box = { w: int }\n"
+        "pub fun (self Box) Box(w: int) { self.w = w }\n"
+        "pub fun (self Box) give(s: Show) -> string { return s.show() }\n");
+    std::string entry = writeCmFile(dir, "modB.aura",
+        "import \"modA.aura\"\n"
+        "fun main(io: Io) {\n"
+        "    let b = Box(2)\n"
+        "    let a = A(1)\n"
+        "    io.println(b.give(a))\n"
+        "}\n");
+    Aura::DiagnosticEngine diag;
+    auto units = compileModuleGraph(entry, diag);
+    EXPECT_FALSE(diag.hasErrors());
+    const Aura::CompileUnit* b = unitOf(units, "modB");
+    EXPECT_TRUE(b != nullptr);
+    if (b) {
+        EXPECT_TRUE(has(b->impl, "aura_mod_modA::AShow::view("));
+        EXPECT_TRUE(has(b->impl, "gcConstruct<aura_mod_modA::AShow>"));
+    }
+    std::filesystem::remove_all(dir);
+}
+
+// ⑱b 别名形态：`recvTypeKey = lib::Box` ⇒ 导入侧按 `<alias>::` 前缀归一后命中
+TEST(CodeGenCrossModule, AliasedImportMethodIfaceParamBoxed) {
+    auto dir = cmfTempDir();
+    writeCmFile(dir, "modA.aura",
+        "pub interface Show { show() -> string }\n"
+        "pub type A = { v: int }\n"
+        "pub fun (self A) A(v: int) { self.v = v }\n"
+        "pub fun (self A impl Show) show() -> string { return \"A(\" + str(self.v) + \")\" }\n"
+        "pub type Box = { w: int }\n"
+        "pub fun (self Box) Box(w: int) { self.w = w }\n"
+        "pub fun (self Box) give(s: Show) -> string { return s.show() }\n");
+    std::string entry = writeCmFile(dir, "modB.aura",
+        "import \"modA.aura\" as lib\n"
+        "fun main(io: Io) {\n"
+        "    let b = lib.Box(2)\n"
+        "    let a = lib.A(1)\n"
+        "    io.println(b.give(a))\n"
+        "}\n");
+    Aura::DiagnosticEngine diag;
+    auto units = compileModuleGraph(entry, diag);
+    EXPECT_FALSE(diag.hasErrors());
+    const Aura::CompileUnit* b = unitOf(units, "modB");
+    EXPECT_TRUE(b != nullptr);
+    if (b) {
+        // 适配器名走 genRecordToViewIIFE 的真实命名空间（与 bug-159 别名形态同款）
+        EXPECT_TRUE(has(b->impl, "aura_mod_modA::AShow::view("));
+        EXPECT_TRUE(has(b->impl, "gcConstruct<aura_mod_modA::AShow>"));
+    }
+    std::filesystem::remove_all(dir);
+}
+
 TEST(CodeGenCrossModule, NonAliasedImportInterfaceView) {
     auto dir = cmfTempDir();
     writeCmFile(dir, "modA.aura", kLibIface);

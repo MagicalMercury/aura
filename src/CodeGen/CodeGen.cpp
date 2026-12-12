@@ -380,6 +380,31 @@ void CodeGenerator::collectImportedFnIfaceParams(const Program& program) {
     }
 }
 
+// bug-160：把导入模块导出的「**方法**接口形参表」并入 `methodInterfaceParams_`。
+//   键形态（打点实测，不是推断）：跨模块 record 的**方法调用** `b.give(a)` 走的是普通方法
+//   调用（`isNs=0`），`recvTypeKey` 取值 ——
+//     · 非别名 import：裸 record 名 `Box`（与导出侧键 `<Rec>.<method>` 逐字同形）；
+//     · 别名 import：`lib::Box`（`<alias>::<Rec>`）⇒ 需加 `<alias>::` 前缀。
+//   ⇒ **键归一只在本函数做一处**，`genMethodCall` 里的两次 `find` 一个字不动。
+//   本模块同名方法优先：`DeclFun.cpp` 的 `regIface` 只 append 不 erase ⇒ 这里先跳过
+//   「本模块 AST 里声明过的方法」，避免并入条目与本模块条目混在同一 vector。
+void CodeGenerator::collectImportedMethodIfaceParams(const Program& program) {
+    std::unordered_set<std::string> localMethods;
+    for (auto& d : program.decls)
+        if (auto* m = dynamic_cast<const MethodDecl*>(d.get()))
+            localMethods.insert(m->receiverType + "." + m->name);
+    for (const auto& imp : imports_) {
+        if (imp.isBuiltin || !imp.exports) continue;
+        const std::string prefix = imp.alias.empty() ? std::string() : (imp.alias + "::");
+        for (const auto& [key, ifaceParams] : imp.exports->methodIfaceParams) {
+            const std::string fullKey = prefix + key;
+            if (localMethods.contains(fullKey) || localMethods.contains(key)) continue;
+            auto& dst = methodInterfaceParams_[fullKey];
+            for (const auto& ip : ifaceParams) dst.push_back(ip);
+        }
+    }
+}
+
 CompileUnit CodeGenerator::generate(const Program& program,
                                      const std::string& moduleName,
                                      const std::vector<CodeGenImport>& imports,
@@ -560,6 +585,8 @@ CompileUnit CodeGenerator::generate(const Program& program,
     collectImportedImpls();
     // bug-159：跨模块函数的接口形参表（导入侧数据源 = ModuleExports::funcIfaceParams）
     collectImportedFnIfaceParams(program);
+    // bug-160：跨模块**方法**的接口形参表（方法侧同款缺口）
+    collectImportedMethodIfaceParams(program);
 
     // ============================================================
     // 🔴 批 6（B2）：**跨模块（导入）enum** 的第一遍装填（change.md §4.9.4-L18）

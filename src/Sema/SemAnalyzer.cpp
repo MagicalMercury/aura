@@ -521,7 +521,16 @@ ModuleExports SemAnalyzer::extractExports() const {
         if (it == typeMethods_.end()) continue;
         std::vector<InterfaceSemType::MethodSig> sigs;
         sigs.reserve(it->second.size());
-        for (auto& s : it->second) sigs.push_back(cloneMethodSig(s));
+        for (auto& s : it->second) {
+            // bug-160：方法侧接口形参表（键 `<Rec>.<method>`，与 CodeGen 的
+            //   `recvTypeKey + "." + e.method` 对齐）。判据与 bug-159 的函数侧同款
+            //   （已解析 SemType 是 `InterfaceSemType`），也与本地填充
+            //   `DeclFun.cpp` 的 `regIface(methodInterfaceParams_, receiverType + "." + name)` 同口径。
+            for (size_t pi = 0; pi < s.paramTypes.size(); ++pi)
+                if (const auto* ift = dynamic_cast<const InterfaceSemType*>(s.paramTypes[pi].get()))
+                    e.methodIfaceParams[key + "." + s.name].emplace_back(pi, ift->name);
+            sigs.push_back(cloneMethodSig(s));
+        }
         e.methods[key] = std::move(sigs);
     }
     // feature-21 P8（P1-8/P0-4）：显式 impl 随模块导出（跨模块 `where { T impl I }` 判定用）。

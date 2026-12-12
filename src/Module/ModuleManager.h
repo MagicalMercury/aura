@@ -60,6 +60,12 @@ struct ModuleExports {
     // ⚠️ **纯新增字段**：既有字段语义与填充点一律不动（同模块填充仍在 DeclFun，
     //    本字段只补「跨模块函数从来进不了那张表」的缺口）。
     std::unordered_map<std::string, std::vector<std::pair<size_t, std::string>>> funcIfaceParams;
+    // ---- bug-160（2026-12-12）：**方法**侧的同款表 ----
+    // 键 = `<Rec canonicalName>.<methodName>`（导出侧 record 名不含模块前缀，导入侧按别名归一）。
+    // 口径与 CodeGen 本地填充 `DeclFun.cpp` 的 `regIface(methodInterfaceParams_,
+    // decl.receiverType + "." + decl.name)` 逐字同构（形参类型是用户接口 ∪ 内置接口）。
+    // ⚠️ 纯新增字段；`funcIfaceParams` 与它互不替代（函数 / 方法两条调用链）。
+    std::unordered_map<std::string, std::vector<std::pair<size_t, std::string>>> methodIfaceParams;
 };
 
 // ============================================================

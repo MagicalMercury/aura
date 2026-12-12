@@ -1980,6 +1980,9 @@ private:
     // 并入 `fnInterfaceParams_` —— 跨模块调用点据此把 record 实参装箱成接口视图。
     // 必须走导出表（跨模块信息只能经 ModuleExports）；本模块同名函数优先，不同步其它表。
     void collectImportedFnIfaceParams(const Program& program);
+    // bug-160：把导入模块导出表里的「**方法**接口形参表」（`ModuleExports::methodIfaceParams`）
+    // 并入 `methodInterfaceParams_`。键归一（别名前缀）只做在这里。
+    void collectImportedMethodIfaceParams(const Program& program);
 
     // channel 类型变量名集合（用于 genMethodCall 的 co_await 判定和 genForStmt 展开）
     std::set<std::string> channelVarNames_;
