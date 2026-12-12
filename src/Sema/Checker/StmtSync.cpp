@@ -1,5 +1,6 @@
 #include "Sema/SemAnalyzer.h"
 #include "../../AST/AstWalk.h"
+#include <algorithm>   // Scheme B 批 2：refCaptureVars 去重（std::ranges::find）
 
 namespace Aura {
 
@@ -749,28 +750,40 @@ void SemAnalyzer::checkLockStmt(const LockStmt& stmt) {
 }
 
 // ============================================================
-// bug-143（方案甲）—— `sync for` 体内写「外层**值类型**变量」⇒ 编译期 error
+// `sync for` 体内写「外层**值类型**变量」的判定（bug-143 方案甲 → Scheme B 批 2 放开）
 //
 // 事实（scripts/_bug14x_probe/p143_syncfor 实测）：循环体被编译成
 //     `requireSync()->addTask([](auto x, auto acc) { acc = acc + x; }(x, acc))`
 //   —— 外层自由变量一律作为 **按值 lambda 形参**传入 ⇒ 体内 `acc = ...` 改的是副本，
 //   任务结束即丢弃 ⇒ 静默错值（实测 acc1=0 / acc2=0，期望 36 / 72），无诊断无告警。
 //
-// 本函数定位：**把静默错值变成明确的编译期诊断**（方案甲 = 止血）。
-//   不做生成层修复（引用捕获 + 写回 + 并发同步语义 = 方案乙，需动语言定义，另立项）。
+// **历史（bug-143，2026-12-12）**：本函数曾**报错拒绝**这类写法（"方案甲 = 止血"），
+//   把静默错值变成明确诊断。
+// **现在（Scheme B 批 2，2026-12-12）**：生成层修复落地 —— 这些变量改由 CodeGen 用
+//   **引用形参**（`auto& v`，实参直接传外层变量 `v`）传递 ⇒ 写真实传播。
+//   ⇒ 本函数**不再报错**，改为把变量名记进 `stmt.refCaptureVars`（AST 上的分析期写回，
+//      `mutable`，与 `TypeExpr::inferredType` 同款），CodeGen 据此选择捕获方式。
 //
-// 边界（由调研报告实测确定；**误伤合法代码比 bug 本身更糟**）：
-//   · 拒绝 —— 对**值类型**外层变量的**裸标识符重新绑定**（`acc = acc + x`）：
+// 安全论证（两条，均在本批实测）：
+//   1. **生命周期**：`sync for` 展开在 `sync { … }`（`requireSync()->addTask` + 块尾
+//      `wait_all`）内 —— 块会等全部任务完成才退出（READMEs/11-concurrency.md §11.1）
+//      ⇒ 被引用捕获的外层局部变量在任务运行期间始终有效，不会悬垂。
+//   2. **数据竞争是用户责任**：多任务共享可变状态必须用 `sync.Mutex` 保护
+//      （READMEs/11-concurrency.md:372）。本批**不引入自动同步**；`sync for(max = 1)`
+//      串行化形态结果确定，并发写同一累加器结果不确定（文档已写明）。
+//
+// 边界（与方案甲时代一致，未变）：
+//   · 参与判定 —— 对**值类型**外层变量的**裸标识符重新绑定**（`acc = acc + x`）：
 //       PrimSemType（Int/Float/Bool，**String 除外** —— 它是 GcString* 指针）
-//       与 EnumSemType（enum 是值壳，与 CodeGen 的 enum 接收者门同口径）。
-//   · 放行 —— **record 字段 / 下标 / 成员写**（`box.v = ...`、`arr[i] = ...`）：
-//       经指针改的是**同一个堆对象**，写入真实生效（实测 p143b：box=10 正确）。
-//       本函数只收集「target 是裸 Identifier」的赋值 ⇒ 这类写法天然不进检查集。
-//   · 放行 —— string / record / list / optional 等**指针类型**变量（简报要求；重新绑定
-//       指针虽同样会丢，但为避免误伤留方案乙统一处理 —— 见回报「遗留」）。
-//   · 放行 —— 普通 `for` + 内层 `sync` 块：不经过本函数（实测 acc=20 正确）。
-//   · **嵌套 `sync for` 的外层写同样丢**（实测 p143f acc=0）⇒ 收集器**下潜**嵌套体。
-//   · `sync thread for`（stmt.isThread）：真线程语义，本批**不判定**（未实测，宁漏勿误）。
+//       与 EnumSemType（enum 是值壳）。
+//   · 不参与 —— **record 字段 / 下标 / 成员写**（`box.v = ...`、`arr[i] = ...`）：
+//       经指针改的是**同一个堆对象**，本就真实生效（实测 p143b：box=10 正确）。
+//   · 不参与 —— string / record / list / optional 等**指针类型**变量（指针值按值捕获，
+//       但重新绑定指针不属于本批范围；改这类语义会波及既有程序）。
+//   · 不参与 —— 普通 `for` + 内层 `sync` 块：不经过本函数（实测 acc=20 正确）。
+//   · **嵌套 `sync for`**：收集器**下潜**嵌套体（p143f 实测 acc=0）⇒ 内外两层各自登记。
+//   · `sync thread for`（stmt.isThread）：真线程语义（引用跨线程逃逸 ⇒ 仍按值捕获），
+//     本函数直接 return，**不登记**（行为不变）。
 //
 // 「是否外层变量」判定（双重保证，防误报局部）：
 //   1. 本函数在 `checkBlock` **之后**调用 ⇒ body 局部已出作用域，`lookup` 只可能命中外层；
@@ -843,14 +856,10 @@ void SemAnalyzer::checkSyncForOuterValueWrite(const SyncForStmt& stmt) {
         Symbol* sym = symtab_.lookup(nm);
         if (!sym || sym->kind != SymKind::Variable || !sym->type) continue;
         if (!isSyncForOuterValueType(*sym->type)) continue;
-        error(stmt,
-              "'" + nm + "' is declared outside this 'sync for' and has value type '"
-              + sym->type->toString() + "'; the loop body runs as an async task, and "
-              "value-type outer variables are captured **by value**, so writes inside the "
-              "body are NOT propagated back (silently lost). Use a record field instead "
-              "(e.g. `let box: Box = { v = 0 }` then `box.v = box.v + x`), an explicit "
-              "container (e.g. append to a list), or a plain `sync` block instead of "
-              "'sync for'.");
+        // Scheme B 批 2：**不再拒绝** —— 登记给 CodeGen 用引用形参传递
+        //（`auto& nm` + 实参直接 `nm`），写真实传播。去重（同一变量多次写只登记一次）。
+        if (std::ranges::find(stmt.refCaptureVars, nm) == stmt.refCaptureVars.end())
+            stmt.refCaptureVars.push_back(nm);
     }
 }
 

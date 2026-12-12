@@ -1287,6 +1287,34 @@ TEST(CodeGen, Bug72CrossThreadGcRootCaptureGlobalRoot) {
 }
 
 // ============================================================
+// Scheme B 批 2（bug-143 放开，2026-12-12）：`sync for` 体内写**外层值类型**变量
+//   历史：展开成 `addTask([](auto x, auto acc){…}(x, acc))` —— 值类型自由变量按**值**形参
+//   传入 ⇒ 写只改副本（当时实测 acc=0 而非 36）⇒ bug-143 曾**编译期报错**拒绝。
+//   现在：Sema 把该变量名登记进 `SyncForStmt::refCaptureVars`，CodeGen 对它改用
+//   **引用形参** `auto& acc`（实参直接传外层变量本身）⇒ 写真实传播。
+//   ⚠️ 只用**形参**、不用 lambda capture：协程 lambda 的捕获在闭包临时对象里，
+//      立即调用后即销毁 ⇒ 协程帧 `this` 悬垂；形参副本存进协程帧。
+//   ⚠️ 真 GC 根变量的形态**不变**（见上一用例：仍是 `auto _sp_cap_p` + 帧槽化）。
+// ============================================================
+TEST(CodeGen, SyncForOuterValueWriteUsesReferenceParam) {
+    Aura::DiagnosticEngine diag;
+    auto unit = compileSource(
+        "fun main(io: Io) {"
+        "   let arr = [1, 2, 3]"
+        "   let acc = 0"
+        "   sync for x in arr { acc = acc + x }"
+        "   io.println(str(acc)) }",
+        diag);
+    EXPECT_FALSE(diag.hasErrors());
+    // ① 引用形参（此前是 `auto acc` ⇒ 写丢）
+    EXPECT_CONTAINS(unit.impl, "](auto x, auto& acc) -> aura_rt::task<void> {");
+    // ② 实参直接给外层变量本身（不经过 crossThreadGlobalArg 的 Global 根临时值）
+    EXPECT_CONTAINS(unit.impl, "}(x, acc));");
+    // ③ 体内写法不变（形参同名 ⇒ 直接写外层变量）
+    EXPECT_CONTAINS(unit.impl, "acc = (acc + x);");
+}
+
+// ============================================================
 // bug-73：sync thread 块内调用形态 spawn 协程函数 → 返回的 lazy task 被
 // submit(std::function<void()>) 擦除丢弃 → 协程体静默不执行。修复：worker 内
 // 用 aura_rt::run_to_completion(...) 驱动至完成（仅在 callee 为协程时包装）。

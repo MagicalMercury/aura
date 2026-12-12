@@ -331,6 +331,16 @@ struct SyncForStmt : Stmt {
     std::unique_ptr<ASTNode> iterable;
     std::unique_ptr<BlockStmt> body;
     bool isThread = false;             // true 表示 sync thread for（多线程），false 表示 sync for（协程）
+    // Scheme B 批 2（2026-12-12）：**需要引用捕获的外层值类型变量名**（Sema 填，CodeGen 读）。
+    //   背景：`sync for` 展开成 `sync { for … { addTask([](auto v){body}(v)) } }` —— 自由变量
+    //   作为 lambda **形参按值**传入 ⇒ 体内对外层值类型变量（int/bool/float/enum）的写只改副本。
+    //   Sema 的 `checkSyncForOuterValueWrite` 原来直接**报错拒绝**；本批改为把这些变量名记在
+    //   这里，CodeGen 对它们改用**引用形参**（`auto& v` + 实参直接传 `v`）⇒ 写真实传播。
+    //   ⚠️ `mutable`：Sema 的检查函数签名是 `const SyncForStmt&`（与其它 check* 一致），
+    //      与 `TypeExpr::inferredType` 的回填同款「分析期写回」模式。
+    //   ⚠️ 只对**协程版**（isThread == false）填；线程版（sync thread for）语义不同（真线程，
+    //      引用跨线程逃逸 ⇒ 仍是值捕获），Sema 在该分支直接 return。
+    mutable std::vector<std::string> refCaptureVars;
     void print(std::ostream& os, int indent) const override;
     [[nodiscard]] std::unique_ptr<ASTNode> clone() const override {
         auto n = std::make_unique<SyncForStmt>();
@@ -339,6 +349,7 @@ struct SyncForStmt : Stmt {
         n->iterable = iterable ? iterable->clone() : nullptr;
         if (body) n->body.reset(static_cast<BlockStmt*>(body->clone().release()));
         n->isThread = isThread;
+        n->refCaptureVars = refCaptureVars;
         n->line = line; n->col = col;
         return n;
     }

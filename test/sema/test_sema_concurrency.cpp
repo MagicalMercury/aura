@@ -6,6 +6,7 @@
 // ============================================================
 #include "framework/test_framework.h"
 #include "framework/test_helpers.h"
+#include <algorithm>   // Scheme B 批 2：refCaptureVars 查找（std::ranges::find）
 
 using namespace aura_test;
 
@@ -131,23 +132,36 @@ TEST(SemaConcurrency, BreakOutOfSyncFor) {
 }
 
 // ============================================================
-// bug-143：`sync for` 体内写「外层值类型」变量 ⇒ 编译期 error
+// bug-143 → Scheme B 批 2（2026-12-12）：`sync for` 体内写「外层**值类型**」变量
 //
-// 事实：循环体被编译成 `addTask([](auto x, auto acc){...}(x, acc))` —— 外层自由变量
-//   按 **值** 形参传入 ⇒ 体内写入改的是副本、不回传（改前实测 acc=0 而非 36，静默错值）。
-// 边界（调研报告实测）：只拒**值类型**；record 字段 / GC 指针 / 普通 for+sync 放行。
+// 历史：循环体被编译成 `addTask([](auto x, auto acc){...}(x, acc))` —— 外层自由变量
+//   按 **值** 形参传入 ⇒ 体内写入改的是副本、不回传（当时实测 acc=0 而非 36，静默错值）
+//   ⇒ bug-143 用编译期 error **拒绝**（方案甲 = 止血）。
+// 现在（Scheme B 批 2）：生成层修复落地 —— Sema **不再报错**，改为把变量名登记到
+//   `SyncForStmt::refCaptureVars`，CodeGen 对它改用**引用形参**（`auto& acc` + 实参 `acc`）
+//   ⇒ 写真实传播。本用例锁「Sema 侧不再拒绝 + 登记面正确」，产物面由
+//   `test_codegen_concurrency_gc.cpp` 的同名 CodeGen 用例锁。
 // ============================================================
-TEST(SemaConcurrency, SyncForRejectsOuterValueWrite) {
+TEST(SemaConcurrency, SyncForAllowsOuterValueWrite) {
     Aura::DiagnosticEngine diag;
-    analyzeSource(
+    auto prog = analyzeSource(
         "fun main(io: Io) { let a = [1, 2, 3]; let acc = 0;"
         " sync for x in a { acc = acc + x } }",
         diag);
-    EXPECT_TRUE(diag.hasErrors());
-    EXPECT_TRUE(hasErrorContaining(diag, "is declared outside this 'sync for'"));
-    // 诊断必须说清「值类型按值捕获、写入不回传」这个原因
-    EXPECT_TRUE(hasErrorContaining(diag, "captured **by value**"));
-    EXPECT_TRUE(hasErrorContaining(diag, "NOT propagated back"));
+    EXPECT_FALSE(diag.hasErrors());
+    ASSERT_TRUE(prog != nullptr);
+    // 登记面：值类型外层写必须被记进 refCaptureVars（CodeGen 据此选引用形参）
+    const Aura::SyncForStmt* sf = nullptr;
+    for (auto& d : prog->decls) {
+        auto* fd = dynamic_cast<const Aura::FunDecl*>(d.get());
+        if (!fd || !fd->body) continue;
+        for (auto& s : fd->body->stmts) {
+            if (auto* y = dynamic_cast<const Aura::SyncForStmt*>(s.get())) { sf = y; break; }
+        }
+    }
+    ASSERT_TRUE(sf != nullptr);
+    EXPECT_TRUE(std::ranges::find(sf->refCaptureVars, std::string("acc"))
+                != sf->refCaptureVars.end());
 }
 
 // 反例放行：record 字段写经指针改同一堆对象 ⇒ 写入**真实生效**（实测 box=10），必须放行。

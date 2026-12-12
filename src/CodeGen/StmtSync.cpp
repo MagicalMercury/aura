@@ -1,6 +1,7 @@
 #include "CodeGen.h"
 #include "../Sema/BuiltinRegistry.h"
 #include "../Sema/SemType.h"
+#include <algorithm>   // Scheme B 批 2：refCaptureVars 查找（std::ranges::find）
 #include <sstream>
 
 namespace Aura {
@@ -487,6 +488,16 @@ void CodeGenerator::genSyncForStmt(std::ostream& cpp, const SyncForStmt& stmt, b
     // ⚠️ 捕获列表单独攒成 forCap 字符串（**不**直写 forBuf）：因为
     //    「是否真需要捕获收集器」取决于探测结论 u5forDriven，而该结论此时还没出。
     //    若直写 forBuf，探测为「无驱动」（→ 声明被省掉）时捕获名就指向未声明变量。
+    // Scheme B 批 2：局部谓词 —— 该自由变量是否由 Sema 标记为「需要引用捕获」
+    //   （`stmt.refCaptureVars`：体内裸写的外层值类型变量）。
+    //   ⚠️ 二重防御：`g4SlotVar(v)`（真 GC 根）永不走引用捕获 —— G4 帧槽契约不受影响；
+    //      这是「Sema 判错过」时的兜底，正常情况下 refCaptureVars 里不会有 GC 根类型。
+    auto isSyncForRefCapture = [&](const std::string& v) {
+        if (stmt.refCaptureVars.empty() || g4SlotVar(v)) return false;
+        const std::string sn = safeName(v);
+        return std::ranges::find(stmt.refCaptureVars, v) != stmt.refCaptureVars.end()
+            || std::ranges::find(stmt.refCaptureVars, sn) != stmt.refCaptureVars.end();
+    };
     std::string forCap;
     if (needsThisCapture) {
         // feature-15 S8（G4）：源有根时改裸值 init-capture `_sp_this_raw`（体内首行物化）
@@ -496,7 +507,21 @@ void CodeGenerator::genSyncForStmt(std::ostream& cpp, const SyncForStmt& stmt, b
     forBuf << "](auto " << var;
     // feature-15 S8（G4）：真 GC 根自由变量 → 形参改名 `_sp_cap_<name>`（承载裸值），
     //   body 首行帧槽化回原名 ⇒ 体内 `.get()` 用法不变。
-    for (auto& v : freeVars) forBuf << ", auto " << (g4SlotVar(v) ? crossThreadCapName(v) : safeName(v));
+    // Scheme B 批 2（2026-12-12）：Sema 登记在 `stmt.refCaptureVars` 的**外层值类型变量**
+    //   （被体内裸写：`acc = acc + x`）改走 **引用形参** `auto& v` + 实参直接传 `v`
+    //   ⇒ 写真实传播回外层（此前按值形参 ⇒ 写丢，bug-143 曾直接报错拒绝）。
+    //   安全：`sync for` 展开在 `sync { … }` 内，块尾等全部任务完成 ⇒ 被引用变量在任务
+    //   运行期始终有效（READMEs/11-concurrency.md §11.1/§11.1.2）。
+    //   ⚠️ 只用**引用形参**、不用 lambda capture：协程 lambda 的捕获存在**闭包临时对象**
+    //      里（`[&v](…)->task<void>{…}` 立即调用后闭包即销毁）⇒ 协程帧里的 `this` 悬垂；
+    //      而形参副本（含指针/引用语义）存进**协程帧**，安全。
+    //   ⚠️ GC 根变量（`g4SlotVar` 命中）**绝不**走本分支：G4 帧槽契约不受影响。
+    for (auto& v : freeVars) {
+        if (isSyncForRefCapture(v))
+            forBuf << ", auto& " << safeName(v);
+        else
+            forBuf << ", auto " << (g4SlotVar(v) ? crossThreadCapName(v) : safeName(v));
+    }
     if (refsIo) forBuf << ", aura_rt::Io& io";   // #46：body 实际引用 io 才追加
     // feature-14 P2：_tasks 形参已移除（本行原同时收尾 ")"，无需额外配对调整）
     forBuf << ") -> aura_rt::task<void> {\n";
@@ -563,7 +588,11 @@ void CodeGenerator::genSyncForStmt(std::ostream& cpp, const SyncForStmt& stmt, b
     forBuf << indentStr() << "}(" << var;
     // bug-72：自由变量经协程 lambda 形参（auto v）承载——形参是句柄副本，注册于创建线程、
     // 随协程帧在任意线程析构 → 实参改传 Global 根（auto 推导同型，体生成零改动）
-    for (auto& v : freeVars) forBuf << ", " << crossThreadGlobalArg(v);
+    // Scheme B 批 2：引用捕获的值类型变量 ⇒ 实参直接给外层变量本身（绑定 `auto&`）。
+    for (auto& v : freeVars) {
+        if (isSyncForRefCapture(v)) forBuf << ", " << safeName(v);
+        else forBuf << ", " << crossThreadGlobalArg(v);
+    }
     if (refsIo) forBuf << ", io";   // #46：追加了 io 参数才传 io
     // feature-14 P2：_tasks 实参已移除；收尾 "))" 配对 addTask(
     forBuf << "));\n";
