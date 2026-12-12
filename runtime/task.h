@@ -312,6 +312,27 @@ private:
 };
 
 // ============================================================
+// yield_now ─ 「让出一次」awaiter（bug-144 根治所需的新原语）
+//
+// 为什么需要它：`sync_context.h:143-146` 的 U5 注释明确指出 ——
+//   「runtime 里**没有任何『让出一次』awaiter**：task.h 只提供 task<T> 与 when_all，
+//      EventLoop 有 schedule() 但那是『把句柄入就绪队列』，不是 awaitable」
+//   ⇒ 任何「轮转等待多任务」都无法表达（自旋会占死单线程事件循环）。
+//
+// 语义：**挂起当前协程并把自身排回就绪队列** ⇒ 控制权回到事件循环，下一轮再被 resume。
+//   · 与 `std::this_thread::yield()` 的本质区别：**不占线程**（挂起而非忙等）。
+//   · GC 可停靠：事件循环每轮有 `gc.safepoint()`（task.cpp:79），让出点天然安全。
+// ============================================================
+struct yield_awaiter {
+    bool await_ready() const noexcept { return false; }
+    void await_suspend(std::coroutine_handle<> h) const noexcept {
+        detail::scheduleOnEventLoop(h);   // 声明见 task.h:53，实现见 task.cpp:24
+    }
+    void await_resume() const noexcept {}
+};
+inline yield_awaiter yield_now() noexcept { return {}; }
+
+// ============================================================
 // when_all ─ 等待所有 task<void> 完成（聚合异常）
 //
 // plan §4.9:

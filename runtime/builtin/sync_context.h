@@ -16,9 +16,11 @@
 // ============================================================
 
 #include "../task.h"
+#include "../event_loop.h"   // bug-144：wait_all 需判断「是否有事件循环在跑」以选择并发/串行语义
 #include "error.h"      // make_runtime_error（requireSyncPanic 抛 Error，用户 2026-09-20 裁定）
 
 #include <atomic>
+#include <chrono>      // bug-144：wait_all 的死锁超时检测（稀疏取时钟）
 #include <cstddef>
 #include <cstdio>
 #include <functional>
@@ -151,13 +153,83 @@ struct SyncContext {
     //     故即使写了这个循环也是死代码 —— 这也是可以先移除的实证依据。
     // ============================================================
     task<void> wait_all() {
-        for (std::size_t i = 0; i < tasks.size(); ++i) {
-            task<void> t = static_cast<task<void>&&>(tasks[i].body);
-            if (t) co_await t;
+        // 🔴 bug-144 根治（2026-12-12）：原实现是**严格串行**
+        //     `for (i) { task<void> t = move(tasks[i].body); co_await t; }`
+        //   —— 而 `co_await task` 是对称转移（`task.h:225 return handle`），语义 = 「把
+        //   tasks[i] **跑完**」；期间 tasks[i+1..] **从未被提交到事件循环**。
+        //   后果：`sync { spawn producer; spawn consumer }` 里 producer 一旦阻塞在容量满的
+        //   `channel::send`（`channel.h:66` 挂起进 senders_ 队列），consumer 永远不启动
+        //   ⇒ 双方互等 ⇒ Windows `processIocp()` 永久等待（死锁）/ Linux `task.cpp:86`
+        //   直接 `break` 退出事件循环（**静默 exit(0)**）。
+        //
+        //   修复 = 两件事：
+        //     ① **先全量提交**：每个任务都进就绪队列（不再只等第 0 个）；
+        //     ② **让出式轮转等待**：`co_await yield_now()` 不占线程，事件循环可推进任意任务。
+        if (tasks.empty() && activeCoroutines.load() == 0) co_return;
+
+        // ⚠️ **必须**先判断「当前是否有事件循环在跑」。
+        //   `yield_now()` 的语义是「挂起自己 + 排回就绪队列」，**只有事件循环会把它 resume 回来**。
+        //   没有事件循环的上下文有两类，它们必须回退到原「串行 co_await」语义（对称转移，
+        //   在当前 C++ 栈内直接跑完），否则会永远挂起：
+        //     · 单元测试：直接 `ctx.wait_all().handle().resume()`（test/rt/test_sync_context.cpp）；
+        //     · `sync thread` 的 worker 线程：`run_to_completion` 驱动，没有事件循环。
+        //   真实程序（`run_event_loop` → `EventLoop::run`）里 `running()` 为 true ⇒ 走并发路径。
+        if (!EventLoop::instance().running()) {
+            for (std::size_t i = 0; i < tasks.size(); ++i) {   // 索引循环：等待期间追加也被等到
+                task<void> t = static_cast<task<void>&&>(tasks[i].body);
+                if (t) co_await t;
+            }
+            tasks.clear();
+            co_return;
+        }
+
+        // 提交入口：按需提交（每轮重读 size ⇒ 等待期间追加的任务也会被提交并等待）
+        size_t scheduledUpTo = 0;
+        auto schedulePending = [&]() {
+            for (; scheduledUpTo < tasks.size(); ++scheduledUpTo) {
+                if (tasks[scheduledUpTo].body)
+                    detail::scheduleOnEventLoop(tasks[scheduledUpTo].body.handle());
+            }
+        };
+        schedulePending();
+
+        // 让出式等待（⚠️ 绝不 `co_await` 单个任务 —— 那会退回串行）。
+        constexpr int  kTimeoutCheckEveryRounds = 1024;   // 稀疏取时钟（热路径零时钟）
+        constexpr auto kDeadlockTimeout = std::chrono::seconds(30);
+        auto start = std::chrono::steady_clock::now();
+        int rounds = 0;
+        for (;;) {
+            schedulePending();   // 等待期间追加的任务：本轮补提交
+            bool allDone = true;
+            for (auto& st : tasks) {
+                if (st.body && !st.body.handle().done()) { allDone = false; break; }
+            }
+            if (allDone) break;
+            if (++rounds % kTimeoutCheckEveryRounds == 0
+                && std::chrono::steady_clock::now() - start > kDeadlockTimeout) {
+                // 兜底可观测性：全部挂起且 30s 无进展 ⇒ 抛错，而不是静默挂死/退出
+                throw make_runtime_error(
+                    "sync: deadlock detected — tasks are still suspended after 30s with none "
+                    "completing. A task is probably blocked on a channel/mutex that no other "
+                    "task in this sync block can satisfy (e.g. one task both sends and "
+                    "receives on the same channel, or a receive with no matching send).");
+            }
+            co_await yield_now();
+        }
+
+        // 异常传播：对齐原 `co_await t` 的 await_resume（`throw p.error_`）。
+        //   有意差异：原实现「第一个任务抛错即中断」；并发语义下无法在中途安全中断其他任务
+        //   ⇒ 改为「全部完成后抛第一个错误」。语义等价（都是抛 Error），仅时机延后。
+        for (auto& st : tasks) {
+            if (!st.body) continue;
+            auto& p = st.body.handle().promise();
+            if (p.has_error_) throw p.error_;
         }
         tasks.clear();
-        // U5 待办：此处还需 `while (activeCoroutines.load() != 0) co_await <yield>;`
-        //           —— <yield> 原语待设计（见上方说明）。
+        // U5 注记（2026-12-12 更新）：本函数已用 `yield_now()`（task.h 新增原语）满足
+        //   「必须让出而非自旋」的要求；`activeCoroutines` 仍恒为 0（CodeGen 无写入方），
+        //   故 U5 的 ②「等 activeCoroutines 归零」仍未启用 —— 当前 ① tasks 排空 已足够
+        //   （detach 路径的任务本就不计入，见上方 GC-3 注释）。
         co_return;
     }
 };

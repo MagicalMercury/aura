@@ -83,6 +83,12 @@ void EventLoop::run(task<void>& mainTask) {
 #ifdef _WIN32
             processIocp();
 #else
+            // 🔴 bug-144（2026-12-12）：非 Windows 平台原本在此直接 `break` 退出事件循环，
+            //   而下方只检查 `has_error_` ⇒ 「全部协程挂起 + 主协程未完成」被当成**正常结束**
+            //   ⇒ 进程静默 `exit(0)`、零输出（CI 假绿）。
+            //   现在：仍 `break`（本平台无 IOCP 可等），但**退出前必须确认主协程状态** ——
+            //   见下方 run() 末尾的 `!handle.done()` 兜底（会诊断 stderr + 非零退出）。
+            //   ⚠️ 本分支**未实测**（本机为 Windows，无法验证 Linux 侧行为）。
             break;
 #endif
         }
@@ -92,6 +98,29 @@ void EventLoop::run(task<void>& mainTask) {
     gc.unregisterStackRoots(framePtr,
                             static_cast<char*>(framePtr) + (pageEnd - frameAddr));
     gc.unregisterThread(std::this_thread::get_id());
+
+    // 🔴 bug-144 根治（2026-12-12）：**退出前必须确认主协程真的完成**。
+    //
+    //   原实现只查下方的 `has_error_` ⇒ 「所有协程都挂起、主协程未完成」这一状态被当成
+    //   正常结束：
+    //     · Linux（上方 `break` 分支）⇒ 进程静默 `exit(0)`、零输出 ⇒ **CI 假绿**；
+    //     · Windows ⇒ 卡在 `processIocp()` 永久等待（可观测死锁，但用户只能看到「卡住」）。
+    //   现在：未完成 ⇒ 诊断到 stderr + **非零退出**，两侧都变成可观测失败。
+    //
+    //   注：协程体内抛异常时 `unhandled_exception` 会捕获并使协程正常走到 final ⇒ done()=true
+    //   ⇒ 不会误判；真正的异常报告由下方 `has_error_` 分支负责。
+    if (!handle.done()) {
+        std::fflush(stdout);
+        std::fprintf(stderr,
+            "[aura_rt] FATAL: event loop exited while the main coroutine is still suspended.\n"
+            "  Every coroutine is blocked and no one can make progress, so the program has\n"
+            "  NOT completed normally. Exiting with non-zero status instead of silently\n"
+            "  reporting success (this used to be a silent exit(0) on non-Windows: bug-144).\n"
+            "  Likely cause: a sync-block task blocked on a channel/mutex that no peer task\n"
+            "  can satisfy (e.g. sends and receives on the same channel without a peer).\n");
+        std::fflush(stderr);
+        std::exit(1);
+    }
 
     // 主协程异常检查（feature-18：值化 —— 原 std::exception_ptr 路径已移除）
     if (handle.promise().has_error_) {
