@@ -408,6 +408,19 @@ std::string CodeGenerator::genIdentifier(const Identifier& e, FunctionGenContext
         return name + ".get()";
     }
 
+    // ---- bug-147 遗留（函数值取值）：非别名 import 的函数名作为**值**被取用 ----
+    //   bug-147 首版只在 `genCallExpr` 的 callee 位置做了归属判定（ExprCall.cpp），
+    //   而 `let f = double` / `let g: fun(int)->int = double` 是**取值表达式** ⇒ 走这里
+    //   ⇒ 原先生成裸 `double_`（g++ `'double_' was not declared`）。
+    //   ⚠️ 判据必须**二重**（否则会误伤同名的普通局部变量）：
+    //     ① 该标识符的静态类型是**函数类型** —— `let double = 1` 是 PrimSemType，不命中；
+    //     ② `importedSymbolNs` 认定它属于某个**非别名** import —— 本模块声明、别名 import
+    //        （`lib.double` 走既有 `::`）、本模块 let 绑定的可调用值都已在那里排除。
+    if (e.inferredType && dynamic_cast<const FuncSemType*>(e.inferredType)) {
+        if (std::string impNs = importedSymbolNs(e.name); !impNs.empty())
+            return impNs + "::" + name;
+    }
+
     return name;
 }
 

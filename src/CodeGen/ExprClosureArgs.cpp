@@ -203,9 +203,10 @@ std::string CodeGenerator::genErasedWrap(const ErasedWrapSpec& spec) {
             oss << indentStr() << "}\n";
         } else {
             // 零捕获：转发具名函数 / 构造器
+            // bug-147 遗留：`fnNs` 非空（非别名 import）时拼 `ns::` + safeName(name)
             std::string fwd = spec.kind == 2
                 ? safeName(spec.fnCppName) + "_ctor"
-                : namedFnCppName(spec.fnCppName);
+                : (spec.fnNs.empty() ? "" : spec.fnNs + "::") + namedFnCppName(spec.fnCppName);
             oss << indentStr() << "static " << retCpp << " __invoke(" << base
                 << "* __self";
             for (size_t i = 0; i < paramCpp.size(); ++i)
@@ -361,7 +362,8 @@ std::string CodeGenerator::genCallableObjValueWrap(const ErasedWrapSpec& spec) {
         oss << indentStr() << "}\n";
     } else {
         const std::string fwd = spec.kind == 2 ? safeName(spec.fnCppName) + "_ctor"
-                                         : namedFnCppName(spec.fnCppName);
+                                         : (spec.fnNs.empty() ? "" : spec.fnNs + "::")
+                                           + namedFnCppName(spec.fnCppName);
         oss << indentStr() << "static " << retCpp << " __invoke(" << base << "* __self";
         for (size_t i = 0; i < paramCpp.size(); ++i)
             oss << ", " << paramCpp[i] << " a" << i;
@@ -542,6 +544,19 @@ std::string CodeGenerator::genFnRefCallableObjValue(const ASTNode& init, Functio
     if (auto* id = dynamic_cast<const Identifier*>(&init)) {
         if (declaredFunNames_.contains(id->name)) { sp.kind = 1; sp.fnCppName = id->name; }
         else if (registeredTypes_.contains(id->name)) { sp.kind = 2; sp.fnCppName = id->name; }
+        else if (std::string impNs = importedSymbolNs(id->name); !impNs.empty()) {
+            // bug-147 遗留（函数值取值的第 2 层）：**非别名 import** 导出的具名函数
+            //   作为值被取用（`let g: fun(int)->int = double`）—— 上面的两个分支只认
+            //   本模块声明（`declaredFunNames_` / `registeredTypes_`），跨模块函数名落到
+            //   末尾 `return ""` ⇒ 调用方回退 `genExpr` ⇒ 得到**裸函数指针**
+            //   `ns::double_`，而目标类型是 `CallableObj<sig>*` ⇒ g++ 报
+            //   `cannot convert 'int32_t (*)(int32_t)' to 'CallableObj<int,int>*'`。
+            //   ⇒ 按 kind1（具名函数转发）包装，命名空间**单独**存放在 `fnNs`
+            //   （拼接端用 `namedFnCppName` 做 safeName，不能把 `ns::` 混进名字）。
+            sp.kind = 1;
+            sp.fnCppName = id->name;
+            sp.fnNs = impNs;
+        }
         else return "";
     } else if (auto* ma = dynamic_cast<const MemberAccessExpr*>(&init)) {
         auto* ro = ma->object && ma->object->inferredType

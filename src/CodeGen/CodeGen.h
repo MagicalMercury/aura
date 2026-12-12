@@ -1524,7 +1524,13 @@ private:
         std::string expr;          // kind0/4: CallableObj 值 / record 值文本
         std::string recvCppType;   // kind3: receiver C++ 指针类型（如 "Point*"）
         std::string member;        // kind3: 方法名（safeName 前）
-        std::string fnCppName;     // kind1/2: 具名函数名 / record 类型名
+        std::string fnCppName;     // kind1/2: 具名函数名 / record 类型名（safeName 前）
+        // bug-147 遗留（函数值取值）：非别名 import 的 **C++ 命名空间**（如
+        // `aura_mod_lib`；空 = 本模块）。⚠️ 必须与 `fnCppName` **两段分开存**：
+        //   拼接端用的是 `namedFnCppName(fnCppName)`（内部 `safeName`，会把 `double`
+        //   变成 `double_`）。若把已限定的整串塞进 `fnCppName`，`safeName` 会对 `::`
+        //   和两段一起做名字处理 ⇒ 得到错误的 C++ 名。
+        std::string fnNs;
         const FuncSemType* sig = nullptr;
     };
     [[nodiscard]] std::string genErasedWrap(const ErasedWrapSpec& spec);

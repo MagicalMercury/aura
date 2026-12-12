@@ -297,7 +297,64 @@ TEST(CodeGenCrossModule, ImportedStringerImplVisible) {
 }
 
 // ============================================================
-// ⑥ bug-145（同族覆盖）：跨模块 `impl Comparable` ⇒ 比较运算符走适配器虚调用
+// ⑥ bug-147 遗留（函数值取值）：非别名 import 的函数名**作为值**被取用
+//   bug-147 首版只修了 `genCallExpr` 的 callee 位置；`let f = twice` 是取值表达式
+//   ⇒ 曾生成裸 `twice`（g++ `'twice' was not declared`）。
+//   本用例断言**产物**：取值点必须带 `aura_mod_modA::` 前缀，且被 `fun` 标注时
+//   走 CallableObj<sig>* 的 `__fnval_N` 包装（其 `__invoke` 转发到限定名）。
+// ============================================================
+TEST(CodeGenCrossModule, NonAliasedImportFunctionValue) {
+    auto dir = cmfTempDir();
+    writeCmFile(dir, "modA.aura", kLibFn);
+    std::string entry = writeCmFile(dir, "modB.aura",
+        "import \"modA.aura\"\n"
+        "fun main(io: Io) {\n"
+        "    let f = twice\n"                        // 取值（无标注）
+        "    let g: fun(int) -> int = twice\n"       // 取值（fun 标注 ⇒ CallableObj 物化）
+        "    io.println(str(f(3)) + str(g(4)))\n"
+        "}\n");
+    Aura::DiagnosticEngine diag;
+    auto units = compileModuleGraph(entry, diag);
+    EXPECT_FALSE(diag.hasErrors());
+    const Aura::CompileUnit* b = unitOf(units, "modB");
+    EXPECT_TRUE(b != nullptr);
+    if (b) {
+        // 两处取值都必须经过 CallableObj 包装，且包装体内的转发带命名空间前缀
+        EXPECT_TRUE(has(b->impl, "aura_mod_modA::twice(a0)"));
+        EXPECT_FALSE(has(b->impl, "= twice;"));          // 裸函数指针（修复前形态）
+        EXPECT_FALSE(has(b->impl, "= aura_mod_modA::twice;"));  // 裸限定名（第 1 层修复后、第 2 层未修时的形态）
+    }
+    std::filesystem::remove_all(dir);
+}
+
+// ============================================================
+// ⑦ 同上（红线）：**局部变量遮蔽**同名导入函数时**不许**加前缀
+//   判据二重：① 静态类型不是函数类型（int）⇒ 不命中归属查询。
+//   （若只按名字判，`let twice = 5` 会被误加前缀 ⇒ 坏 C++。）
+// ============================================================
+TEST(CodeGenCrossModule, LocalVariableShadowingImportedFunction) {
+    auto dir = cmfTempDir();
+    writeCmFile(dir, "modA.aura", kLibFn);
+    std::string entry = writeCmFile(dir, "modB.aura",
+        "import \"modA.aura\"\n"
+        "fun main(io: Io) {\n"
+        "    let twice = 5\n"                     // 局部变量遮蔽导入函数 twice
+        "    io.println(str(twice))\n"
+        "}\n");
+    Aura::DiagnosticEngine diag;
+    auto units = compileModuleGraph(entry, diag);
+    EXPECT_FALSE(diag.hasErrors());
+    const Aura::CompileUnit* b = unitOf(units, "modB");
+    EXPECT_TRUE(b != nullptr);
+    if (b) {
+        EXPECT_TRUE(has(b->impl, "int32_t twice = 5;"));       // 局部变量本体
+        EXPECT_FALSE(has(b->impl, "aura_mod_modA::twice"));    // 遮蔽处绝不加前缀
+    }
+    std::filesystem::remove_all(dir);
+}
+
+// ============================================================
+// ⑧ bug-145（同族覆盖）：跨模块 `impl Comparable` ⇒ 比较运算符走适配器虚调用
 // ============================================================
 TEST(CodeGenCrossModule, ImportedComparableImplVisible) {
     auto dir = cmfTempDir();
