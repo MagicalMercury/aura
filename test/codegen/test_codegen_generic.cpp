@@ -107,6 +107,28 @@ TEST(CodeGen, GenericMethodOptionalBoxingUnion) {
     EXPECT_CONTAINS(unit.impl, "make_variant<Point*, int32_t>(");
 }
 
+// ============================================================
+// bug-150：泛型函数**返回**含未绑定泛型变体的 union ⇒ `make_variant` 的模板实参必须是
+//   **泛型名** `T`（与声明侧同一套映射产出的 `aura_rt::Variant<T, aura_rt::NoneType>*` 同源），
+//   不能是 `mapSemType` 对未绑定泛型回退的字面 `auto`（`auto` 非法 ⇒
+//   g++ `parse error in template argument list`）。
+//   ⚠️ 与上一条用例互为对照：上一条是**调用点已物化**的泛型（T→int32_t，必须仍是具体类型，
+//      不能被回退成名字）；本条是**未绑定的形参**（必须用名字）。两条一起锁住「只在作用域内
+//      回退」这个边界。
+// ============================================================
+TEST(CodeGen, GenericUnionReturnMakeVariantUsesParamName) {
+    Aura::DiagnosticEngine diag;
+    auto unit = compileSource(
+        "fun first<T>(x: T) -> T | None { return none() }\n"
+        "fun main(io: Io) { io.println(\"ok\") }\n",
+        diag);
+    EXPECT_FALSE(diag.hasErrors());
+    // ⚠️ 泛型函数模板被发到 `unit.header`（impl 里只有非模板部分）⇒ 断言拼接串
+    const std::string all = unit.header + unit.impl;
+    EXPECT_CONTAINS(all, "make_variant<T, aura_rt::NoneType>");
+    EXPECT_NOT_CONTAINS(all, "make_variant<auto");
+}
+
 TEST(CodeGen, GenericMethodPureTParamNoBoxingControl) {
     // bug-05 对照：纯 T 形参（paramCpp = "T" 非 Optional/Variant 前缀）不受键不匹配影响，
     // 且修复后不得误装箱（不出现 make_optional）。

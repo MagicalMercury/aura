@@ -1,6 +1,7 @@
 #include "CodeGen.h"
 #include "../Sema/BuiltinRegistry.h"
 #include "../Sema/SemType.h"   // feature-20 批 3：mapSemType 的 EnumSemType 防御分支（完整类型）
+#include <algorithm>           // bug-150：unionVariantCppType 的 tParams 作用域查找
 
 namespace Aura {
 
@@ -535,6 +536,26 @@ std::string CodeGenerator::mapParamType(const TypeExpr& type) {
 // ============================================================
 // SemType → C++ 类型映射
 // ============================================================
+
+// bug-150：`UnionSemType` 的变体 SemType → C++ 模板实参名。
+//   为什么需要它：`make_variant<T1, T2, …>` 的模板实参来自变体类型串，而 `mapSemType`
+//   对**未绑定泛型**统一回退字面 `"auto"`（本文件 GenericSemType 分支末行）⇒
+//   泛型函数返回 `T | None` 时生成 `make_variant<auto, aura_rt::NoneType>(…)`
+//   ⇒ `auto` 不能作模板实参，g++ `parse error in template argument list`。
+//   修法：未绑定泛型且名字**确实在 `tParams`**里 ⇒ 用泛型名本身（`T`）。
+//   安全依据：同一 `tParams` 作用域下声明侧已成功产出 `aura_rt::Variant<T, aura_rt::NoneType>*`
+//   （同一套 `mapType`/`mapSemType`）⇒ `T` 在该作用域是合法标识符，`make_variant<T, …>` 同理。
+//   ⚠️ 只在 `tParams` 含该名时回退：作用域外（如外层已实例化的泛型）保持 `mapSemType`
+//      原行为，避免把已确定的具体类型又写回形参名。
+std::string CodeGenerator::unionVariantCppType(const SemType& v,
+                                               const std::vector<std::string>* tParams) {
+    if (auto* gs = dynamic_cast<const GenericSemType*>(&v)) {
+        if (gs->resolvedName.empty() && !gs->name.empty() && tParams
+            && std::ranges::find(*tParams, gs->name) != tParams->end())
+            return gs->name;
+    }
+    return mapSemType(v);
+}
 
 std::string CodeGenerator::mapSemType(const SemType& semType) {
     // feature-21 P8（2.8 A1/A2）：Any 的声明点替换

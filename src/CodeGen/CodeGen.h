@@ -590,6 +590,19 @@ private:
     // SemType → C++ 类型（从 ASTNode::inferredType 读取，替代文本启发式）
     [[nodiscard]] std::string mapSemType(const SemType& semType);
 
+    // bug-150：`UnionSemType` 的**变体** SemType → C++ 模板实参名（`make_variant<...>` 用）。
+    //   问题：`mapSemType` 对**未绑定泛型**统一回退字面 `"auto"`（TypeMap.cpp 的
+    //   GenericSemType 末行）⇒ 泛型函数返回 `T | None` 时生成
+    //   `make_variant<auto, aura_rt::NoneType>(…)` —— `auto` 不能作模板实参 ⇒
+    //   g++ `parse error in template argument list`（bug-150）。
+    //   修法：未绑定泛型（`GenericSemType` 且 `resolvedName` 空）且名字**确实在
+    //   `tParams` 作用域内** ⇒ 用**泛型名本身**（`T`）。依据：同一 `tParams` 作用域下，
+    //   声明侧已经成功产出 `aura_rt::Variant<T, aura_rt::NoneType>*` ⇒ `T` 是合法标识符。
+    //   ⚠️ 作用域外（tParams 未含该名）**不回退**，保持 `mapSemType` 原行为 —— 避免把
+    //      外层已实例化的泛型错误地写回名字。
+    //   ⚠️ 只在**变体列表**（模板实参位置）用；普通类型位置仍走 `mapSemType`。
+    std::string unionVariantCppType(const SemType& v, const std::vector<std::string>* tParams);
+
     // ============================================================
     // feature-21 P8（2.8 A2）：Any 的装箱面
     // ============================================================

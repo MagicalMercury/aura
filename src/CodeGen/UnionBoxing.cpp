@@ -121,7 +121,8 @@ std::string CodeGenerator::genUnionBoxing(const UnionSemType& u,
     std::vector<std::string> cppTypes;
     bool hasHeap = false;
     for (auto& v : u.variants) {
-        cppTypes.push_back(v ? mapSemType(*v) : "void");
+        // bug-150：同 fillReturnCtx —— 未绑定泛型变体用泛型名（`T`）作模板实参
+        cppTypes.push_back(v ? unionVariantCppType(*v, &c.tParams) : "void");
         if (v && isUnionHeapVariant(v.get(), &c.tParams)) hasHeap = true;
     }
     if (!hasHeap) return "";  // 全值联合（std::variant 路径）不走装箱

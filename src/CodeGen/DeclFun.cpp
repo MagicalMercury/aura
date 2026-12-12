@@ -351,7 +351,9 @@ void CodeGenerator::fillReturnCtx(const TypeExpr* retType, const std::string& re
             std::vector<std::string> cppTypes;
             bool hasHeap = false;
             for (auto& v : u->variants) {
-                cppTypes.push_back(v ? mapSemType(*v) : "void");
+                // bug-150：变体模板实参走 `unionVariantCppType`（未绑定泛型 → 泛型名 `T`，
+                //   而非 `mapSemType` 的 "auto"，否则 `make_variant<auto, …>` 是坏 C++）
+                cppTypes.push_back(v ? unionVariantCppType(*v, &out.tParams) : "void");
                 // P1-2：与 genUnionBoxing（StmtGen.cpp）一致用 isUnionHeapVariant——
                 // 接口/Iterator 视图变体（isIfaceView 含 self GC 指针）也需 Variant 堆封装，
                 // 不能用 isHeapSemType（对视图返回 false）否则 `-> Iterator<int>|None`
