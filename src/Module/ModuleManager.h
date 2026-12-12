@@ -53,6 +53,13 @@ struct ModuleExports {
     std::unordered_map<std::string, std::vector<std::string>> typeParams;
     // `impls`：recordKey → 显式 impl（ImplRec 只存 AST 指针）。
     std::unordered_map<std::string, std::vector<ImplRec>> impls;
+    // ---- bug-159（2026-12-12）：函数名 → [(形参下标, 接口名)] ----
+    // 调用点据此把 **record 实参**装箱成该接口的视图（`<ns>::<Rec><Iface>::view(...)`）。
+    // 口径与 CodeGen 的本地填充 `DeclFun.cpp` 的 `fnInterfaceParams_` 逐字同构：
+    // 形参声明类型是接口（用户接口 ∪ `interfaces.aurai` 内置接口）时登记。
+    // ⚠️ **纯新增字段**：既有字段语义与填充点一律不动（同模块填充仍在 DeclFun，
+    //    本字段只补「跨模块函数从来进不了那张表」的缺口）。
+    std::unordered_map<std::string, std::vector<std::pair<size_t, std::string>>> funcIfaceParams;
 };
 
 // ============================================================

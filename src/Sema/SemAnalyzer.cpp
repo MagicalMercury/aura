@@ -467,6 +467,17 @@ ModuleExports SemAnalyzer::extractExports() const {
                 case SymKind::Function:
                     e.funcs[name] = buildFuncExport(sym.params, sym.type.get(), sym.throws);
                     e.funcs[name].where = sym.where;       // feature-21 Phase 7（S4）：跨模块约束
+                    // bug-159：导出「接口形参表」—— 跨模块调用点装箱决策的**唯一数据源**。
+                    //   口径与 CodeGen 本地填充（DeclFun.cpp 的 fnInterfaceParams_：形参类型
+                    //   是用户接口或内置接口即登记）逐字同构；这里用已解析的 SemType 判据
+                    //   （`InterfaceSemType`），二者覆盖同一集合（用户接口与 interfaces.aurai
+                    //   的内置接口 resolveType 后都是 InterfaceSemType）。
+                    //   ⚠️ 只登记**接口**形参，其它形参形态一律不进表。
+                    for (size_t pi = 0; pi < sym.params.size(); ++pi) {
+                        const SemType* pt = sym.params[pi].type.get();
+                        if (const auto* it = dynamic_cast<const InterfaceSemType*>(pt))
+                            e.funcIfaceParams[name].emplace_back(pi, it->name);
+                    }
                     break;
                 case SymKind::Interface: {
                     // bug-147 遗留（接口类型名）：接口也必须随模块导出。

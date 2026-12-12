@@ -1976,6 +1976,10 @@ private:
     //   （= Sema `importExports` 的 `alias + "::" + key`，SemAnalyzer.cpp:308-312）——
     //   否则合入了也查不到（`str(p)` 仍退化）。
     void collectImportedImpls();
+    // bug-159：把导入模块导出表里的「函数接口形参表」（`ModuleExports::funcIfaceParams`）
+    // 并入 `fnInterfaceParams_` —— 跨模块调用点据此把 record 实参装箱成接口视图。
+    // 必须走导出表（跨模块信息只能经 ModuleExports）；本模块同名函数优先，不同步其它表。
+    void collectImportedFnIfaceParams(const Program& program);
 
     // channel 类型变量名集合（用于 genMethodCall 的 co_await 判定和 genForStmt 展开）
     std::set<std::string> channelVarNames_;

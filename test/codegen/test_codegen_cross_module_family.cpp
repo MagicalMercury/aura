@@ -764,6 +764,73 @@ TEST(CodeGenCrossModule, NonAliasedImportIteratorForInAdapterQualified) {
     std::filesystem::remove_all(dir);
 }
 
+// ============================================================
+// ⑰ bug-159（2026-12-12）：跨模块**函数的接口形参**从不装箱
+//   `use_show(s: Show)` 在依赖模块里；调用 `use_show(a)` 时实参 record 必须装箱成
+//   `<Rec><Iface>` 视图。修前：`fnInterfaceParams_` 只登记**本模块**函数（DeclFun 的 A 遍）
+//   ⇒ 跨模块函数查表恒 miss ⇒ 生成裸实参 ⇒ g++ `could not convert 'A*' to 'Show'`。
+//   修后：`ModuleExports::funcIfaceParams`（纯新增字段）经 `collectImportedFnIfaceParams`
+//   并入 `fnInterfaceParams_`。
+//   ⚠️ 别名形态（`a.use_show(x)`）实测**不走** `genCallExpr`（callee 是 MemberAccessExpr
+//      ⇒ calleeName 为空），故它在 `ExprMethodCall.cpp` 的 isNs 分支另行从同一导出表取条目。
+// ============================================================
+TEST(CodeGenCrossModule, NonAliasedImportFuncIfaceParamBoxed) {
+    auto dir = cmfTempDir();
+    writeCmFile(dir, "modA.aura",
+        "pub interface Show { show() -> string }\n"
+        "pub type A = { v: int }\n"
+        "pub fun (self A) A(v: int) { self.v = v }\n"
+        "pub fun (self A impl Show) show() -> string { return \"A(\" + str(self.v) + \")\" }\n"
+        "pub fun use_show(s: Show) -> string { return s.show() }\n");
+    std::string entry = writeCmFile(dir, "modB.aura",
+        "import \"modA.aura\"\n"
+        "fun main(io: Io) {\n"
+        "    let a = A(1)\n"
+        "    io.println(use_show(a))\n"
+        "}\n");
+    Aura::DiagnosticEngine diag;
+    auto units = compileModuleGraph(entry, diag);
+    EXPECT_FALSE(diag.hasErrors());
+    const Aura::CompileUnit* b = unitOf(units, "modB");
+    EXPECT_TRUE(b != nullptr);
+    if (b) {
+        // 实参 record → 依赖模块生成的接口视图适配器
+        EXPECT_TRUE(has(b->impl, "aura_mod_modA::AShow::view("));
+        EXPECT_TRUE(has(b->impl, "gcConstruct<aura_mod_modA::AShow>"));
+    }
+    std::filesystem::remove_all(dir);
+}
+
+// ⑰b 别名形态：走 `ExprMethodCall.cpp` 的 isNs 链，数据源仍是同一导出表
+TEST(CodeGenCrossModule, AliasedImportFuncIfaceParamBoxed) {
+    auto dir = cmfTempDir();
+    writeCmFile(dir, "modA.aura",
+        "pub interface Show { show() -> string }\n"
+        "pub type A = { v: int }\n"
+        "pub fun (self A) A(v: int) { self.v = v }\n"
+        "pub fun (self A impl Show) show() -> string { return \"A(\" + str(self.v) + \")\" }\n"
+        "pub fun use_show(s: Show) -> string { return s.show() }\n");
+    std::string entry = writeCmFile(dir, "modB.aura",
+        "import \"modA.aura\" as a\n"
+        "fun main(io: Io) {\n"
+        "    let x = a.A(1)\n"
+        "    io.println(a.use_show(x))\n"
+        "}\n");
+    Aura::DiagnosticEngine diag;
+    auto units = compileModuleGraph(entry, diag);
+    EXPECT_FALSE(diag.hasErrors());
+    const Aura::CompileUnit* b = unitOf(units, "modB");
+    EXPECT_TRUE(b != nullptr);
+    if (b) {
+        // 别名形态走 genRecordToViewIIFE：适配器名用**依赖模块的真实命名空间**
+        // （`importedRecordNs` 查 exports 得到 `aura_mod_modA`；`a::AShow` 与它等价，
+        //  但产物逐字是前者 —— 实测确认，见 scripts/_tmp/t4f 产物）
+        EXPECT_TRUE(has(b->impl, "aura_mod_modA::AShow::view("));
+        EXPECT_TRUE(has(b->impl, "gcConstruct<aura_mod_modA::AShow>"));
+    }
+    std::filesystem::remove_all(dir);
+}
+
 TEST(CodeGenCrossModule, NonAliasedImportInterfaceView) {
     auto dir = cmfTempDir();
     writeCmFile(dir, "modA.aura", kLibIface);

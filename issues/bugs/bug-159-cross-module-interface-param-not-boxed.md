@@ -3,7 +3,7 @@ type: bug_report
 module: src/CodeGen（接口形参装箱）
 sub_module: 跨模块函数的接口形参 `fnInterfaceParams_` 未登记
 status:
-  - pending_fix
+  - fixed
 severity:
   - high
 discover_date: 2026-12-12
@@ -18,7 +18,7 @@ tags:
   - argument-boxing
 ---
 
-# [ ] bug-159 —— 跨模块函数的接口形参从不装箱：record 实参直接传给接口视图形参
+# [x] bug-159 —— 跨模块函数的接口形参从不装箱：record 实参直接传给接口视图形参
 
 > **一句话摘要**：`lib.aura` 里 `pub fun use_show(s: Show) -> string`，main 里 `use_show(a)`（a 是 lib 的
 > `record A impl Show`）—— 生成的是**裸实参** `aura_mod_lib::use_show(_a0_0)`，`A*` 直接怼给
@@ -113,4 +113,83 @@ tags:
 - **生成件**：`scripts/_tmp/t3s2/`（`t3s_main.aura.cpp:19` 是裸实参证据）
 
 ---
-**当前状态**：2026-12-12 调研完成（待修复）
+**当前状态**：2026-12-12 **已修复**（导出表新增 `funcIfaceParams`；非别名 + 别名两种调用形态都打通）
+
+---
+
+## 8. 修复记录（2026-12-12）
+
+### 8.1 键形态实测结论（简报要求「别猜，跑出来看」）
+
+在 `genCallExpr` 的 `ipIt = fnInterfaceParams_.find(calleeName)` 前加临时打点（验完已撤），
+跑两种 import 形态：
+
+| 调用形态 | `calleeName` | `calleeExpr` | 是否进 `genCallExpr` |
+| :--- | :--- | :--- | :--- |
+| 非别名 `use_show(a)` | **`use_show`**（裸函数名） | `aura_mod_t3s_lib::use_show` | ✅ 是 |
+| 别名 `lib.use_show(a)` | —（**打点无输出**） | — | ❌ **否** —— 走 `ExprMethodCall.cpp` 的 isNs 链 |
+
+⇒ **键归一只需一处**：非别名的键就是导出侧函数名（逐字，不做任何映射）。
+别名形态根本不经过那个决策点，所以在 `ExprMethodCall.cpp` 的 isNs 装箱分支**另行从同一导出表取条目**
+（不是第二份判据：数据源仍是 `ModuleExports::funcIfaceParams`，只多了「按别名找 import」这一步）。
+
+### 8.2 改动
+
+| 文件 | 位置 | 意图 |
+| :--- | :--- | :--- |
+| `src/Module/ModuleManager.h` | `ModuleExports` 尾部 | **纯新增**字段 `funcIfaceParams`：函数名 → [(形参下标, 接口名)] |
+| `src/Sema/SemAnalyzer.cpp` | `extractExports` 的 `SymKind::Function` case | 按已解析 SemType 判据（`InterfaceSemType`）填充，与 CodeGen 本地填充同口径 |
+| `src/CodeGen/CodeGen.h` | `collectImportedImpls` 声明后 | 新增 `collectImportedFnIfaceParams(const Program&)` 声明 |
+| `src/CodeGen/CodeGen.cpp` | `collectImportedImpls` 定义后 + `generate()` 里 `collectImportedImpls()` 之后 | 非别名 import 的条目并入 `fnInterfaceParams_`（本模块同名函数跳过 → 本模块优先） |
+| `src/CodeGen/ExprMethodCall.cpp` | include 区 + isNs 装箱分支（`miIt` 之后、装箱循环之前） | 别名形态从同一导出表取条目；把「方法表条目 / 跨模块函数条目」收成**一个消费面** `ifaceParams` |
+| `test/codegen/test_codegen_cross_module_family.cpp` | `NonAliasedImportInterfaceView` 之前 | 新增 2 条 product-level 单测（非别名 + 别名，`+80/−0` 纯新增） |
+
+### 8.3 验收探针（探针内容未改动）
+
+```
+t3s_main.aura（非别名 use_show(a)）  → A(1)   ← 修前 g++: could not convert 'A*' to 'Show'
+别名自建件 t3s_alias_main.aura       → A(1)   ← 修前同样 g++ 失败（lib::use_show(_a0_0)）
+e5_main.aura  → A(1)     e5a_main.aura → A(1)     e4_main.aura → 7
+```
+
+产物形态（别名形态确认走真实命名空间，而不是 `lib::`）：
+```cpp
+auto* _ad = aura_rt::gcConstruct<aura_mod_t3s_lib::AShow>(&aura_mod_t3s_lib::AShow::desc(), _ar);
+return aura_mod_t3s_lib::AShow::view(_ad);
+```
+
+### 8.4 新增单测（2 条；既有断言零改动）
+
+| 测试 | 断言要点 |
+| :--- | :--- |
+| `NonAliasedImportFuncIfaceParamBoxed` | `aura_mod_modA::AShow::view(` + `gcConstruct<aura_mod_modA::AShow>` |
+| `AliasedImportFuncIfaceParamBoxed` | 别名形态断言**同一真实命名空间**形态（`importedRecordNs` 得到的 `aura_mod_modA`） |
+
+### 8.5 回归（真实输出）
+
+- `aura_tests` **2066 / 2066 / 0**（2064 + 2）
+- 产物 md5 基线 **22 / 22**（同模块填充未动 ⇒ 零漂移的硬证据）
+- `used/1..6` **6 / 6**
+- `example/test.aura` md5 `5f1760a5a360f4139d176434775abddd` 不变
+
+### 8.6 红线自查
+
+1. **不在调用点就地判断**：两处消费都从 `ModuleExports::funcIfaceParams` 取「形参下标 → 接口名」，
+   没有「实参是 record 且形参是接口」的现场推断（record→view 转换仍由既有的
+   `genRecordToViewIIFE` / `genGcRootedArgs` 完成，只多了「哪一位是接口」这个来自导出表的事实）。
+2. **同模块行为零变化**：`DeclFun.cpp` 的本地填充**一行未动**；产物 md5 22/22 全 PASS。
+3. **键形态实测后只在一处归一**：非别名键 = 导出侧函数名（原样）；别名不走该表。
+4. **Sema 类型检查语义未改**：只在 `extractExports` 里**读** `sym.params` 的 SemType，未改任何判定。
+5. **`ModuleExports` 纯新增**：既有字段与填充点未动（同一个 struct 只多一个字段）。
+6. **禁碰清单**：`git status` 无 `example/`、无 `scripts/_f15_md5/baseline.json`、无 `src/Parser/`、
+   无 `src/Diag/`、无 `src/main.cpp`、无其它 bug 笔记。
+   ⚠️ 偏差：`src/Module/ModuleManager.h` **改了一个字段**（`ModuleExports` 定义在此，
+   任务清单 §2 第 1 项明确要求「ModuleExports（定义处）纯新增字段」）⇒ 与禁碰清单里的
+   「`src/Module/`」字面冲突，按任务清单执行，仅此一处、纯新增。
+
+### 8.7 遗留
+
+- 无（本 bug 清单内项目全绿）。
+- 别名形态的适配器命名走的是 `genRecordToViewIIFE`（真实命名空间），与非别名走
+  `recordCppName`（含 `::` 原样）**结果等价但路径不同** —— 这是 bug-147 L3 / bug-158 的既有设计，
+  本批未统一（会让别名产物漂移，违反「同模块/别名零漂移」红线）。

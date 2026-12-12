@@ -1,4 +1,5 @@
 #include "CodeGen.h"
+#include "../Module/ModuleManager.h"   // bug-159：ModuleExports::funcIfaceParams 的完整定义
 #include "../Sema/BuiltinRegistry.h"
 #include "../Sema/SemType.h"
 #include <cctype>
@@ -694,6 +695,28 @@ std::string CodeGenerator::genMethodCall(const MethodCallExpr& e, bool isCorouti
     // G3：被 record→view 转换的实参 idx → 视图类型标记（genGcRootedArgs 据此走
     // 视图值分支，不生成 GcRootHandle<视图> 坏根；见 makeIfaceViewMarker）。
     std::map<size_t, std::unique_ptr<SemType>> viewArgTypes;
+    // bug-159（**别名形态**）：`lib.use_show(a)` 走本函数而不是 `genCallExpr`
+    //   （实测：`genCallExpr` 的 calleeName 只对裸 Identifier 赋值，别名调用的 callee 是
+    //   MemberAccessExpr ⇒ 那条链的 ``fnInterfaceParams_` 查表恒 miss）⇒ 跨模块函数的
+    //   接口形参在这里必须另行取到。**数据源仍是导出表**
+    //   （`ModuleExports::funcIfaceParams`），本处只做「按别名取条目」，不判断实参类型。
+    std::vector<std::pair<size_t, std::string>> nsFuncIfaceParams;
+    if (isNs && miIt == methodInterfaceParams_.end()) {
+        if (auto* nsId = dynamic_cast<const Identifier*>(e.object.get())) {
+            for (const auto& imp : imports_) {
+                if (imp.isBuiltin || !imp.exports || imp.alias != nsId->name) continue;
+                if (const auto fIt = imp.exports->funcIfaceParams.find(e.method);
+                    fIt != imp.exports->funcIfaceParams.end())
+                    nsFuncIfaceParams = fIt->second;
+                break;
+            }
+        }
+    }
+    // 统一消费面：方法表条目 与 跨模块函数导出条目 走**同一套**装箱逻辑
+    const std::vector<std::pair<size_t, std::string>>* ifaceParams =
+        miIt != methodInterfaceParams_.end() ? &miIt->second
+      : (!nsFuncIfaceParams.empty()             ? &nsFuncIfaceParams
+                                                : nullptr);
     // feature-21 P8 补批（s2-fix1 T1）：被 genAnyParamBoxing 装箱成 `aura_rt::reflect::Any`
     // **值**（非指针）的实参 idx —— mArgType 对这些位返回 nullptr（非堆），否则
     // genGcRootedArgs 会生成 GcRootHandle<Any>（ptr_ref_ 指向 Any::type_ ⇒ 坏根）。
@@ -719,8 +742,8 @@ std::string CodeGenerator::genMethodCall(const MethodCallExpr& e, bool isCorouti
         // （gcConstruct 适配器 + ::view，与 genCallExpr fnInterfaceParams_ 同构）。
         // 视图变量实参（InterfaceSemType）透传不二次包装；Optional/Union 形参
         // （paramCpp 非直连接口名，未注册进 methodInterfaceParams_）不在此处理。
-        if (miIt != methodInterfaceParams_.end()) {
-            for (auto& [idx, ifaceName] : miIt->second) {
+        if (ifaceParams) {
+            for (const auto& [idx, ifaceName] : *ifaceParams) {
                 if (idx == i) {
                     const SemType* argTy = e.args[i]->inferredType;
                     if (argTy && dynamic_cast<const InterfaceSemType*>(argTy)) {

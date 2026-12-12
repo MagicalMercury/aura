@@ -358,6 +358,28 @@ void CodeGenerator::collectImportedImpls() {
     }
 }
 
+// bug-159：把导入模块导出的「函数接口形参表」并入 `fnInterfaceParams_`。
+//   为什么必须走导出表：跨模块信息只能经 `ModuleExports`（bug-147/148/155/158 同一经验）；
+//   在调用点判「实参是 record 且形参是接口」= 第二份判据，必复发。
+//   键形态（实测，不是推断）：非别名调用 `use_show(a)` 的 `calleeName` 是**裸函数名**；
+//   别名 `lib.use_show(a)` 根本不进 `genCallExpr`（走 `ExprMethodCall.cpp` 的 isNs 链）
+//   ⇒ 这里只并入**非别名** import 的条目，不做任何键归一（键就是导出侧函数名，逐字）。
+//   本模块同名函数优先：`DeclFun.cpp` 的 `fnInterfaceParams_.erase(decl.name)` 会在 A 遍
+//   覆盖；此处再显式跳过本模块已声明的函数名，避免并入后与本模块条目混在一起。
+void CodeGenerator::collectImportedFnIfaceParams(const Program& program) {
+    std::unordered_set<std::string> localFns;
+    for (auto& d : program.decls)
+        if (auto* f = dynamic_cast<const FunDecl*>(d.get())) localFns.insert(f->name);
+    for (const auto& imp : imports_) {
+        if (imp.isBuiltin || !imp.exports || !imp.alias.empty()) continue;
+        for (const auto& [fnName, ifaceParams] : imp.exports->funcIfaceParams) {
+            if (localFns.contains(fnName)) continue;
+            auto& dst = fnInterfaceParams_[fnName];
+            for (const auto& ip : ifaceParams) dst.push_back(ip);
+        }
+    }
+}
+
 CompileUnit CodeGenerator::generate(const Program& program,
                                      const std::string& moduleName,
                                      const std::vector<CodeGenImport>& imports,
@@ -536,6 +558,8 @@ CompileUnit CodeGenerator::generate(const Program& program,
     //   canonicalName 形态，跨模块条目按 alias 前缀归一后与之同键或独立键，互不覆盖
     //   （跨模块 record 不可能在本模块再声明一次）。
     collectImportedImpls();
+    // bug-159：跨模块函数的接口形参表（导入侧数据源 = ModuleExports::funcIfaceParams）
+    collectImportedFnIfaceParams(program);
 
     // ============================================================
     // 🔴 批 6（B2）：**跨模块（导入）enum** 的第一遍装填（change.md §4.9.4-L18）
