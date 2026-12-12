@@ -811,6 +811,12 @@ private:
     // 标注是不是「已知的跨模块 enum 值类型」（键 = 源码限定名）
     [[nodiscard]] bool isImportedEnumTypeName(const NamedType& n) const;
 
+    // bug-147 遗留（接口类型名·L3）：带命名空间前缀的**接口**标注（别名 import 的
+    //   `lib.Shape`）。跨模块接口是值视图（`ns::Shape` = { 方法Fn..., GcObject* self }），
+    //   `mapType` 的命名空间前缀分支据此**不补 `*`**（与 importedEnumTypeName 同款例外）。
+    //   判据 = 该标注节点上 Sema 回填的 `InterfaceSemType`。
+    [[nodiscard]] bool isImportedIfaceTypeName(const NamedType& n) const;
+
     // --- TypeDescriptor 生成 (§4.2, §4.10) ---
     // feature-21 P8（D13）：anyFieldNames = record 中 `Any` 字段名（**字段起始**偏移），
     //   渲染为 desc.anySlotOffsets（kind-aware）；这些字段**不进** ptrFieldNames。
@@ -1902,6 +1908,21 @@ private:
     //      （CodeGen.h 只有前向声明），避免每个 TypeMap/Expr* 编译单元都去 include
     //      ModuleManager.h。
     [[nodiscard]] std::string importedTypeCppName(const std::string& name) const;
+
+    // bug-147 遗留（接口类型名·L3）：跨模块 record 的 C++ 命名空间名（`aura_mod_<mod>`）。
+    //   输入是 Sema 侧 canonicalName（别名 import = `alias::Rec`；非别名 = 裸 `Rec`）；
+    //   返回空串 = 本模块 record（`genRecordToViewIIFE` 据此保持既有生成，产物逐字节不变）。
+    //   用途：record → 接口视图物化的适配器符号（`<ns>::<Rec><Iface>::view`）住在依赖
+    //   模块命名空间里，必须由本查询把 canonicalName 翻成 C++ 名。
+    [[nodiscard]] std::string importedRecordNs(const std::string& recName) const;
+
+    // bug-147 遗留（接口类型名·L3）：`cppType` 是否为某个 import 的**接口值视图** C++ 名
+    //   （形态 `aura_mod_<mod>::<Iface>`，`importedTypeCppName` 对接口不补 `*`）。
+    //   ⚠️ 判据必须查导出表的 SemType 种类（InterfaceSemType），不能只比名字 ——
+    //      导出表里还有 record（带 `*` 到不了这里）/ enum / 类型别名，误判会让
+    //      `genLetStmt` 对 enum 值走 record→view 物化（gcConstruct 坏 C++）。
+    //   实现放 CodeGen.cpp：只有那里持有 `ModuleExports` 完整定义。
+    [[nodiscard]] bool isImportedIfaceViewTypeName(const std::string& cppType) const;
 
     // bug-145：把各 import 的显式 impl（`exports->impls`）合入
     //   `interfaceImplementations_`，键归一为**导入侧 SemType 的 canonicalName**

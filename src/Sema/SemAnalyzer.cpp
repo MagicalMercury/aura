@@ -106,6 +106,23 @@ void qualifyRecordTypes(std::unique_ptr<SemType>& t, const std::string& alias) {
         qualifyRecordTypes(o->elementType, alias);
     } else if (auto* it = dynamic_cast<IterSemType*>(t.get())) {
         qualifyRecordTypes(it->elementType, alias);
+    } else if (auto* i = dynamic_cast<InterfaceSemType*>(t.get())) {
+        // bug-147 遗留（接口类型名·L2/bug-148）：跨模块**接口名**也要限定，`Shape` → `lib.Shape`。
+        //   与 record 的 canonicalName 同款口径（CodeGen `mapSemType` 据此输出 `lib::Shape`，
+        //   与 `mapType` 别名分支的产物形态一致）。
+        //   为什么必须限定：Sema 的接口身份比较是**名字比较**
+        //   （Assignability.cpp:313 的视图透传、:327 的 hasIface），而本模块接口与导入接口
+        //   若都用裸名 `Shape`，两者会被误判为同一接口 ⇒ 本模块视图赋给 `lib.Shape` 形参
+        //   在 Sema 放行、由 g++ 报坏 C++。限定后两边形态一致（`lib.Shape` vs `lib.Shape`），
+        //   而本地 `Shape` 与 `lib.Shape` 正确不等。
+        //   ⚠️ 只在**没有** `.` 时加（幂等；避免二次导入叠成 `a.lib.Shape`）。
+        if (!i->name.empty() && i->name.find('.') == std::string::npos)
+            i->name = alias + "." + i->name;
+        for (auto& a : i->typeArgs) qualifyRecordTypes(a, alias);
+        for (auto& m : i->methods) {
+            for (auto& p : m.paramTypes) qualifyRecordTypes(p, alias);
+            qualifyRecordTypes(m.returnType, alias);
+        }
     }
 }
 
@@ -291,10 +308,24 @@ void SemAnalyzer::importFuncSymbol(const std::string& name, const FuncExport& f,
 void SemAnalyzer::importExports(const std::string& alias, const ModuleExports& exports) {
     for (auto& [name, type] : exports.types) {
         Symbol sym;
-        sym.kind = SymKind::TypeAlias;
         sym.name = alias.empty() ? name : (alias + "." + name);
-        sym.type = type->clone();
-        if (sym.type) qualifyRecordTypes(sym.type, alias);
+        // ---- bug-147 遗留（接口类型名）：接口必须按**本地声明的同一形态**导入 ----
+        //   本地 `declareInterface`（TypeResolver.cpp:442-465）产出的是
+        //   `kind = Interface` + `interfaceMethods` 填充 + `type` 留空（接口类型本身由
+        //   resolveNamedType 现场构造 InterfaceSemType，不挂在符号上）。
+        //   若这里一律按 `TypeAlias + sym.type = InterfaceSemType` 导入，Sema 里大量
+        //   `sym->kind == SymKind::Interface` 的判据会静默 miss（Assignability.cpp:142
+        //   的 tIsIface、ExprInfer.cpp:481、TypeResolver.cpp:636、BodyChecker.cpp:290…）
+        //   ⇒ 跨模块接口在「可赋值性 / impl 匹配 / 方法调用」上会以更难查的方式失败。
+        if (auto* iface = type ? dynamic_cast<const InterfaceSemType*>(type.get()) : nullptr) {
+            sym.kind = SymKind::Interface;
+            for (auto& ms : iface->methods)
+                sym.interfaceMethods.push_back(cloneMethodSig(ms));
+        } else {
+            sym.kind = SymKind::TypeAlias;
+            sym.type = type ? type->clone() : nullptr;
+            if (sym.type) qualifyRecordTypes(sym.type, alias);
+        }
         // feature-21 P8（P1-8）：跨模块泛型 type 的 where 随类型一起导入
         if (auto it = exports.typeWhere.find(name); it != exports.typeWhere.end())
             sym.where = it->second;
@@ -309,6 +340,15 @@ void SemAnalyzer::importExports(const std::string& alias, const ModuleExports& e
         const std::string qkey = alias.empty() ? key : (alias + "::" + key);
         auto& dst = recordImplIfaces_[qkey];
         dst.insert(dst.end(), recs.begin(), recs.end());
+        // bug-147 遗留：登记「借来的 impl」键 —— `verifyImplCompleteness` 据此跳过。
+        //   为什么必须显式记：原来只靠「键含 `::`」识别跨模块 impl（别名 qkey 是
+        //   `alias::recKey`），但**非别名** import 的 qkey 就是裸 recKey。修复前它恰好
+        //   因「导入方查不到接口符号」被 `!sym` 提前跳过；接口现在能导入了，该跳过条件
+        //   失效 ⇒ 会在导入方误报「未实现 required method」（导入方 typeMethods_ 只有
+        //   本模块 record 的方法，跨模块方法在 importedMethods_）。
+        //   键形态无关 ⇒ 与是否别名无关地标记「这条 impl 是借来的」，完整性由依赖模块自己验。
+        importedImplKeys_.insert(qkey);
+        if (key != qkey) importedImplKeys_.insert(key);  // 转发模块带进来的裸键同样认
     }
     auto qualified = [&](const std::string& name) {
         return alias.empty() ? name : (alias + "." + name);
@@ -411,6 +451,25 @@ ModuleExports SemAnalyzer::extractExports() const {
                     e.funcs[name] = buildFuncExport(sym.params, sym.type.get(), sym.throws);
                     e.funcs[name].where = sym.where;       // feature-21 Phase 7（S4）：跨模块约束
                     break;
+                case SymKind::Interface: {
+                    // bug-147 遗留（接口类型名）：接口也必须随模块导出。
+                    //   原实现只有 `TypeAlias` / `Function` 两个 case + `default: break` ⇒
+                    //   `SymKind::Interface` 从未进入 `ModuleExports::types` ⇒ 导入侧
+                    //   `let s: Shape` 报 `undefined type 'Shape'`（Sema 层面就缺）。
+                    // 表示形态：接口符号的 `type` **恒为空**（`declareInterface` 只填
+                    //   kind/name/isPublic/typeParams/where/interfaceMethods，见
+                    //   TypeResolver.cpp:442-465）⇒ 这里**现造** InterfaceSemType，方法签名
+                    //   按本文件下面 `methods` 段的同一口径深拷贝（`cloneMethodSig`），
+                    //   否则导出表里的 MethodSig 会与符号表共享 unique_ptr 成员 ⇒ double free。
+                    auto iface = std::make_unique<InterfaceSemType>();
+                    iface->name = name;
+                    for (auto& ms : sym.interfaceMethods)
+                        iface->methods.push_back(cloneMethodSig(ms));
+                    e.types[name] = std::move(iface);
+                    e.typeWhere[name] = sym.where;      // 接口 own 的 where 一并带出
+                    e.typeParams[name] = sym.typeParams;
+                    break;
+                }
                 default: break;
             }
         });

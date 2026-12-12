@@ -139,23 +139,36 @@ std::string CodeGenerator::genUnionBoxing(const UnionSemType& u,
 std::string CodeGenerator::genRecordToViewIIFE(const std::string& expr,
                                                const std::string& recName,
                                                const std::string& viewCppType) {
+    // bug-147 遗留（接口类型名·L3）：**跨模块** record → 接口视图物化。
+    //   跨模块时 recName 是 Sema 侧限定名（别名 import = `alias::Rec`，非别名 = 裸 `Rec`），
+    //   而 C++ 侧 record 与适配器都住在依赖模块命名空间里：
+    //     lib 的 header 生成 `namespace aura_mod_x { struct Pt {...}; struct PtShape final : GcObject {…}; }`
+    //   ⇒ 必须用 `importedRecordNs` 把 recName 翻成 `aura_mod_x::Rec`，适配器名也带同一前缀。
+    //   本模块 record ⇒ recNs 为空，下面三条表达式逐字回到原形态（产物零漂移）。
+    const std::string recNs = importedRecordNs(recName);
+    std::string recBare = recName;
+    if (!recNs.empty()) {
+        if (const auto sc = recName.find("::"); sc != std::string::npos)
+            recBare = recName.substr(sc + 2);
+    }
+    const std::string recCpp = recNs.empty() ? recName : (recNs + "::" + recBare);
     // viewCppType → 接口声明名（供拼适配器名 safeName(recName) + 声明名，
     // 与 genIfaceAdapter 的 adapterName 一致）：先去模板参数（如
-    // "Comparable<Point*>" → "Comparable"）。内置 Iterator 的 C++ 形态带命名空间
-    // 前缀（aura_rt::Iterator<T>），需剥掉前缀映射回声明名 "Iterator"
-    // （与 genForStmt / ExprGen.cpp 的 Iterator 特判一致），否则会拼出
-    // "Pointaura_rt::Iterator" 错误适配器名。
+    // "Comparable<Point*>" → "Comparable"）。C++ 形态可能带命名空间前缀
+    // （内置 `aura_rt::Iterator<T>`、跨模块 `aura_mod_x::Shape`）⇒ 剥到最后一段，
+    // 否则会拼出 "Pointaura_rt::Iterator" / "Ptaura_mod_x::Shape" 错误适配器名。
     std::string ifaceBaseName = viewCppType;
     if (const size_t lt = ifaceBaseName.find('<'); lt != std::string::npos) ifaceBaseName = ifaceBaseName.substr(0, lt);
-    if (const std::string nsPrefix = "aura_rt::"; ifaceBaseName.compare(0, nsPrefix.size(), nsPrefix) == 0)
-        ifaceBaseName = ifaceBaseName.substr(nsPrefix.size());
-    const std::string adName = safeName(recName) + ifaceBaseName;
+    if (const size_t sc = ifaceBaseName.rfind("::"); sc != std::string::npos)
+        ifaceBaseName = ifaceBaseName.substr(sc + 2);
+    const std::string adName = (recNs.empty() ? std::string() : (recNs + "::"))
+                             + safeName(recBare) + ifaceBaseName;
     // feature-15 S7-B4（G2 点 #42）：`_ah` 的根化改走帧槽（IIFE 自带 Scope，退出即清槽；
     //   产物直线代码，运行期只 add 一次）。旧轨 g2=false ⇒ 原句柄 + `.get()` 逐字保留。
     const bool g2 = true;   // S9-C7: 旧轨已删，G2 恒生效
     const std::string ahUse = g2 ? std::string("_ar") : std::string("_ah.get()");
     return "[&]() -> auto {\n" + iifeScopeGuardStmt("    ")
-           + "    " + recName + "* _ar = (" + expr + ");\n"
+           + "    " + recCpp + "* _ar = (" + expr + ");\n"
            + (g2 ? ("    _rf_" + std::to_string(currentFrameId_)
                     + ".add((aura_rt::GcObject**)&_ar);\n")
                  : ("    aura_rt::GcRootHandle<" + recName + "*> _ah(_ar);\n"))

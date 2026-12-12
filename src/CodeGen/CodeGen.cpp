@@ -194,11 +194,104 @@ std::string CodeGenerator::importedTypeCppName(const std::string& name) const {
         if (imp.isBuiltin || !imp.alias.empty() || !imp.exports) continue;
         auto tIt = imp.exports->types.find(name);
         if (tIt == imp.exports->types.end()) continue;
-        const bool isEnumType = tIt->second
-            && dynamic_cast<const EnumSemType*>(tIt->second.get()) != nullptr;
-        return imp.nsName + "::" + name + (isEnumType ? "" : "*");
+        // 「值语义」导出类型：enum（壳 struct）与 **interface**（视图/基类 struct）都不补 `*`。
+        //   bug-147 遗留（接口类型名·L3）：接口的 C++ 形态是 `namespace ns { struct Shape {…} }`
+        //   的**值视图** `{ 方法Fn..., GcObject* self }`（与本地 `interfaceNames_` 走同一条
+        //   mapNamedType 路径、不补 `*`），只有 record 是堆指针。
+        const bool isValueLike = tIt->second
+            && (dynamic_cast<const EnumSemType*>(tIt->second.get()) != nullptr
+                || dynamic_cast<const InterfaceSemType*>(tIt->second.get()) != nullptr);
+        return imp.nsName + "::" + name + (isValueLike ? "" : "*");
     }
     return {};
+}
+
+// bug-147 遗留（接口类型名·L3）：跨模块 record 的 C++ 命名空间名。
+//   为什么需要：`genRecordToViewIIFE`（UnionBoxing.cpp）要把 record → 接口视图物化成
+//   `<ns>::<Rec><Iface>::view(gcConstruct<...>(…))`，适配器符号住在**依赖模块的命名空间**
+//   里（lib 的 mlegacy_lib.aura.h 生成 `struct PtShape final : GcObject`）。
+//   而传入的 recName 是 Sema 侧 canonicalName：别名 import 形如 `alias::Rec`，
+//   非别名 import 就是裸 `Rec` —— 两者都不是 C++ 名。
+//   返回空串 = 本模块 record（调用点用 recName 原样，产物逐字节不变）。
+//   ⚠️ 优先级与 importedTypeCppName 一致：本模块声明优先；别名必须逐字匹配（不同别名
+//      导入同名 record 时不能串到别的命名空间）。
+std::string CodeGenerator::importedRecordNs(const std::string& recName) const {
+    if (recName.empty()) return {};
+    std::string alias, bare = recName;
+    if (const auto pos = recName.find("::"); pos != std::string::npos) {
+        alias = recName.substr(0, pos);
+        bare = recName.substr(pos + 2);
+    }
+    // 泛型实例名（`Box<int32_t>`）在导出表里以基名登记
+    std::string base = bare;
+    if (const auto lt = base.find('<'); lt != std::string::npos) base = base.substr(0, lt);
+    if (registeredTypes_.contains(base) || registeredTypes_.contains(bare)) return {};
+    for (const auto& imp : imports_) {
+        if (imp.isBuiltin || !imp.exports) continue;
+        if (imp.alias != alias) continue;
+        auto tIt = imp.exports->types.find(base);
+        if (tIt == imp.exports->types.end() || !tIt->second) continue;
+        if (dynamic_cast<const RecordSemType*>(tIt->second.get()) == nullptr) continue;
+        return imp.nsName;
+    }
+    return {};
+}
+
+// bug-147 遗留（接口类型名·L3）：`cppType` 是否为某个 import 导出的**接口值视图**。
+//   跨模块接口在 C++ 侧住在依赖模块命名空间里（lib 的 header 生成
+//   `namespace aura_mod_x { struct Shape { 方法Fn..., GcObject* self }; }`），
+//   `importedTypeCppName` 对接口不补 `*` ⇒ 形态正是 `ns::Iface`。
+bool CodeGenerator::isImportedIfaceViewTypeName(const std::string& cppType) const {
+    if (cppType.empty()) return false;
+    for (const auto& imp : imports_) {
+        if (imp.isBuiltin || !imp.exports) continue;
+        // 前缀有两种形态，必须都认：
+        //   ① 非别名 import（以及 genRecordToViewIIFE 拼出的适配器名）走 `aura_mod_x::`；
+        //   ② **别名** import 的 mapType 走 `alias::` —— 产物顶部生成了
+        //      `namespace alias = aura_mod_x;`（见 mapType 的 namespacePrefix 分支），
+        //      实测 `let s: lib.Shape` 的类型正是 `lib::Shape`。
+        const std::string nsPrefix = imp.nsName + "::";
+        const std::string aliasPrefix = imp.alias.empty() ? std::string() : (imp.alias + "::");
+        std::string rest;
+        if (cppType.rfind(nsPrefix, 0) == 0) rest = cppType.substr(nsPrefix.size());
+        else if (!aliasPrefix.empty() && cppType.rfind(aliasPrefix, 0) == 0)
+            rest = cppType.substr(aliasPrefix.size());
+        else continue;
+        if (const auto lt = rest.find('<'); lt != std::string::npos) rest = rest.substr(0, lt);
+        auto it = imp.exports->types.find(rest);
+        if (it != imp.exports->types.end() && it->second
+            && dynamic_cast<const InterfaceSemType*>(it->second.get()) != nullptr)
+            return true;
+    }
+    return false;
+}
+
+// bug-147 遗留（接口类型名·L3）：带命名空间前缀的**接口**标注（别名 import 的 `lib.Shape`）。
+//   跨模块接口在 C++ 侧是**值视图** `ns::Shape`（= { 方法Fn..., GcObject* self }），
+//   与本地接口同一形态 ⇒ `mapType` 的命名空间前缀分支**不得补 `*`**
+//   （补了会生成 `Shape* s_raw = p.get();`，g++ `cannot convert 'Pt*' to 'Shape*'`）。
+//   判据 = 该标注所属 import 的**导出表种类**（`exports->types[name]` 是 InterfaceSemType）。
+//   ⚠️ 为什么不用 `n.inferredType`：类型标注节点的回填只保证在**类型解析过**的路径上，
+//      而 `mapType` 还有「函数签名/字段声明」等不经 resolveType 的调用点 ⇒ 单靠它会漏
+//      （实测别名 let 形态就是漏的）。导出表判据与查询点无关，恒可用。
+bool CodeGenerator::isImportedIfaceTypeName(const NamedType& n) const {
+    if (n.namespacePrefix.empty()) return false;
+    if (n.inferredType && dynamic_cast<const InterfaceSemType*>(n.inferredType) != nullptr)
+        return true;
+    std::string auraFull;    // `lib.Shape`（源码形态）
+    std::string cppFull;     // `aura_mod_x::Shape`（C++ 形态）
+    for (auto& ns : n.namespacePrefix) { auraFull += ns + "."; cppFull += ns + "::"; }
+    auraFull += n.name;
+    cppFull += n.name;
+    for (const auto& imp : imports_) {
+        if (imp.isBuiltin || !imp.exports || imp.alias.empty()) continue;
+        if (auraFull != (imp.alias + "." + n.name) && cppFull != (imp.nsName + "::" + n.name))
+            continue;
+        auto it = imp.exports->types.find(n.name);
+        return it != imp.exports->types.end() && it->second
+            && dynamic_cast<const InterfaceSemType*>(it->second.get()) != nullptr;
+    }
+    return false;
 }
 
 // bug-145：跨模块显式 impl 合入 `interfaceImplementations_`。

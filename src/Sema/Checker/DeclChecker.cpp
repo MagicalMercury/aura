@@ -258,9 +258,12 @@ void SemAnalyzer::declareTopLevel(const Program& program) {
 // ============================================================
 void SemAnalyzer::verifyImplCompleteness(const Program& program) {
     for (auto& [recKey, recs] : recordImplIfaces_) {
-        // feature-21 P8（B8/6.4）：跨模块导入的 impl（键 `alias::recordKey`）由依赖模块自己
-        //   完成完整性验证；本模块 typeMethods_ 不含其方法 ⇒ 在此重验会误报。
-        if (recKey.find("::") != std::string::npos) continue;
+        // feature-21 P8（B8/6.4）+ bug-147 遗留：跨模块**借来的** impl 由依赖模块自己完成
+        //   完整性验证（本模块 typeMethods_ 不含其方法 ⇒ 在此重验会误报）。
+        //   bug-147 前这里靠「键含 `::`」识别（别名 import 的 qkey = `alias::recKey`），
+        //   但**非别名** import 的 qkey 就是裸 recKey（无 `::`，见 SemAnalyzer.cpp importExports）
+        //   ⇒ 该启发式对非别名 import 失效。改为查 importExports 登记的显式集合（与键形态无关）。
+        if (importedImplKeys_.contains(recKey)) continue;
         for (const ImplRec& rec : recs) {
             const std::string& ifaceName = rec.iface;
             auto* sym = symtab_.lookup(ifaceName);

@@ -142,6 +142,13 @@ bool has(const std::string& s, const std::string& sub) {
     return s.find(sub) != std::string::npos;
 }
 
+// 诊断消息命中查询（负例测试用：确认「报错的是该报的那条」，而不是别的错误被顺带撞上）
+bool diagMentions(const Aura::DiagnosticEngine& diag, const std::string& sub) {
+    for (const auto& d : diag.diagnostics())
+        if (d.message.find(sub) != std::string::npos) return true;
+    return false;
+}
+
 // 依赖模块：函数 + record（带显式构造函数）
 const char* kLibFn =
     "pub fun twice(x: int) -> int { return x * 2 }\n";
@@ -163,6 +170,15 @@ const char* kLibComparable =
     "pub fun (self Pt impl Comparable<Pt>) cmp(other: Pt) -> int {\n"
     "    return self.x - other.x\n"
     "}\n";
+
+// 依赖模块：**接口** + record + 该 record 的 impl（bug-147 遗留 缺陷 A 的三层）
+//   注意接口方法不带 `fun` 关键字（READMEs/07 §66-68）。
+const char* kLibIface =
+    "pub interface Shape {\n"
+    "    area() -> int\n"
+    "}\n"
+    "pub type Pt = { x: int }\n"
+    "pub fun (self Pt impl Shape) area() -> int { return self.x }\n";
 
 } // namespace
 
@@ -374,6 +390,204 @@ TEST(CodeGenCrossModule, ImportedComparableImplVisible) {
     if (b) {
         EXPECT_TRUE(has(b->impl, "a::PtComparable::view("));
         EXPECT_FALSE(has(b->header, "struct a::PtComparable"));
+    }
+    std::filesystem::remove_all(dir);
+}
+
+// ============================================================
+// ⑨ bug-147 遗留（接口类型名·缺陷 A 的 L1+L3）：**非别名** import 的接口视图物化
+//   L1 = `extractExports` 导出 Interface + `importExports` 按 `kind = Interface` 导入
+//        （缺了它连 `let s: Shape` 都报 `undefined type 'Shape'`）；
+//   L3 = record → 接口视图物化（`gcConstruct<依赖模块的适配器>` + `::view`）。
+//   断言**产物**三件事：接口是值视图（不补 `*`）、适配器来自依赖模块命名空间、
+//   走 record→view IIFE（而不是直接把 record 指针赋给视图）。
+// ============================================================
+TEST(CodeGenCrossModule, NonAliasedImportInterfaceView) {
+    auto dir = cmfTempDir();
+    writeCmFile(dir, "modA.aura", kLibIface);
+    std::string entry = writeCmFile(dir, "modB.aura",
+        "import \"modA.aura\"\n"
+        "fun main(io: Io) {\n"
+        "    let p: Pt = { x = 7 }\n"
+        "    let s: Shape = p\n"
+        "    io.println(str(s.area()))\n"
+        "}\n");
+    Aura::DiagnosticEngine diag;
+    auto units = compileModuleGraph(entry, diag);
+    EXPECT_FALSE(diag.hasErrors());
+    const Aura::CompileUnit* b = unitOf(units, "modB");
+    EXPECT_TRUE(b != nullptr);
+    if (b) {
+        // 接口是**值视图** ⇒ 不补 `*`（补了就是 `Shape* s = p.get()` 坏 C++）
+        EXPECT_TRUE(has(b->impl, "aura_mod_modA::Shape s_raw"));
+        EXPECT_FALSE(has(b->impl, "aura_mod_modA::Shape* s"));
+        // record→view 物化必须指向**依赖模块**生成的适配器
+        EXPECT_TRUE(has(b->impl, "gcConstruct<aura_mod_modA::PtShape>"));
+        EXPECT_TRUE(has(b->impl, "aura_mod_modA::PtShape::view("));
+        // 视图变量必须被 ViewRoot 包裹（self 跨 GC 保活）
+        EXPECT_TRUE(has(b->impl, "aura_rt::ViewRoot<aura_mod_modA::Shape>"));
+    }
+    std::filesystem::remove_all(dir);
+}
+
+// ============================================================
+// ⑩ bug-148（缺陷 A 的 L2 + L3 别名形态）：`import ... as a` 下的接口视图
+//   L2 = 接口**身份**限定不对称（`Assignability.cpp:327` 用 `iface->name` = `a.Shape`
+//        去比 `ImplRec::iface` = `Shape`，永远不等 ⇒ 别名形态从未工作过）；
+//   L3 = 别名形态的类型映射 `a::Shape` 同样不得补 `*`。
+//   本用例同时锁住「别名形态真的能物化」——修复前这里报
+//   `type mismatch: cannot assign '{ x: int }' to 'interface a.Shape'`。
+// ============================================================
+TEST(CodeGenCrossModule, AliasedImportInterfaceView) {
+    auto dir = cmfTempDir();
+    writeCmFile(dir, "modA.aura", kLibIface);
+    std::string entry = writeCmFile(dir, "modB.aura",
+        "import \"modA.aura\" as a\n"
+        "fun main(io: Io) {\n"
+        "    let p: a.Pt = { x = 7 }\n"
+        "    let s: a.Shape = p\n"
+        "    io.println(str(s.area()))\n"
+        "}\n");
+    Aura::DiagnosticEngine diag;
+    auto units = compileModuleGraph(entry, diag);
+    EXPECT_FALSE(diag.hasErrors());
+    const Aura::CompileUnit* b = unitOf(units, "modB");
+    EXPECT_TRUE(b != nullptr);
+    if (b) {
+        EXPECT_TRUE(has(b->impl, "a::Shape s_raw"));            // 别名形态的值视图
+        EXPECT_FALSE(has(b->impl, "a::Shape* s"));             // 不得补 `*`
+        EXPECT_TRUE(has(b->impl, "gcConstruct<aura_mod_modA::PtShape>"));
+        EXPECT_TRUE(has(b->impl, "aura_rt::ViewRoot<a::Shape>"));
+    }
+    std::filesystem::remove_all(dir);
+}
+
+// ============================================================
+// ⑪ bug-148（红线：接口身份必须**精确**，不许退化成「剥前缀比较」）
+//   本地接口 `Shape` 与导入接口 `a.Shape` 是**两个不同接口**：
+//   把本地 Shape 视图赋给 `a.Shape` 形参必须仍报明确诊断（type mismatch），
+//   绝不能被放行成 g++ 坏 C++（`a::Shape s = 本地 Shape`）。
+//   ⚠️ 这条同时锁住 `hasIface` 的归一化口径：归一化只对「跨模块 impl 的裸接口名」
+//      生效方向，不会把两个模块的同名接口混为一谈。
+// ============================================================
+TEST(CodeGenCrossModule, LocalIfaceNotConfusedWithImportedIface) {
+    auto dir = cmfTempDir();
+    writeCmFile(dir, "modA.aura", kLibIface);
+    std::string entry = writeCmFile(dir, "modB.aura",
+        "import \"modA.aura\" as a\n"
+        "interface Shape {\n"
+        "    area() -> int\n"
+        "}\n"
+        "type LPt = { x: int }\n"
+        "fun (self LPt impl Shape) area() -> int { return self.x }\n"
+        "fun mk() -> Shape {\n"
+        "    let q: LPt = { x = 1 }\n"
+        "    let s: Shape = q\n"
+        "    return s\n"
+        "}\n"
+        "fun main(io: Io) {\n"
+        "    let s: a.Shape = mk()\n"        // 本地 Shape 视图 ≠ 导入 a.Shape
+        "    io.println(str(s.area()))\n"
+        "}\n");
+    Aura::DiagnosticEngine diag;
+    auto units = compileModuleGraph(entry, diag);
+    // 必须报明确诊断（而不是放行到 CodeGen）
+    EXPECT_TRUE(diag.hasErrors());
+    (void)units;
+    std::filesystem::remove_all(dir);
+}
+
+// ============================================================
+// ⑫ bug-148（红线：**record → 接口** 这条路径也必须精确）
+//   本地 record `LPt` 只 impl **本地** `Shape`，却赋给**导入**的 `a.Shape` ⇒
+//   必须报明确诊断。
+//   ⚠️ 与 ⑪ 是**两条不同路径**：⑪ 是「接口视图 → 接口」（`Assignability.cpp:313`，
+//      比两个 `InterfaceSemType::name`）；本条是「record → 接口」
+//      （`Assignability.cpp:327` 的 `hasIface`）。只测 ⑪ 覆盖不到这里。
+//   ⚠️ 这条正是「hasIface 无条件剥掉 iface 的 `.` 前缀」的致命场景：
+//      `a.Shape` 剥成 `Shape`，与本模块 `ImplRec.iface == "Shape"` 撞车 ⇒ 误判
+//      「LPt 已实现 a.Shape」⇒ Sema 放行，g++ 报
+//      `conversion from 'aura_mod_modB::Shape' to 'aura_mod_modA::Shape'`（坏 C++）。
+// ============================================================
+TEST(CodeGenCrossModule, LocalRecordNotConfusedWithImportedInterface) {
+    auto dir = cmfTempDir();
+    writeCmFile(dir, "modA.aura", kLibIface);
+    std::string entry = writeCmFile(dir, "modB.aura",
+        "import \"modA.aura\" as a\n"
+        "interface Shape {\n"
+        "    area() -> int\n"
+        "}\n"
+        "type LPt = { x: int }\n"
+        "fun (self LPt impl Shape) area() -> int { return self.x }\n"
+        "fun main(io: Io) {\n"
+        "    let q: LPt = { x = 7 }\n"
+        "    let s: a.Shape = q\n"        // 只实现本地 Shape ⇒ 必须拒绝
+        "    io.println(str(s.area()))\n"
+        "}\n");
+    Aura::DiagnosticEngine diag;
+    auto units = compileModuleGraph(entry, diag);
+    EXPECT_TRUE(diag.hasErrors());
+    EXPECT_TRUE(diagMentions(diag, "type mismatch"));
+    (void)units;
+    std::filesystem::remove_all(dir);
+}
+
+// ============================================================
+// ⑬ bug-148（同一红线的**反向**）：导入 record 赋给本模块同名接口
+//   `a.Pt` 只 impl `a.Shape`，赋给本模块 `Shape` ⇒ 同样必须明确拒绝。
+//   与 ⑫ 一起把 `hasIface` 的「模块段对齐」四格矩阵锁死：
+//     本模块 rec → 本模块 iface（正例，见 mlocalview 探针 / 其它既有用例）
+//     本模块 rec → 导入 iface   （⑫ 拒绝）
+//     导入 rec   → 本模块 iface （⑬ 拒绝）
+//     导入 rec   → 导入 iface   （⑩ `AliasedImportInterfaceView` 通过）
+// ============================================================
+TEST(CodeGenCrossModule, ImportedRecordNotConfusedWithLocalInterface) {
+    auto dir = cmfTempDir();
+    writeCmFile(dir, "modA.aura", kLibIface);
+    std::string entry = writeCmFile(dir, "modB.aura",
+        "import \"modA.aura\" as a\n"
+        "interface Shape {\n"
+        "    area() -> int\n"
+        "}\n"
+        "fun main(io: Io) {\n"
+        "    let p: a.Pt = { x = 7 }\n"
+        "    let s: Shape = p\n"          // a.Pt 实现的是 a.Shape，不是本模块 Shape
+        "    io.println(str(s.area()))\n"
+        "}\n");
+    Aura::DiagnosticEngine diag;
+    auto units = compileModuleGraph(entry, diag);
+    EXPECT_TRUE(diag.hasErrors());
+    EXPECT_TRUE(diagMentions(diag, "type mismatch"));
+    (void)units;
+    std::filesystem::remove_all(dir);
+}
+
+// ============================================================
+// ⑭ bug-148（矩阵第 1 格 · 正例）：本模块 record → 本模块接口
+//   `hasIface` 的**主路径**（recKey 与 iface 的模块段都为空）：
+//   模块段对齐的改动不许动它 —— 产物仍须是本模块适配器 `LPtShape::view`。
+// ============================================================
+TEST(CodeGenCrossModule, LocalRecordToLocalInterfaceUnaffected) {
+    auto dir = cmfTempDir();
+    std::string entry = writeCmFile(dir, "modB.aura",
+        "interface Shape {\n"
+        "    area() -> int\n"
+        "}\n"
+        "type LPt = { x: int }\n"
+        "fun (self LPt impl Shape) area() -> int { return self.x }\n"
+        "fun main(io: Io) {\n"
+        "    let q: LPt = { x = 7 }\n"
+        "    let s: Shape = q\n"
+        "    io.println(str(s.area()))\n"
+        "}\n");
+    Aura::DiagnosticEngine diag;
+    auto units = compileModuleGraph(entry, diag);
+    EXPECT_FALSE(diag.hasErrors());
+    const Aura::CompileUnit* b = unitOf(units, "modB");
+    EXPECT_TRUE(b != nullptr);
+    if (b) {
+        EXPECT_TRUE(has(b->impl, "LPtShape::view("));
+        EXPECT_TRUE(has(b->impl, "Shape s_raw"));
     }
     std::filesystem::remove_all(dir);
 }

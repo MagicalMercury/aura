@@ -73,8 +73,15 @@ bool CodeGenerator::isIfaceViewTypeName(const std::string& cppType) const {
         if (in == "Iterator" || in == "Stringer" || in == "Comparable") continue;  // 已在上方处理
         if (cppType == in || cppType.rfind(in + "<", 0) == 0) return true;
     }
+    // bug-147 遗留（接口类型名·L3）：**跨模块接口**的值视图名 `aura_mod_<mod>::<Iface>`。
+    //   实现放 CodeGen.cpp —— 那里**且仅那里**持有 `ModuleExports` 完整定义（只在本文件
+    //   查导出表会因前向声明而编译失败，与 `importedTypeCppName` 同一理由）。
+    if (isImportedIfaceViewTypeName(cppType)) return true;
     return false;
 }
+
+// bug-147 遗留（接口类型名·L3）：带命名空间前缀的**接口**标注判定 —— 实现放 CodeGen.cpp
+//   （那里**且仅那里**持有 `ModuleExports` 完整定义，与 `importedTypeCppName` 同一理由）。
 
 // ============================================================
 // 类型映射（plan §4.1）
@@ -153,7 +160,11 @@ std::string CodeGenerator::mapType(const TypeExpr& type) {
                 //   判据 = `importedEnumNames_`（源码限定名，如 `a.Color`；由 Sema 回填在
                 //   本标注节点上的 `EnumSemType` 装填）。放行补 `*` 的后果实测 = 值被当指针：
                 //   `a::Color* c_raw = a::get_red();`（`g++` 报 cannot convert 'Color' to 'Color*'）。
-                if (!base.empty() && base.back() != '*' && !isImportedEnumTypeName(*n))
+                // bug-147 遗留（接口类型名·L3）**同款例外**：跨模块**接口**也是值视图
+                //   （`ns::Shape` = { 方法Fn..., GcObject* self }），补 `*` 会生成
+                //   `Shape* s_raw = p.get();`（g++ `cannot convert 'Pt*' to 'Shape*'`）。
+                if (!base.empty() && base.back() != '*' && !isImportedEnumTypeName(*n)
+                    && !isImportedIfaceTypeName(*n))
                     base += '*';
                 if (base.find("aura_rt::") == 0) {
                     base.insert(std::string("aura_rt::").size(), prefix);
@@ -634,6 +645,12 @@ std::string CodeGenerator::mapSemType(const SemType& semType) {
         std::string baseName = is->name;
         if (baseName == "Iterator" || baseName == "Stringer" || baseName == "Comparable")
             baseName = "aura_rt::" + baseName;
+        // bug-147 遗留（接口类型名·L2/L3）：跨模块接口名是 Aura 限定名 `lib.Shape`
+        //   （Sema 的 `qualifyRecordTypes` 产物）⇒ C++ 形态 `lib::Shape`。
+        //   产物顶部生成了 `namespace lib = aura_mod_x;`（见 mapType 的 namespacePrefix
+        //   分支），所以直接用别名段作命名空间前缀，与声明侧 `mapType` 逐字一致。
+        else if (const auto dot = baseName.find('.'); dot != std::string::npos)
+            baseName = baseName.substr(0, dot) + "::" + baseName.substr(dot + 1);
         if (is->typeArgs.empty()) return baseName;
         std::string result = baseName + "<";
         for (size_t i = 0; i < is->typeArgs.size(); ++i) {

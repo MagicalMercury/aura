@@ -138,3 +138,62 @@ tags:
 
 ---
 **当前状态**：`2026-12-12` 已修复（跨模块缺陷族同批：145 + 146 + 147）
+
+## 9. 遗留符号种类补完（2026-12-12）
+
+> bug-147 修好「函数名 / 类型名 / 构造」三类符号后，Lead 用探针实测列出的 5 个遗留项
+> 收窄为 **2 项真缺陷**（详见 `scripts/cross_module_legacy_brief.md` §0/§9）。
+> 本节记录收窄证据、两条真缺陷的根因与修复，以及**未修**的一条（已单独立 bug-149）。
+
+### 9.1 范围收窄证据（Lead 实测 + 本批复核）
+
+| 遗留项 | 结论 | 判据 |
+| :--- | :--- | :--- |
+| 常量（模块级 `let`/`const`） | **伪需求，不做** | 模块级 `let` 本身非法：`error: module-level 'let' declarations are not supported`；`#const` 的跨模块可见性**已实现**——`pub #const K = 42` + 引用写 `#K` ⇒ `K=42`（`mconst_main`）。`ModuleExports` 无常量表**不是缺陷** |
+| 泛型类型 `Box<int>` | **已正常，不做** | `mgen_main` ⇒ `field=7` / `unbox=7`（`importedTypeCppName` 返回 `ns::Box*` + `mapType` 的 typeArgs 分支拼 `ns::Box<int32_t>*`） |
+| **接口类型名** | 真缺陷 | `mlegacy_main` ⇒ `error: undefined type 'Shape'`；**分三层**，见 §9.3 |
+| **函数值取值** | 真缺陷 | `mfnv_main` ⇒ g++ `'double_' was not declared … did you mean 'aura_mod_mlegacy_lib::double_'?`（产物 `auto f = double_;`）；**分两层**，见 §9.2 |
+| 方法值（`let m = obj.method`） | 归入「函数值取值」同一条路径，已随 §9.2 覆盖 | — |
+
+### 9.2 缺陷 B：函数值取值（两层，已修 —— 批 X，提交 `881821d`）
+
+- **L1 名字无前缀**：bug-147 首版只在 `genCallExpr` 的 **callee 位置**（`ExprCall.cpp`）做归属判定，
+  而 `let f = double` 是**取值表达式** ⇒ 走 `ExprGen.cpp` 的 `genIdentifier`，末尾 `return name;` 输出裸名。
+  修复：`genIdentifier` 在最终 `return` 前加**二重判据**（① 静态类型是 `FuncSemType`；② `importedSymbolNs` 命中）
+  ⇒ `ns::name`。二重判据是红线：单看名字会误伤 `let double = 5` 这类局部遮蔽。
+- **L2 `fun` 标注的 CallableObj 物化**：`ExprClosureArgs.cpp` 的 `genFnRefCallableObjValue` 只认本模块函数名
+  ⇒ 回退成裸函数指针（g++ `cannot convert 'int32_t(*)(int32_t)' to 'CallableObj<int,int>*'`）。
+  修复：`ErasedWrapSpec` 新增 **`fnNs` 字段**（命名空间与 `fnCppName` **分开**存——`namedFnCppName()` 会经
+  `safeName`，把含 `::` 的整串塞进去会被当名字转义），两处 `fwd` 拼装点改 `(fnNs + "::") + namedFnCppName(fnCppName)`。
+- **实测**：`mfnv_main` ⇒ `fnvalue=6` / `typed=8`；`mfnv_d_local` ⇒ `local=101` / `local_typed=102`（本模块零漂移）；
+  `mfnv_c_shadow` ⇒ `shadow=5` / `shadow2=6`（遮蔽**不加**前缀）。
+- ⚠️ **别名形态（`let f = lib.double`）在 Sema 就失败**（`cannot infer element type from initializer`）——
+  改动全在 CodeGen、错误发生在 CodeGen 之前 ⇒ **既有独立缺陷**，已单独立 **bug-149**（本批不修）。
+
+### 9.3 缺陷 A：接口类型名（三层，已修 —— 批 Y）
+
+| 层 | 根因 | 症状 | 修复落点 |
+| :--- | :--- | :--- | :--- |
+| **L1 名字不可见** | `SemAnalyzer::extractExports` 的 switch 只有 `TypeAlias` / `Function` + `default: break` ⇒ `SymKind::Interface` 从未进 `ModuleExports::types`；`importExports` 也只按 `TypeAlias + sym.type` 导入 | `error: undefined type 'Shape'` | `extractExports` 加 `case SymKind::Interface`（接口符号的 `type` 恒空 ⇒ **现造** `InterfaceSemType` + `cloneMethodSig` 深拷贝）；`importExports` 按 `kind = Interface` + `interfaceMethods` 导入（**不是** TypeAlias）——否则 Sema 里大量 `sym->kind == SymKind::Interface` 判据静默 miss |
+| **L2 接口身份限定不对称** | 别名 import 的接口在 Sema 里以 `alias.Name` 存在（`resolveNamedType` 把 `sym.name` 原样写进 `InterfaceSemType::name`），而 `ImplRec::iface` 恒为声明侧**裸名** ⇒ `Assignability.cpp:327` 的 `hasIface(rec->canonicalName, iface->name)` 永远不等 | 别名形态 `type mismatch: cannot assign '{ x: int }' to 'interface lib.Shape'`（**从未工作过**） | `hasIface` **模块段对齐**（先比 record 与接口的模块段，一致才比裸名；**内置接口豁免** —— 见 bug-148 §9 的放行漏洞补丁）；`qualifyRecordTypes` 给导入符号里的 `InterfaceSemType::name` 加模块限定（`Shape` → `lib.Shape`）⇒ 接口身份比较**精确**（本地 `Shape` 与 `lib.Shape` 正确不等）；`mapSemType` 把 `lib.Shape` 映射成 `lib::Shape` |
+| **L3 record→接口视图物化缺失** | CodeGen 不知道跨模块接口是**值视图**（补了 `*`），也不知道适配器住在依赖模块命名空间 | g++ `cannot convert 'Pt*' to 'Shape*'` | `importedTypeCppName` 对 `InterfaceSemType` **不补 `*`**（与 enum 同款 value-like）；`mapType` 的 namespacePrefix 分支加 `isImportedIfaceTypeName` 例外；`genRecordToViewIIFE` 经 `importedRecordNs` 把 `alias::Rec` 翻成 `aura_mod_x::Rec` 并给适配器名加同一命名空间前缀；`isIfaceViewTypeName` 识别 `aura_mod_x::Iface` / `alias::Iface` 两种形态 |
+
+- **连带修 1（必须保留）**：接口可见后，导入方 `verifyImplCompleteness` 会在非别名 import（qkey 是**裸**
+  `recKey`）上误报「未实现 required method」⇒ 新增 `importedImplKeys_`（`importExports` 登记），
+  并把原来「键含 `::`」的启发式**替换**成查该集合（键形态无关）。
+- **连带修 2**：`qualifyRecordTypes` 也把导入的接口名限定，使「跨模块函数返回接口视图再赋给标注」
+  （`let s: lib.Shape = lib.mk_shape(p)`）不再报 `cannot assign 'interface Shape' to 'interface lib.Shape'`。
+- **实测**：`mlegacy_main`（非别名）⇒ `fnvalue=6` / **`iface=7`**；`mlegacy_b_main`（别名）⇒ **`iface=7`**；
+  `mlegacy_inlib_main`（跨模块返回接口）⇒ **`inlib=5`**。
+- **笔记**：L2 已按 Lead 裁定单独立 **bug-148**（跨模块接口身份）；该笔记 §9 另记录了
+  Lead 复审打回的一条**放行漏洞**补丁（`hasIface` 无条件剥前缀会让本地 record 被误判成实现了
+  导入接口 ⇒ Sema 放行、g++ 坏 C++），已修并补「record→接口」路径的负例单测。
+
+### 9.4 红线自查
+
+- 145 适配器窄门（`registeredTypes_.contains(rec)`）未动：`m3` ⇒ `str(p)=Pt(7)` / `direct=Pt(7)` / `iface=Pt(7)`；
+  `m4e`/`m4f` ⇒ `v=7`；`m5`/`m5c`；`m6b` ⇒ `a<b=true` / `b>a=true` / `a==a=true`。
+- 已绿对照：`mgen_main`（泛型）、`mconst_main`（`pub #const`）、`m5b`/`m5c`（147 非别名/别名）全部不变。
+- 产物 md5 **22/22**、`used/1..6` **6/6**、`aura_tests` **2037/2037/0**
+  （含 Lead 复审打回的 hasIface 放行漏洞补丁所新增的 3 条负例/正例）。
+

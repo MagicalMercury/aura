@@ -683,11 +683,60 @@ private:
     //   unique_ptr，implTypeArgs->inferredType 全仓无写回 ⇒ 裸指针必悬垂）。
     //   存 AST 指针（全编译期常驻），需要比较时现场 resolveType。
     std::map<std::string, std::vector<ImplRec>> recordImplIfaces_;
+    // bug-147 遗留（接口类型名）：**跨模块导入的 impl 键**集合（含非别名的裸键）。
+    //   为什么需要它：`verifyImplCompleteness` 原来只靠「键里含 `::`」识别跨模块 impl
+    //   （别名 import 的 qkey 是 `alias::recKey`），但**非别名** import 的 qkey 就是裸
+    //   `recKey`（无 `::`）⇒ 修复前因「导入方查不到接口符号」而恰好被 `!sym` 提前跳过；
+    //   接口现在能导入了，该跳过条件失效 ⇒ 会在导入方误报
+    //   `type 'Pt' implements interface 'Shape' but does not implement required method 'area'`
+    //   （导入方 typeMethods_ 只有本模块 record 的方法，跨模块方法在 importedMethods_）。
+    //   ⇒ 用这张显式集合（与键形态无关）标记「这条 impl 是借来的」，完整性由依赖模块自己验。
+    std::set<std::string> importedImplKeys_;
     // 只读访问器：set → vector 的改动收敛到一处（消费者统一走这两个入口）
     bool hasIface(const std::string& recKey, std::string_view iface) const {
         auto it = recordImplIfaces_.find(recKey);
         if (it == recordImplIfaces_.end()) return false;
-        for (const ImplRec& r : it->second) if (r.iface == iface) return true;
+        // bug-147 遗留（接口类型名·L2）/ bug-148：接口身份的**模块段必须对齐**。
+        //   `ImplRec::iface` 恒为**声明侧裸名**（ImplRec.h:15 契约：「裸名，如 Iterator」，
+        //   DeclChecker.cpp 收集 impl 时直接取 `m->implInterface` 原文），而别名 import 的
+        //   接口在 Sema 里以 `alias.Name` 形式存在（importExports 注册的 sym.name；
+        //   resolveNamedType 的 Interface 分支把它原样写进 `InterfaceSemType::name`）。
+        //   ⇒ `let s: lib.Shape = p` 走 Assignability.cpp:327 时用 `iface->name`（`lib.Shape`）
+        //   比 `ImplRec::iface`（`Shape`）永远不等 ⇒ 别名形态的跨模块接口赋值从未工作过。
+        //   ⚠️ 但**不能**「无条件剥掉 iface 的 `.` 前缀再比裸名」——那会让
+        //      `hasIface("LPt", "a.Shape")` 剥成 `Shape`，与本模块 `LPt` 的
+        //      `ImplRec.iface == "Shape"` 撞车 ⇒ 误判「已实现 a.Shape」⇒ Sema 放行、
+        //      g++ 报坏 C++（实测 mconfuse_main：
+        //      `conversion from 'aura_mod_mconfuse_main::Shape' to 'aura_mod_mconfuse_lib::Shape'`）
+        //      ⇒ **明确诊断退化成坏 C++**，比原缺陷更糟。
+        //   recKey 形如 `a::Pt`（导入，模块段 = `a`）/ `LPt`（本模块，模块段 = 空）；
+        //   iface 形如 `a.Shape`（模块段 = `a`）/ `Shape`（裸名）。
+        std::string_view recMod;
+        if (const auto p = recKey.find("::"); p != std::string::npos)
+            recMod = std::string_view(recKey).substr(0, p);
+        std::string_view ifaceMod;
+        if (const auto d = iface.rfind('.'); d != std::string_view::npos)
+            ifaceMod = iface.substr(0, d);
+        // 裸名 iface 有两类，必须区别对待（否则会打破 bug-145）：
+        //   ① **内置接口**（Stringer / Comparable / Iterator …，定义在 `builtins/*.aurai`）
+        //      ⇒ **永远无模块归属**：任意模块的 record 都可 impl 它们 —— 跨模块
+        //      `impl Stringer`（m3）/ `impl Comparable`（m6b）的判定靠这条。
+        //      ⚠️ 这些名字在符号表里也查得到（aurai 声明注册的 Interface 符号），所以
+        //      **不能**只靠 `lookupGlobal` 判定，必须先按 BuiltinRegistry 排除。
+        //   ② 本模块**自己声明**的用户接口 ⇒ 要求 recMod 为空（本模块 record 实现的只能是
+        //      本模块接口；导入 record 的 impl 属于它自己的模块）。
+        bool moduleScoped = !ifaceMod.empty();
+        if (ifaceMod.empty()) {
+            bool builtinIface = false;
+            for (const auto& bi : BuiltinRegistry::get().auraiInterfaces())
+                if (bi->name == iface) { builtinIface = true; break; }
+            const Symbol* s = builtinIface ? nullptr : symtab_.lookupGlobal(std::string(iface));
+            moduleScoped = s && s->kind == SymKind::Interface && !s->isImported;
+        }
+        if (moduleScoped && recMod != ifaceMod) return false;
+        const std::string_view bare =
+            ifaceMod.empty() ? iface : iface.substr(ifaceMod.size() + 1);
+        for (const ImplRec& r : it->second) if (r.iface == bare) return true;
         return false;
     }
     const std::vector<ImplRec>* implsOf(const std::string& recKey) const {
