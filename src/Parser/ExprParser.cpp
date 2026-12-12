@@ -293,11 +293,11 @@ std::unique_ptr<ASTNode> Parser::parseCall() {
             expr = std::move(idx);
         } else if (check(TokType::LBrace)) {
             // #5：具名 record 字面量 `TypeName { field = val, ... }`（README §3.4）。
-            // 仅当 expr 为 Identifier 且 !suppressNamedRecordLiteral_ 且前瞻命中
+            // 仅当 expr 为 Identifier 且 !inStmtHeaderExpr_ 且前瞻命中
             // `{ Ident =`（或空 `{}`）时构造 RecordExpr；否则 break 保持现状——
             // `{` 留给语句头 parseBlock / 上层报错。语句头抑制标志防止
             // `for v in ch26 { v26 = v }` 等语句体被误当具名 record 字面量。
-            if (!suppressNamedRecordLiteral_) {
+            if (!inStmtHeaderExpr_) {
                 if (auto* id = dynamic_cast<Identifier*>(expr.get())) {
                     bool lookaheadField = currentIdx_ + 2 < tokens_.size()
                         && peekNext().type == TokType::Identifier
@@ -495,8 +495,25 @@ std::unique_ptr<ASTNode> Parser::parseHashExpr() {
         return n;
     }
 
-    if (peekAt(1).type == TokType::Identifier && peekAt(2).type == TokType::LBrace)
-        return parseMetaSuffix(parseMetaConstructAfterHash(), hashTok);   // #X{...}
+    // bug-157：`#name {` 的**两层判据**（与上方 record 字面量 :294-317 逐字同构）。
+    //   现象：只判「`#` + Identifier + `{`」就进构造分支 ⇒ `#const N = 3` 之后
+    //   `if a != #N { io.println("ne") }` 被当成 `#N{...}` 构造 ⇒
+    //   `expected '=' in metadata field (got ".")`（合法运行期代码编不过）。
+    //   层① **位置**（主）：语句头表达式位置的 `{` 是**语句体**（由位置决定，不由内容决定）
+    //        ⇒ `#N` 一律落回下方裸名分支，把 `{` 留给 parseBlock。
+    //        覆盖 if / else if / while / for / sync for 五个设置点（Parser.h `inStmtHeaderExpr_`）。
+    //   层② **前瞻**（辅）：未被位置抑制时，只有 `{ IDENT =`（字段表）或 `{}`（空构造）
+    //        才算真构造；其余落回裸名。
+    //        ⚠️ 空构造 `#Tag{}` 必须保留 —— test/compile_time/test_by_predicate.cpp 的
+    //        `#H{}`、test_reflect_*.cpp、test_parser_hash.cpp 多处依赖它。
+    if (peekAt(1).type == TokType::Identifier && peekAt(2).type == TokType::LBrace) {
+        const bool lookaheadMetaField = peekAt(3).type == TokType::Identifier
+                                     && peekAt(4).type == TokType::Assign;
+        const bool lookaheadMetaEmpty = peekAt(3).type == TokType::RBrace;
+        if (!inStmtHeaderExpr_ && (lookaheadMetaField || lookaheadMetaEmpty))
+            return parseMetaSuffix(parseMetaConstructAfterHash(), hashTok);   // #X{...}
+        // 否则落到下方 `MetaValueRefExpr` 分支：`#N` 是裸编译期常量，`{` 是语句块
+    }
 
     if (peekAt(1).type == TokType::Identifier && peekAt(2).type == TokType::LParen)
         return parseMetaSuffix(parseHashCallAfterHash(), hashTok);        // #f(...)
@@ -617,7 +634,7 @@ bool Parser::lookaheadTypeArgsBeforeRecord() const {
     // 后逐个类型实参，必须以 '>' 收尾且紧跟 `{ Ident =` / `{}` 才判定为 record 字面量
     // 显式类型实参；任何其他 token 都判定为比较运算（交给 parseComparison）。语句头
     // 抑制下恒 false（`{` 属语句体，与既有具名 record 分支判据一致）。
-    if (suppressNamedRecordLiteral_) return false;
+    if (inStmtHeaderExpr_) return false;
     size_t i = currentIdx_ + 1;  // 跳过 '<'
     while (i < tokens_.size()) {
         if (!skipTypeTokens(i)) return false;

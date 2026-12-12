@@ -94,10 +94,10 @@ std::unique_ptr<Stmt> Parser::parseIfStmt() {
     // record 字面量（`if flag { x = 1 }` 的 `{` 是语句体）。save/restore 防嵌套
     // 语句头污染（条件表达式内闭包体的 if 语句独立设置自身的抑制）。
     {
-        bool oldSuppress = suppressNamedRecordLiteral_;
-        suppressNamedRecordLiteral_ = true;
+        bool oldSuppress = inStmtHeaderExpr_;
+        inStmtHeaderExpr_ = true;
         stmt->condition = parseExpr();
-        suppressNamedRecordLiteral_ = oldSuppress;
+        inStmtHeaderExpr_ = oldSuppress;
     }
     stmt->thenBranch = parseBlock();
 
@@ -105,10 +105,10 @@ std::unique_ptr<Stmt> Parser::parseIfStmt() {
         if (match(TokType::If)) {
             ElseIfBranch branch;
             {
-                bool oldSuppress = suppressNamedRecordLiteral_;
-                suppressNamedRecordLiteral_ = true;
+                bool oldSuppress = inStmtHeaderExpr_;
+                inStmtHeaderExpr_ = true;
                 branch.condition = parseExpr();
-                suppressNamedRecordLiteral_ = oldSuppress;
+                inStmtHeaderExpr_ = oldSuppress;
             }
             branch.body = parseBlock();
             stmt->elseIfs.push_back(std::move(branch));
@@ -127,10 +127,10 @@ std::unique_ptr<Stmt> Parser::parseWhileStmt() {
     setNodePos(stmt.get(), tok);
 
     {
-        bool oldSuppress = suppressNamedRecordLiteral_;
-        suppressNamedRecordLiteral_ = true;
+        bool oldSuppress = inStmtHeaderExpr_;
+        inStmtHeaderExpr_ = true;
         stmt->condition = parseExpr();
-        suppressNamedRecordLiteral_ = oldSuppress;
+        inStmtHeaderExpr_ = oldSuppress;
     }
     stmt->body = parseBlock();
     return stmt;
@@ -158,10 +158,10 @@ std::unique_ptr<Stmt> Parser::parseForStmt() {
     // #5：语句头抑制——iterable 表达式位置的 `Ident { Ident =` 不解析为具名
     // record 字面量（`for v in ch26 { v26 = v }` 的 `{` 是语句体，used/5.aura 回归红线）
     {
-        bool oldSuppress = suppressNamedRecordLiteral_;
-        suppressNamedRecordLiteral_ = true;
+        bool oldSuppress = inStmtHeaderExpr_;
+        inStmtHeaderExpr_ = true;
         stmt->iterable = parseExpr();
-        suppressNamedRecordLiteral_ = oldSuppress;
+        inStmtHeaderExpr_ = oldSuppress;
     }
     stmt->body = parseBlock();
     return stmt;
@@ -291,10 +291,10 @@ std::unique_ptr<Stmt> Parser::parseSyncForRest(const Token& syncTok, const bool 
 
     // #5：语句头抑制——iterable 表达式位置同 for（`sync for v in ch { v2 = v }`）
     {
-        bool oldSuppress = suppressNamedRecordLiteral_;
-        suppressNamedRecordLiteral_ = true;
+        bool oldSuppress = inStmtHeaderExpr_;
+        inStmtHeaderExpr_ = true;
         stmt->iterable = parseExpr();
-        suppressNamedRecordLiteral_ = oldSuppress;
+        inStmtHeaderExpr_ = oldSuppress;
     }
 
     // === 省略花括号（Feature 3）：仅允许函数/方法调用 ===

@@ -238,7 +238,7 @@ private:
     bool skipTypeTokens(size_t& i) const;
     // bug-51：record 字面量显式类型实参 `Box<int> { value = 7 }` 的前瞻判型——
     // 与 N2 的 lookaheadTypeArgsBeforeCall（只认 `>` 后 `(`）分工：本函数认 `>` 后
-    // `{ Ident =` / `{}`（record 字面量体）。语句头抑制（suppressNamedRecordLiteral_）
+    // `{ Ident =` / `{}`（record 字面量体）。语句头抑制（inStmtHeaderExpr_）
     // 下恒 false（`{` 属语句体，与既有具名 record 分支判据一致）。只读不消费 token。
     bool lookaheadTypeArgsBeforeRecord() const;
 
@@ -260,12 +260,16 @@ private:
     std::vector<Param> parseParams();
     InterfaceMethodSig parseInterfaceMethodSig();
 
-    // #5：具名 record 字面量 `Point { x = 1, y = 2 }` 的语句头抑制标志。
-    // parseIfStmt/parseWhileStmt/parseForStmt/parseSyncForRest 的语句头表达式
-    // （condition/iterable）位置置位，防止 `Ident { Ident =` 与语句体同形
-    // （used/5.aura `for v in ch26 { v26 = v }` 回归红线）被 parseCall 误吞为具名
-    // record 字面量。解析语句头表达式前后保存/置位/恢复（防嵌套语句头污染）。
-    bool suppressNamedRecordLiteral_ = false;
+    // #5 / bug-157：**语句头表达式位置**标志。
+    // 该位置（`if` / `else if` / `while` / `for` / `sync for` 的条件与 iterable）后面紧跟的
+    // `{` 一律是**语句体** —— 由**位置**决定，不由 `{` 里面有什么决定（业主 2026-12-12 判据）。
+    // 一个位置概念一个标志，两个消费者共读（原先只服务前者，bug-157 起后者也用它）：
+    //   · 具名 record 字面量 `Ident { f = v }`（bug #5）：`ExprParser.cpp` 的 parseCall
+    //     LBrace 分支；`used/5.aura` 的 `for v in ch26 { v26 = v }` 是回归红线；
+    //   · 元数据构造 `#name { f = v }`（bug-157）：`if a != #N { ... }` 里 `#N` 后随的
+    //     `{` 是语句体，`#N` 必须落回裸名 `MetaValueRefExpr`。
+    // 解析语句头表达式前后保存/置位/恢复（防嵌套语句头污染）。
+    bool inStmtHeaderExpr_ = false;
 
     // --- 数据 ---
     std::vector<Token> tokens_;

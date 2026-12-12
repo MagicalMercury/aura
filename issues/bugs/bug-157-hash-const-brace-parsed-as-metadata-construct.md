@@ -3,7 +3,7 @@ type: bug_report
 module: src/Parser（ExprParser.cpp / DeclParser.cpp）
 sub_module: `#name{` 元数据构造的前瞻判据
 status:
-  - pending_fix
+  - fixed
 severity:
   - high
 discover_date: 2026-12-12
@@ -18,7 +18,7 @@ tags:
   - diagnostics
 ---
 
-# [ ] bug-157 —— `#const N = 3` 之后的 `#N {` 被无条件当作元数据构造，合法代码解析失败
+# [x] bug-157 —— `#const N = 3` 之后的 `#N {` 被无条件当作元数据构造，合法代码解析失败
 
 > **一句话摘要**：只要 token 流出现 `# IDENT {`，`parseHashExpr` 就无条件按元数据构造
 > `#Tag{ f = v }` 解析，无法与「编译期常量引用 `#N` + 语句块 `{`」区分 ⇒
@@ -140,4 +140,100 @@ tags:
 - **来源报告**：`plan/COMPILER_ISSUES.md` §3
 
 ---
-**当前状态**：2026-12-12 调研完成（待修复）
+
+## 8. 修复记录（2026-12-12）
+
+### 8.1 判据最终形态（两层，与 record 字面量逐字同构）
+
+**层① 位置抑制（主）** —— 复用既有标志而不是另造一套。`suppressNamedRecordLiteral_`
+（bug #5 的「语句头抑制」）**改名为 `inStmtHeaderExpr_`**，语义从「抑制具名 record 字面量」
+泛化为「**语句头表达式位置**」：**一个位置概念，一个标志，两个消费者共读**。
+
+```cpp
+// ExprParser.cpp（parseHashExpr 内，`#name {` 分支）
+if (peekAt(1).type == TokType::Identifier && peekAt(2).type == TokType::LBrace) {
+    const bool lookaheadMetaField = peekAt(3).type == TokType::Identifier
+                                 && peekAt(4).type == TokType::Assign;
+    const bool lookaheadMetaEmpty = peekAt(3).type == TokType::RBrace;
+    if (!inStmtHeaderExpr_ && (lookaheadMetaField || lookaheadMetaEmpty))
+        return parseMetaSuffix(parseMetaConstructAfterHash(), hashTok);   // #X{...}
+    // 否则落到下方 MetaValueRefExpr 分支：`#N` 是裸常量，`{` 是语句块
+}
+```
+
+**为什么选「改名泛化」而不是新增 `suppressMetaConstruct_`**：位置是**同一个**位置
+（`if`/`else if`/`while`/`for`/`sync for` 的头表达式），同一个位置上两个消费者都该被抑制。
+两个标志会在五个置位点各写两遍 —— 漏写一个就产生半失效状态，正是本项目反复治的
+「同一语义多处抄写」病。改名触及面已自查：3 个文件 6 个使用点（`Parser.h` 声明 +
+`StmtParser.cpp` 五处 save/置位/恢复 + `ExprParser.cpp` 两个消费者），全部同批改完，
+`grep suppressNamedRecordLiteral_` 在 `src/` 下已归零。
+
+**层① 的五个置位点**（`StmtParser.cpp`，逐处 save/置位/恢复，防嵌套语句头污染）：
+
+| # | 位置 | 行 |
+| :--- | :--- | :--- |
+| 1 | `parseIfStmt` 的 `condition` | `:96-101` |
+| 2 | `parseIfStmt` 的 `else if` `condition` | `:107-112` |
+| 3 | `parseWhileStmt` 的 `condition` | `:129-134` |
+| 4 | `parseForStmt` 的 `iterable` | `:160-165` |
+| 5 | `parseSyncForRest` 的 `iterable` | `:293-298` |
+
+**层② 字段表前瞻（辅）**：`{ IDENT =`（字段表）或 `{}`（空构造）才算构造，其余落回裸名。
+`peekAt(k)` 自带越界回落末位（`Parser.cpp:31-36`），无需另加边界判断。
+**空构造 `#Tag{}` 保留**（`test_by_predicate.cpp` 的 `#H{}` 等依赖它）——既有测试全绿即为证。
+
+**声明前缀位 `DeclParser.cpp:206`**：**保持现状**（未加层①/层②），并在该行加了注释说明
+「声明位不存在 `#N` + 语句块歧义（语句块只在函数体内，走 `parseHashExpr`）」——
+不为对称乱改（加了反而会把真构造误判成裸名）。
+
+### 8.2 歧义残留：**归零**（逐条实测）
+
+| 形态 | 无层①时会被前瞻误判成 | 实测结果 |
+| :--- | :--- | :--- |
+| `if a != #N { ... }` | 字段表（`{ io` 不是 `{ IDENT =`，其实前瞻也会落回裸名） | ✅ 编过，输出 `ne` |
+| `if 1 != #N { }`（空块） | **空构造 `#N{}`** | ✅ 层①拦下，输出 `ok` |
+| `while a < #N { a = a + 1 }` | **字段表**（`{ a =`） | ✅ 层①拦下，`a` 递增到 `3` |
+| `for x in #N { }` | 空构造 | ✅ 单测 `HashConstInForAndSyncForHeaders` |
+| `sync for y in #N { }` | 空构造 | ✅ 同上 |
+| `let x = #Tag{ f = 1 }` | —（真构造） | ✅ 仍 `MetaConstructExpr` |
+
+**没有发现仍残留的语句头**：五个置位点全部覆盖，且 `grep inStmtHeaderExpr_` 在
+`StmtParser.cpp` 里恰好 15 行 = 5 组 save/置位/恢复。
+
+### 8.3 探针实测（`scripts/_ci_probe/`，探针内容未改动）
+
+```
+p3_hash_const      → ne
+p3b_stmt_headers   → ne / 3 / 1 / 2 / good      （简报漏写首个 `ne`：`if a != #N` 在 a=1 时成立）
+p3c_empty_block    → ok
+```
+修复前分别是 3 条 / 7 条 / 1 条解析错误。
+
+### 8.4 新增单测（`test/parser/test_parser_hash.cpp`，4 条；既有断言一条未改）
+
+| 测试 | 锁什么 |
+| :--- | :--- |
+| `HashConstBeforeBraceParsesAsValueRef` | `if a != #N { }` ⇒ `#N` 是 `MetaValueRefExpr`、`{` 是空 `BlockStmt` |
+| `HashConstWhileBlockFirstAssignNotFieldTable` | `while a < #N { a = a + 1 }` ⇒ 裸名 + 含 1 条语句的块（**层①决定性用例**） |
+| `HashConstInForAndSyncForHeaders` | `for` / `sync for` 的 iterable 同款（补齐第 4、5 个置位点） |
+| `RealMetaConstructUnaffectedByFieldLookahead` | `let x = #Tag{ f = 1 }` 仍解析成 `MetaConstructExpr`（层②不误伤） |
+
+### 8.5 回归（真实输出）
+
+- `aura_tests` **2061 / 2061 / 0**（2057 + 4）
+- 产物 md5 基线 **22 / 22**
+- `used/1..6` **6 / 6**
+- `example/test.aura` md5 `5f1760a5a360f4139d176434775abddd` 不变
+
+### 8.6 红线自查
+
+1. **AST 形态与 Sema/CodeGen 消费零改动**：`MetaConstructExpr` / `MetaValueRefExpr` 结构未动，
+   `git status` 不含 `src/Sema/`、`src/CodeGen/` 任何文件。
+2. **既有 parser 断言一条未改**：`test/parser/test_parser_hash.cpp` 的 diff 只有**新增** 4 条测试
+   （外加注释），既有 `TEST(ParserMeta, ...)` 一行未动。
+3. **无回溯重解析**：判据只读 `peekAt`，不消费、不重放 token 流；`error()` 计数与 H-1 消费约定不变。
+4. **禁碰清单**：`example/`、`scripts/_f15_md5/baseline.json`、`src/Module/`、`src/main.cpp`、
+   `test/compile_time/` 均未改（`git status` 为证）。
+
+---
+**当前状态**：2026-12-12 **已修复**（两层判据：位置抑制 + 字段表前瞻；歧义残留归零）

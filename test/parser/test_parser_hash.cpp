@@ -741,6 +741,123 @@ TEST(ParserMeta, UnquoteStmt) {
     EXPECT_EQ(u->name, "c");
 }
 
+// ============================================================
+// bug-157：`#name {` 的**两层判据**（层① 语句头位置 / 层② 字段表前瞻）
+//
+// 修前：`peek(#) + Identifier + LBrace` 就无条件进元数据构造分支 ⇒
+//   `#const N = 3` 之后 `if a != #N { ... }` 这种**合法运行期代码**报
+//   `expected '=' in metadata field (got ".")`。
+// 修后：语句头表达式位置（if / else if / while / for / sync for）的 `{` 一律当**语句体**，
+//   `#N` 落回裸名 `MetaValueRefExpr`；非语句头位置再加字段表前瞻兜底。
+// ============================================================
+
+// 层① + 空块：`if a != #N { }` —— 纯前瞻会把 `{}` 误当成空构造 `#N{}`
+TEST(ParserMeta, HashConstBeforeBraceParsesAsValueRef) {
+    DiagnosticEngine diag;
+    auto prog = parseMetaOk(
+        "#const N = 3\n"
+        "fun f() {\n"
+        "    let a = 1\n"
+        "    if a != #N { }\n"
+        "}\n", diag);
+    ASSERT_TRUE(prog != nullptr);
+    const auto* fd = as<FunDecl>(declAt(*prog, 1));
+    ASSERT_TRUE(fd != nullptr);
+    ASSERT_TRUE(fd->body != nullptr);
+    ASSERT_EQ(fd->body->stmts.size(), (size_t)2);
+    const auto* ifs = as<IfStmt>(fd->body->stmts[1].get());
+    ASSERT_TRUE(ifs != nullptr);
+    ASSERT_TRUE(ifs->condition != nullptr);
+    const auto* bin = as<BinaryExpr>(ifs->condition.get());
+    ASSERT_TRUE(bin != nullptr);
+    ASSERT_TRUE(bin->right != nullptr);
+    // 关键断言：`#N` 是**裸编译期常量引用**，不是 `#N{}` 元数据构造
+    const auto* ref = as<MetaValueRefExpr>(bin->right.get());
+    ASSERT_TRUE(ref != nullptr);
+    EXPECT_EQ(ref->name, "N");
+    // 那个 `{` 必须留给语句体（空 BlockStmt），而不是被构造分支吞掉
+    const auto* thenBlk = as<BlockStmt>(ifs->thenBranch.get());
+    ASSERT_TRUE(thenBlk != nullptr);
+    EXPECT_EQ(thenBlk->stmts.size(), (size_t)0);
+}
+
+// 层① 决定性用例：`while a < #N { a = a + 1 }` —— 块首 `{ a =` 字面上**完全像字段表**，
+// 只有位置判据能分开（简报 §2.2）
+TEST(ParserMeta, HashConstWhileBlockFirstAssignNotFieldTable) {
+    DiagnosticEngine diag;
+    auto prog = parseMetaOk(
+        "#const N = 3\n"
+        "fun f() {\n"
+        "    let a = 1\n"
+        "    while a < #N { a = a + 1 }\n"
+        "}\n", diag);
+    ASSERT_TRUE(prog != nullptr);
+    const auto* fd = as<FunDecl>(declAt(*prog, 1));
+    ASSERT_TRUE(fd != nullptr);
+    ASSERT_TRUE(fd->body != nullptr);
+    ASSERT_EQ(fd->body->stmts.size(), (size_t)2);
+    const auto* ws = as<WhileStmt>(fd->body->stmts[1].get());
+    ASSERT_TRUE(ws != nullptr);
+    ASSERT_TRUE(ws->condition != nullptr);
+    const auto* bin = as<BinaryExpr>(ws->condition.get());
+    ASSERT_TRUE(bin != nullptr);
+    ASSERT_TRUE(bin->right != nullptr);
+    const auto* ref = as<MetaValueRefExpr>(bin->right.get());
+    ASSERT_TRUE(ref != nullptr);
+    EXPECT_EQ(ref->name, "N");
+    // `{ a = a + 1 }` 是**块**（内含一条赋值语句），不是字段表
+    ASSERT_TRUE(ws->body != nullptr);
+    EXPECT_EQ(ws->body->stmts.size(), (size_t)1);
+}
+
+// 层① 剩余两个设置点：`for` / `sync for` 的 iterable 位置
+//（`Parser.h inStmtHeaderExpr_` 的五个置位点：if / else if / while / for / sync for）
+TEST(ParserMeta, HashConstInForAndSyncForHeaders) {
+    DiagnosticEngine diag;
+    auto prog = parseMetaOk(
+        "#const N = 3\n"
+        "fun f() {\n"
+        "    for x in #N { }\n"
+        "    sync for y in #N { }\n"
+        "}\n", diag);
+    ASSERT_TRUE(prog != nullptr);
+    const auto* fd = as<FunDecl>(declAt(*prog, 1));
+    ASSERT_TRUE(fd != nullptr);
+    ASSERT_TRUE(fd->body != nullptr);
+    ASSERT_EQ(fd->body->stmts.size(), (size_t)2);
+    const auto* fs = as<ForStmt>(fd->body->stmts[0].get());
+    ASSERT_TRUE(fs != nullptr);
+    ASSERT_TRUE(fs->iterable != nullptr);
+    EXPECT_TRUE(as<MetaValueRefExpr>(fs->iterable.get()) != nullptr);
+    const auto* sf = as<SyncForStmt>(fd->body->stmts[1].get());
+    ASSERT_TRUE(sf != nullptr);
+    ASSERT_TRUE(sf->iterable != nullptr);
+    EXPECT_TRUE(as<MetaValueRefExpr>(sf->iterable.get()) != nullptr);
+    EXPECT_EQ(sf->itemName, "y");
+}
+
+// 层② 不误伤：真元数据构造（含字段表）在非语句头位置仍是 MetaConstructExpr
+TEST(ParserMeta, RealMetaConstructUnaffectedByFieldLookahead) {
+    DiagnosticEngine diag;
+    auto prog = parseMetaOk(
+        "fun f() {\n"
+        "    let x = #Tag{ f = 1 }\n"
+        "}\n", diag);
+    ASSERT_TRUE(prog != nullptr);
+    const auto* fd = as<FunDecl>(declAt(*prog, 0));
+    ASSERT_TRUE(fd != nullptr);
+    ASSERT_TRUE(fd->body != nullptr);
+    ASSERT_EQ(fd->body->stmts.size(), (size_t)1);
+    const auto* ld = as<LetDecl>(fd->body->stmts[0].get());
+    ASSERT_TRUE(ld != nullptr);
+    ASSERT_TRUE(ld->initializer != nullptr);
+    const auto* mc = as<MetaConstructExpr>(ld->initializer.get());
+    ASSERT_TRUE(mc != nullptr);
+    EXPECT_EQ(mc->typeName, "Tag");
+    ASSERT_EQ(mc->fields.size(), (size_t)1);
+    EXPECT_EQ(mc->fields[0].name, "f");
+}
+
 TEST(ParserMeta, MetaConstructNoDecl) {
     expectParseError("#A{ }", "must be followed by a declaration");
 }

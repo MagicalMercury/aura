@@ -203,6 +203,12 @@ std::vector<std::unique_ptr<ASTNode>> Parser::parseMountPrefixes() {
         // `#where {` 不是构造
         if (t1 == TokType::Identifier && peekAt(1).lexeme == "where") break;
         TokType t2 = peekAt(2).type;
+        // bug-157 §2.5：**声明前缀位不需要**层①（inStmtHeaderExpr_）/层②（字段表前瞻）。
+        // 理由：本函数只处理「贴在声明上的 `#Tag{...}` / `#Tag{}` 前缀」（如
+        // `#Column{ title = "x" } let ...`）。声明位置的 `#N {`（编译期常量 + 语句块）
+        // **不存在** —— 语句块只在函数体内出现，而函数体内的 `#N {` 走 `parseHashExpr`
+        // （ExprParser.cpp，那里才有语句头歧义）。故这里保持「`#IDENT {` 即构造」不变，
+        // 不为对称引入位置判据（引了反而会把真构造误判成裸名）。
         if (t2 == TokType::LBrace)      out.push_back(parseMetaConstructAfterHash());
         else if (t2 == TokType::LParen) out.push_back(parseHashCallAfterHash());
         // feature-21 Phase 3（L1）：`#f<int>(...)` —— '<' 同样按编译期调用入口解析；
