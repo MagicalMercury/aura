@@ -157,6 +157,16 @@ const char* kLibCtor =
     "pub type C = { v: int }\n"
     "pub fun (self C) C(v: int) { self.v = v }\n";
 
+// 依赖模块：record + 显式构造 + 方法（bug-153 的跨模块方法值判据）
+const char* kLibCtorMethod =
+    "pub type C = { v: int }\n"
+    "pub fun (self C) C(v: int) { self.v = v }\n"
+    "pub fun (self C) get() -> int { return self.v }\n";
+
+// 依赖模块：enum（bug-151 的跨模块变体访问判据）
+const char* kLibEnum =
+    "pub enum type Color = { Red, Green }\n";
+
 // 依赖模块：record + Stringer 实现（bug-145 的同族 ①）
 const char* kLibStringer =
     "pub type Pt = { x: int }\n"
@@ -400,7 +410,118 @@ TEST(CodeGenCrossModule, AliasedImportMissingMemberDiagnostic) {
     std::filesystem::remove_all(dir);
 }
 
+// ============================================================
+// ⑥d bug-151：**别名** import 的 enum 变体访问必须限定成 `a::Color::Red`
+//   修复前（Sema 通过、CodeGen 坏）：`a.Color.Red` ⇒ `a->Color->Red`（两处 `->` 都是
+//   在命名空间/类型名上取成员）。Sema 侧此前也只认裸 Identifier 形态 ⇒ 变体标记未置位。
+// ============================================================
+TEST(CodeGenCrossModule, AliasedImportEnumVariantAccess) {
+    auto dir = cmfTempDir();
+    writeCmFile(dir, "modA.aura", kLibEnum);
+    std::string entry = writeCmFile(dir, "modB.aura",
+        "import \"modA.aura\" as a\n"
+        "fun main(io: Io) {\n"
+        "    let c: a.Color = a.Color.Red\n"
+        "    io.println(str(c == a.Color.Red))\n"
+        "}\n");
+    Aura::DiagnosticEngine diag;
+    auto units = compileModuleGraph(entry, diag);
+    EXPECT_FALSE(diag.hasErrors());
+    const Aura::CompileUnit* b = unitOf(units, "modB");
+    EXPECT_TRUE(b != nullptr);
+    if (b) {
+        EXPECT_TRUE(has(b->impl, "a::Color::Red"));       // 修复后形态
+        EXPECT_FALSE(has(b->impl, "a->Color"));           // 修复前坏形态
+    }
+    std::filesystem::remove_all(dir);
+}
 
+// ============================================================
+// ⑥e bug-151：**非别名** import 的 enum 变体访问必须限定成
+//   `aura_mod_modA::Color::Red`（壳名是 record 级跨模块符号，裸 `Color::Red` 不可见）。
+// ============================================================
+TEST(CodeGenCrossModule, NonAliasedImportEnumVariantAccess) {
+    auto dir = cmfTempDir();
+    writeCmFile(dir, "modA.aura", kLibEnum);
+    std::string entry = writeCmFile(dir, "modB.aura",
+        "import \"modA.aura\"\n"
+        "fun main(io: Io) {\n"
+        "    let c: Color = Color.Red\n"
+        "    io.println(str(c == Color.Red))\n"
+        "}\n");
+    Aura::DiagnosticEngine diag;
+    auto units = compileModuleGraph(entry, diag);
+    EXPECT_FALSE(diag.hasErrors());
+    const Aura::CompileUnit* b = unitOf(units, "modB");
+    EXPECT_TRUE(b != nullptr);
+    if (b) {
+        EXPECT_TRUE(has(b->impl, "aura_mod_modA::Color::Red"));
+        EXPECT_FALSE(has(b->impl, "= Color::Red"));       // 修复前：壳名未限定
+    }
+    std::filesystem::remove_all(dir);
+}
+
+// ============================================================
+// ⑥f bug-153：跨模块 record 的**方法作为值**必须走 kind3（`__mv_N` + cap_recv 槽）
+//   修复前：`recordMethods_` 只登记本模块方法 ⇒ 判据 miss ⇒ 回退通用成员访问 ⇒
+//   `CallableObj<int32_t>* m_raw = p.get()->get;`（g++：方法引用无法转 CallableObj）。
+// ============================================================
+TEST(CodeGenCrossModule, CrossModuleRecordMethodValue) {
+    auto dir = cmfTempDir();
+    writeCmFile(dir, "modA.aura", kLibCtorMethod);
+    std::string entry = writeCmFile(dir, "modB.aura",
+        "import \"modA.aura\" as a\n"
+        "fun main(io: Io) {\n"
+        "    let p = a.C(5)\n"
+        "    let m = p.get\n"
+        "    io.println(str(m()))\n"
+        "}\n");
+    Aura::DiagnosticEngine diag;
+    auto units = compileModuleGraph(entry, diag);
+    EXPECT_FALSE(diag.hasErrors());
+    const Aura::CompileUnit* b = unitOf(units, "modB");
+    EXPECT_TRUE(b != nullptr);
+    if (b) {
+        EXPECT_TRUE(has(b->impl, "__mv_"));          // kind3 包装类
+        EXPECT_TRUE(has(b->impl, "cap_recv"));       // receiver 槽
+        EXPECT_TRUE(has(b->impl, "a::C*"));          // recvCppType（recordCppName 产物）
+        EXPECT_FALSE(has(b->impl, "get()->get"));    // 修复前坏形态
+    }
+    std::filesystem::remove_all(dir);
+}
+
+// ============================================================
+// ⑥g bug-155：**非别名** import 的构造函数作为值
+//   修复前（Sema 通过、CodeGen 坏）：`CallableObj<C*, int32_t>*`（record 名未限定）
+//   + 转发成 `C(a0)`（ctor 走了 kind1 具名函数转发，C++ 里没有这个函数）。
+//   修复后：`CallableObj<aura_mod_modA::C*, int32_t>*` + `aura_mod_modA::C_ctor(a0)`。
+// ============================================================
+TEST(CodeGenCrossModule, NonAliasedImportCtorValue) {
+    auto dir = cmfTempDir();
+    writeCmFile(dir, "modA.aura", kLibCtor);
+    std::string entry = writeCmFile(dir, "modB.aura",
+        "import \"modA.aura\"\n"
+        "fun main(io: Io) {\n"
+        "    let k = C\n"
+        "    let b = k(7)\n"
+        "    io.println(str(b.v))\n"
+        "}\n");
+    Aura::DiagnosticEngine diag;
+    auto units = compileModuleGraph(entry, diag);
+    EXPECT_FALSE(diag.hasErrors());
+    const Aura::CompileUnit* b = unitOf(units, "modB");
+    EXPECT_TRUE(b != nullptr);
+    if (b) {
+        EXPECT_TRUE(has(b->impl, "CallableObj<aura_mod_modA::C*, int32_t>*"));
+        EXPECT_TRUE(has(b->impl, "aura_mod_modA::C_ctor(a0)"));   // kind2 `_ctor` 转发
+        EXPECT_FALSE(has(b->impl, "CallableObj<C*, int32_t>*"));  // 修复前：裸名
+    }
+    std::filesystem::remove_all(dir);
+}
+
+
+// ============================================================
+// ⑦ 同上（红线）：**局部变量遮蔽**同名导入函数时**不许**加前缀
 //   判据二重：① 静态类型不是函数类型（int）⇒ 不命中归属查询。
 //   （若只按名字判，`let twice = 5` 会被误加前缀 ⇒ 坏 C++。）
 // ============================================================

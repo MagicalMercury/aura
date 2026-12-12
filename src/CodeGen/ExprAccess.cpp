@@ -18,21 +18,37 @@ std::string CodeGenerator::genMemberAccess(const MemberAccessExpr& e, FunctionGe
             // 批 5（T1）第 ③ 处：单例名走 `enumVariantCppName`（与 DeclEnum.cpp 的壳内声明 /
             //   类外定义**同源**）。Aura 侧写法 `Foo.Foo` 不变；`enum type Foo = { Foo }` ⇒
             //   C++ 名 `Foo::Foo_v`（C++ 禁止静态成员与类同名）。
-            return safeName(id->name) + "::" + enumVariantCppName(id->name, e.member);
+            // bug-151：壳名要补**非别名 import** 的模块前缀 —— 裸 `Color::Red` 在本单元
+            //   命名空间里不可见（`aura_mod_lib::Color` 才是真名）。`importedTypeCppName`
+            //   对跨模块 enum 不补 `*`（壳是值类型），本模块类型返回空串 ⇒ 逐字节不变。
+            const std::string shellNs = importedTypeCppName(id->name);
+            const std::string shell = shellNs.empty() ? safeName(id->name) : shellNs;
+            return shell + "::" + enumVariantCppName(id->name, e.member);
+        }
+        if (auto* ma = dynamic_cast<const MemberAccessExpr*>(e.object.get())) {
+            // bug-151：**别名** import 的限定名形态 `lib.Color.Red` —— object 是
+            //   `MemberAccess(lib.Color)`。Sema 侧的变体分支已按「别名 + 导入 enum 类型」
+            //   解析并置位本标记（ExprInferMisc.cpp 的二级路径），这里只需拼 C++ 名：
+            //   `lib::Color::Red`（`lib` 是 .cpp 顶部的 `namespace lib = aura_mod_x;`，
+            //   变体访问只可能出现在函数体 ⇒ 恒在 impl 侧，header 不需要该别名）。
+            //   变体名仍走 `enumVariantCppName`（撞壳名 ⇒ `_v` 后缀，与壳内声明同源）。
+            if (auto* aid = dynamic_cast<const Identifier*>(ma->object.get())) {
+                return safeName(aid->name) + "::" + safeName(ma->member)
+                     + "::" + enumVariantCppName(ma->member, e.member);
+            }
         }
     }
 
     // feature-06（阶段 C）：方法值（p.next——record 方法在取值位置）→ __mv_N 包装
-    //（CallableObj 值，cap_recv 槽承载 receiver）。判定：member 非字段而是方法
-    //（recordMethods_ 命中）且 Sema 推断为 FuncSemType（方法值）。字段访问（含闭包
-    // 字段值）保持 obj->field 原路径。字段/方法同名时字段优先（recordMethods_ 只含
-    // 方法名，字段闭包不注册）。
+    //（CallableObj 值，cap_recv 槽承载 receiver）。判定：Sema 推断为 FuncSemType
+    //（方法值）+ `isRecordMethodValue`（本模块方法 / 跨模块方法 / 字段排除）。
+    // 字段访问（含闭包字段值）保持 obj->field 原路径。
+    // bug-153：判据从「recordMethods_ 查表」换成共用的 `isRecordMethodValue` ——
+    //   `recordMethods_` 只登记本模块方法 ⇒ 跨模块 `p.get` 恒 miss（生成 `p.get()->get`）。
     if (e.object && e.object->inferredType && e.inferredType
         && dynamic_cast<const FuncSemType*>(e.inferredType)) {
         if (auto* ro = dynamic_cast<const RecordSemType*>(e.object->inferredType)) {
-            std::string recKey = ro->canonicalName;
-            if (size_t lt = recKey.find('<'); lt != std::string::npos) recKey = recKey.substr(0, lt);
-            if (auto mIt = recordMethods_.find(recKey); mIt != recordMethods_.end() && mIt->second.contains(e.member)) {
+            if (isRecordMethodValue(*ro, e.member)) {
                 if (std::string w = genFnRefCallableObjValue(e, c); !w.empty()) return w;
             }
         }

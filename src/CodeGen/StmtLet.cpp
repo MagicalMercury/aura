@@ -149,10 +149,13 @@ void CodeGenerator::genLetStmt(std::ostream& cpp, const LetDecl& decl, FunctionG
             // 均放行 canonicalName + "*" → 命中 isGcPointerType → _raw + GcRootHandle
             // 包装。typeAliasTemplateParams_ 排除仅防无 '<' 裸名（"Tree*" 缺模板实参
             // 坏 C++，历史防御保留）。
+            // bug-155：类名必须经 `recordCppName`（唯一加工点）—— 非别名 import 的
+            //   canonicalName 是**裸名**（`Box`），直接 `+ "*"` 会生成 header/impl 都
+            //   不可见的 `Box*`；本模块 record 与含 `::` 的别名形态原样返回 ⇒ 逐字节不变。
             if (!baseName.empty()
                 && (rs->canonicalName.find('<') != std::string::npos
                     || !typeAliasTemplateParams_.contains(baseName)))
-                type = rs->canonicalName + "*";
+                type = recordCppName(rs->canonicalName) + "*";
         } else if (auto* gs = dynamic_cast<const GenericSemType*>(decl.inferredType)) {
             if (!gs->resolvedName.empty()) {
                 // 内置 Iterator：resolvedName 即值视图类型（aura_rt::Iterator<T>，无 *）；

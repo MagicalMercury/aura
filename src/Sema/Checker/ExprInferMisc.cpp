@@ -14,24 +14,54 @@ std::unique_ptr<SemType> SemAnalyzer::inferMemberAccess(const MemberAccessExpr& 
     // 🔴 E-1（不许纯名字判据）：判定必须走**符号表的 kind**（作用域敏感），
     //    而非「名字在某个 enum 名字集合里」。影子变量 `let Color = {...}` 之后，
     //    symtab_.lookup("Color") 命中【变量】符号 ⇒ 本分支不进入 ⇒ 按值语义继续（不误生成 `Color::x`）。
+    //   ⚠️ bug-151：类型名有两种书写形态，**都要**认，否则变体访问退化成通用成员访问：
+    //      ① 裸名 `Color.Red`（本模块 / 非别名 import）—— 走下面的 Identifier 分支；
+    //      ② 限定名 `lib.Color.Red`（**别名** import）—— object 是 `MemberAccess(lib.Color)`，
+    //         必须解析「别名 + 类型名」这条二级路径（真源同为符号表：`lib.Color` 是
+    //         importExports 注册的 TypeAlias 符号）。
+    //      置位后 CodeGen 只读标记并按 object 的 AST 形态拼前缀（见 ExprAccess.cpp 的变体分支）。
+    const EnumSemType* variantEnum = nullptr;   // 命中的 enum 类型（两种形态共用）
+    std::string variantEnumRawName;             // 变体名的撞壳检查用（裸类型名）
     if (auto* id = dynamic_cast<const Identifier*>(e.object.get())) {
         auto* sym = symtab_.lookup(id->name);
         if (sym && sym->kind == SymKind::TypeAlias && sym->type) {
             if (auto* en = dynamic_cast<const EnumSemType*>(sym->type.get())) {
-                for (auto& v : en->variants) {
-                    if (v.name != e.member) continue;
-                    // ★ Sema 定夺的结论写进 AST：CodeGen 只读标记（§4.4-⑪ 改动 1）。
-                    //   本函数签名是 const&，仓内既有写法用 const_cast 写回语义标注
-                    //   （先例：src/Sema/Checker/StmtChecker.cpp:306 一带 const_cast<ConstDecl&>）。
-                    const_cast<MemberAccessExpr&>(e).enumVariantAccess = true;
-                    // 形态 1/2 的值本身都是「该 enum 类型的单例」⇒ 返回 enum 类型
-                    // （裁定 D：v1 无关联值读取语法；备选取 v.valueType，见 §4.9-未定-4）
-                    return sym->type->clone();
-                }
-                error(e, "enum type '" + en->name + "' has no variant '" + e.member + "'");
-                return ErrorSemType::make();
+                variantEnum = en;
+                variantEnumRawName = id->name;
             }
         }
+    } else if (auto* objMa = dynamic_cast<const MemberAccessExpr*>(e.object.get())) {
+        // `lib.Color`：别名符号（belongsToModule 非空）+ `lookupGlobal(alias + "." + member)`
+        // 命中 TypeAlias + EnumSemType —— 与 inferMethodCall 的 import 命名空间调用**同源**判据。
+        if (auto* oid = dynamic_cast<const Identifier*>(objMa->object.get())) {
+            auto* aliasSym = symtab_.lookup(oid->name);
+            if (aliasSym && !aliasSym->belongsToModule.empty()) {
+                auto* tsym = symtab_.lookupGlobal(oid->name + "." + objMa->member);
+                if (tsym && tsym->kind == SymKind::TypeAlias && tsym->type) {
+                    if (auto* en = dynamic_cast<const EnumSemType*>(tsym->type.get())) {
+                        variantEnum = en;
+                        variantEnumRawName = objMa->member;
+                    }
+                }
+            }
+        }
+    }
+    if (variantEnum) {
+        for (auto& v : variantEnum->variants) {
+            if (v.name != e.member) continue;
+            // ★ Sema 定夺的结论写进 AST：CodeGen 只读标记（§4.4-⑪ 改动 1）。
+            //   本函数签名是 const&，仓内既有写法用 const_cast 写回语义标注
+            //   （先例：src/Sema/Checker/StmtChecker.cpp:306 一带 const_cast<ConstDecl&>）。
+            const_cast<MemberAccessExpr&>(e).enumVariantAccess = true;
+            // 形态 1/2 的值本身都是「该 enum 类型的单例」⇒ 返回 enum 类型
+            // （裁定 D：v1 无关联值读取语法；备选取 v.valueType，见 §4.9-未定-4）
+            // 跨模块 enum 的限定名在 `declModule`（F-1：canonicalName 不含模块前缀），
+            // 因此 `let c: lib.Color = lib.Color.Red` 的赋值兼容性按名字身份比较仍然成立。
+            auto ty = variantEnum->clone();
+            return ty;
+        }
+        error(e, "enum type '" + variantEnum->name + "' has no variant '" + e.member + "'");
+        return ErrorSemType::make();
     }
     // ---- bug-149：别名 import 的**命名空间成员作为值**取用（`let f = lib.double`）----
     //   🔴 为什么此前完全缺失：调用形态 `lib.double(3)` 是 MethodCallExpr，走

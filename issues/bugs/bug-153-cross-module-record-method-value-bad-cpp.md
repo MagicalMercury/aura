@@ -3,7 +3,7 @@ type: bug_report
 module: src/CodeGen（方法值物化）
 sub_module: 跨模块 record 的**方法作为值**取用（`let m = p.get`）—— Sema 推断通过，CodeGen 生成 `p.get()->get` 坏 C++
 status:
-  - pending_fix
+  - fixed
 severity:
   - low
 discover_date: 2026-12-12
@@ -17,7 +17,7 @@ tags:
   - bad-cpp
 ---
 
-# [ ] bug-153 —— 跨模块 record 方法值 CodeGen 生成 `p.get()->get`（Sema 通过）
+# [x] bug-153 —— 跨模块 record 方法值 CodeGen 生成 `p.get()->get`（Sema 通过）
 
 > **一句话摘要**：`let m = p.get`（`p` 是依赖模块的 record）Sema **零诊断**，
 > 但产物是 `aura_rt::CallableObj<int32_t>* m_raw = p.get()->get;` ⇒
@@ -94,6 +94,51 @@ aura_rt::CallableObj<int32_t>* m_raw = p.get()->get;
 ## 6. 复现探针
 
 - `scripts/_bug14x_probe/b149_member_lib.aura` / `b149_method_value.aura`
+  / `b1_local_method_value.aura`（本模块对照，不许回归）
 
 ---
-**当前状态**：`2026-12-12` 已登记，**pending_fix**（bug-149 批次只登记不修）
+
+## 8. 修复记录（2026-12-12，批 1）
+
+### 8.1 根因（§3 已定论，实测确认）
+
+`recordMethods_` 只登记**本模块**声明的方法（`CodeGen.cpp` 第一遍，
+键 = `MethodDecl::receiverType` = 声明名如 `Box`）。跨模块 record 的方法名根本不在表里，
+而**同一判据被抄了三份**（`genMemberAccess` / `genFnRefCallableObjValue` /
+`genErasedInitValue`）⇒ 三处全 miss ⇒ 回退通用成员访问 ⇒
+`CallableObj<int32_t>* m_raw = p.get()->get;`。
+
+### 8.2 改动（3 文件，判据收敛为单源）
+
+1. **`src/CodeGen/CodeGen.cpp` + `CodeGen.h`**：新增
+   `bool isRecordMethodValue(const RecordSemType&, const std::string& member)`，
+   三档判据：
+   - ① `recordMethods_` 命中（键先剥 `<...>` 泛型后缀）⇒ true —— **与改动前逐字等价**，
+     连「字段与方法同名时按方法处理」的既有优先序也保持不变；
+   - ② 字段表里同名 ⇒ false（**函数类型的字段**是闭包槽，绝不能按方法包装，
+     否则生成 `cap_recv->f(...)` 坏 C++）——镜像 Sema `inferMemberAccess` 的「字段优先、方法兜底」；
+   - ③ 都不是 ⇒ true（跨模块方法）：在「Sema 已推断出 `FuncSemType`」的前提下，
+     record 分支只可能在 `findRecordMethod`（含 `importedMethods_`）命中时返回函数类型。
+2. **`src/CodeGen/ExprClosureArgs.cpp`**（两处：`genFnRefCallableObjValue` 与 `genErasedInitValue`）
+   与 **`src/CodeGen/ExprAccess.cpp`**（`genMemberAccess` 的调用点）：三处 `recordMethods_` 查表
+   全部换成 `isRecordMethodValue`；kind3 的 `recvCppType` 由 `canonicalName + "*"` 改为
+   `recordCppName(canonicalName) + "*"`（**顺带覆盖 bug-155 同源面**：非别名 import 的
+   record canonicalName 是裸名，`Box*` 在 C++ 里不可见）。
+
+### 8.3 判据（全部实测，2026-12-12）
+
+| 形态 | 期望 | 实测 |
+| :--- | :--- | :--- |
+| `let p = a.C(5); let m = p.get; m()`（跨模块） | 取到正确值 | ✅ `method=5`，产物走 `__mv_N` + `cap_recv` 槽 |
+| `let p = Box(5); let m = p.get; m()`（**本模块**，不许回归） | 既有 kind3 通路不变 | ✅ `localmethod=5` |
+| 新增单测 `CrossModuleRecordMethodValue` | 产物断言 | ✅ `__mv_` / `cap_recv` / `a::C*` 命中，`get()->get` 不出现 |
+
+### 8.4 严格没做的事（范围控制）
+
+- `ExprMethodCall.cpp:374` 与 `StmtLet.cpp:774/1066` 里还有三处 `recordMethods_` 查表，
+  **本缺陷未改**：它们分别服务于「方法调用的字段回退」与「函数值 `let` 的根化类型判定」，
+  实测 `p.get()` 调用形态与跨模块方法值的根化都正常（`CrossModuleRecordMethodValue` 通过），
+  改动只会扩大波及面。判据收敛后的 `isRecordMethodValue` 已在，将来若要统一可直接替换。
+
+---
+**当前状态**：`2026-12-12` **已修复**（判据单源 `isRecordMethodValue` + `recordCppName`）

@@ -3,7 +3,7 @@ type: bug_report
 module: src/CodeGen（跨模块 enum 变体访问）
 sub_module: 别名/非别名 import 的 enum 变体访问（`lib.Color.Red` / `Color.Red`）Sema 通过但产物是坏 C++
 status:
-  - pending_fix
+  - fixed
 severity:
   - medium
 discover_date: 2026-12-12
@@ -18,7 +18,7 @@ tags:
   - bad-cpp
 ---
 
-# [ ] bug-151 —— 跨模块 enum 变体访问产物是坏 C++（`lib.Color.Red` → `lib->Color->Red`）
+# [x] bug-151 —— 跨模块 enum 变体访问产物是坏 C++（`lib.Color.Red` → `lib->Color->Red`）
 
 > **一句话摘要**：`import "lib.aura" as lib` 之后写 `let c: lib.Color = lib.Color.Red`，
 > **Sema 通过**（`diag.hasErrors() == false`），但 CodeGen 生成
@@ -105,6 +105,64 @@ aura_mod_b149_enum_lib::Color c = Color::Red;
 ## 5. 复现探针
 
 - `scripts/_bug14x_probe/b149_enum_lib.aura` / `b149_enum_alias.aura` / `b149_enum_plain.aura`
+  / `b149_enum_value.aura`（变体访问作为值）/ `b151_enum_typename_value.aura`（边界：类型名作为值）
 
 ---
-**当前状态**：`2026-12-12` 已登记，**pending_fix**（bug-149 批次只登记不修）
+
+## 8. 修复记录（2026-12-12，批 1）
+
+### 8.1 根因（两层，与 §3 的推断一致）
+
+| 层 | 位置 | 修复前 |
+| :--- | :--- | :--- |
+| **Sema** | `inferMemberAccess` 的 enum 变体分支 | 只认 `e.object` 是**裸 Identifier**（`symtab_.lookup(name)` → `TypeAlias` + `EnumSemType`）。`lib.Color.Red` 的 object 是 `MemberAccess(lib.Color)` ⇒ 不进分支 ⇒ `enumVariantAccess` **未置位**（返回静默 `ErrorSemType`）。 |
+| **CodeGen** | `genMemberAccess` 的变体分支（`ExprAccess.cpp:16-23`） | 只处理 `object` 是 Identifier：`safeName(id->name) + "::" + enumVariantCppName(...)`。① 别名形态标记未置位 ⇒ 落到通用 `obj + "->" + member` ⇒ `lib->Color->Red`；② 非别名形态标记**已置位**（Sema 的裸 Identifier 分支能命中导入的 TypeAlias），但壳名用裸 `safeName` ⇒ `Color::Red` 缺 `aura_mod_lib::` 前缀。 |
+
+### 8.2 改动（2 文件）
+
+1. **`src/Sema/Checker/ExprInferMisc.cpp`**：enum 变体分支改为「先解析类型名，再统一查变体」：
+   - ① 裸 Identifier（本模块 / **非别名** import）—— 既有路径不动；
+   - ② **新增**二级路径：`e.object` 是 `MemberAccess(Identifier alias, 类型名)` 且
+     `aliasSym->belongsToModule` 非空（导入别名，与 `inferMethodCall` 的 import 命名空间分支
+     **同款判据**）⇒ `lookupGlobal(alias + "." + 类型名)` 命中 `TypeAlias` + `EnumSemType`
+     ⇒ 置位外层 `enumVariantAccess` 并返回该 enum 类型（`clone()` 保留 `declModule`，
+     所以 `let c: lib.Color = lib.Color.Red` 的赋值兼容性按名字身份成立）。
+   - 未命中变体时统一报 `enum type 'X' has no variant 'Y'`（两种形态同一文案）。
+2. **`src/CodeGen/ExprAccess.cpp`**：变体分支补两种拼法：
+   - Identifier：壳名先查 `importedTypeCppName`（**非别名** import 的 `aura_mod_lib::Color`；
+     本模块类型返回空串 ⇒ 逐字节不变），再拼 `::<Variant>`；
+   - MemberAccess（别名）：`safeName(alias) + "::" + safeName(Type) + "::" + enumVariantCppName(Type, Variant)`
+     ⇒ `lib::Color::Red`。合法性依据：`lib` 是 CodeGen 生成在 **.cpp** 顶部的
+     `namespace lib = aura_mod_x;`，而变体访问只可能出现在函数体（impl 侧）。
+
+     ⚠️ 不能反着来（让 CodeGen 自己判别名形态）：既有纪律是「**Sema 定夺语义、CodeGen 只读标记**」
+     （E-1 / §4.4-⑪），纯名字判据在影子变量下会误判。
+
+### 8.3 判据（全部实测，2026-12-12）
+
+| 形态 | 期望 | 实测 |
+| :--- | :--- | :--- |
+| `let c: lib.Color = lib.Color.Red`（**别名**） | 编译通过 + 值正确 | ✅ `enumalias=true` |
+| `let c: Color = Color.Red`（**非别名**） | 同上 | ✅ `enumplain=true` |
+| `let c = lib.Color.Red`（变体访问**作为值**，无标注） | 同上 | ✅ `enumvalue=true,false`（Red 是自己、Green 不是） |
+| 新增单测 | 产物断言 | ✅ `AliasedImportEnumVariantAccess`（`a::Color::Red`，不含 `a->Color`）、`NonAliasedImportEnumVariantAccess`（`aura_mod_modA::Color::Red`） |
+
+### 8.4 边界（**未修**，如实记录）
+
+- `let k = lib.Color`（**enum 类型名本身**作为值，不是变体访问）：单层 `MemberAccess`，
+  object 是别名符号 ⇒ 走 bug-149 的那条「别名命名空间成员」分支，`lib.Color` 是 TypeAlias
+  （非 Function）⇒ 保持静默 ⇒ 仍报 bug-123 的**列表**兜底文案。
+  **为什么不在本缺陷里改**：`lib.Color` 作为**类型位置**（`let c: lib.Color`）完全合法，
+  表达式位置要报错需要更细的判据（区分「类型位置 / 表达式位置」），属与 bug-149 §8.5
+  同一议题的遗留，需单独设计（候选：`inferMemberAccess` 里对 TypeAlias 成员给出
+  「类型名不能在值位置使用」的**专用文案**，但必须确认不误伤任何类型位置路径）。
+  实测**无崩溃**、无坏 C++（只是文案误导）⇒ 不阻塞。
+
+### 8.5 回归
+
+`aura_tests` **2047/2047**（2043 + 本批 4 个新用例：151×2、153、155）；`used` 6/6；
+产物 md5 **22/22**；`example/test.aura` md5 不变；`mfnv_*` 四探针不变；
+跨模块 `m3`/`m5`/`m6b`/`mlegacy_b` 与旧编译器现场产物 **24/24 文件逐字节相同**（A/B 对照）。
+
+---
+**当前状态**：`2026-12-12` **已修复**（Sema 别名类型名二级路径 + CodeGen 双形态前缀；类型名作值作遗留）

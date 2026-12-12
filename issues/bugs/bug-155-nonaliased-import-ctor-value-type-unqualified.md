@@ -3,7 +3,7 @@ type: bug_report
 module: src/CodeGen（类型名映射）/ src/Sema（importExports 非别名 ctor 合并）
 sub_module: 非别名 import 的构造函数作为值取用（`let k = Box`）—— Sema 通过但产物类型未限定（`CallableObj<Box*, …>`）
 status:
-  - pending_fix
+  - fixed
 severity:
   - low
 discover_date: 2026-12-12
@@ -18,7 +18,7 @@ tags:
   - bad-cpp
 ---
 
-# [ ] bug-155 —— 非别名 import 的构造函数作为值：`CallableObj<Box*, …>` 类型未限定（坏 C++）
+# [x] bug-155 —— 非别名 import 的构造函数作为值：`CallableObj<Box*, …>` 类型未限定（坏 C++）
 
 > **一句话摘要**：`import "lib.aura"`（无 `as`）之后写 `let k = Box`，
 > Sema **零诊断**，产物是
@@ -102,4 +102,61 @@ aura_rt::CallableObj<Box*, int32_t>* k_raw = [&]() -> aura_rt::CallableObj<Box*,
 - `scripts/_bug14x_probe/b149_member_lib.aura` / `b149_ctor_plain.aura`
 
 ---
-**当前状态**：`2026-12-12` 已登记，**pending_fix**（bug-149 批次只登记不修）
+
+## 8. 修复记录（2026-12-12，批 1）
+
+### 8.1 根因（两处，第二处是实测才暴露的）
+
+| # | 位置 | 修复前 |
+| :--- | :--- | :--- |
+| ① | record 的 `canonicalName` → C++ 类名 | 非别名 import 时 `qualifyRecordTypes` 不生效（只在 alias 非空时加前缀，`SemAnalyzer.cpp:80-86`）⇒ canonicalName 保持裸 `Box`。「补模块前缀」的逻辑只住在 `mapType`/`mapNamedType`（AST 侧，走 `importedTypeCppName`），**SemType 侧的两个出口都不经过它**：`mapSemType` 的 Record 分支（`canonicalName + "*"`）与 `genLetStmt` 的无标注声明（`StmtLet.cpp:155` 也是 `canonicalName + "*"`）。 |
+| ② | ctor 的转发形态 | `genFnRefCallableObjValue` 的 Identifier 分支先判 `declaredFunNames_` / `registeredTypes_`，再 `importedSymbolNs`（kind1 具名函数转发）。构造器名同时在 `exports->ctors` 与 `exports->types` 里 ⇒ `importedSymbolNs` 命中 ⇒ 走 **kind1** ⇒ 生成 `ns::Box(a0)`（C++ 里没有这个名字，只有 `Box_ctor`）⇒ g++ `cannot convert 'a0' from 'int32_t' to 'aura_rt::GcObject'`。 |
+
+**①的教训**：同一语义（record 名的 C++ 加工）被抄在两处，修一处后第二次实测仍出裸 `Box*` ——
+`let k = Box` 的**声明类型**来自 `genLetStmt`，而 `CallableObj<...>` 模板实参来自 `mapSemType`。
+
+### 8.2 改动（4 文件）
+
+1. **`src/CodeGen/CodeGen.cpp` + `CodeGen.h`**：新增 `std::string recordCppName(const std::string& canonicalName)`
+   —— record 名的**唯一加工点**：
+   - 含 `::` ⇒ 原样返回（别名形态是 `lib::Box`，而 `namespace lib = …` 只生成在 .cpp，
+     再补一层会得到 `aura_mod_x::lib::Box` 坏 C++）；
+   - 否则查既有 `importedRecordNs`（只认 `exports->types` 里是 `RecordSemType` 的条目、
+     本模块声明优先）⇒ 命中则 `ns::` 前缀；
+   - 本模块 record ⇒ 逐字节不变。
+2. **`src/CodeGen/TypeMap.cpp`**：`mapSemType` 的 Record 分支改为 `recordCppName(r->canonicalName) + "*"`。
+3. **`src/CodeGen/StmtLet.cpp`**：`genLetStmt` 无标注声明的 `type = rs->canonicalName + "*"`
+   改为 `recordCppName(rs->canonicalName) + "*"`（第二处出口，漏掉就只修一半）。
+4. **`src/CodeGen/ExprClosureArgs.cpp`**：Identifier 分支新增 `importedCtorNs` 判定，
+   **排在 `importedSymbolNs` 之前** ⇒ kind2（`_ctor` 静态工厂转发）+ `fnNs`；
+   与调用形态 `genCallExpr` 的 `ns::C_ctor(...)` 同源（既有的 `importedCtorNs` 只认 `exports->ctors`）。
+
+### 8.3 判据（全部实测，2026-12-12）
+
+| 判据 | 期望 | 实测 |
+| :--- | :--- | :--- |
+| `let k = Box; let b = k(7); b.v` | 编译通过、值 7 | ✅ `ctor_plain=7` |
+| 产物类型 | `CallableObj<aura_mod_modA::C*, int32_t>*` | ✅ 逐字命中 |
+| 产物转发 | `aura_mod_modA::C_ctor(a0)` | ✅ |
+| 新增单测 `NonAliasedImportCtorValue` | 上述两条 + 不含 `CallableObj<C*, int32_t>` | ✅ |
+
+### 8.4 对 **bug-152**（别名 ctor 值）的观察（本批不改，主人已排到批 2）
+
+- 本缺陷修好后，**非别名**形态全通；**别名**形态 `let k = lib.Box` 仍卡在 **Sema**：
+  `importExports` 的 types 段先把 `lib.Box` 注册成 `TypeAlias`，ctors 段的
+  `importFuncSymbol("lib.Box")` 被 `defineGlobal` 以「不同种类」拒绝 ⇒ 符号上
+  `ctorDeclared=false` / `ctorParams` 为空 ⇒ bug-149 的别名成员分支（只认 Function/Method）
+  不介入 ⇒ 仍报列表兜底文案。
+- **CodeGen 面已经就位**：alias 形态的 kind2 拼接待 `fnNs::`（bug-149 批已补，两处拼接同构），
+  所以 152 只需修 Sema 的**符号注册**（把非别名那段「合并到同名 TypeAlias」的逻辑扩展到别名形态），
+  再在 bug-149 的别名分支加一档「TypeAlias + ctorDeclared ⇒ FuncSemType(ctor 签名)」。
+  —— 这正是主人在派单里预判的「只剩符号注册这一半」，实测成立。
+
+### 8.5 回归
+
+`aura_tests` **2047/2047**；`used` 6/6；产物 md5 **22/22**；`example/test.aura` md5 不变；
+`mfnv_*` 四探针不变；跨模块 `m3`/`m5`/`m6b`/`mlegacy_b` 与旧编译器现场产物
+**24/24 文件逐字节相同**（A/B 对照，含 `recordCppName` 对 `mapSemType` 全量调用面的影响验证）。
+
+---
+**当前状态**：`2026-12-12` **已修复**（`recordCppName` 单源 + ctor kind2 判定）

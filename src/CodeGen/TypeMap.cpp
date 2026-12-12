@@ -637,7 +637,23 @@ std::string CodeGenerator::mapSemType(const SemType& semType) {
             return cn + ">*";
         }
         if (!r->canonicalName.empty()) {
-            return r->canonicalName + "*";
+            // ---- bug-155：非别名 import 的 record 在导入侧 canonicalName 是**裸名** ----
+            //   为什么裸：`SemAnalyzer::qualifyRecordTypes` 只在 **alias 非空** 时加前缀
+            //   （SemAnalyzer.cpp:80-86），非别名 import 走 alias="" ⇒ record 的
+            //   canonicalName 保持 `Box`；而「跨模块补齐 C++ 命名空间」的逻辑原本只住在
+            //   `mapType`/`mapNamedType`（AST 侧，走 `importedTypeCppName`）——
+            //   `mapSemType`（SemType 侧，本函数）从不经过它 ⇒ 任何把导入 record **SemType**
+            //   喂进模板实参的形态都会泄漏裸名（实测：`let k = Box` 的
+            //   `CallableObj<Box*, int32_t>*`，g++ 报 `'Box' was not declared`）。
+            //   ⇒ 用既有 `importedRecordNs`（输入 canonicalName、只认 RecordSemType 导出条目、
+            //   本模块声明优先）补 `ns::` —— 加工集中在 `recordCppName`（唯一出口，
+            //   `genLetStmt` 的无标注声明也走它）。
+            //   🔴 **只在裸名时补**：别名形态的 canonicalName 已是 `lib::Box`（`lib` 是
+            //   CodeGen 为 .cpp 生成的 `namespace lib = aura_mod_x;`，**header 里没有**）
+            //   ⇒ 再补一次会得到 `aura_mod_x::lib::Box` 坏 C++；而裸名补成
+            //   `aura_mod_x::Box` 在 header/impl 两侧都合法。本模块 record ⇒
+            //   `importedRecordNs` 返回空串 ⇒ 产物逐字节不变。
+            return recordCppName(r->canonicalName) + "*";
         }
         return "aura_rt::GcObject*";
     }

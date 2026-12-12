@@ -594,6 +594,19 @@ std::string CodeGenerator::genFnRefCallableObjValue(const ASTNode& init, Functio
     if (auto* id = dynamic_cast<const Identifier*>(&init)) {
         if (declaredFunNames_.contains(id->name)) { sp.kind = 1; sp.fnCppName = id->name; }
         else if (registeredTypes_.contains(id->name)) { sp.kind = 2; sp.fnCppName = id->name; }
+        else if (std::string ctorNs = importedCtorNs(id->name); !ctorNs.empty()) {
+            // ---- bug-155：**非别名 import 的构造器作为值**必须走 kind2（`_ctor` 工厂）----
+            //   必须排在 `importedSymbolNs` **之前**：构造器的名字同时出现在
+            //   `exports->ctors` 与 `exports->types`（`importExports` 对非别名把 ctor 信息
+            //   合并进同名 TypeAlias 符号，同时也导出 `types` 条目）⇒ `importedSymbolNs`
+            //   会命中并走 kind1，生成转发 `ns::Box(a0)`（C++ 里构造只能用 `Box_ctor`/`new`）
+            //   ⇒ g++ `cannot convert 'a0' from 'int32_t' to 'aura_rt::GcObject'`。
+            //   判据用既有的 `importedCtorNs`（只认 `exports->ctors`，与调用形态
+            //   `genCallExpr` 的 `ns::C_ctor(...)` 同源）。
+            sp.kind = 2;
+            sp.fnNs = ctorNs;
+            sp.fnCppName = id->name;
+        }
         else if (std::string impNs = importedSymbolNs(id->name); !impNs.empty()) {
             // bug-147 遗留（函数值取值的第 2 层）：**非别名 import** 导出的具名函数
             //   作为值被取用（`let g: fun(int)->int = double`）—— 上面的两个分支只认
@@ -647,12 +660,14 @@ std::string CodeGenerator::genFnRefCallableObjValue(const ASTNode& init, Functio
         auto* ro = ma->object && ma->object->inferredType
             ? dynamic_cast<const RecordSemType*>(ma->object->inferredType) : nullptr;
         if (!ro) return "";
-        std::string recKey = ro->canonicalName;
-        if (const size_t lt = recKey.find('<'); lt != std::string::npos) recKey = recKey.substr(0, lt);
-        if (const auto mIt = recordMethods_.find(recKey); mIt == recordMethods_.end() || !mIt->second.contains(ma->member)) return "";
+        // bug-153：判据统一走 isRecordMethodValue（含**跨模块**方法；`recordMethods_`
+        //   只登记本模块 ⇒ 原判据对 `p.get`（p 来自依赖模块）恒 miss，回退 genExpr 后
+        //   生成 `p.get()->get`）。`recvCppType` 走 recordCppName：非别名 import 的
+        //   canonicalName 是裸名（bug-155 同源），裸 `Box*` 在 C++ 里不可见。
+        if (!isRecordMethodValue(*ro, ma->member)) return "";
         sp.kind = 3;
         sp.expr = genExpr(*ma->object, false, c);
-        sp.recvCppType = ro->canonicalName + "*";
+        sp.recvCppType = recordCppName(ro->canonicalName) + "*";
         sp.member = ma->member;
     } else {
         return "";
@@ -757,13 +772,12 @@ std::string CodeGenerator::genErasedInitValue(const ASTNode& init,
         if (auto* ma = dynamic_cast<const MemberAccessExpr*>(&init)) {
             if (auto* ro = dynamic_cast<const RecordSemType*>(
                     ma->object && ma->object->inferredType ? ma->object->inferredType : nullptr)) {
-                std::string recKey = ro->canonicalName;
-                if (size_t lt = recKey.find('<'); lt != std::string::npos) recKey = recKey.substr(0, lt);
-                if (auto mIt = recordMethods_.find(recKey); mIt != recordMethods_.end() && mIt->second.contains(ma->member)) {
+                // bug-153：同一判据（含跨模块方法）；bug-155：`recvCppType` 经 recordCppName。
+                if (isRecordMethodValue(*ro, ma->member)) {
                     // 方法值：receiver 表达式 + 指针类型
                     sp.kind = 3;
                     sp.expr = genExpr(*ma->object, false, c);
-                    sp.recvCppType = ro->canonicalName + "*";
+                    sp.recvCppType = recordCppName(ro->canonicalName) + "*";
                     sp.member = ma->member;
                     sp.expr = genCallableObjValueWrap(sp);
                     sp.kind = 0;

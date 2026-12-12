@@ -237,6 +237,42 @@ std::string CodeGenerator::importedRecordNs(const std::string& recName) const {
     return {};
 }
 
+// bug-155：record canonicalName → header/impl 双侧合法的 C++ 类名（唯一加工点，见 CodeGen.h）。
+//   为什么不能只靠 mapType：`mapType`（AST 侧）走 `importedTypeCppName` 才补前缀，而
+//   SemType 侧的 record 名有**至少两个**出口 —— `mapSemType` 的 Record 分支与
+//   `genLetStmt` 的无标注声明（`StmtLet.cpp:155` 原本直接 `canonicalName + "*"`）——
+//   两处都必须过本函数，否则修一处漏一处（实测：只改 mapSemType 后 `let b = k(7)`
+//   仍生成裸 `Box*`）。
+std::string CodeGenerator::recordCppName(const std::string& canonicalName) const {
+    if (canonicalName.empty()) return canonicalName;
+    if (canonicalName.find("::") != std::string::npos) return canonicalName;
+    if (std::string ns = importedRecordNs(canonicalName); !ns.empty())
+        return ns + "::" + canonicalName;
+    return canonicalName;
+}
+
+// bug-153：record 的成员是否**方法**（而非字段）—— 方法值物化的唯一判据（见 CodeGen.h）。
+//   为什么需要统一：`recordMethods_` 只登记**本模块**声明的方法（`CodeGen.cpp` 第一遍，
+//   键 = `MethodDecl::receiverType`），跨模块 record 的方法名根本不在表里 ⇒ 三个消费点
+//   （`genMemberAccess` / `genFnRefCallableObjValue` / `genErasedInitValue`）各自查表
+//   会全 miss ⇒ 回退通用成员访问，生成 `p.get()->get`（g++：方法引用无法转 CallableObj）。
+bool CodeGenerator::isRecordMethodValue(const RecordSemType& rec,
+                                        const std::string& member) const {
+    std::string recKey = rec.canonicalName;
+    if (const size_t lt = recKey.find('<'); lt != std::string::npos) recKey = recKey.substr(0, lt);
+    // ① 本模块声明的方法：保持既有优先序（字段与方法同名时也按方法处理，与改动前一致）
+    if (const auto mIt = recordMethods_.find(recKey);
+        mIt != recordMethods_.end() && mIt->second.contains(member))
+        return true;
+    // ② 字段优先（镜像 Sema `inferMemberAccess` 的 record 分支：先查字段再查方法表）——
+    //    函数类型的**字段**（闭包槽）绝不能按方法包装，否则生成 `cap_recv->f(...)` 坏 C++。
+    for (const auto& f : rec.fields)
+        if (f.name == member) return false;
+    // ③ 既非本模块方法、又非字段 ⇒ 跨模块方法（Sema 侧由 `findRecordMethod` 经
+    //    `importedMethods_` 命中才可能返回 FuncSemType）。
+    return true;
+}
+
 // bug-147 遗留（接口类型名·L3）：`cppType` 是否为某个 import 导出的**接口值视图**。
 //   跨模块接口在 C++ 侧住在依赖模块命名空间里（lib 的 header 生成
 //   `namespace aura_mod_x { struct Shape { 方法Fn..., GcObject* self }; }`），

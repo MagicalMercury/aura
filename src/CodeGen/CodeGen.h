@@ -1941,6 +1941,28 @@ private:
     //   模块命名空间里，必须由本查询把 canonicalName 翻成 C++ 名。
     [[nodiscard]] std::string importedRecordNs(const std::string& recName) const;
 
+    // bug-155：record 的 `canonicalName` → 可在 **header 与 impl 两侧**都合法的 C++ 类名。
+    //   唯一职责：把**非别名** import 的裸 canonicalName（`Box` / `Box<int32_t>`）补成
+    //   `aura_mod_lib::Box` / `aura_mod_lib::Box<int32_t>`；其余原样返回：
+    //     · 含 `::` 的一律不动 —— 别名形态是 `lib::Box`，而 `namespace lib = aura_mod_x;`
+    //       只生成在 **.cpp**（CodeGen.cpp:430-435）⇒ header 里不可见，也不能再补一层；
+    //     · 本模块 record（`importedRecordNs` 返回空）⇒ 逐字节不变。
+    //   ⚠️ 这是 record 名的**唯一加工点**：`mapSemType` 的 Record 分支与
+    //      `genLetStmt` 的无标注声明都必须走它（历史上两处各写 `canonicalName + "*"`，
+    //      修一处漏一处 ⇒ 155 第二次实测仍出裸 `Box*`）。
+    [[nodiscard]] std::string recordCppName(const std::string& canonicalName) const;
+
+    // bug-153：record 的成员是不是**方法**（而非字段）—— 方法值物化（kind3 `__mv_N`）的
+    //   唯一判据，`genMemberAccess` / `genFnRefCallableObjValue` / `genErasedInitValue`
+    //   三处共用（历史上三处各写一份 `recordMethods_` 查表，修一处漏两处）。
+    //   ① 本模块声明的方法（`recordMethods_`，键 = `MethodDecl::receiverType`）⇒ true，
+    //      **与改动前逐字等价**（含「字段与方法同名」的既有优先序）；
+    //   ② 否则看字段表：同名成员是字段 ⇒ false（函数类型字段不包装）；
+    //   ③ 都不是 ⇒ true：Sema 已推断出 `FuncSemType` 且 record 分支只在
+    //      `findRecordMethod` 命中时返回函数类型 ⇒ 只能是**跨模块方法**
+    //      （`importedMethods_` 的方法，CodeGen 侧没有本模块那样的方法名集合）。
+    [[nodiscard]] bool isRecordMethodValue(const RecordSemType& rec, const std::string& member) const;
+
     // bug-147 遗留（接口类型名·L3）：`cppType` 是否为某个 import 的**接口值视图** C++ 名
     //   （形态 `aura_mod_<mod>::<Iface>`，`importedTypeCppName` 对接口不补 `*`）。
     //   ⚠️ 判据必须查导出表的 SemType 种类（InterfaceSemType），不能只比名字 ——
