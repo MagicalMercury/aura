@@ -186,6 +186,67 @@ TEST(SemaConcurrency, SyncForAllowsOuterGcPointerRead) {
 }
 
 // ============================================================
+// bug-143 §9.5 残留 ④（2026-12-12）：**表达式位置**的裸名赋值也要登记
+//   修复前：收集器只判 `ExprStmt` 的顶层表达式是否恰为 `AssignExpr` ⇒
+//   `let y = (acc = ...)` / `foo(acc = ...)` 这类表达式位置的赋值被漏掉 ⇒ 静默丢写
+//   （探针实测 acc=0，期望 6）。修后由表达式层收集器统一下潜登记。
+// ============================================================
+TEST(SemaConcurrency, SyncForExprPositionOuterValueWriteIsRegistered) {
+    Aura::DiagnosticEngine diag;
+    auto prog = analyzeSource(
+        "fun main(io: Io) { let a = [1, 2, 3]; let acc = 0;"
+        " sync for x in a { let y = (acc = acc + x) } }",
+        diag);
+    EXPECT_FALSE(diag.hasErrors());
+    ASSERT_TRUE(prog != nullptr);
+    const Aura::SyncForStmt* sf = nullptr;
+    for (auto& d : prog->decls) {
+        auto* fd = dynamic_cast<const Aura::FunDecl*>(d.get());
+        if (!fd || !fd->body) continue;
+        for (auto& s : fd->body->stmts) {
+            if (auto* y = dynamic_cast<const Aura::SyncForStmt*>(s.get())) { sf = y; break; }
+        }
+    }
+    ASSERT_TRUE(sf != nullptr);
+    EXPECT_TRUE(std::ranges::find(sf->refCaptureVars, std::string("acc"))
+                != sf->refCaptureVars.end());
+}
+
+// ============================================================
+// bug-143 §9.5 残留 ③（2026-12-12）：`sync for` 体内**重新绑定** GC 指针变量 ⇒ 明确诊断
+//   修复前：string 不在「值类型白名单」⇒ 收集器 continue ⇒ **静默丢写**（实测 s=init）。
+//   为什么不做引用捕获（已实测）：`FrameSlot` 是值持有型（runtime/gc/frame_slot.h:68
+//   `FrameSlot(frame, T value) : value_(value)`，登记 `&value_`），体内按原名再建一份
+//   帧槽副本 ⇒ 引用形参也传不出去；要真引用必须另起一套 G4 变量名渲染契约 ⇒ 超出本批。
+//   ⇒ 底线是「绝不静默」，改为明确诊断。
+// ============================================================
+TEST(SemaConcurrency, SyncForStringRebindReportsDiagnostic) {
+    Aura::DiagnosticEngine diag;
+    analyzeSource(
+        "fun main(io: Io) { let a = [1, 2, 3]; let s = \"hi\";"
+        " sync for x in a { s = \"x\" } }",
+        diag);
+    EXPECT_TRUE(diag.hasErrors());
+    EXPECT_TRUE(hasErrorContaining(diag, "cannot propagate"));
+}
+
+// ============================================================
+// bug-143 §9.5 残留 ①（2026-12-12）：`sync thread for` 体内写外层变量 ⇒ 明确诊断
+//   修复前：Sema 对 `stmt.isThread` **直接 return**（不报错、不登记）⇒ 体内写**静默丢失**
+//   ——比 bug-143 修复前更糟（那时至少有明确诊断）。本批底线：绝不静默。
+//   为什么不做引用捕获：与 ③ 同源（FrameSlot 值持有 + 线程 lambda 按值捕获）。
+// ============================================================
+TEST(SemaConcurrency, SyncThreadForOuterWriteReportsDiagnostic) {
+    Aura::DiagnosticEngine diag;
+    analyzeSource(
+        "fun main(io: Io) { let a = [1, 2, 3]; let acc = 0;"
+        " sync thread for x in a { acc = acc + x } }",
+        diag);
+    EXPECT_TRUE(diag.hasErrors());
+    EXPECT_TRUE(hasErrorContaining(diag, "sync thread for"));
+}
+
+// ============================================================
 // lock 规则
 // ============================================================
 TEST(SemaConcurrency, LockNotMutex) {

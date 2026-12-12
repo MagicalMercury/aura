@@ -153,26 +153,59 @@ aura_rt::requireSync()->addTask([](auto x, auto& acc) -> aura_rt::task<void> {
 | `schemeb2_spawn_value`（**用户手写 spawn** 内读外层 int —— 正控 A） | **`spawn_read_acc=7`** ✅（仍是按值快照） |
 | 手写 spawn 负例：`spawn (acc: int) { acc = acc + 1 }` | **`error[E015]: cannot reassign to const binding 'acc'`** —— spawn 形参是 const 绑定，本批**未改**这一语义 ✅ |
 
-### 9.5 残留：仍然**拒绝**或**不传播**的形态（逐条）
+### 9.5 残留清单（2026-12-12 结清：②⑤ 经 Lead 裁定为设计如此，①③ 改为明确诊断，④ 已修）
 
-1. **`sync thread for`（真线程）** —— 引用会跨线程逃逸 ⇒ **仍按值捕获**，体内写外层值类型
-   变量**不传播**。Sema 对 `stmt.isThread` 直接 return（**不报错、不登记**）⇒ 与方案甲前一致
-   （静默）。跨线程共享请改用 record 字段 / 容器 / `sync.Channel`，或 `sync.Mutex` 保护。
+1. **`sync thread for`（真线程）** —— **改为明确诊断**（原状是 Sema 对 `stmt.isThread` 直接
+   return，**不报错、不登记** ⇒ **静默丢写**，比 bug-143 修复前更糟）。
+   - 为什么不做引用捕获（已查清）：
+     a) 线程版展开是 `_stx.submit([var, _sp_cap_x]() mutable {…})` —— **lambda 按值捕获**
+        （不是形参），要真引用得改捕获项为 `&x`；
+     b) 更硬的墙在 G4：`FrameSlot` 是**值持有型**
+        （`runtime/gc/frame_slot.h:68` `FrameSlot(frame, T value) : value_(value)`，登记 `&value_`
+        而**非**目标地址）⇒ 体内按原名再建帧槽只会拿到副本，引用绑不出去；
+        G4 把体内变量名渲染成 `<name>.get()`（同一对象），要真引用必须**另起一套变量名渲染契约**，
+        并重新论证根集可见性 ⇒ 超出本批范围。
+   - 现状诊断：`assignment to 'acc' inside 'sync thread for' does not propagate: thread bodies
+     capture outer variables by value; use a record field (obj.field = ...) or a
+     sync.Mutex-protected container instead`
+   - 探针 `p143_thread_for_write`：**明确报错**（不再是静默 `acc=0`）。
 2. **`sync for` 体内的 `break` / `continue`** —— 仍报编译期错误
    （`'continue' outside of loop` / `cannot break out of sync for block`）：任务边界不可跨出，
-   与 `sync` 块同款。**不是**静默丢写。
-3. **指针变量的重新绑定**（`s = "x"` 中 `s: string`）—— 仍不传播、且**不进** `refCaptureVars`
-   （值类型白名单只含 Prim 非 string + enum）。与 §6 的「已知未覆盖」一致。
-4. **嵌套赋值形态**（`let x = (acc = 1)`）—— 收集器只扫 `ExprStmt` / 分支体里的
-   `AssignExpr`，这种形态不登记 ⇒ 仍是值捕获（写丢）。与 §6 一致。
+   与 `sync` 块同款。**不是**静默丢写。**（Lead 裁定：设计如此，不改）**
+3. **指针变量的重新绑定**（`s = "x"` 中 `s: string`）—— **改为明确诊断**（原状静默丢写）。
+   - 白名单仍只含 `Prim 非 string` + `enum`；非白名单类型（string / record / list / optional /
+     函数 / 视图）的**裸写**一律报错，理由同 ①（`FrameSlot` 值持有 + G4 名字渲染契约）。
+   - 现状诊断：`assignment to 's' inside 'sync for' cannot propagate: 's' is captured by value
+     (reference type); assign to a record field (obj.field = ...) or to a local variable instead`
+   - 探针 `p143_string_rebind`：修复前 `s=init`（静默）；现在**明确报错**。
+   - ✅ **不受影响**：record **字段**写（`box.v = ...`，经指针改同一堆对象，实测 `box=10`）、
+     只读外层 GC 指针变量（无写入 ⇒ 无诊断）。
+4. **嵌套赋值形态**（`let x = (acc = 1)`）—— **已修复**。
+   - 根因：收集器是 Stmt-only，只判 `ExprStmt` 的顶层表达式是否恰为 `AssignExpr` ⇒
+     表达式位置的 `AssignExpr`（`let y = (acc = …)`、`foo(acc = …)`、`if (acc = …)`、
+     `return (acc = …)`）全部漏登记。
+   - 修法：新增 `NestedAssignInExprCollector`（`ExprWalker`，逐节点下潜；只收集 `Identifier`
+     target、并下潜右值里的嵌套赋值），所有含表达式的语句（`ExprStmt` / `LetDecl` / `ConstDecl` /
+     `ReturnStmt` / `ThrowStmt` / `IfStmt` 条件 / `WhileStmt` 条件 / `ForStmt`·`SyncForStmt`
+     的 iterable / `MatchStmt` 的 scrutinee 与 case 体）统一走它。
+     ⚠️ 语句位置的 `visit(AssignExpr)` 已删 —— 现在只有**一份**判据。
+   - A/B 实测（`p143_expr_assign`，`max=1`）：
+     修复前 `y=1/2/3, acc=0` ⇒ 修复后 `y=1/3/6, **acc=6**`；
+     第二形态 `p143_expr_assign2`（`take(acc = acc + x)`）同样 `**acc=6**`。
 5. **`let` 重声明遮蔽**：body 内同名声明已被 `DeclaredNameCollector` 排除 ⇒ 正确归为局部。
+   **（Lead 裁定：正确行为，不改）**
 
-### 9.6 回归
+### 9.6 回归（2026-12-12 结清批实测）
 
-- `aura_tests` **2040 / 2040 / 0**（`SemaConcurrency.SyncForRejectsOuterValueWrite` 改写为
-  `SyncForAllowsOuterValueWrite`（并断言 `refCaptureVars` 登记面）；新增
-  `CodeGen.SyncForOuterValueWriteUsesReferenceParam`（断言 `auto& acc` + 实参 `acc`））
+- `aura_tests` **2056 / 2056 / 0**（新增 3 条：`SemaConcurrency.SyncForExprPositionOuterValueWriteIsRegistered`、
+  `SyncForStringRebindReportsDiagnostic`、`SyncThreadForOuterWriteReportsDiagnostic`）
 - `used/1..6` **6/6**（含 `5.aura` 的 for-in channel inside spawn）
-- 产物 md5 基线 **22/22** 不变（这些样本的 `sync for` 体内不写外层值类型 ⇒ 产物零漂移）
-- 跨模块探针 `m3` / `m5` / `m6b` 逐字不变；`example/test.aura` md5 不变
+- 产物 md5 基线 **22 / 22** 不变（**未更新 `baseline.json`**）；跨模块 `m3`/`m5`/`m6b`/`mlegacy_b`
+  与 22 项产品合计 **46 / 46 文件零漂移**
+- `example/test.aura` md5 `5f1760a5a360f4139d176434775abddd` 不变
+- 探针精确值全对：`p143_expr_assign`=`acc=6`、`p143_expr_assign2`=`acc=6`、`p143_syncfor`=`acc1=36/acc2=72`、
+  `p143f_nested`=`acc=66`、`p143b_value_vs_ptr`=`acc=10 box=10`、`p143e_for_then_sync`=`acc=20`、
+  `p143b2_record_only`=`box=10`、`p143c` 仍明确报错、`p143_string_rebind` 与 `p143_thread_for_write`
+  分别给出上述明确诊断
+- **用户手写 spawn 零影响**：`git status` 不含 `StmtSpawn.cpp`；两个 spawn 正控 + E015 负例照常
 - 差分 harness 已按主人裁定删除，不再作为判据

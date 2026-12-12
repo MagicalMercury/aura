@@ -492,6 +492,10 @@ void CodeGenerator::genSyncForStmt(std::ostream& cpp, const SyncForStmt& stmt, b
     //   （`stmt.refCaptureVars`：体内裸写的外层值类型变量）。
     //   ⚠️ 二重防御：`g4SlotVar(v)`（真 GC 根）永不走引用捕获 —— G4 帧槽契约不受影响；
     //      这是「Sema 判错过」时的兜底，正常情况下 refCaptureVars 里不会有 GC 根类型。
+    //      为什么 GC 根不能走引用捕获（bug-143 §9.5 ③ 实测结论）：`FrameSlot` 是**值持有型**
+    //      （runtime/gc/frame_slot.h:68 `FrameSlot(frame, T value) : value_(value)`，登记的是
+    //      `&value_` 而非目标地址）⇒ 体内按原名声明帧槽只会拿到**副本**，写入仍丢；
+    //      要真引用必须让体内变量名渲染成裸引用（不建帧槽），那等于另起一套 G4 根渲染契约。
     auto isSyncForRefCapture = [&](const std::string& v) {
         if (stmt.refCaptureVars.empty() || g4SlotVar(v)) return false;
         const std::string sn = safeName(v);

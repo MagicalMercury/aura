@@ -778,12 +778,15 @@ void SemAnalyzer::checkLockStmt(const LockStmt& stmt) {
 //       与 EnumSemType（enum 是值壳）。
 //   · 不参与 —— **record 字段 / 下标 / 成员写**（`box.v = ...`、`arr[i] = ...`）：
 //       经指针改的是**同一个堆对象**，本就真实生效（实测 p143b：box=10 正确）。
-//   · 不参与 —— string / record / list / optional 等**指针类型**变量（指针值按值捕获，
-//       但重新绑定指针不属于本批范围；改这类语义会波及既有程序）。
+//   · **指针类型**变量（string / record / list / optional / 函数 / 视图）的**裸写**：
+//       无法引用捕获（`FrameSlot` 值持有 + G4 名字渲染契约，见 `isSyncForOuterValueType`
+//       注释）⇒ **明确诊断**，绝不静默。record **字段**写仍放行（经指针改同一堆对象）。
 //   · 不参与 —— 普通 `for` + 内层 `sync` 块：不经过本函数（实测 acc=20 正确）。
 //   · **嵌套 `sync for`**：收集器**下潜**嵌套体（p143f 实测 acc=0）⇒ 内外两层各自登记。
-//   · `sync thread for`（stmt.isThread）：真线程语义（引用跨线程逃逸 ⇒ 仍按值捕获），
-//     本函数直接 return，**不登记**（行为不变）。
+//   · `sync thread for`（stmt.isThread）：真线程（线程 lambda 按值捕获）⇒ 体内裸写
+//       **明确诊断**（本批底线：绝不静默；此前是直接 return ⇒ 静默丢写）。
+//   · **表达式位置**的裸写（`let y = (acc = 1)`、`foo(acc = 1)`、`if (acc = 1) {}` …）
+//       已由表达式层收集器统一登记（残留 ④）。
 //
 // 「是否外层变量」判定（双重保证，防误报局部）：
 //   1. 本函数在 `checkBlock` **之后**调用 ⇒ body 局部已出作用域，`lookup` 只可能命中外层；
@@ -792,51 +795,115 @@ void SemAnalyzer::checkLockStmt(const LockStmt& stmt) {
 namespace {
 
 // `sync for` 体内「裸标识符赋值目标」收集器（只认 `name = ...`；字段/下标写不收集）。
-// ⚠️ 必须 **Stmt-only**：`StmtWalker<V>` 要求 V 对所有**语句**节点都有 `visit` 重载，
-//    而 `ExprWalker<V>` 同样要求覆盖所有**表达式**节点 ⇒ 故不提供 `collectExpr`
-//    （与 AstWalk.h:322 `AssignTargetCollector` 同款取舍，它同样只扫语句层）。
-//    桥接集合照抄 `AssignTargetCollector`，仅两处差异：
-//      · `visit(AssignExpr)` 把裸名**收集进 set**（它只匹配单个 targetName）；
-//      · `visit(SyncForStmt)` **下潜**（嵌套 sync for 的外层写实测同样丢，见 p143f）。
+// 两层结构（bug-143 §9.5 残留 ④ 起）：
+//   · 本类 = **语句层**桥接（`StmtWalker<V>` 要求 V 对所有**语句**节点都有 `visit`），
+//     把每条语句里**表达式位置**的赋值下潜给下方 `NestedAssignInExprCollector`；
+//   · 表达式层收集器负责 `ExprWalker<V>`（要求覆盖所有表达式节点）。
+//   桥接集合照抄 `AssignTargetCollector`（AstWalk.h:322），两处差异：
+//     · 本类**不再**实现 `visit(AssignExpr)` —— 语句位置的赋值也交给表达式层 ⇒ 只有一份判据；
+//     · `visit(SyncForStmt)` **下潜**（嵌套 sync for 的外层写实测同样丢，见 p143f）。
+// 「**表达式位置**」的裸名赋值收集器（bug-143 §9.5 残留 ④）：
+//   `let y = (acc = 1)` / `foo(acc = 1)` / `if (acc = 1) { }` / `return (acc = 1)` …
+//   —— 这些 `AssignExpr` 落在表达式里而非语句位置，Stmt-only 的收集器看不见 ⇒ 静默丢写。
+//   ⚠️ `ExprWalker<V>` 要求 V 覆盖**所有**表达式节点（concept 约束，见 AstWalk.h / 下方
+//      SyncForBareAssignCollector 的取舍注释），故逐节点下潜；语义与语句位置同款：
+//      只收集 `Identifier` target，字段/下标写不收集（实测写入真实生效）。
+struct NestedAssignInExprCollector {
+    std::set<std::string>& out;
+    bool collectExpr(const ASTNode& e) { return ExprWalker<NestedAssignInExprCollector>::walk(e, *this); }
+
+    bool visit(const AssignExpr& n, NestedAssignInExprCollector& self) {
+        if (auto* id = dynamic_cast<const Identifier*>(n.target.get())) out.insert(id->name);
+        if (n.value) self.collectExpr(*n.value);   // 右值里还可能有嵌套赋值
+        return false;
+    }
+    // 函数字面量：其体是**另一作用域**（形参遮蔽、体内 let），与语句侧同款不下潜
+    bool visit(const FunExpr&, NestedAssignInExprCollector&) { return false; }
+    bool visit(const BinaryExpr& n, NestedAssignInExprCollector& self) { if (n.left) self.collectExpr(*n.left); if (n.right) self.collectExpr(*n.right); return false; }
+    bool visit(const UnaryExpr& n, NestedAssignInExprCollector& self) { if (n.operand) self.collectExpr(*n.operand); return false; }
+    bool visit(const CallExpr& n, NestedAssignInExprCollector& self) { if (n.callee) self.collectExpr(*n.callee); for (auto& a : n.args) if (a) self.collectExpr(*a); return false; }
+    bool visit(const MethodCallExpr& n, NestedAssignInExprCollector& self) { if (n.object) self.collectExpr(*n.object); for (auto& a : n.args) if (a) self.collectExpr(*a); return false; }
+    bool visit(const MemberAccessExpr& n, NestedAssignInExprCollector& self) { if (n.object) self.collectExpr(*n.object); return false; }
+    bool visit(const IndexExpr& n, NestedAssignInExprCollector& self) { if (n.object) self.collectExpr(*n.object); if (n.index) self.collectExpr(*n.index); return false; }
+    bool visit(const ErrorPropagationExpr& n, NestedAssignInExprCollector& self) { if (n.expr) self.collectExpr(*n.expr); return false; }
+    bool visit(const PipeExpr& n, NestedAssignInExprCollector& self) { if (n.left) self.collectExpr(*n.left); if (n.right) self.collectExpr(*n.right); return false; }
+    bool visit(const ConditionalExpr& n, NestedAssignInExprCollector& self) { if (n.cond) self.collectExpr(*n.cond); if (n.thenBranch) self.collectExpr(*n.thenBranch); if (n.elseBranch) self.collectExpr(*n.elseBranch); return false; }
+    bool visit(const ListExpr& n, NestedAssignInExprCollector& self) { for (auto& e : n.elements) if (e) self.collectExpr(*e); return false; }
+    bool visit(const RecordExpr& n, NestedAssignInExprCollector& self) { for (auto& f : n.fields) if (f.value) self.collectExpr(*f.value); return false; }
+    bool visit(const Identifier&, NestedAssignInExprCollector&) { return false; }
+    bool visit(const IntLiteral&, NestedAssignInExprCollector&) { return false; }
+    bool visit(const FloatLiteral&, NestedAssignInExprCollector&) { return false; }
+    bool visit(const StringLiteral&, NestedAssignInExprCollector&) { return false; }
+    bool visit(const BoolLiteral&, NestedAssignInExprCollector&) { return false; }
+    bool visit(const NoneLiteral&, NestedAssignInExprCollector&) { return false; }
+};
+
 struct SyncForBareAssignCollector {
     std::set<std::string>& out;
     bool collectStmt(const Stmt& st) { return StmtWalker<SyncForBareAssignCollector>::walk(st, *this); }
-
-    bool visit(const AssignExpr& n, SyncForBareAssignCollector& /*self*/) {
-        if (auto* id = dynamic_cast<const Identifier*>(n.target.get())) out.insert(id->name);
-        return false;   // 字段/下标/成员写不进集合 ⇒ 视为合法（实测写入真实生效）
+    // 表达式位置统一入口（由各语句的 visit 下潜）
+    void collectExprInto(const ASTNode* e) {
+        if (!e) return;
+        NestedAssignInExprCollector ec{out};
+        ec.collectExpr(*e);
     }
+
+    // ⚠️ 这里**不**实现 `visit(AssignExpr)`：语句位置的 `AssignExpr` 也统一由上方
+    //    `NestedAssignInExprCollector` 处理（它收集 target 且下潜 value），
+    //    留下本重载只会是一份永远走不到的第二判据。
     bool visit(const BlockStmt& n, SyncForBareAssignCollector& self) { for (auto& ss : n.stmts) if (ss) self.collectStmt(*ss); return false; }
-    bool visit(const IfStmt& n, SyncForBareAssignCollector& self) { if (n.thenBranch) self.collectStmt(*n.thenBranch); if (n.elseBranch) self.collectStmt(*n.elseBranch); for (const auto& [condition, body] : n.elseIfs) if (body) self.collectStmt(*body); return false; }
-    bool visit(const WhileStmt& n, SyncForBareAssignCollector& self) { if (n.body) self.collectStmt(*n.body); return false; }
-    bool visit(const ForStmt& n, SyncForBareAssignCollector& self) { if (n.body) self.collectStmt(*n.body); return false; }
+    bool visit(const IfStmt& n, SyncForBareAssignCollector& self) {
+        self.collectExprInto(n.condition.get());
+        if (n.thenBranch) self.collectStmt(*n.thenBranch);
+        for (const auto& [condition, body] : n.elseIfs) { self.collectExprInto(condition.get()); if (body) self.collectStmt(*body); }
+        if (n.elseBranch) self.collectStmt(*n.elseBranch);
+        return false;
+    }
+    bool visit(const WhileStmt& n, SyncForBareAssignCollector& self) { self.collectExprInto(n.condition.get()); if (n.body) self.collectStmt(*n.body); return false; }
+    bool visit(const ForStmt& n, SyncForBareAssignCollector& self) { self.collectExprInto(n.iterable.get()); if (n.body) self.collectStmt(*n.body); return false; }
     bool visit(const LoopStmt& n, SyncForBareAssignCollector& self) { if (n.body) self.collectStmt(*n.body); return false; }
     bool visit(const TryCatchStmt& n, SyncForBareAssignCollector& self) { if (n.tryBody) self.collectStmt(*n.tryBody); if (n.catchBody) self.collectStmt(*n.catchBody); return false; }
     bool visit(const SyncStmt& n, SyncForBareAssignCollector& self) { if (n.body) self.collectStmt(*n.body); return false; }
     bool visit(const SpawnStmt& n, SyncForBareAssignCollector& self) { if (n.callExpr) return false; for (auto& sb : n.body) if (sb) self.collectStmt(*sb); return false; }
-    bool visit(const MatchStmt& n, SyncForBareAssignCollector& self) { for (const auto& [pattern, body] : n.cases) if (body) { if (auto* cb = dynamic_cast<const BlockStmt*>(body.get())) self.collectStmt(*cb); else if (auto* ae = dynamic_cast<const AssignExpr*>(body.get())) self.visit(*ae, self); } return false; }
-    bool visit(const ExprStmt& n, SyncForBareAssignCollector& self) { if (auto* ae = dynamic_cast<const AssignExpr*>(n.expr.get())) self.visit(*ae, self); return false; }
-    bool visit(const ReturnStmt&, SyncForBareAssignCollector&) { return false; }
-    bool visit(const ThrowStmt&, SyncForBareAssignCollector&) { return false; }
-    bool visit(const LetDecl&, SyncForBareAssignCollector&) { return false; }
-    bool visit(const ConstDecl&, SyncForBareAssignCollector&) { return false; }
+    bool visit(const MatchStmt& n, SyncForBareAssignCollector& self) {
+        self.collectExprInto(n.expr.get());
+        for (const auto& [pattern, body] : n.cases) if (body) {
+            if (auto* cb = dynamic_cast<const BlockStmt*>(body.get())) self.collectStmt(*cb);
+            else self.collectExprInto(body.get());
+        }
+        return false;
+    }
+    // ④ 核心：语句位置**整棵表达式**下潜（此前只看顶层是否恰为 AssignExpr ⇒ `foo(acc = 1)` 漏）
+    bool visit(const ExprStmt& n, SyncForBareAssignCollector& self) { self.collectExprInto(n.expr.get()); return false; }
+    bool visit(const ReturnStmt& n, SyncForBareAssignCollector& self) { self.collectExprInto(n.expr.get()); return false; }
+    bool visit(const ThrowStmt& n, SyncForBareAssignCollector& self) { self.collectExprInto(n.expr.get()); return false; }
+    // ④ 点名形态：`let y = (acc = 1)` / `const y = (acc = 1)`
+    bool visit(const LetDecl& n, SyncForBareAssignCollector& self) { self.collectExprInto(n.initializer.get()); return false; }
+    bool visit(const ConstDecl& n, SyncForBareAssignCollector& self) { self.collectExprInto(n.initializer.get()); return false; }
     bool visit(const BreakStmt&, SyncForBareAssignCollector&) { return false; }
     bool visit(const ContinueStmt&, SyncForBareAssignCollector&) { return false; }
     // 嵌套 sync for：**下潜**（AssignTargetCollector 此处 return false，用途不同故不同款）
     bool visit(const SyncForStmt& n, SyncForBareAssignCollector& self) { if (n.body) for (auto& x : n.body->stmts) if (x) self.collectStmt(*x); return false; }
 };
 
-// 「体内写入会丢失」的值类型判据（**保守白名单**：宁漏勿误）。
+// 「体内写入可真实传播」的判据（**保守白名单**：宁漏勿误）。
+//   · Prim（Int / Float / Bool）与 enum —— 无 GC 语义，`auto&` 直接绑定外层变量。
+//   · **String 与其余堆类型不在白名单**（bug-143 §9.5 残留 ③ 的结论）：
+//     它们走 G4 帧槽（`FrameSlot<GcString*> s(_rf, s_raw)`），而 `FrameSlot` 是**值持有型**
+//     （runtime/gc/frame_slot.h:68 `FrameSlot(frame, T value) : value_(value)`，登记 `&value_`
+//     **不是**目标地址）⇒ 即便形参改 `auto&` 绑到外层槽内值，体内仍会按原名再建一份帧槽副本
+//     ⇒ 写入照样丢。要真引用必须让体内变量名渲染成裸引用（不建帧槽），那等于另起一套
+//     G4 根渲染契约（涉及根集可见性论证），超出本批 ⇒ 改为**明确诊断**，绝不留静默丢写。
 bool isSyncForOuterValueType(const SemType& t) {
     if (auto* p = dynamic_cast<const PrimSemType*>(&t))
-        return p->kind != PrimSemType::String;   // string = GcString* 指针 ⇒ 放行
+        return p->kind != PrimSemType::String;   // string = GcString* 指针 ⇒ 不走引用捕获
     return dynamic_cast<const EnumSemType*>(&t) != nullptr;
 }
 
 } // namespace
 
 void SemAnalyzer::checkSyncForOuterValueWrite(const SyncForStmt& stmt) {
-    if (stmt.isThread || !stmt.body) return;
+    if (!stmt.body) return;
 
     std::set<std::string> innerDecls;
     {
@@ -855,7 +922,27 @@ void SemAnalyzer::checkSyncForOuterValueWrite(const SyncForStmt& stmt) {
         if (innerDecls.count(nm)) continue;     // body 内声明（含嵌套 for / sync for 的 itemName）
         Symbol* sym = symtab_.lookup(nm);
         if (!sym || sym->kind != SymKind::Variable || !sym->type) continue;
-        if (!isSyncForOuterValueType(*sym->type)) continue;
+        if (stmt.isThread) {
+            // bug-143 §9.5 残留 ①（`sync thread for`，真线程）：体内写外层变量**不会传播**。
+            //   线程 lambda 按值捕获（`_stx.submit([var, _sp_cap_x]() mutable {...})`），
+            //   而引用捕获的障碍与 ③ 同源：`FrameSlot` 是值持有型（frame_slot.h:68），
+            //   G4 模式下体内按名字用 `.get()` ⇒ 要真引用必须另起一套变量名渲染契约。
+            //   ⚠️ 本函数此前对 isThread **直接 return** ⇒ 静默丢写（比 bug-143 修复前更糟，
+            //      那时至少有明确诊断）。本批底线：绝不静默 ⇒ 明确诊断。
+            error(stmt, "assignment to '" + nm + "' inside 'sync thread for' does not propagate: "
+                        "thread bodies capture outer variables by value; "
+                        "use a record field (obj.field = ...) or a sync.Mutex-protected container instead");
+            continue;
+        }
+        if (!isSyncForOuterValueType(*sym->type)) {
+            // 非白名单类型（string / record / list / optional / 函数 / 视图…）：循环体按值捕获
+            // 它，体内裸写只改副本 ⇒ **必然丢写**。不再静默（bug-143 §9.5 残留 ③）。
+            // 为什么不改成引用捕获：见 `isSyncForOuterValueType` 上方注释（FrameSlot 值持有）。
+            error(stmt, "assignment to '" + nm + "' inside 'sync for' cannot propagate: '"
+                        + nm + "' is captured by value (reference type); "
+                          "assign to a record field (obj.field = ...) or to a local variable instead");
+            continue;
+        }
         // Scheme B 批 2：**不再拒绝** —— 登记给 CodeGen 用引用形参传递
         //（`auto& nm` + 实参直接 `nm`），写真实传播。去重（同一变量多次写只登记一次）。
         if (std::ranges::find(stmt.refCaptureVars, nm) == stmt.refCaptureVars.end())
