@@ -516,6 +516,16 @@ void SemAnalyzer::declareDecl(const Decl& decl) {
         // 裸 NamedType（非 receiver 泛型，全局未注册），需临时 Function scope 提前注册，
         // 使第 1 遍参数/返回类型解析不报 undefined type
         symtab_.enterScope(ScopeKind::Function);
+        // bug-161：**方法自己**的显式类型参数（`fun (self Box) m<T>(...)`）进作用域。
+        //   与接收者泛型（`receiverTypeArgs`，如 `fun (self Stack<T>)`）**并存**——两个独立集合：
+        //   `fun (self Stack<T>) m<U>` 里 T 来自接收者、U 来自方法，参数/返回/体内都要能解析。
+        //   注册顺序照抄函数侧（本文件 FunDecl 分支）：先泛型名，再返回/参数类型解析。
+        for (const std::string& tp : m->typeParams) {
+            Symbol g;
+            g.kind = SymKind::GenericParam;
+            g.name = tp;
+            symtab_.define(std::move(g));
+        }
         if (m->returnType) registerFuncTypeGenerics(symtab_, *m->returnType);
         for (auto& p : m->params) {
             // bug-07：方法参数直接写泛型函数类型（`f: fun(U) -> U`）时 U 是裸 NamedType，
@@ -535,6 +545,8 @@ void SemAnalyzer::declareDecl(const Decl& decl) {
             sym.params.push_back(std::move(sp));
         }
         sym.type = m->returnType ? resolveType(*m->returnType) : nullptr;
+        // bug-161：方法签名同样携带显式类型参数（调用点按位置绑定显式类型实参 / 推导用）
+        sym.typeParams = m->typeParams;
         symtab_.exitScope();
         sym.where = m->where.get();   // feature-21 Phase 7：泛型约束载体
         symtab_.defineGlobal(std::move(sym));

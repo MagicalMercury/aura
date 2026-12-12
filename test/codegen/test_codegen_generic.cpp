@@ -33,6 +33,40 @@ TEST(CodeGen, GenericTemplateGenerated) {
     EXPECT_CONTAINS(unit.header, "struct Pair : aura_rt::GcObject");
 }
 
+// ============================================================
+// bug-161（2026-12-12）：方法的**显式类型参数表** ⇒ 成员函数模板前缀
+//   修前：解析器在 `m<T>(` 处就报 `expected '(' after method name (got "<")`。
+//   修后：类内 `template<typename T>` + `T twice(T x);`，定义侧同款前缀。
+// ============================================================
+TEST(CodeGen, MethodExplicitTypeParamsEmitMemberTemplate) {
+    Aura::DiagnosticEngine diag;
+    auto unit = compileSource(
+        "type Box = { w: int }"
+        " fun (self Box) Box(w: int) { self.w = w }"
+        " fun (self Box) twice<T>(x: T) -> T { return x }",
+        diag);
+    EXPECT_FALSE(diag.hasErrors());
+    // 类内声明侧必须带成员模板前缀（本框架的既有断言惯例是查 header；
+    //   定义侧前缀由端到端探针覆盖：scripts/_tmp/t6/a_explicit.cpp 实测
+    //   `template<typename T>` + `T Box::twice(T x) {`，运行输出 42）
+    EXPECT_CONTAINS(unit.header, "template<typename T>");
+    EXPECT_CONTAINS(unit.header, "T twice(T x);");
+}
+
+// 红线 1：接收者泛型 T 与方法泛型 U **共存** ⇒ 两层模板前缀
+//   （类模板 `template<typename T>` + 成员模板 `template<typename U>`），两个集合不混用。
+TEST(CodeGen, MethodReceiverAndOwnTypeParamsCoexist) {
+    Aura::DiagnosticEngine diag;
+    auto unit = compileSource(
+        "type Stack<T> = { items: [T], top: int }"
+        " fun (self Stack<T>) Stack(n: int) { self.top = n }"
+        " fun (self Stack<T>) pair<U>(x: U) -> U { return x }",
+        diag);
+    EXPECT_FALSE(diag.hasErrors());
+    EXPECT_CONTAINS(unit.header, "template<typename U>");
+    EXPECT_CONTAINS(unit.header, "U pair(U x);");
+}
+
 TEST(CodeGen, GenericCtorOptionalBoxingNoBareTLeak) {
     // bug-18 CodeGen 联动：泛型 ctor 形参 Optional<T> + Box(9)（无标注）时，调用点
     // 非模板作用域裸 T 未定义 → 装箱须用调用点已知 receiver 泛型实参实例化，生成

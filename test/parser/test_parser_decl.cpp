@@ -431,6 +431,40 @@ TEST(ParserDecl, MethodGenericReceiver) {
     EXPECT_EQ(md->receiverTypeArgs[0], "T");
 }
 
+// ============================================================
+// bug-161（2026-12-12）：方法的**显式类型参数表** `fun (self Box) m<T>(...)`
+//   修前：`parseMethodDecl` 从不解析方法名后的 `<T>` ⇒ `expected '(' after method name
+//   (got "<")`，且 `MethodDecl` 根本没有 `typeParams` 字段（只有接收者的 `receiverTypeArgs`）。
+//   语义与函数侧（feature-21 Phase 3 / L1）逐字同构。
+// ============================================================
+TEST(ParserDecl, MethodExplicitTypeParams) {
+    DiagnosticEngine diag;
+    auto prog = parseSource("fun (self Box) m<T, U>(x: T) -> U { }", diag);
+    ASSERT_TRUE(prog != nullptr);
+    EXPECT_FALSE(diag.hasErrors());
+    auto* md = as<MethodDecl>(declAt(*prog, 0));
+    ASSERT_TRUE(md != nullptr);
+    EXPECT_EQ(md->typeParams.size(), (size_t)2);
+    EXPECT_EQ(md->typeParams[0], "T");
+    EXPECT_EQ(md->typeParams[1], "U");
+    // 接收者没有泛型 ⇒ receiverTypeArgs 必须为空（两个字段不许混用）
+    EXPECT_TRUE(md->receiverTypeArgs.empty());
+}
+
+// 红线 1：接收者泛型 T 与方法泛型 U **共存**——两个独立集合，同一方法上都要能表达
+TEST(ParserDecl, MethodReceiverAndOwnTypeParamsCoexist) {
+    DiagnosticEngine diag;
+    auto prog = parseSource("fun (self Stack<T>) pair<U>(x: U) -> U { }", diag);
+    ASSERT_TRUE(prog != nullptr);
+    EXPECT_FALSE(diag.hasErrors());
+    auto* md = as<MethodDecl>(declAt(*prog, 0));
+    ASSERT_TRUE(md != nullptr);
+    EXPECT_EQ(md->receiverTypeArgs.size(), (size_t)1);
+    EXPECT_EQ(md->receiverTypeArgs[0], "T");
+    EXPECT_EQ(md->typeParams.size(), (size_t)1);
+    EXPECT_EQ(md->typeParams[0], "U");
+}
+
 TEST(ParserDecl, MethodThrows) {
     DiagnosticEngine diag;
     auto prog = parseSource("fun (self T) f() throws { }", diag);

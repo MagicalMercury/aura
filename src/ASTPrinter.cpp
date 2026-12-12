@@ -607,7 +607,17 @@ void ModuleDecl::print(std::ostream& os, int indent) const {
 
 void MethodDecl::print(std::ostream& os, int indent) const {
     printIndent(os, indent);
-    os << (isConstructor ? "Constructor: " : "MethodDecl: ") << name << '\n';
+    os << (isConstructor ? "Constructor: " : "MethodDecl: ") << name;
+    // bug-161：方法自己的显式类型参数表（`m<T, U>`），与接收者泛型分列输出（两个独立集合）
+    if (!typeParams.empty()) {
+        os << "<";
+        for (size_t i = 0; i < typeParams.size(); ++i) {
+            if (i > 0) os << ", ";
+            os << typeParams[i];
+        }
+        os << ">";
+    }
+    os << '\n';
     printIndent(os, indent + 1);
     os << "receiver: (" << receiverName << " " << receiverType;
     if (!receiverTypeArgs.empty()) {

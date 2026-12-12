@@ -983,6 +983,15 @@ std::unique_ptr<MethodDecl> Parser::parseMethodDecl() {
         decl->isConstructor = true;
     }
 
+    // bug-161（2026-12-12）：**方法自己的**显式泛型表 `fun (self Box) m<T, U>(...)`。
+    //   与函数侧（本文件 :742-745）逐字同构：解析 `typeParams` + 用 `TypeParamScope`
+    //   让参数/返回类型/方法体里的 T 都解析成 `GenericTypeRef`，而非被当成未定义类型。
+    //   ⚠️ 与接收者泛型（`receiverTypeArgs`，来自 `fun (self Stack<T>)`）是两个独立集合：
+    //      `fun (self Stack<T>) m<U>` 两处都生效，T 由接收者引入、U 由方法引入。
+    //   ⚠️ 构造函数不受影响：`Box(` 当前位置不是 `<`，`parseOptionalTypeParams` 直接返回。
+    parseOptionalTypeParams(decl->typeParams);
+    [[maybe_unused]] TypeParamScope methodTypeScope(*this, decl->typeParams);
+
     consume(TokType::LParen, "expected '(' after method name");
     if (!check(TokType::RParen)) {
         decl->params = parseParams();

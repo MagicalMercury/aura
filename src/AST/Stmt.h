@@ -671,6 +671,11 @@ struct MethodDecl : Decl {
     std::string receiverName;
     std::string receiverType;
     std::vector<std::string> receiverTypeArgs; // 接收者泛型参数（如 Stack<T> 中的 T）
+    // bug-161（2026-12-12）：**方法自己**的显式类型参数表（`fun (self Box) m<T>(...)` 的 `<T>`）。
+    //   ⚠️ 与 `receiverTypeArgs`（**接收者**的泛型参数）是**两个独立集合**，不许合并：
+    //   `fun (self Stack<T>) m<U>` 必须能同时表达 T 与 U（前者来自接收者、后者来自方法）。
+    //   语义与函数侧的 `FunDecl::typeParams` 逐字同构（feature-21 Phase 3 / L1）。
+    std::vector<std::string> typeParams;
     std::string implInterface;                              // 接口名（如 "Comparable"）
     std::vector<std::unique_ptr<TypeExpr>> implTypeArgs;    // 接口类型实参（如 <Point>），可空
     std::string name;
@@ -688,6 +693,7 @@ struct MethodDecl : Decl {
         n->receiverName  = receiverName;
         n->receiverType  = receiverType;
         n->receiverTypeArgs = receiverTypeArgs;
+        n->typeParams       = typeParams;
         n->implInterface = implInterface;
         for (auto& ta : implTypeArgs)
             n->implTypeArgs.emplace_back(static_cast<TypeExpr*>(ta->clone().release()));
