@@ -72,7 +72,7 @@
 | 批 12 | 跨模块同名方法漏检（bug-194：查重表不清空 + `importExports` 直写） | ✅ `96999ca`（+2 单测 → 基线 2089；派生 bug-195） |
 | 批 13 | 方法 receiver 类型存在性校验（bug-195） | ✅ `0fb4e20`（+2 单测 → 基线 2091；Lead 复验发现派生 bug-196/197） |
 | 批 14 | 泛型元数据 `where` 约束校验（bug-190） | ✅ `31c9a45`（+5 单测 → 基线 2096；Lead 14 探针全绿） |
-| 批 15 | 方法 receiver 的 C++ 生成/校验（bug-196 接口作 receiver + bug-197 泛型实例化 receiver） | 🔧 进行中 |
+| 批 15 | 方法 receiver 的非法形态改 Sema 拒绝（bug-196 接口 / bug-197 泛型实例化） | ✅ `6c58890`（+6 单测 → 基线 2102；派生 bug-198） |
 | 文档 | C（README §17.6.6 列表语义）✅ + `as_int` 抛 TypeError 同步 §17.6.5 ✅ | 完成 |
 
 > **编号对照**：A→177、D→178、G(b)→181、S→171、F→162、E→163、L→164、M→165、I→166、J→167、
@@ -81,9 +81,17 @@
 > 批 7 →186（Y）；批 8 →187（X）/188（元组）；批 9 →189；批 10 →192（L1）；
 > 批 11 →193（内置接口视图无 box，批 10 §8 遗留 1 的正式登记）；
 > 批 12 →194（跨模块同名方法，L3 遗留 1）；批 12 派生 →195（receiver 类型不校验存在性）；
-> 批 13 派生 →196（内置接口作 receiver）/ →197（泛型实例化 receiver）。
-> **bug-179 未使用**（原预留位，已顺延到 189）；**bug-190 批 14 在修**；
+> 批 13 派生 →196（内置接口作 receiver）/ →197（泛型实例化 receiver），两者已由批 15 修复；
+> 批 15 派生 →**198**（嵌套实参 `Stack<Array<int>>` 的 Parser 1 根因 + 7 级联噪音）。
+> **bug-179 未使用**（原预留位，已顺延到 189）；**bug-190 批 14 已修**；
 > **bug-191 转 `blocked`**，由新 **feature-23（Error 模型大更新，占位）** 承接。
+>
+> **关键项目事实（批 15 调研确立）**：`MethodDecl::receiverType` 是**裸名**
+> （`DeclParser.cpp:973` 只存 `recvType.lexeme`），泛型实参名单独在
+> `MethodDecl::receiverTypeArgs`；声明侧形参表在 `Symbol::typeParams`。
+> ⇒ 批 13 的 `receiverType.substr(0,'<')` 是**永不生效的死分支**（无害但别指望它剥实参）。
+> 另注意 `receiverTypeArgs`（接收者泛型）与 `MethodDecl::typeParams`（方法自己的 `<U>`）
+> 是**两个独立集合**，不许合并。
 
 ## 4. §一 EventLoop Linux 版
 
