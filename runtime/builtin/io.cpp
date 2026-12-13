@@ -78,10 +78,29 @@ task<GcString*> Io::readln() {
         void await_suspend(std::coroutine_handle<> cont) {
             // feature-18 C-1：std::thread 构造可能抛（资源不足）⇒ 必须**先**建线程成功，
             // 再让线程内部 schedule；构造失败时本函数直接抛出（尚未排程 ⇒ 安全）。
-            std::thread th([this, cont]() mutable {
-                try { future.wait(); } catch (...) {}
-                EventLoop::instance().schedule(cont);
-            });
+            //
+            // 批 18：非 IOCP 事件循环的等待条件是「有就绪 || 停止 || **pending == 0**」——
+            //   若本 awaiter 不登记在途，条件里 `pending_count_ == 0` 立刻成立 ⇒ 循环照旧
+            //   退出 ⇒ `io.readln` 仍然撞 bug-144 的 FATAL。⇒ 必须 inc/decPending。
+            //   🔴 计数纪律（红线 #3「不留脏计数」）：`incPending()` 先行、`std::thread`
+            //     构造失败必须**回滚**。脏计数会让等待条件永远不满足（`pending != 0` 且
+            //     无就绪）⇒ 永久挂住 = 死锁，比崩溃更难查。
+            //   ⚠️ 回滚路径中尚未 `schedule` ⇒ 抛出安全（C-1 讲的是「已排程恢复者之后不得再抛」）。
+            auto& loop = EventLoop::instance();
+            loop.incPending();
+            std::thread th;
+            try {
+                th = std::thread([this, cont]() mutable {
+                    try { future.wait(); } catch (...) {}
+                    auto& lp = EventLoop::instance();
+                    lp.schedule(cont);    // ① **先**让「有就绪协程」这个条件成立
+                    lp.decPending();      // ② **再**减计数：顺序反了会出现「既无就绪、pending 又为 0」
+                                          //    的瞬时窗口 ⇒ 等待谓词误判「没人能推进」而提前退出
+                });
+            } catch (...) {
+                loop.decPending();        // 回滚：绝不留下脏计数
+                throw;                    // 尚未排程 ⇒ 抛出不违反 C-1
+            }
             // 到此处线程已建成并会负责 schedule ⇒ 之后的 detach 不抛
             th.detach();
             // 🔴 feature-18 P4b-2（B4 / §3.3.3 挂起面）：本协程即将挂起 ⇒ 快照。

@@ -10,6 +10,7 @@
 #include "win_iocp.h"
 #endif
 #include "event_loop.h"
+#include <chrono>       // 批 18：非 IOCP 分支的 cv_.wait_for 超时
 #include <cstdio>
 #include <cstdlib>
 
@@ -38,8 +39,17 @@ void scheduleOnEventLoop(std::coroutine_handle<> h) {
 } // namespace detail
 
 void EventLoop::schedule(std::coroutine_handle<> cont) {
-    std::lock_guard<std::mutex> lk(ready_m_);
-    ready_.push(cont);
+    {
+        std::lock_guard<std::mutex> lk(ready_m_);
+        ready_.push(cont);
+    }
+    // 批 18：唤醒可能正在等待的非 IOCP 事件循环。
+    // ⚠️ `notify_one()` 必须在 `ready_m_` **释放之后** —— 等待侧的谓词会短暂取
+    //   `ready_m_`，若在持锁时通知，被唤醒的线程会在谓词里阻塞到自己释放锁为止
+    //   （不至于死锁，但会白等一轮；放外面语义更干净）。
+    // 默认（IOCP）构建下没有任何线程 wait 在这个 cv 上 ⇒ 本调用是**空操作**，
+    //   产物与修前逐字一致。
+    cv_.notify_one();
 }
 
 void EventLoop::run(task<void>& mainTask) {
@@ -83,13 +93,31 @@ void EventLoop::run(task<void>& mainTask) {
 #ifdef _WIN32
             processIocp();
 #else
-            // 🔴 bug-144（2026-12-12）：非 Windows 平台原本在此直接 `break` 退出事件循环，
-            //   而下方只检查 `has_error_` ⇒ 「全部协程挂起 + 主协程未完成」被当成**正常结束**
-            //   ⇒ 进程静默 `exit(0)`、零输出（CI 假绿）。
-            //   现在：仍 `break`（本平台无 IOCP 可等），但**退出前必须确认主协程状态** ——
-            //   见下方 run() 末尾的 `!handle.done()` 兜底（会诊断 stderr + 非零退出）。
-            //   ⚠️ 本分支**未实测**（本机为 Windows，无法验证 Linux 侧行为）。
-            break;
+            // ============================================================
+            // 批 18：非 IOCP 平台（Linux/macOS）的事件循环等待
+            //
+            // 修前：这里直接 `break` —— 于是任何「挂起等外部事件」的协程（典型 `io.readln`）
+            //   都会立刻掉进下面 bug-144 的 `!handle.done()` FATAL `exit(1)`。
+            //   **不是「等待能力缺失」，是必挂。**
+            // 现在：等到「有进展」或「确定不可能有进展」再继续。
+            //
+            // 等待谓词的三条语义（顺序即优先级，缺一不可）：
+            //   ① `!ready_.empty()` —— 有就绪协程 ⇒ 立即返回，下一轮 `processReady()` 跑掉；
+            //      这是**主唤醒路径**（`schedule()` 里 `cv_.notify_one()` 触发）。
+            //   ② `!running_` —— 循环被要求停止 ⇒ 立刻返回让 `while (running_)` 收尾。
+            //   ③ `pending_count_ == 0` —— **没有在途 I/O、也没有别的等待者** ⇒ 没人能推进
+            //      任何协程 ⇒ 再等就是**永久死锁**。此时返回让 `while` 退出，由下面
+            //      bug-144 的 `!handle.done()` 兜底报 FATAL + 非零退出
+            //      （「可观测失败」远好于死锁）。🔴 **这一条绝不能删** —— 它是 bug-144
+            //      语义在新等待模型下的等价物。
+            //   ⚠️ 超时 10ms 只是**兜底**（防止极端情况下永久阻塞，例如某个 awaiter
+            //      忘了 `decPending()`），不是主唤醒路径；正常唤醒靠 `cv_.notify_one()`。
+            // ============================================================
+            std::unique_lock<std::mutex> lk(wait_m_);
+            cv_.wait_for(lk, std::chrono::milliseconds(10), [&] {
+                std::lock_guard<std::mutex> g(ready_m_);
+                return !ready_.empty() || !running_ || pending_count_.load() == 0;
+            });
 #endif
         }
     }
