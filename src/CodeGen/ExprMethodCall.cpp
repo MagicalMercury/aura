@@ -934,6 +934,39 @@ std::string CodeGenerator::genMethodCall(const MethodCallExpr& e, bool isCorouti
                 if (!boxed.empty()) marg = boxed;
             }
         }
+        // ============================================================
+        // bug-174（feature-21 P8 **A4「所有能推断的类型都在使用点装箱」**）
+        //   现象：`let d: [Any] = []`（元素动态 Any ⇒ C++ `Array<aura_rt::reflect::Any>`）
+        //         后 `d.append(5)` 生成 `d->append(5)` ⇒ g++ `cannot convert 'const int'
+        //         to 'aura_rt::reflect::Any'`。
+        //   根因：A1/A3 只保证**声明点**装/替换；`append` 的元素位是**使用点**，属 A4。
+        //         既有的使用点装箱通道（genAnyParamBoxing）只挂在用户方法与跨模块函数上，
+        //         内置方法（.aurai 的 `[T].append(T)`）没有接入。
+        //   修法：接收者静态类型是 `[Any]` 且元素是**动态 Any**（inner 空 —— inner 非空
+        //         表示 A1 已把元素替换成具体类型/Variant，不能装成 Any）时，
+        //         且该内置方法的这一位形参是元素占位 `"T"`（排除 `map(f)`/`sort(cmp)`
+        //         等非元素位，它们由既有回调/闭包通道处理）⇒ 复用 genAnyParamBoxing。
+        //   装箱发射复用唯一通道（genAnyBoxing，含 P0-8 登记），不另写一份。
+        //   ⚠️ 不碰 `let a: [Any] = [21]` 的字面量特化（那是 A1 设计，见
+        //      genAnyElemListExpr 头注释），本处只管**方法实参**位。
+        if (builtinMethodEntry && !isNs && !isNsCtor
+            && i < builtinMethodEntry->params.size()
+            && builtinMethodEntry->params[i].typeName == "T") {
+            if (auto* ls = dynamic_cast<const ListSemType*>(e.object->inferredType)) {
+                if (auto* ea = dynamic_cast<const AnySemType*>(ls->elementType.get());
+                    ea && !ea->inner) {
+                    std::string anyBoxed = genAnyParamBoxing(
+                        "aura_rt::reflect::Any", *e.args[i], marg, c);
+                    if (!anyBoxed.empty()) {
+                        marg = anyBoxed;
+                        // 装箱结果是 Any **值**（非堆）⇒ mArgType 该位返回 nullptr，
+                        // 否则 genGcRootedArgs 会生成 GcRootHandle<Any>（ptr_ref_ 指向
+                        // Any::type_ ⇒ 坏根，与 :720 注释同一坑）。
+                        anyValueArgs.insert(i);
+                    }
+                }
+            }
+        }
         mArgExprs.push_back(marg);
     }
     // C5.3: 方法默认参数补齐（跨模块 ctor（isNsCtor）默认参数 v1 不支持）

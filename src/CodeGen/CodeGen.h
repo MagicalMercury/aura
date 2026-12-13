@@ -577,6 +577,14 @@ private:
     //    ListType(Int) → "aura_rt::Array<int32_t>*"
     //    UnionType({User, None}) → "std::variant<User*, aura_rt::NoneType>"
     [[nodiscard]] std::string mapType(const TypeExpr& type);
+    // bug-173（feature-21 P8 A1 **返回位**特化，plan/reflect-any-design.md §2.1）：
+    //   `fun f() -> Any { return 5 }` 按设计应生成 `int32_t f()`（不生成 Any 包装）。
+    //   Sema 的 checkReturnStmt 在「所有 return 类型可推断且一致」时把 inner 回填到
+    //   `returnType->inferredType`（AnySemType.inner）；本函数是它的唯一 CodeGen 消费点
+    //   ⇒ inner 非空时返回 `mapSemType(*inner)`，否则退回 `mapType`（动态 Any / 非 Any）。
+    //   ⚠️ 只用于**顶层函数**返回位。方法位（`fun (self X) m() -> Any`）刻意不走这里：
+    //      方法符号表键不同、声明侧/接口适配器要同步特化，半同步会造出坏 C++（见 bug-173 §7）。
+    [[nodiscard]] std::string mapReturnTypeCpp(const TypeExpr* type);
     [[nodiscard]] std::string mapNamedType(const std::string& name);
     [[nodiscard]] std::string mapGenericRef(const GenericTypeRef& g);
     // 参数类型映射 — 接口类型自动加 const&
@@ -1115,6 +1123,12 @@ private:
         const std::string& recvDeclName,
         const std::string& paramCpp,
         const std::string& recvTypeKey);
+
+    // bug-175：record **字段**声明类型的按位实例化（`Node<T>` 的 `Optional<Node<T>>`
+    //   在 `{ next = none() }` 里取目标 record 的实例化实参 <int32_t> 替换裸 T）。
+    //   复用 instantiateMethodParamCpp（同一代入通道），取不到实例化键 ⇒ 原样返回。
+    [[nodiscard]] std::string instantiateRecordFieldElem(const SemType* recType,
+                                                         const std::string& elemCpp);
 
     // #2：Optional 目标装箱 IIFE——make_optional<elemCpp>(值) 并 GcRootHandle 保护堆值。
     // OptionalSemType（折叠 union）/ GenericSemType{name=="Optional"}（显式注解）共用；

@@ -306,6 +306,11 @@ private:
     void checkLetDecl(const LetDecl& decl);
     void checkConstDecl(const ConstDecl& decl);
     void checkReturnStmt(const ReturnStmt& stmt);
+    // bug-173：函数/方法体检查收尾 —— 把累积的 anyReturnInner_ 落到
+    //   `decl.returnType->inferredType`（AnySemType.inner），CodeGen 据此做
+    //   A1 返回位特化（`-> Any` 渲染成 inner 的 C++ 类型，不生成 Any 包装）。
+    //   `ownerName` 非空时同步更新符号表里该函数的**独立类型副本**（调用点定型用）。
+    void applyAnyReturnInner(const TypeExpr* returnType, const std::string& ownerName = "");
     void checkThrowStmt(const ThrowStmt& stmt);
     void checkIfStmt(const IfStmt& stmt);
     void checkWhileStmt(const WhileStmt& stmt);
@@ -451,6 +456,15 @@ private:
     // ============ 当前上下文 ============
     // 当前正在检查的函数的返回类型（用于 return 检查）
     std::unique_ptr<SemType> currentReturnType_;
+    // bug-173（feature-21 P8 A1 返回位特化，plan/reflect-any-design.md §2.1）：
+    //   `fun f() -> Any { return 5 }` 的返回位 inner。**独立于 currentReturnType_**
+    //   —— 后者必须保持裸 `Any{}`，否则 isAssignable 会按 A3「定型后不可换类型」
+    //   把第二个 `return "s"` 误判成类型不匹配。
+    //   回填规则：所有 return 表达式的推断类型可推断且彼此一致 ⇒ 填 inner；
+    //   推断不出（error / 未绑定泛型）或类型不一致 ⇒ anyReturnLocked_ = true 不再尝试。
+    //   收尾由 applyAnyReturnInner() 落到 decl.returnType->inferredType 供 CodeGen 读取。
+    std::unique_ptr<SemType> anyReturnInner_;
+    bool anyReturnLocked_ = false;
     bool currentFunctionThrows_ = false;
     int  loopDepth_ = 0;      // 循环嵌套深度（替代 insideLoop_ 的 bool，配合同步块边界栈判定 break/continue 跨出）
     // feature-14 P3：**已不再用于 spawn 合法性判定**（改由第 3 遍函数级可达性
@@ -500,18 +514,26 @@ private:
 
     // RAII：函数体检查上下文（保存/恢复 currentReturnType_ + currentFunctionThrows_）
     // 支持闭包体检查嵌套在外部函数体检查中时，外层返回类型不被内层覆盖
+    // bug-173：Any 返回位 inner 的累积状态同属「函数级上下文」⇒ 一并保存/恢复，
+    //   否则内层闭包（`fun()->Any` 或 `-> Any` 闭包）会污染外层的累积结果。
     class FnCtxGuard {
     public:
         FnCtxGuard(SemAnalyzer& s, std::unique_ptr<SemType> ret, bool throws)
             : s_(s) {
             oldRet_   = std::move(s_.currentReturnType_);
             oldThrows_ = s_.currentFunctionThrows_;
+            oldAnyInner_ = std::move(s_.anyReturnInner_);
+            oldAnyLocked_ = s_.anyReturnLocked_;
             s_.currentReturnType_ = std::move(ret);
             s_.currentFunctionThrows_ = throws;
+            s_.anyReturnInner_.reset();
+            s_.anyReturnLocked_ = false;
         }
         ~FnCtxGuard() {
             s_.currentReturnType_ = std::move(oldRet_);
             s_.currentFunctionThrows_ = oldThrows_;
+            s_.anyReturnInner_ = std::move(oldAnyInner_);
+            s_.anyReturnLocked_ = oldAnyLocked_;
         }
         FnCtxGuard(const FnCtxGuard&) = delete;
         FnCtxGuard& operator=(const FnCtxGuard&) = delete;
@@ -519,6 +541,8 @@ private:
         SemAnalyzer& s_;
         std::unique_ptr<SemType> oldRet_;
         bool oldThrows_;
+        std::unique_ptr<SemType> oldAnyInner_;
+        bool oldAnyLocked_ = false;
     };
 
     // ============ 递归类型解析 ============

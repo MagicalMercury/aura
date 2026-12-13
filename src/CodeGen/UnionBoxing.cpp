@@ -277,7 +277,35 @@ std::string CodeGenerator::genOptionalViewValueBox(const std::string& elemCpp,
     return oss.str();
 }
 
-// #10/#3：record 字段值装箱——按字段声明类型（RecordSemType.fields 中与 fieldName
+// bug-175（外审 BUG-N）：record **字段**声明类型的按位实例化。
+//
+// 现象：`type Node<T> = { val: T, next: Optional<Node<T>> }` +
+//   `let n2: Node<int> = { val = 2, next = none() }`
+//   ⇒ `aura_rt::make_none<Node<T>*>()` / `make_optional<Node<T>*>(…)`
+//   ⇒ g++ `'T' was not declared in this scope`（T 早已在实例化点被 int32_t 取代）。
+//
+// 根因：`RecordSemType::fields` 存的是**声明态**字段类型（含裸泛型名 T），而字面量
+//   的目标 record 已经实例化（`canonicalName` / `resolvedName` = "Node<int32_t>"）。
+//   `genRecordFieldValue` 直接 `mapSemType(fldTy)` ⇒ 裸 T 泄漏到 C++ 模板实参。
+//   声明位（`let n2: Node<int> = …` 的变量类型）走 recordCppName 是对的，所以只有
+//   字段**值**这一侧露馅。
+//
+// 修法：复用既有的调用点实例化通道 `instantiateMethodParamCpp`（bug-05/bug-18 先例：
+//   从 recvTypeKey 的 `<…>` 取实参，按 `typeAliasTemplateParams_[declName]` 的泛型
+//   形参名做**裸词**替换，replaceBareToken 防嵌套子串误替换）—— 不另写代入逻辑。
+//   取不到实例化键（匿名 record / 无 `<…>`）或字段不含泛型名 ⇒ 原样返回（零影响）。
+std::string CodeGenerator::instantiateRecordFieldElem(const SemType* recType,
+                                                      const std::string& elemCpp) {
+    if (elemCpp.empty()) return elemCpp;
+    std::string key;
+    if (auto* r = dynamic_cast<const RecordSemType*>(recType)) key = r->canonicalName;
+    else if (auto* g = dynamic_cast<const GenericSemType*>(recType)) key = g->resolvedName;
+    const size_t lt = key.find('<');
+    if (lt == std::string::npos || lt == 0) return elemCpp;
+    return instantiateMethodParamCpp(key.substr(0, lt), elemCpp, key);
+}
+
+// record 字段值装箱——按字段声明类型（RecordSemType.fields 中与 fieldName
 // 同名字段的声明类型）生成字段值表达式：
 //   - 字段声明为 Optional（OptionalSemType / GenericSemType{name=="Optional"}）：
 //     复用 genOptionalTargetInit 装箱（some(arg)/none()/已是 Optional 值防二次装箱，
@@ -338,13 +366,14 @@ std::string CodeGenerator::genRecordFieldValue(const SemType* recType,
     }
 
     if (auto* os = dynamic_cast<const OptionalSemType*>(fldTy)) {
-        if (const std::string elem = os->elementType ? mapSemType(*os->elementType) : ""; !elem.empty())
-            return genOptionalTargetInit(fieldValue, elem, isCoroutine, c);
+        if (std::string elem = os->elementType ? mapSemType(*os->elementType) : ""; !elem.empty())
+            return genOptionalTargetInit(fieldValue, instantiateRecordFieldElem(recType, elem),
+                                        isCoroutine, c);
     } else if (auto* gs = dynamic_cast<const GenericSemType*>(fldTy)) {
         if (gs->name == "Optional") {
-            const std::string elem = optionalElemCppName(fldTy, c);
-            if (!elem.empty())
-                return genOptionalTargetInit(fieldValue, elem, isCoroutine, c);
+            if (const std::string elem = optionalElemCppName(fldTy, c); !elem.empty())
+                return genOptionalTargetInit(fieldValue, instantiateRecordFieldElem(recType, elem),
+                                            isCoroutine, c);
         } else if (gs->name == "Iterator") {
             // #5：字段声明为 Iterator 视图 + 字段值为 record → record→view 转换
             //（与下方 InterfaceSemType 字段分支同族；视图是值类型，

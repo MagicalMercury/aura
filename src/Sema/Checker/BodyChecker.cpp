@@ -188,6 +188,9 @@ void SemAnalyzer::checkFunBody(const FunDecl& decl) {
                   + "' must return a value on all paths (missing explicit return)");
         }
     }
+    // bug-173：A1 返回位特化 —— 把 return 检查期间累积的 Any inner 落到 AST 节点上
+    //   （必须早于 FnCtxGuard 析构，故放在函数体末尾而非 return 之后）。
+    applyAnyReturnInner(decl.returnType.get(), decl.name);
     fnGenericStack_.pop_back();
     symtab_.exitScope();
 }
@@ -268,6 +271,11 @@ void SemAnalyzer::checkMethodBody(const MethodDecl& decl) {
                   + "' must return a value on all paths (missing explicit return)");
         }
     }
+    // bug-173：A1 返回位特化**只在顶层函数位落地**（见 checkFunBody）。
+    //   方法位暂不做：方法符号在符号表里是另一套键（receiver 区分同名方法），
+    //   与其声明侧（methodSignature / 接口适配器）的一致性需要单独设计；
+    //   半同步会造成「定义 int32_t get()、调用点仍按 Any 定型」的坏 C++。
+    //   ⇒ 方法 `-> Any` 保持动态 Any（与改造前逐字一致，无回归）。见 issues/bugs/bug-173。
     fnGenericStack_.pop_back();
     symtab_.exitScope();
 

@@ -810,6 +810,31 @@ std::string CodeGenerator::genErasedInitValue(const ASTNode& init,
                 sp.kind = 0;
                 return genErasedWrap(sp);
             }
+            // ============================================================
+            // bug-176（2026-12-13，外审 BUG-R）：**跨模块**具名函数作值。
+            //   现象：`// lib.aura: pub fun inc(x: int) -> int` +
+            //         `// main.aura: import "lib.aura"` + `let c: Callable = inc`
+            //   ⇒ 产物 `auto* __v0_0 = (aura_mod_lib::inc);` 紧跟
+            //     `GcRootHandle<CallableObj<int32_t,int32_t>*> __h0_0(__v0_0);`
+            //   ⇒ g++ `no matching function for call to
+            //     'GcRootHandle<CallableObj<int,int>*>::GcRootHandle(int (*&)(int))'`
+            //     （裸函数指针塞进「已是 CallableObj 值」的直包通道）。
+            //   根因：上面两个分支只认**本模块**声明（declaredFunNames_ / registeredTypes_），
+            //   跨模块导出函数落到本函数末尾的「其余函数值 → 直包」⇒ genExpr 给出裸名。
+            //   修法（READMEs/05-functions.md:168「Callable 可容纳任何可调用值」）：
+            //   在**现场**构造 CallableObj 实例（`__fnval_N::__invoke` 转发到
+            //   `aura_mod_lib::inc`），与本模块函数值的 `__fnval_` 包装同构。
+            //   ⚠️ 命名空间归属/别名/内置模块/ctor 优先序全部复用
+            //   `genFnRefCallableObjValue`（bug-147 遗留已为它实现跨模块 kind1 转发 +
+            //   `namedFnCppName` safeName + `fnNs` 单存），**不在这里重写第二份归属判定**。
+            //   ⚠️ 不退化成「要求定义模块导出 thunk」——那会把跨模块依赖反过来
+            //   （被导入方要感知所有调用方的签名），语义与依赖方向都是错的。
+            // ============================================================
+            if (std::string wrapped = genFnRefCallableObjValue(init, c); !wrapped.empty()) {
+                sp.kind = 0;
+                sp.expr = wrapped;
+                return genErasedWrap(sp);
+            }
         }
         if (auto* ma = dynamic_cast<const MemberAccessExpr*>(&init)) {
             if (auto* ro = dynamic_cast<const RecordSemType*>(

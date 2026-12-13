@@ -394,7 +394,8 @@ std::string CodeGenerator::funSignature(const FunDecl& decl,
     bool isCoro = coroutineFunctions_.contains(decl.name);
     std::ostringstream sig;
 
-    std::string retType = decl.returnType ? mapType(*decl.returnType) : "void";
+    // bug-173：返回类型走 A1 返回位特化的唯一入口（`-> Any` 且可推断 ⇒ inner 的 C++ 类型）
+    std::string retType = mapReturnTypeCpp(decl.returnType.get());
 
     // plan12: 泛型闭包返回 → auto
     bool isGenClosureRet = tparams.empty() && decl.returnType;
@@ -597,6 +598,8 @@ void CodeGenerator::genMethodDecl(std::ostream& h, std::ostream& cpp,
     //   按 CallableObj<...>* 定型并根化（否则 `auto f` ⇒ 调用点生成直呼 `f()`）。
     // ============================================================
     if (!decl.isConstructor) {
+        // bug-173：方法位不做 A1 返回位特化（与 Sema checkMethodBody 的取值一致 ——
+        //   半同步会造出「定义 int32_t get()、调用点按 Any 定型」的坏 C++）。
         std::string declaredRet = decl.returnType ? mapType(*decl.returnType) : "void";
         if (decl.returnType && isFuncAliasRet(decl.returnType.get())) {
             declaredRet = "auto";
@@ -747,6 +750,7 @@ void CodeGenerator::genMethodDecl(std::ostream& h, std::ostream& cpp,
             callableObjVars_.insert(safeName(p.name));
     }
 
+    // bug-173：方法位不做 A1 返回位特化（理由见 methodSignature 同位处注释）
     std::string retType = decl.returnType ? mapType(*decl.returnType) : "void";
     // plan12 对称（对照 funSignature）：返回泛型函数类型别名（如 Mapper<A,U>）或
     // 直接写泛型函数类型（fun(U,T)->U，且含"未在方法模板参数中的闭包自身泛型"）→

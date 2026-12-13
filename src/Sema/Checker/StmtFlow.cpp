@@ -105,6 +105,31 @@ void SemAnalyzer::checkReturnStmt(const ReturnStmt& stmt) {
             typeStore_.push_back(currentReturnType_->clone());
             propagateCanonicalName(*stmt.expr, typeStore_.back().get());
         }
+        // bug-173（feature-21 P8 A1 返回位特化，plan/reflect-any-design.md §2.1）：
+        //   声明是 `-> Any`（inner 空）且 return 表达式的推断类型可推断、彼此一致
+        //   ⇒ 记下该 inner；函数体检查收尾由 applyAnyReturnInner() 落到
+        //   `decl.returnType->inferredType`，CodeGen 按 mapSemType(inner) 渲染返回类型
+        //   （`fun f() -> Any { return 5 }` ⇒ `int32_t f()`，不生成 Any 包装）。
+        //   ⚠️ 只写独立成员 anyReturnInner_，**不动 currentReturnType_**：后者一旦带上
+        //   inner，上面的 isAssignable 就会按 A3「定型后不可换类型」把后续
+        //   `return "s"` 误判成类型不匹配。`-> Any` 本义是任意值都能返回 ——
+        //   各分支类型不一致只意味着**退回动态 Any（A2）**，不是错误。
+        //   D1.1 铁律：含未绑定泛型（`fun f<T>(x: T) -> Any { return x }`）⇒ 动态 Any。
+        if (!anyReturnLocked_ && currentReturnType_
+            && dynamic_cast<const AnySemType*>(currentReturnType_.get())) {
+            const SemType* inf = stmt.inferredType;
+            if (!inf || containsErrorElement(inf) || containsUnboundGenericParam(inf)) {
+                anyReturnInner_.reset();
+                anyReturnLocked_ = true;              // 动态 Any（A2）：后续不再尝试
+            } else if (anyReturnInner_) {
+                if (!anyReturnInner_->equals(*inf)) {
+                    anyReturnInner_.reset();          // 各分支返回类型不一致 ⇒ 动态 Any
+                    anyReturnLocked_ = true;
+                }
+            } else {
+                anyReturnInner_ = inf->clone();
+            }
+        }
     }
     // L3: lock 块内禁止 return 跨出
     if (inLockBlock_) {
@@ -115,6 +140,32 @@ void SemAnalyzer::checkReturnStmt(const ReturnStmt& stmt) {
         error(stmt, "cannot return out of " + syncBoundaryStack_.back().kind + " block");
     }
     // 无表达式的 return 允许（void 等价）
+}
+
+// bug-173：把累积的 Any 返回位 inner 落到 AST 节点（CodeGen 的唯一读取点）。
+//   为什么回填 AST 而不是让 CodeGen 临时推：多 return 的**一致性**需要「整个函数体」
+//   视角，只有 Sema 的逐语句遍历天然持有这个累积状态（checkReturnStmt 里累积、
+//   FnCtxGuard 按函数隔离）；CodeGen 处理单条 return 时看不到其余分支。
+//   只补 `AnySemType::inner`（不替换类型对象本身）⇒ `decl.returnType->inferredType`
+//   的 identity 不变，其它读该节点的地方（变体/none 装箱判定等）行为不变。
+void SemAnalyzer::applyAnyReturnInner(const TypeExpr* returnType, const std::string& ownerName) {
+    if (!returnType || !returnType->inferredType) return;
+    auto* anyT = dynamic_cast<const AnySemType*>(returnType->inferredType);
+    if (!anyT || anyT->inner) return;   // 非 Any 返回位 / 声明侧已定型 ⇒ 不覆盖
+    if (!anyReturnInner_) return;       // 动态 Any（A2）：保持不生成 inner
+    // 节点本身由 typeStore_ 持有（checkFunBody/checkMethodBody 的 push_back），
+    // 这里只补 inner 字段（clone 出的新对象归 AnySemType 所有，随其一起释放）。
+    const_cast<AnySemType*>(anyT)->inner = anyReturnInner_->clone();
+    // 调用点定型读的是**符号表里的独立副本**（DeclChecker.cpp:485
+    //   `sym.type = f->returnType ? resolveType(*f->returnType) : nullptr`），
+    // 与 TypeExpr::inferredType 不是同一对象 ⇒ 必须同步。否则定义是 `int32_t f()`、
+    // 调用点仍按 `Any` 定型 ⇒ `Any r = f();` 坏 C++（bug-173 探针实测的第一道错）。
+    if (ownerName.empty()) return;
+    if (Symbol* sym = symtab_.lookupGlobal(ownerName)) {
+        if (!sym->type || sym->type.get() == static_cast<const SemType*>(anyT)) return;
+        if (auto* s2 = dynamic_cast<AnySemType*>(sym->type.get()))
+            if (!s2->inner) s2->inner = anyReturnInner_->clone();
+    }
 }
 
 void SemAnalyzer::checkThrowStmt(const ThrowStmt& stmt) {

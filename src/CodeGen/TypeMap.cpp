@@ -88,6 +88,26 @@ bool CodeGenerator::isIfaceViewTypeName(const std::string& cppType) const {
 // 类型映射（plan §4.1）
 // ============================================================
 
+// bug-173（feature-21 P8 A1 返回位特化）：返回类型的**唯一**映射入口。
+//   依据 plan/reflect-any-design.md §2.1：
+//     「genLet / 形参绑定 / **返回位**：若 SemType 是 AnySemType 且 inner 非空
+//       ⇒ 直接用 mapSemType(*inner) 的类型渲染，**不生成 Any 包装**」
+//   ⇒ `fun f() -> Any { return 5 }` 生成 `int32_t f()`；`let r = f()` 的 r 静态类型
+//   是 `Any{int}`（Sema 未改签名），CodeGen 读取面走 genAnyBoxing 重新装箱后调
+//   `as_int()`（ExprMethodCall.cpp:204-220 的既有 A1 局部通道），语义不变、零运行期 Any。
+//   inner 空（推断不出 / 多 return 类型不一致 / 含未绑定泛型）⇒ 动态 Any（A2），
+//   保持 `mapType` 的 `aura_rt::reflect::Any`，与改造前逐字一致。
+//   ⚠️ **不要**把这个判据推广到 mapType 本体：形参 / let / 字段各有既定 A1 路径
+//      （StmtLet.cpp:223-235 等），在这里一把梭会同时改掉它们的边界行为。
+std::string CodeGenerator::mapReturnTypeCpp(const TypeExpr* type) {
+    if (!type) return "void";
+    if (type->inferredType) {
+        if (auto* a = dynamic_cast<const AnySemType*>(type->inferredType))
+            if (a->inner) return mapSemType(*a->inner);
+    }
+    return mapType(*type);
+}
+
 std::string CodeGenerator::mapType(const TypeExpr& type) {
     if (auto* n = dynamic_cast<const NamedType*>(&type)) {
         // 泛型接口适配器上下文（ifaceTypeMap_ 非空）：裸泛型形参名（如 Optional<T> 的 T，
