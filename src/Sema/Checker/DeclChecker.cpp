@@ -205,6 +205,51 @@ void SemAnalyzer::buildTypeMethods(const Program& program) {
         if (isComptimeDecl(*d)) continue;   // feature-21：`#` 接收者方法不进接口结构匹配数据
         if (auto* m = dynamic_cast<const MethodDecl*>(d.get())) {
             if (m->isConstructor || m->receiverType.empty()) continue;
+            // ============================================================
+            // bug-195（批 13）：receiver 类型的**存在性**校验。
+            //
+            // 病因：`declareDecl` 的方法分支只登记裸名、**从不解析 `receiverType`**，而
+            //   `recordTypeKey()` 找不到时返回 "" 然后 `if (key.empty()) continue;` **静默跳过**
+            //   ⇒ `fun (self NoSuchType) m()` 一路生成 C++ 字面类型名，g++ 才炸：
+            //     `'struct ...::__mv_0' has no member named 'cap_recv'`
+            //     `'X' does not name a type` / `__mat_recv was not declared`
+            //   —— 用户完全猜不到病因。
+            //
+            // 🔴 **判据不能写成「recordTypeKey 返回空就报」**：合法的**泛型 receiver**
+            //   （`fun (self Box<T>) make`、`fun (self Pair<A, B>) Pair(...)`）天然让
+            //   `lookup("Box<T>")` 失败 ⇒ 会大面积误伤（存量单测/example 里就有四处）。
+            //   ⇒ 正确判据 = **剥掉类型实参、只查基础名**（`Box<T>` → `Box`）。
+            //
+            // 🔴 **也不能用「本模块里是否声明过同名类型」的静态判断**：同一个 `Pair`
+            //   在**无 alias** 导入下裸名可见（不该报）、在 **alias** 导入下不可见（该报）
+            //   ⇒ 必须走 `symtab_.lookup` 的**真实可见性**（由 `importExports` 决定）。
+            //
+            // 三条放行面：
+            //   ① `symtab_.lookup(base)` 命中 —— 本模块声明 / 跨模块无 alias 导入的类型或接口；
+            //   ② 内置接口（`Stringer` / `Comparable` / `Iterator` …）：它们不进 `symtab_`
+            //      （只在 `BuiltinRegistry::auraiInterfaces()`），漏了这条会误报；
+            //   ③ receiver 为空 ⇒ 上面的 `continue` 已提前挡掉。
+            // ⚠️ 命中失败时 `continue`（不报重名、不进 typeMethods_）—— 一条源码只报**一条**
+            //   最恰当的诊断（与 bug-194 的 duplicate 不叠加；alias 场景从此报本条，
+            //   而不再是「重名」或漏到 g++）。
+            // ============================================================
+            const std::string recvBase = [&m] {
+                const auto lt = m->receiverType.find('<');
+                return lt == std::string::npos ? m->receiverType
+                                               : m->receiverType.substr(0, lt);
+            }();
+            bool recvKnown = !recvBase.empty() && symtab_.lookup(recvBase) != nullptr;
+            if (!recvKnown) {
+                // ② 内置接口视图名（Stringer / Comparable / Iterator …）不是 symtab_ 符号
+                for (auto& bi : BuiltinRegistry::get().auraiInterfaces()) {
+                    if (bi->name == recvBase) { recvKnown = true; break; }
+                }
+            }
+            if (!recvKnown) {
+                error(*m, "unknown receiver type '" + m->receiverType
+                          + "' in method declaration; declare the type or fix the import");
+                continue;
+            }
             std::string key = recordTypeKey(m->receiverType);
             if (key.empty()) continue;
             // ============================================================

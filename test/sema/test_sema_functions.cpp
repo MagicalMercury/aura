@@ -461,3 +461,35 @@ TEST(SemaFunctions, RecordFieldNoneLiteralAccepted) {
         diag);
     EXPECT_FALSE(diag.hasErrors());
 }
+
+// ============================================================
+// bug-195（批 13）：方法 receiver 类型的**存在性**校验。
+//   修前：`fun (self NoSuchType) m()` 在 Sema 零诊断，一路生成 C++ 字面类型名，
+//   g++ 才报 `'struct ...::__mv_0' has no member named 'cap_recv'` /
+//   `'X' does not name a type` / `__mat_recv was not declared` —— 用户猜不到病因。
+//   根因：declareDecl 的方法分支只登记裸名不解析 receiverType；buildTypeMethods 里
+//   recordTypeKey() 找不到时返回 "" 然后静默 continue。
+// ============================================================
+TEST(SemaFunctions, MethodUnknownReceiverTypeRejected) {
+    Aura::DiagnosticEngine diag;
+    analyzeSource(
+        "fun (self NoSuchType) m() -> int { return 1 }"
+        " fun main(io: Io) { io.println(\"ok\") }",
+        diag);
+    EXPECT_TRUE(diag.hasErrors());
+    EXPECT_TRUE(hasErrorContaining(diag, "unknown receiver type 'NoSuchType'"));
+}
+
+// 反控：**泛型 receiver** 的基础名存在 ⇒ 不得误报。
+//   判据是「剥掉类型实参后看基础名是否存在」，**不是**「整串 lookup 失败就报」
+//   —— 后者会误伤 `Box<T>` 这类合法写法（存量还有 test_codegen_b3/closure 与
+//   example/math_utils 的 `Pair<A, B>` 共用同一判据面）。
+TEST(SemaFunctions, MethodGenericReceiverBaseResolved) {
+    Aura::DiagnosticEngine diag;
+    analyzeSource(
+        "type Box<T> = { v: T }"
+        " fun (self Box<T>) peek() -> int { return 1 }"
+        " fun main(io: Io) { io.println(\"ok\") }",
+        diag);
+    EXPECT_FALSE(diag.hasErrors());
+}
