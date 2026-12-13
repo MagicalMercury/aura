@@ -56,15 +56,36 @@ std::string CodeGenerator::ifaceViewBoxName(const std::string& viewCpp) {
 //
 // ⚠️ 这里**不能**直接用 `isIfaceViewTypeName` —— 它对**内置接口**也返回 true
 //   （`aura_rt::Stringer` / `aura_rt::Comparable<T>` / `aura_rt::Iterator<T>`，
-//    见 TypeMap.cpp 的 17/19 前缀判定 + auraiInterfaces 循环）。内置接口的视图 struct
-//    是 runtime **手写**的（`runtime/builtin/interfaces.h:56/88`、`iterator.h`），
-//    **不经 `genInterfaceDecl`** ⇒ 根本没有对应的 `<View>Box`；若在此放行，消费点会生成
-//    `aura_rt::StringerBox` 这种不存在的类型（坏 C++，且比原 bug 更难懂）。
-//   本批**不覆盖**内置接口过 thunk（给 runtime 手写视图补 box 是独立的一件事），
-//    它们保持既有行为不变 ⇒ 记进 bug-192 的遗留。
+//    见本文件的 17/19 前缀判定 + auraiInterfaces 循环）。内置接口的视图 struct 是
+//    runtime **手写**的，**不经 `genInterfaceDecl`** ⇒ 它们的 box 也只能手写在 runtime。
+//
+//   · 批 10（bug-192）当时**整段排除** `aura_rt::` 前缀（那时确实没有 box，放行会产出
+//     不存在的类型 —— 比原 bug 更难懂）；
+//   · **批 11（bug-193）已给这三个内置视图手写 box**：
+//       `runtime/builtin/interfaces.h` 的 `StringerBox` / `ComparableBox<T>`、
+//       `runtime/builtin/iterator.h` 的 `IteratorBox<T>`
+//     ⇒ 现在**精确放行这三个名**；其它 `aura_rt::` 前缀（若将来新增内置视图）仍返回 ""。
+namespace {
+// 三个内置接口视图的 C++ 名判定（**白名单，只有这三个有 box**）。
+//   `Stringer` 精确等；`Comparable<` / `Iterator<` 前缀匹配（模板实例形如
+//   `aura_rt::Comparable<Point*>`）。
+// ⚠️ 不许放宽成「任意 aura_rt:: 前缀」—— 新增内置视图必须先手写对应 `<View>Box`
+//    才能加进这个白名单（否则会产出不存在的类型）。
+bool isBuiltinIfaceViewCpp(const std::string& t) {
+    if (t.rfind("aura_rt::", 0) != 0) return false;
+    const std::string rest = t.substr(9);   // 9 = strlen("aura_rt::")
+    return rest == "Stringer"
+        || rest.rfind("Comparable<", 0) == 0
+        || rest.rfind("Iterator<", 0) == 0;
+}
+} // namespace
+
 std::string CodeGenerator::ifaceViewBoxCppOf(const std::string& cppType) const {
     if (cppType.empty()) return "";
-    if (cppType.rfind("aura_rt::", 0) == 0) return "";   // 内置接口：无 box（见上）
+    // 批 11（bug-193）：内置接口视图现在有手写 box（见上）⇒ 精确放行白名单；
+    //   其余 `aura_rt::` 前缀仍返回 ""（对**未知**内置名的保守排除继续有效）。
+    if (cppType.rfind("aura_rt::", 0) == 0)
+        return isBuiltinIfaceViewCpp(cppType) ? ifaceViewBoxName(cppType) : "";
     // ① 本模块接口：视图由 genInterfaceDecl 生成 ⇒ box 紧随其后生成。
     for (auto& in : interfaceNames_) {
         if (cppType == in || cppType.rfind(in + "<", 0) == 0)

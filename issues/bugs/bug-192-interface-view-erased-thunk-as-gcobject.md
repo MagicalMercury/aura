@@ -269,6 +269,11 @@ SUMMARY pass=17 fail=5
 1. **内置接口过 thunk 仍是坏 C++**（`aura_rt::Stringer` / `Comparable<T>` / `Iterator<T>`）：
    它们的视图是 runtime 手写的 ⇒ 需要**手写**对应的 box（或在 runtime 放模板 + CodeGen 特化）。
    本批刻意排除（判据白名单），否则会产出不存在的 `aura_rt::StringerBox`。属独立一件事。
+   → **已登记并修复为 `bug-193`**（批 11）：三个手写 box 落在 `runtime/builtin/interfaces.h`
+   （`StringerBox` / `ComparableBox<T>`）与 `runtime/builtin/iterator.h`（`IteratorBox<T>`），
+   `ifaceViewBoxCppOf` 改为「精确放行三个内置名、其余 `aura_rt::` 前缀仍 `""`」。
+   ⇒ 本条遗留**已闭环**，不再是缺口。
+   → **2026-12-13 已正式登记为 `bug-193`，并由批 11 修复。**
 2. **接口视图 × 容器装箱交叉**（`Array<Stringer>` / `Array<Any>` 含视图元素）：bug-183 §6 已列为
    后续项，本批不动。
 3. **每次过 thunk 一次 alloc**：值化是少数路径，可接受（与 `Any` 装箱同款取舍）。
@@ -276,3 +281,6 @@ SUMMARY pass=17 fail=5
    `self`」这个生成契约（`DeclGen.cpp`）。若将来改名，这里要同步 —— 已在注释标注。
 5. **跨模块接口的 box 生成在依赖模块 header 里**（随视图 struct 走）—— 已按命名推导对齐，
    但**未实测跨模块视图过 thunk**（本批探针都是同模块）。建议后续补一条跨模块探针。
+   → **2026-12-13 Lead 已补测**：`scripts/_tmp/b10v/xm/`（`xmlib.aura` + `xmmain.aura`）
+   覆盖实参装箱 + 返回值装箱两条路径，输出 `114`（7+7+100）✅；box 只生成在 `xmlib.aura.h`
+   一处，主模块引用 `aura_mod_xmlib::ShapeBox`，主模块 header 零重复定义。

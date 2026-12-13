@@ -72,6 +72,31 @@ struct Iterator {
 };
 
 // ============================================================
+// bug-193（批 11）：Iterator<T> 视图的 GC 装箱容器。
+//
+// 理由与形状同 `interfaces.h` 的 `StringerBox` / `ComparableBox`（同一批改动，三处一起）：
+//   内置接口视图是 runtime **手写**的、不经 CodeGen 的 `genInterfaceDecl`
+//   ⇒ 用户接口的 `<View>Box` 由 CodeGen 生成（bug-192），内置接口的必须在这儿手写。
+//   `Iterator<T>` 是 16B 值视图 `{ nextFn, self }`，`self` 是唯一 GC 指针且为**末字段**
+//   ⇒ desc 恰一条复合偏移 `offsetof(IteratorBox, v) + offsetof(Iterator<T>, self)`
+//   （与本文件 `:149` 的 `offsetof(Self, src_) + offsetof(Iterator<T>, self)` 同款写法，
+//    同样不抑制 `-Winvalid-offsetof` 告警）。
+// ⚠️ 命名规则必须与 `ifaceViewBoxCppOf`（src/CodeGen/TypeMap.cpp）互逆：
+//   `aura_rt::Iterator<X>` → `aura_rt::IteratorBox<X>`。
+// ⚠️ 本头是 `interfaces.h` 的**依赖**（interfaces.h:42 include 它），但两者都 include 了
+//   `../types.h`（`TypeDescriptor` 在 types.h:116）⇒ 这里无需新增 include、也不会成环。
+// ============================================================
+template <typename T>
+struct IteratorBox final : GcObject {
+  Iterator<T> v;
+  static const TypeDescriptor& desc() {
+    static const size_t _o[] = { offsetof(IteratorBox, v) + offsetof(Iterator<T>, self) };
+    static const TypeDescriptor d = { sizeof(IteratorBox), 1, _o, 0, nullptr, 0, nullptr, nullptr };
+    return d;
+  }
+};
+
+// ============================================================
 // ViewRoot — 栈上视图变量的 GC 根
 //
 // 视图含 GC 指针 self；局部视图变量用 ViewRoot 包裹，
