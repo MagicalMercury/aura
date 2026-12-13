@@ -30,21 +30,23 @@ static const size_t _errorPtrFields[] = {
     offsetof(Error, message),
     offsetof(Error, extra),
     offsetof(Error, file),      // feature-18
-    offsetof(Error, stack)      // feature-18（紧凑帧数组；无内联指针元素 ⇒ 无需 inlineArrayField）
+    offsetof(Error, stack),     // feature-18（紧凑帧数组；无内联指针元素 ⇒ 无需 inlineArrayField）
+    offsetof(Error, path)       // bug-189（外审 K）：GcString* ⇒ 必须被扫描，漏了会被 GC 回收
 };
 #pragma GCC diagnostic pop
 
 const TypeDescriptor Error::_desc = {
     sizeof(Error),
-    5,                          // feature-18：ptrFieldCount 3 → 5
+    6,                          // feature-18：3 → 5；bug-189：5 → 6（+ path）
     _errorPtrFields
 };
 
 // ── 新增：Error 构造（采集逻辑栈）+ captureLogicalStack 实现 ──
 //   （本文件本就在 `namespace aura_rt` 内，故不再嵌套重现 change.md 片段里的 namespace）
 Error::Error(GcString* k, GcString* m, GcObject* e,
-             GcString* f, int32_t l, uint32_t throwSite)
-    : kind(k), message(m), extra(e), file(f), line(l) {
+             GcString* f, int32_t l, uint32_t throwSite,
+             GcString* p)
+    : kind(k), message(m), extra(e), file(f), line(l), path(p) {
     // 档位（AURA_ERR_STACK）+ 热路径降级（按 throwSite 计数）判定；off/L1 ⇒ 零分配
     if (!shouldCaptureStack(throwSite)) { stack = nullptr; return; }
 
@@ -61,6 +63,11 @@ Error::Error(GcString* k, GcString* m, GcObject* e,
     GcRootHandle<GcString*> _hMsg(message);
     GcRootHandle<GcObject*> _hExtra(extra);
     GcRootHandle<GcString*> _hFile(file);
+    // bug-189（外审 K）：path 与 message/extra/file 同属「分配①产物 ⇒ 分配②（下行的
+    //   captureLogicalStack）窗口内可能被搬走」的形态 —— 不根化即 UAF（悬垂 GcString*）。
+    //   上面 G-8b 的通用修法只覆盖了当时存在的三字段，path 新增后必须一并接入，
+    //   否则 `throw { path = <非字面量表达式> }` 在采栈触发 GC 时 path 会指向旧地址。
+    GcRootHandle<GcString*> _hPath(path);
     stack = captureLogicalStack();
 }
 

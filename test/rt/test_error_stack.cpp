@@ -38,10 +38,14 @@ TEST(ErrorStack, LegacyTwoArgCtorStillWorks) {
     EXPECT_TRUE(e.stack == nullptr);        // 空栈 ⇒ 不分配
 }
 
-TEST(ErrorStack, DescHasFivePtrFields) {
-    EXPECT_EQ(Error::_desc.ptrFieldCount, (uint16_t)5);
+// bug-189（批 9）：`Error` 新增第 6 个 GC 指针成员 `path`（抛出点路径，README §10.1）。
+//   本用例是 **GC 扫描面的结构不变量守卫**（存在目的就是「加字段必须同步更新 desc」）⇒
+//   字段数 5→6，并按声明顺序补第 6 条偏移断言。**不是**为了让测试变绿而放宽断言：
+//   条目数、顺序、逐条 offsetof 全部照旧锁死，只是把新契约锁进来。
+TEST(ErrorStack, DescHasSixPtrFields) {
+    EXPECT_EQ(Error::_desc.ptrFieldCount, (uint16_t)6);
     // Error 继承多态基类 GcObject ⇒ 非标准布局 ⇒ 每条 offsetof 触发 -Winvalid-offsetof；
-    // 此处**局部**抑制（仅包裹本 5 条断言），不改断言内容（与 runtime/types.h 同款）。
+    // 此处**局部**抑制（仅包裹本 6 条断言），不改断言内容（与 runtime/types.h 同款）。
 #pragma GCC diagnostic push
 #pragma GCC diagnostic ignored "-Winvalid-offsetof"
     EXPECT_EQ(Error::_desc.ptrFieldOffsets[0], (size_t)offsetof(Error, kind));
@@ -49,7 +53,28 @@ TEST(ErrorStack, DescHasFivePtrFields) {
     EXPECT_EQ(Error::_desc.ptrFieldOffsets[2], (size_t)offsetof(Error, extra));
     EXPECT_EQ(Error::_desc.ptrFieldOffsets[3], (size_t)offsetof(Error, file));
     EXPECT_EQ(Error::_desc.ptrFieldOffsets[4], (size_t)offsetof(Error, stack));
+    EXPECT_EQ(Error::_desc.ptrFieldOffsets[5], (size_t)offsetof(Error, path));
 #pragma GCC diagnostic pop
+}
+
+// bug-189（批 9）：path 的构造/读取面 —— 第 7 个参数（末尾 + 默认值）必须在构造后可见，
+// 且**不传时保持 nullptr**（「未提供」与「空串」不混淆，见 bug-189 笔记的语义选择）。
+TEST(ErrorStack, PathFieldRoundTrip) {
+    // 不传第 7 参 ⇒ 默认 nullptr（既有 2 参 / 6 参调用零改动的依据）
+    Error legacy{intern_string("K"), make_string("M")};
+    EXPECT_TRUE(legacy.path == nullptr);
+
+    // 显式传 path ⇒ 构造后可见
+    GcString* p = intern_string("/tmp/x");
+    Error e{intern_string("K"), make_string("M"), nullptr, nullptr, 0,
+            kThrowSiteUnknown, p};
+    EXPECT_TRUE(e.path == p);
+
+    // 全 6 参不带 path（feature-18 形态）⇒ path 仍 nullptr
+    Error six{intern_string("K"), make_string("M"), nullptr,
+              intern_string("f.aura"), 7, kThrowSiteUnknown};
+    EXPECT_TRUE(six.path == nullptr);
+    EXPECT_EQ(six.line, 7);
 }
 
 TEST(ErrorStack, CapturesCompactFrames) {

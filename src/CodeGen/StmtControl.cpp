@@ -292,9 +292,15 @@ void CodeGenerator::genThrowStmt(std::ostream& cpp, const ThrowStmt& stmt, Funct
     if (stmt.expr) {
         if (auto* rec = dynamic_cast<const RecordExpr*>(stmt.expr.get())) {
             std::string kind, message;
+            // bug-189（外审 K）：`path` 是 Error 的第 7 个构造参数（末尾 + 默认值 nullptr）。
+            //   README §10.1 把 path 列为内置字段，此前这里**静默丢弃**它（只认 kind/message）
+            //   ⇒ `throw { kind=.., message=.., path=.. }` 的 path 丢失，而 `e.path` 又能过
+            //   Sema（ErrorSemType 万能类型、不校验字段）⇒ 卡在 g++ `has no member named 'path'`。
+            std::string path;
             for (const auto& [name, value] : rec->fields) {
                 if (name == "kind")    kind    = value ? genExpr(*value, false, c) : "???";
                 if (name == "message") message = value ? genExpr(*value, false, c) : "???";
+                if (name == "path")    path    = value ? genExpr(*value, false, c) : "???";
             }
             // 预求值 + 根化保护 kind/message（Error 浅拷贝裸指针）
             // feature-15 S7-B2（G2 B 类点 #21/#22）：根化改走帧槽；4 个消费点
@@ -318,6 +324,27 @@ void CodeGenerator::genThrowStmt(std::ostream& cpp, const ThrowStmt& stmt, Funct
                           + ".add((aura_rt::GcObject**)&_m);");
             } else {
                 writeLine(cpp, "    aura_rt::GcRootHandle<decltype(_m)> _hm(_m);");
+            }
+            // bug-189（外审 K）：path 与 _k/_m **同款**「先物化 + 根化再抛」——
+            //   path 若是非字面量表达式（变量 / 字段读 / 拼接），其产物是 GC 指针；
+            //   紧随其后的 `intern_string(sourceFile_)` 与 Error 构造体内的
+            //   `captureLogicalStack()`（分配 Array）都**可能触发 GC** ⇒ 不根化就是悬垂。
+            //   （字面量经 intern_string 全局根常驻，但这里不按表达式形态分叉 ——
+            //     一条路径覆盖两种形态，与 _k/_m 口径一致，避免以后改表达式少了根化。）
+            //   ⚠️ 只在**真有 path 字段**时才物化 + 追参：无 path 的 throw 生成
+            //     **逐字不变的 6 参调用**（第 7 参走默认值 nullptr，语义等价）⇒ 既有
+            //     产物零漂移。`pathArg` 为此处的「追加后缀」载体。
+            std::string pathArg;
+            if (!path.empty()) {
+                writeLine(cpp, "    auto _p = (" + path + ");");
+                if (g2Thr) {
+                    writeLine(cpp, "    _rf_" + std::to_string(currentFrameId_)
+                              + ".add((aura_rt::GcObject**)&_p);");
+                    pathArg = ", _p";
+                } else {
+                    writeLine(cpp, "    aura_rt::GcRootHandle<decltype(_p)> _hp(_p);");
+                    pathArg = ", _hp.get()";
+                }
             }
             // feature-18 P2：填 Error.file / Error.line（唯一自然填装点）。
             // file 用 intern_string（同字面量 intern 命中 ⇒ 零分配；全局根常驻 ⇒ 无需二次根化）。
@@ -343,10 +370,10 @@ void CodeGenerator::genThrowStmt(std::ostream& cpp, const ThrowStmt& stmt, Funct
             if (!sourceFile_.empty()) {
                 writeLine(cpp, "    auto _f = aura_rt::intern_string(\"" + escapeStringLiteral(sourceFile_) + "\");");
                 writeLine(cpp, "    throw aura_rt::Error(" + hkExpr + ", " + hmExpr + ", nullptr, _f, " +
-                               std::to_string(stmt.line) + ", " + siteExpr + ");");
+                               std::to_string(stmt.line) + ", " + siteExpr + pathArg + ");");
             } else {
                 writeLine(cpp, "    throw aura_rt::Error(" + hkExpr + ", " + hmExpr + ", nullptr, nullptr, 0, " +
-                               siteExpr + ");");
+                               siteExpr + pathArg + ");");
             }
             writeLine(cpp, "}");
         } else {

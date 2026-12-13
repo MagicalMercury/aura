@@ -281,14 +281,30 @@ struct Error : GcObject {
                                        //   nullptr = 无栈（档位 off / 热路径降级 / 空栈）
     // ────────────────────────────────────────────────────────
 
+    // ── bug-189（外审 K）新增 ───────────────────────────────
+    // README §10.1 把 `path` 列为内置字段（`throw { path = "/tmp/x" }`），但此前
+    // struct 里根本没有它 ⇒ `e.path` 能过 Sema（ErrorSemType 是万能类型、不校验字段）、
+    // 卡在 g++：`'struct aura_rt::Error' has no member named 'path'`。
+    // ⚠️ **必须放在末尾**：`types.h` 紧随本 struct 有 4 条布局护栏断言
+    //    （kind==16 / file==40 / line==48 / stack==56）。插在 message 之后会把
+    //    extra/file/line/stack 整体后移 8B ⇒ 四条断言全红。放末尾 ⇒ 既有断言零改动，
+    //    只新增一条 path==64（见下方 static_assert）。
+    // ⚠️ 它是 GcString* ⇒ **必须**进 `Error::_desc` 的 GC 扫描面（types.cpp 的
+    //    `_errorPtrFields`），否则 GC 会把这个字符串回收掉（UAF 级别）。
+    GcString* path    = nullptr;  // 抛出点路径（可选，nullptr = 未提供）
+    // ────────────────────────────────────────────────────────
+
     static const TypeDescriptor _desc;
 
     // 便捷构造（**既有 2 参调用零改动**：新增参数全带默认值）
     //   throwSite：热路径降级标识（kThrowSiteUnknown = 不参与降级；kThrowSiteNoStack = 永不解构）
+    //   path（bug-189）：抛出点路径，**第 7 个参数、末尾 + 默认值** ⇒ 既有 2 参 / 6 参
+    //     调用点零改动（CodeGen 只在 `throw { .. path = .. }` 时才追加第 7 实参）。
     //   ⚠️ 定义在 types.cpp（构造体内会采集逻辑栈）
     Error(GcString* k, GcString* m, GcObject* e = nullptr,
           GcString* f = nullptr, int32_t l = 0,
-          uint32_t throwSite = kThrowSiteUnknown);
+          uint32_t throwSite = kThrowSiteUnknown,
+          GcString* p = nullptr);
     Error() = default;
 
     ~Error() = default;
@@ -303,6 +319,9 @@ static_assert(offsetof(Error, kind)  == 16, "Error.kind must stay at offset 16")
 static_assert(offsetof(Error, file)  == 40, "Error.file must stay at offset 40");
 static_assert(offsetof(Error, line)  == 48, "Error.line must stay at offset 48");
 static_assert(offsetof(Error, stack) == 56, "Error.stack must stay at offset 56");
+// bug-189：path 加在**末尾** ⇒ 上面四条既有断言零改动；本条锁住「追加而非插入」这个
+//   决定（若有人把 path 挪到 message 之后，这里立刻红，而不是等 4 条断言一起红）。
+static_assert(offsetof(Error, path)  == 64, "Error.path must stay at offset 64 (append-only)");
 #pragma GCC diagnostic pop
 
 // ============================================================
