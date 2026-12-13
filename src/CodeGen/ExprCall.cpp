@@ -294,7 +294,12 @@ std::string CodeGenerator::genCallExpr(const CallExpr& e, bool isCoroutine,
             erasedCalleeTy = dynamic_cast<const CallableSemType*>(e.callee->inferredType);
     }
     if (erasedCallee) {
-        (void)erasedCalleeTy;
+        // bug-172：单签名 `Callable` ⇒ 把签名传给 genErasedInvoke，调用端据此按**形参**
+        //   类型打包（形参 Any 的实参必须先装箱成 Any 值）。多签名（union/multi-origin）
+        //   无唯一形参集，保持按实参自身类型打包的既有行为。
+        const FuncSemType* erasedSig = nullptr;
+        if (erasedCalleeTy && erasedCalleeTy->origins.size() == 1)
+            erasedSig = erasedCalleeTy->origins[0].get();
         std::string calleeExpr = genExpr(*e.callee, isCoroutine, c);
         // feature-20 批 8（bug-108）：载荷携带实参 SemType（`ErasedCallArg::sem`）——
         // genErasedInvoke 的装/拆箱判据（isEnumValueSemType）由它驱动，不看 C++ 名。
@@ -306,7 +311,7 @@ std::string CodeGenerator::genCallExpr(const CallExpr& e, bool isCoroutine,
             a.push_back(ErasedCallArg{ arg ? genExpr(*arg, isCoroutine, c) : "???",
                                        cppTy, arg ? arg->inferredType : nullptr });
         }
-        return genErasedInvoke(calleeExpr, a, e.inferredType);
+        return genErasedInvoke(calleeExpr, a, e.inferredType, c, erasedSig);
     }
 
     // channel 构造函数特殊处理：channel(cap) → new Channel<T>(cap)

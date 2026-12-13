@@ -1689,10 +1689,16 @@ private:
         std::string cppType;            // 实参 C++ 类型（mapSemType 产物；空 = 不可得）
         const SemType* sem = nullptr;   // Sema 推断的实参类型（判据同源输入；可空）
     };
+    // bug-172：`c` = 当前函数生成上下文（Any 形参位的实参装箱要 genAnyBoxing）；
+    //   `calleeSig` = 被调 `Callable` 的**唯一**签名（`origins.size()==1` 时非空）——
+    //   调用端必须按**形参**类型打包（形参 Any ⇒ 实参先装箱成 Any 值，走 Ptr 槽的
+    //   `Optional<Any>*` 容器），否则与 `__adapt` 的按形参解箱不匹配。
     [[nodiscard]] std::string genErasedInvoke(
         const std::string& calleeText,
         const std::vector<ErasedCallArg>& args,
-        const SemType* retTy);
+        const SemType* retTy,
+        FunctionGenContext& c,
+        const FuncSemType* calleeSig = nullptr);
     // 判断 callee Identifier 是否为 CallableErased 值变量（根化类型表查 C++ 类型）
     [[nodiscard]] bool calleeVarIsErased(const std::string& calleeName) const;
     // 具名函数 C++ 调用名（直呼名；泛型/内建映射同 genCallExpr 约定）

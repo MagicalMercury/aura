@@ -50,11 +50,15 @@ TEST(SemaTypes, UseBeforeDecl) {
     EXPECT_TRUE(hasErrorContaining(diag, "undefined identifier 'x'"));
 }
 
-TEST(SemaTypes, ShadowingAllowed) {
-    // 同作用域重声明与嵌套遮蔽均允许（无错误）
+TEST(SemaTypes, SameScopeRedeclRejected) {
+    // bug-182（业主 2026-12-13 裁定 (a)）：**同作用域**重复声明 ⇒ 编译期报错。
+    //   语言语义收紧：只允许**跨作用域遮蔽**（见下方 NestedScopeShadow），
+    //   因为同层重声明必然生成 `int32_t x = 1; GcString* x = "s";` ⇒ g++ 编不过。
+    //   （本用例原名 ShadowingAllowed，断言「无错误」已按裁定重写，未注释。）
     Aura::DiagnosticEngine diag;
     analyzeSource("fun main(io: Io) { let x = 1; let x = \"s\"; io.println(x) }", diag);
-    EXPECT_FALSE(diag.hasErrors());
+    EXPECT_TRUE(diag.hasErrors());
+    EXPECT_TRUE(hasErrorContaining(diag, "duplicate declaration of 'x'"));
 }
 
 TEST(SemaTypes, NestedScopeShadow) {

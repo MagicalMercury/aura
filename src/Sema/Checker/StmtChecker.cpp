@@ -158,7 +158,7 @@ void SemAnalyzer::checkLetDecl(const LetDecl& decl) {
             // （`let a, a = f()` / 与本作用域既有变量重名）
             //   ⚠️ 只在**引述展开**产物上报：语言允许用户手写同作用域 shadowing
             //   （test/sema/test_sema_types.cpp 的 SemaTypes.ShadowingAllowed 锁定）。
-            if (!symtab_.define(std::move(sym)) && decl.fromQuote)
+            if (!symtab_.define(std::move(sym)))
                 error(decl, "duplicate declaration of '" + decl.names[i]
                       + "' in the same scope; rename one of them");
         }
@@ -181,9 +181,9 @@ void SemAnalyzer::checkLetDecl(const LetDecl& decl) {
         //   同一条 checkLetDecl ⇒ 此处一并覆盖（不是 ExpandConst 的独立缺口）。
         //   ⚠️ 作用域天然隔离：for/if/while 体各有块作用域，`#Q` 在循环体内展开时
         //     每轮/每次都是**新 scope**（Sema 只静态检查一次）⇒ 不会误杀。
-        //   ⚠️ 只对**引述展开**产物报（`decl.fromQuote`）：语言允许用户手写同作用域
-        //     shadowing（SemaTypes.ShadowingAllowed 锁定），报用户代码会误杀。
-        if (!symtab_.define(std::move(placeholder)) && decl.fromQuote)
+        //   ⚠️ bug-182（业主裁定 (a)）：**同层**重声明一律报错（不再只限引述产物）——
+        //     跨作用域遮蔽仍允许：`Scope::define` 本来就只查当前这一层。
+        if (!symtab_.define(std::move(placeholder)))
             error(decl, "duplicate declaration of '" + decl.name
                   + "' in the same scope; rename one of them");
     }
@@ -319,7 +319,7 @@ void SemAnalyzer::checkConstDecl(const ConstDecl& decl) {
             sym.type = rs->fields[i].type ? rs->fields[i].type->clone()
                                           : ErrorSemType::make();
             // bug-177：与 checkLetDecl 的解构位同款去重（仅引述展开产物）
-            if (!symtab_.define(std::move(sym)) && decl.fromQuote)
+            if (!symtab_.define(std::move(sym)))
                 error(decl, "duplicate declaration of '" + decl.names[i]
                       + "' in the same scope; rename one of them");
         }
@@ -400,9 +400,10 @@ void SemAnalyzer::checkConstDecl(const ConstDecl& decl) {
     sym.name = decl.name;
     sym.type = inferredType->clone();
     if (decl.initializer && enumValueRootOf(decl.initializer.get())) sym.readOnly = true;
-    // bug-177：同作用域重复声明 ⇒ 报诊断（`define` 的 false 返回值此前被忽略）
-    //   仅限**引述展开**产物（`decl.fromQuote`）：用户手写 shadowing 合法。
-    if (!symtab_.define(std::move(sym)) && decl.fromQuote)
+    // bug-177/182：同作用域重复声明 ⇒ 报诊断（`define` 的 false 返回值此前被忽略）。
+    //   bug-182 起**不再**只限引述产物：业主裁定「同作用域重声明报错、跨作用域遮蔽允许」，
+    //   判据由 `Scope::define` 的「只查当前一层」天然给出。
+    if (!symtab_.define(std::move(sym)))
         error(decl, "duplicate declaration of '" + decl.name
               + "' in the same scope; rename one of them");
     auto* stored = symtab_.lookup(decl.name);

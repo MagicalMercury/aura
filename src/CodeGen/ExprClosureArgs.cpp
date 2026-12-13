@@ -35,6 +35,59 @@ bool erasedIsPtrCpp(const std::string& t) {
     if (t == "void" || t == "aura_rt::NoneType") return false;
     return true;   // 其余一律 GC 指针（T*/Optional*/Variant*/CallableObj*/auto 保守为指针）
 }
+// ============================================================
+// bug-172（2026-12-13，业主裁定「继续修」）：`Any` 是**纯值**，不能走 Ptr 槽
+// ------------------------------------------------------------
+// 根因：本文件 `erasedIsPtrCpp` 的末行「其余一律 GC 指针」把
+//   `aura_rt::reflect::Any`（24B 值结构体，`struct Any { const TypeInfo*; union v; Kind; }`，
+//   **不继承 GcObject**）判成指针 ⇒ `static_cast<GcObject*>(Any值)` 坏 C++。
+//
+// **方案 A（装箱保真，本实现）**：把整个 `Any` 值装进 `Optional<Any>*`
+//   （GC 堆对象，`Optional<Any>::desc()` 有 kind-aware 的 `anySlotOffsets` 扫描），
+//   Ptr 槽承载该容器指针 ⇒ `type_` 与 `kind` 完整往返，A2「定型后 type_ 固定」不被破坏。
+//   代价：每次经 thunk 一次 alloc（值化是少数路径，可接受）。
+//   ⚠️ 曾考虑 `AnyBox : GcObject`，但那要动 GC desc / GcPtrLayout 注册 ⇒ 风险远大于收益。
+//
+// GC 安全（务必按此顺序，否则 compact 会留旧地址）：
+//   ① 取出 `Any` 值；② 只在该值的 kind 是 Ptr 时把 `v.p` 放进 `GcObject*` 局部量并**立即根化**
+//   （根槽 = 那个局部量本身）；③ alloc（make_none）期间 GC 会改写该局部量；
+//   ④ alloc 之后**无 GC 点**，把更新后的指针写回 `__av.v.p` 再赋值进容器。
+//   —— 不能直接 `make_optional<Any>(__av)`：形参值拷贝发生在 alloc **之前**，
+//      alloc 移动对象后形参里是旧地址。
+// ============================================================
+std::string anyBoxToCallArg(const std::string& expr) {
+    std::string s;
+    s += "[&]() -> aura_rt::CallArg {\n";
+    s += "            aura_rt::reflect::Any __av = (" + expr + ");\n";
+    s += "            aura_rt::Optional<aura_rt::reflect::Any>* __ab;\n";
+    // ⚠️ **只在 Ptr 通道**碰 union 成员：`v` 是 union，对 I64/F64 写 `v.p` 会把
+    //    `v.i`/`v.f` 覆盖成 0（实测：`f(5)` 的装箱因此退化成 Any{I64, 0}）。
+    s += "            if (__av.kind == aura_rt::reflect::Any::Kind::Ptr) {\n";
+    s += "                aura_rt::GcObject* __ap = __av.v.p;\n";
+    s += "                aura_rt::GcRootHandle<aura_rt::GcObject*> __ag(__ap);\n";
+    s += "                __ab = aura_rt::make_none<aura_rt::reflect::Any>();\n";
+    s += "                __av.v.p = __ap;             // alloc 后的新地址（此后无 GC 点）\n";
+    s += "            } else {\n";
+    s += "                __ab = aura_rt::make_none<aura_rt::reflect::Any>();\n";
+    s += "            }\n";
+    s += "            __ab->has_value_ = true;\n";
+    s += "            __ab->value_ = __av;\n";
+    s += "            return aura_rt::CallArg::of(static_cast<aura_rt::GcObject*>(__ab));\n";
+    s += "        }()";
+    return s;
+}
+// `Any` 的 CallArg → `Any` 值（`Optional<Any>* → unwrap()`，unwrap 按值返回）
+std::string anyUnboxFromCallArg(const std::string& slot) {
+    std::string s;
+    s += "[&]() -> aura_rt::reflect::Any {\n";
+    s += "            auto* __bo = static_cast<aura_rt::Optional<aura_rt::reflect::Any>*>("
+       + slot + ".v.p);\n";
+    s += "            aura_rt::reflect::Any __rv{};\n";
+    s += "            if (__bo && __bo->has_value_) __rv = __bo->unwrap();\n";
+    s += "            return __rv;\n";
+    s += "        }()";
+    return s;
+}
 //   Scheme B 批 1（bug-141 遗留）：又加了一个 `isInlineU` 形参 —— 语义是「该值是
 //   **纯值变体 union**（`aura_rt::ValueVariant<Ts...>`，≤16 字节、无 GC 指针）」。
 //   同样必须由调用点用**同一个 SemType** 算出（`isErasedInlineU(sem)`，CodeGen 成员），
@@ -52,6 +105,8 @@ std::string erasedKindName(const std::string& t, bool isEnum, bool isInlineU) {
 // ⚠️ inlineU 分支要求 `expr` 是**左值**（取地址）：调用点必须先物化临时变量。
 std::string erasedArgToCallArg(const std::string& cppTy, const std::string& expr,
                                bool isEnum, bool isInlineU) {
+    // bug-172：`Any` 纯值 → 装箱进 Optional<Any>* 走 Ptr 槽（保 type_/kind 完整）
+    if (cppTy == "aura_rt::reflect::Any") return anyBoxToCallArg(expr);
     if (isInlineU)
         return "aura_rt::CallArg::ofInline(&(" + expr + "), sizeof(" + cppTy + "))";
     if (isEnum) return "(int64_t)((" + expr + ")._tag)";
@@ -62,6 +117,8 @@ std::string erasedArgToCallArg(const std::string& cppTy, const std::string& expr
 // 适配函数内：CallArg 槽值 → 目标形参 C++ 值
 std::string erasedSlotToParam(const std::string& cppTy, const std::string& slot,
                               bool isEnum, bool isInlineU) {
+    // bug-172：`Any` 形参 ← Optional<Any>* 容器解箱（与 anyBoxToCallArg 配套）
+    if (cppTy == "aura_rt::reflect::Any") return anyUnboxFromCallArg(slot);
     // Scheme B 批 1：内联槽按 T 尺寸 memcpy 出值（`inlineAs` 内有 static_assert ≤16）
     if (isInlineU) return "aura_rt::inlineAs<" + cppTy + ">(" + slot + ")";
     if (isEnum) return cppTy + "{static_cast<" + cppTy + "::_Tag>(" + slot + ".v.i)}";
@@ -77,6 +134,9 @@ std::string erasedRetToCallArg(const std::string& retCpp, const std::string& cal
                                bool isEnum, bool isInlineU) {
     if (retCpp == "void" || retCpp == "aura_rt::NoneType")
         return call + ";\n" + std::string(10, ' ') + "return aura_rt::CallArg::none();";
+    // bug-172：`Any` 返回值 → 装箱进 Optional<Any>*（保真 type_/kind），Ptr 槽承载
+    if (retCpp == "aura_rt::reflect::Any")
+        return "return " + anyBoxToCallArg(call) + ";";
     // Scheme B 批 1：纯值变体 union ⇒ 先物化（ofInline 要取地址），再内联拷贝
     if (isInlineU)
         return "auto __rv = (" + call + ");\n" + std::string(10, ' ')
@@ -91,6 +151,8 @@ std::string erasedRetToCallArg(const std::string& retCpp, const std::string& cal
 // 调用端：invokeErased 返回 CallArg → 期望 C++ 返回类型
 std::string erasedResultUnpack(const std::string& retCpp, const std::string& var,
                                bool isEnum, bool isInlineU) {
+    // bug-172：`Any` 期望返回 ← Optional<Any>* 容器解箱（与 anyBoxToCallArg 配套）
+    if (retCpp == "aura_rt::reflect::Any") return anyUnboxFromCallArg(var);
     if (isInlineU) return "aura_rt::inlineAs<" + retCpp + ">(" + var + ")";
     if (isEnum) return retCpp + "{static_cast<" + retCpp + "::_Tag>(" + var + ".v.i)}";
     if (retCpp == "int32_t") return "(int32_t)(" + var + ".v.i)";
@@ -539,7 +601,9 @@ std::string CodeGenerator::iteratorElemCppOf(const SemType* iteratorType,
 std::string CodeGenerator::genErasedInvoke(
     const std::string& calleeText,
     const std::vector<ErasedCallArg>& args,
-    const SemType* retTy) {
+    const SemType* retTy,
+    FunctionGenContext& c,
+    const FuncSemType* calleeSig) {
     std::string retCpp;
     if (retTy && !dynamic_cast<const NoneSemType*>(retTy))
         retCpp = mapSemType(*retTy);
@@ -568,6 +632,30 @@ std::string CodeGenerator::genErasedInvoke(
             const std::string cv = "__cv_" + std::to_string(n) + "_" + std::to_string(i);
             oss << indentStr() << "auto " << cv << " = (" << args[i].text << ");\n";
             packs.push_back(erasedArgToCallArg(cppTy, cv, false, true));
+            continue;
+        }
+        // ============================================================
+        // bug-172：**形参是 `Any`** 时，调用端必须先把实参装箱成 `Any` **值**，
+        //   再走 `anyBoxToCallArg`（Ptr 槽承载 `Optional<Any>*` 容器）。
+        //   否则实参按自身类型打包（`f(5)` ⇒ I64 槽），而 `__adapt` 按形参 Any
+        //   期望 Ptr 槽 ⇒ 运行期 `callable expects (…Any…), got mismatched arguments`。
+        //   ⚠️ 判据只能用**形参**类型（`calleeSig`）；`args[i].cppType` 是实参类型，
+        //      两者在有装箱带时必然不同。
+        // ============================================================
+        if (calleeSig && i < calleeSig->paramTypes.size() && calleeSig->paramTypes[i]
+            && mapSemType(*calleeSig->paramTypes[i]) == "aura_rt::reflect::Any") {
+            std::string anyVal;
+            if (auto* as = dynamic_cast<const AnySemType*>(args[i].sem)) {
+                const SemType* inner = as->inner.get();
+                while (auto* a2 = dynamic_cast<const AnySemType*>(inner)) inner = a2->inner.get();
+                // inner 空 = 实参本就是动态 Any 值 ⇒ 透传（防双层装箱，同 genAnyParamBoxing）
+                anyVal = inner ? genAnyBoxing(*inner, args[i].text, c) : args[i].text;
+            } else if (args[i].sem) {
+                anyVal = genAnyBoxing(*args[i].sem, args[i].text, c);
+            } else {
+                anyVal = args[i].text;   // 防御：类型缺失 ⇒ 原样（Sema 应已拦住）
+            }
+            packs.push_back(anyBoxToCallArg(anyVal));
             continue;
         }
         if (const bool isEnum = isEnumValueSemType(args[i].sem); !isEnum && erasedIsPtrCpp(cppTy) && !cppTy.empty() && cppTy != "auto") {

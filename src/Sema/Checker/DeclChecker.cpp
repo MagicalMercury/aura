@@ -508,9 +508,9 @@ void SemAnalyzer::declareDecl(const Decl& decl) {
         //   引述声明位展开两次（`#D` `#D`）走的正是这条注册。
         //   ⚠️ 只对**函数**加：方法符号以裸名登记、不同 receiver 的同名方法合法
         //      （Scope::define 对同种类直接 false）⇒ 方法位加查重会误杀，不在本条范围。
-        //   ⚠️ 只对**引述展开**产物报（`f->fromQuote`）：用户手写同模块同名函数本应也报，
-        //      但那会改变现有「先到先得」行为、影响面未评估 ⇒ 本批只锁引述触发面。
-        if (!symtab_.defineGlobal(std::move(sym)) && f->fromQuote)
+        //   ⚠️ bug-182 起**不再**只限引述产物：同模块同名函数（用户手写或引述展开）
+        //      一律报错 —— 它们都会生成 `redefinition` 坏 C++。
+        if (!symtab_.defineGlobal(std::move(sym)))
             error(*f, "duplicate function '" + f->name
                   + "' in the same module; rename one of them");
         return;
