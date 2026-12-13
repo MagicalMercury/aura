@@ -256,3 +256,54 @@ TEST(SemaModules, CrossModuleRecordUnknownMethodE013) {
     EXPECT_TRUE(hasErrorContaining(diag, "has no method 'fly'"));
     std::filesystem::remove_all(dir);
 }
+
+// ============================================================
+// bug-194（批 12）：跨模块同名方法 —— 主模块给**导入类型**再声明一个同名方法。
+//
+// 修前：Sema 零诊断，漏到 g++
+//   `error: definition of 'int32_t aura_mod_xlib::Pair::dup()' is not in namespace enclosing
+//    'aura_mod_xlib::Pair' [-fpermissive]`
+// （那条错比「重名」晦涩得多，用户猜不到病因）。
+//
+// 修法：查重表 `recordMethodNames_` 不再在 buildTypeMethods 清空，改由 importExports
+//   **在 analyze 之前**把导入的方法名填进去（键 = exports.methods 的原始 canonicalName，
+//   不是 alias 改写后的 qkey —— 查重侧 recordTypeKey() 返回的就是 canonicalName）。
+//
+// 本用例用**无 alias** 导入（裸名 `Pair` 可见）：alias 导入下裸名不可见
+// （`fun peek(p: Pair)` 报 `undefined type 'Pair'`）且 receiver 语法不接受限定名
+// （`fun (self xl.Pair)` 报 `expected ')'`）⇒ alias 形态当前**不可构造**，见 bug-194 笔记。
+// ============================================================
+TEST(SemaModules, CrossModuleDuplicateMethodRejected) {
+    auto dir = modTempDir();
+    writeModAura(dir, "xlib.aura",
+        "pub type Pair = { a: int }\n"
+        "pub fun (self Pair) dup() -> int { return 1 }\n");
+    std::string entry = writeModAura(dir, "xmain.aura",
+        "import \"xlib.aura\"\n"
+        "fun (self Pair) dup() -> int { return 2 }\n"
+        "fun main(io: Io) { let p: Pair = { a = 1 }; let r = p.dup() }\n");
+    Aura::DiagnosticEngine diag;
+    bool ok = analyzeFile(entry, diag);
+    EXPECT_FALSE(ok);
+    EXPECT_TRUE(hasErrorContaining(diag, "duplicate method 'dup' on type 'Pair'"));
+    EXPECT_EQ(diag.errorCount(), 1);   // 同一重名**只报一条**（红线 3）
+    std::filesystem::remove_all(dir);
+}
+
+// 反向断言：**不同 receiver** 上同名方法跨模块必须仍合法
+//（与上一条同批次，防「跨模块一律查重」的过度收紧误伤）。
+TEST(SemaModules, CrossModuleSameMethodNameDifferentReceiverOk) {
+    auto dir = modTempDir();
+    writeModAura(dir, "xlib.aura",
+        "pub type Pair = { a: int }\n"
+        "pub fun (self Pair) dup() -> int { return 1 }\n");
+    std::string entry = writeModAura(dir, "xmain.aura",
+        "import \"xlib.aura\"\n"
+        "pub type Mine = { b: int }\n"
+        "fun (self Mine) dup() -> int { return 3 }\n"
+        "fun main(io: Io) { let p: Pair = { a = 1 }; let r = p.dup() }\n");
+    Aura::DiagnosticEngine diag;
+    bool ok = analyzeFile(entry, diag);
+    EXPECT_TRUE(ok);
+    std::filesystem::remove_all(dir);
+}

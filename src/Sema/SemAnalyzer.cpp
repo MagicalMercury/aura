@@ -429,6 +429,26 @@ void SemAnalyzer::importExports(const std::string& alias, const ModuleExports& e
             qsigs.push_back(std::move(q));
         }
         importedMethods_[qkey] = std::move(qsigs);
+        // ============================================================
+        // bug-194（批 12）：导入的方法名也要参与「同一 receiver 上同名方法」查重。
+        //   病因：批 8（L3）的查重表 `recordMethodNames_` 只填**本模块声明**，而跨模块方法
+        //   早已在 `importedMethods_` 里却从不参与查重 ⇒ 主模块给导入类型再声明一个同名
+        //   方法时 Sema 静默，漏到 g++
+        //     `definition of 'int32_t aura_mod_xlib::Pair::dup()' is not in namespace
+        //      enclosing 'aura_mod_xlib::Pair' [-fpermissive]`
+        //
+        //   ⚠️ **键必须用 `key`，不能用上面的 `qkey`**：`qkey` 在 alias 场景被拼成
+        //      `alias + "::" + key`（如 `xl::xlib::Pair`），而查重侧 `recordTypeKey()`
+        //      （DeclChecker.cpp:172）返回的是 `RecordSemType::canonicalName`（`xlib::Pair`）
+        //      ⇒ 用 qkey 预填会让 `import "xlib.aura" as xl` 这类**别名导入**全部漏检。
+        //      `key` 本身就来自 `exports.methods`（SemAnalyzer.cpp 的 extractExports，
+        //      键 = `rec->canonicalName`）⇒ 与 recordTypeKey **同源**，alias 与否都一致。
+        //
+        //   ⚠️ 这里**不报错**、只登记：真正的诊断在 `buildTypeMethods`
+        //      （`recordMethodNames_[key].insert(m->name)` 失败才报），保证同一重名**只报一条**。
+        //      重复 import 同一模块（多个 alias）时 set::insert 幂等，不会产生副作用。
+        // ============================================================
+        for (auto& s : sigs) recordMethodNames_[key].insert(s.name);
     }
     // 注册 import 别名本身（供 inferMethodCall 检测命名空间调用）
     if (!alias.empty()) {

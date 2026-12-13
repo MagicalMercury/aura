@@ -186,7 +186,21 @@ std::string SemAnalyzer::recordTypeKey(const std::string& receiverType) const {
 // 构建 receiverType → 方法签名映射（接口结构匹配数据源）
 void SemAnalyzer::buildTypeMethods(const Program& program) {
     typeMethods_.clear();
-    recordMethodNames_.clear();   // 批 8 T4：同生命周期（每模块一遍）
+    // bug-194（批 12）：`recordMethodNames_` **不再 clear** —— 它是一张**纯累积**的查重表，
+    //   跨模块已存在的方法名由 `importExports` 在 **analyze 之前**注入（见 SemAnalyzer.cpp
+    //   的 `for (auto& [key, sigs] : exports.methods)` 循环），这里一清就把导入名全丢了
+    //   ⇒ 主模块给导入类型再声明同名方法时 Sema 静默，漏到 g++
+    //     `definition of 'int32_t aura_mod_xlib::Pair::dup()' is not in namespace enclosing
+    //      'aura_mod_xlib::Pair' [-fpermissive]`
+    //   —— 那条错比「重名」晦涩得多，用户根本猜不到病因。
+    //
+    // ⚠️ 与 `recordImplIfaces_`（本文件 :258-261）**完全同款**的既有设计：
+    //   「**不 clear** + 依赖 importExports 在 analyze 前注入」。
+    //   前提是「**每模块一个 SemAnalyzer 实例、analyze 只调用一次**」——
+    //   该前提由 main.cpp:553-575 的 runSemaModule 保证（每模块 make_unique + 单次 analyze）。
+    //   ⇒ 不存在「同一模块被 analyze 两次 ⇒ 自己和自己重名误报」的路径。
+    // ⚠️ 与 `typeMethods_` 的 clear **不同**：后者只装本模块声明、供接口结构匹配，
+    //   跨模块的方法签名走 `importedMethods_`（另有 findRecordMethod 的回退链），清了才对。
     for (auto& d : program.decls) {
         if (isComptimeDecl(*d)) continue;   // feature-21：`#` 接收者方法不进接口结构匹配数据
         if (auto* m = dynamic_cast<const MethodDecl*>(d.get())) {
