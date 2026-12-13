@@ -540,7 +540,7 @@ fun main(io: Io) {
 
 - 类型名**非限定**（`Type` / `Field` / `Method` / `Entry` / `Any` / `Config`），与 `Io` / `Path` 同风格；
 - 类型可见性：**同模块优先 → 跨模块 `pub` → 多 `pub` 报歧义**；
-- `Any` 是运行期值（不是视图），Phase 8 起承载**四类**：`int` / `bool`（`I64`）、`float`（`F64`）、`string`（`Ptr` + `type == string`）、record / list 等 GC 指针（`Ptr`）；读取面 `as_int()` / `as_float()` / `as_string()` 按 kind 取值、**不跨 kind 转换**（record 指针在 Aura 侧暂只经 `type().kind()` / `type().name()` 判类）；
+- `Any` 是运行期值（不是视图），Phase 8 起承载**四类**：`int` / `bool`（`I64`）、`float`（`F64`）、`string`（`Ptr` + `type == string`）、record / list 等 GC 指针（`Ptr`）；读取面 `as_int()` / `as_float()` / `as_string()` 按 kind 取值，**不做跨 kind 转换 —— 跨 kind 读取抛 `TypeError`**（不静默返回 `0` / 空串；record 指针在 Aura 侧暂只经 `type().kind()` / `type().name()` 判类）；
 - **零成本**：不 `import reflect` 时不发射任何注解表（`kAnnotTable`）。
 
 ### 17.6.6 `#where` 的 `by #f` 谓词（Phase 5c）
@@ -559,7 +559,27 @@ fun (self P) four(a: int, b: int, c: int, d: int) { }    // 4 个参数 ⇒ 编�
 
 - 谓词在**挂载时**调用，收 `#reflect.Target`、必须返回 `bool`；
 - `Target`：`name`（fun=`f`；method=`P.m`）、`kind`（`fun`/`method`/`record`/`interface`）、`params: [ParamSpec]`（`name`/`type`/`has_default`）；
-- 谓词里可用 `#reflect.target()`（当前挂载点）与 `#reflect.metadata()`（当前声明已挂的 `Metadata{annotator, config}`，`config.get("字段")` 取原值文本）；
+- 谓词里可用 `#reflect.target()`（当前挂载点）与 `#reflect.metadata()`；
+  **`#reflect.metadata()` 返回一个列表 `[Metadata]`** —— 当前声明已挂的**全部**元数据（按挂载表序，**含当前注解自身**），
+  元素为 `Metadata{annotator, config}`，`config.get("字段")` 取原值文本。
+  一个声明可以叠挂多条元数据（见 §17.6.2），所以它**是列表、不是单值**；读取时**必须先取元素**：
+
+  ```aura
+  #fun has_tag(t: #reflect.Target) -> bool {
+      for m in #reflect.metadata() {
+          if m.annotator == "Tag" {
+              if m.config.get("tag") == "ok" {
+                  return true
+              }
+          }
+      }
+      return false
+  }
+  ```
+
+  > ⚠️ 别假设「目标注解就是 `[0]`」：列表**含当前注解自身**，且表序不保证按书写顺序
+  > （实测 `#Tag{...} #API{}` 挂在同一方法上时，`ms[0]` 是 `API` 自己、`Tag` 在 `ms[1]`）。
+  > 按 `annotator` 遍历匹配才稳。
 - 失败给**一条**带原因诊断：`metadata 'API' cannot be mounted here: 'by #small_params' predicate returned false`；
 - `#reflect.target()`/`#reflect.metadata()` 只在谓词求值期间可用，其它位置报 `'#reflect.target' is only available during mount evaluation`；
 - 泛型侧的 `by #f`（收 `#reflect.Type`）**✅ Phase 7 已实现**：谓词在**实例化点**调用，返回值视为该界的判定；失败报 `constraint 'by #f' returned false for 'Y'`（`Y` 是实参类型名）。
