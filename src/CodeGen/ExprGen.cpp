@@ -822,7 +822,19 @@ std::string CodeGenerator::genRecordExpr(const RecordExpr& e, bool isCoroutine, 
         }
         return "";
     };
-    if (std::string recType = getCanonical(); !recType.empty()) {
+    // ============================================================
+    // bug-167（2026-12-13，外审 BUG-I）：聚合字面量内联构造**导入类型**时发射裸名。
+    //
+    // 现象：`type Box = { p: Pt }` + `let b: Box = { p = { x = 3 } }`（Pt 来自 import）
+    //   ⇒ 内层 record 字面量的 IIFE 发 `([&]() -> Pt* { … gc_alloc<Pt>(&Pt::_desc) … })`
+    //   ⇒ g++ `'Pt' does not name a type`。
+    // 对照（同一文件、同样导入类型，却是对的）：局部变量声明走 `recordCppName` ⇒
+    //   `aura_mod_ct_lib::Pt* p_raw = gc_alloc<aura_mod_ct_lib::Pt>(…)`（bug-158 修过）。
+    // 修法：本函数的类型名同样过 `recordCppName`（**单源**，不另写未限定路径）。
+    //   `recordCppName` 对「canonicalName 已含 `::`」（别名 import 的 `lib::Pt`）原样返回，
+    //   对本模块 record（`registeredTypes_` 命中）也原样返回 ⇒ 既有产物逐字节不变。
+    // ============================================================
+    if (std::string recType = recordCppName(getCanonical()); !recType.empty()) {
         int idx = recordAllocCounter_++;
         std::string var = "_rec_" + std::to_string(idx);
         std::ostringstream oss;

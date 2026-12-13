@@ -1,6 +1,7 @@
 #include "CodeGen.h"
 #include "../Sema/BuiltinRegistry.h"
 #include <algorithm>
+#include <regex>
 #include <set>
 #include <sstream>
 #include <utility>
@@ -656,6 +657,104 @@ void CodeGenerator::genIfaceAdapter(std::ostream& h,
     h << "  }\n";
     h << "};\n\n";
     ifaceTypeMap_ = std::move(savedTypeMap);
+}
+
+// ============================================================
+// bug-170（2026-12-13，外审 BUG-P）：**导入接口**版适配器生成
+//
+// 场景：本模块 `type Circ = { r: int }` + `fun (self Circ impl Shape) area()`，`Shape` 来自
+//   import。`interfaceImplementations_` 已登记（本地 impl），调用点发射
+//   `gcConstruct<CircShape>(&CircShape::desc(), _ar)`，但 `allIfaces_` 只装本模块 AST 接口
+//   + 内置接口 ⇒ 适配器从未生成 ⇒ g++ `'CircShape' was not declared in this scope`。
+//
+// 产物模板与 `genIfaceAdapter`（AST 版）**逐段同构**，差别只有两处来源：
+//   · 基类型（视图类型）：`mapSemType(InterfaceSemType)`（已含 `aura_mod_x::` 前缀与泛型实参）
+//   · 方法签名：`mapSemType(SemType)` + 裸泛型词替换（AST 版走 `mapIfaceType(TypeExpr)`）
+// 这也是为什么 170 必须**另开入口**而不能塞进 `allIfaces_`：导入接口在本单元没有 AST。
+// ============================================================
+void CodeGenerator::genIfaceAdapterFromSemType(
+        std::ostream& h, const std::string& recordName,
+        const InterfaceSemType& iface,
+        const std::vector<std::string>& ifaceTypeParams) {
+    // 内置接口（Iterator/Stringer/Comparable）在 `allIfaces_` 里已由 AST 版覆盖
+    // （BuiltinRegistry::auraiInterfaces 装填）⇒ 本入口不重复处理。
+    if (iface.name == "Iterator" || iface.name == "Stringer" || iface.name == "Comparable")
+        return;
+    const std::string adapterName = safeName(recordName) + iface.name;
+    h << "struct " << safeName(recordName) << ";\n";
+
+    // ① 泛型形参名 → 实例 C++ 类型（实参串来自 interfaceImplementations_，Sema 物化过）
+    std::vector<std::string> ifaceArgs;
+    if (auto recIt = interfaceImplementations_.find(recordName);
+        recIt != interfaceImplementations_.end()) {
+        if (auto ifIt = recIt->second.find(iface.name); ifIt != recIt->second.end())
+            ifaceArgs = ifIt->second;
+    }
+    std::map<std::string, std::string> tmap;
+    for (size_t i = 0; i < ifaceTypeParams.size() && i < ifaceArgs.size(); ++i)
+        tmap[ifaceTypeParams[i]] = ifaceArgs[i];
+
+    std::string baseType = mapSemType(iface);        // `aura_mod_x::Shape`（泛型带实参）
+    if (baseType.empty()) baseType = iface.name;
+
+    // ② 签名映射：mapSemType 之后再按 tmap 做**裸词**替换（导出表里的签名是声明时形态，
+    //    泛型接口的方法参数可能仍含裸 `T`）。
+    //    ⚠️ 不用 `ExprCall.cpp` / `ExprMethodCall.cpp` 里那两份 static `replaceBareToken`
+    //    （各自定义在匿名/文件作用域，本 TU 不可见）；也不在此再抄第三份 ——
+    //    这里需要的是「整词替换」，用 `\b` 词边界正则即可，且只在适配器生成时跑几次。
+    auto mapSigType = [&](const SemType* t) -> std::string {
+        if (!t) return "void";
+        std::string r = mapSemType(*t);
+        if (r.empty()) return "auto";
+        for (const auto& [g, cpp] : tmap) {
+            if (g.empty()) continue;
+            const std::regex re("\\b" + g + "\\b");
+            r = std::regex_replace(r, re, cpp);
+        }
+        if (r == "aura_rt::NoneType") r = "void";
+        return r;
+    };
+    // 跳过判据与 AST 版同源：默认方法 / CppBridge 方法不为视图贡献 Fn 字段。
+    std::vector<const InterfaceSemType::MethodSig*> emit;
+    for (const auto& m : iface.methods) {
+        if (m.hasDefault || m.hasCppImpl) continue;
+        emit.push_back(&m);
+    }
+
+    h << "struct " << adapterName << " final : aura_rt::GcObject {\n";
+    h << "  " << safeName(recordName) << "* owner;\n";
+    h << "  explicit " << adapterName << "(" << safeName(recordName) << "* o) : owner(o) {}\n";
+    for (const auto* m : emit) {
+        h << "  static " << mapSigType(m->returnType.get()) << " " << m->name
+          << "Fn(aura_rt::GcObject* self";
+        for (size_t i = 0; i < m->paramTypes.size(); ++i)
+            h << ", " << mapSigType(m->paramTypes[i].get()) << " _p" << i;
+        h << ") {\n";
+        h << "    return static_cast<" << adapterName << "*>(self)->owner->"
+          << m->name << "(";
+        for (size_t i = 0; i < m->paramTypes.size(); ++i) {
+            if (i > 0) h << ", ";
+            h << "_p" << i;
+        }
+        h << ");\n";
+        h << "  }\n";
+    }
+    // view()：聚合初始化，字段顺序 = 纯虚方法 Fn 声明序 + self
+    std::string viewFields;
+    for (const auto* m : emit) {
+        if (!viewFields.empty()) viewFields += ", ";
+        viewFields += "&" + m->name + "Fn";
+    }
+    h << "  static " << baseType << " view(" << adapterName << "* o) {\n";
+    h << "    return {" << viewFields << (viewFields.empty() ? "o" : ", o") << " };\n";
+    h << "  }\n";
+    h << "  static const aura_rt::TypeDescriptor& desc() {\n";
+    h << "    static const size_t _o[] = { offsetof(" << adapterName << ", owner) };\n";
+    h << "    static const aura_rt::TypeDescriptor d = { sizeof(" << adapterName
+      << "), 1, _o, 0, nullptr, 0, nullptr, nullptr };\n";
+    h << "    return d;\n";
+    h << "  }\n";
+    h << "};\n\n";
 }
 
 } // namespace Aura

@@ -251,6 +251,46 @@ std::string CodeGenerator::recordCppName(const std::string& canonicalName) const
     return canonicalName;
 }
 
+// bug-168：跨模块（导入）enum 的 C++ 命名空间名。与 `importedRecordNs` 逐条同构，
+//   只把导出条目的类型判据从 RecordSemType 换成 EnumSemType（enum 是**值类型**，
+//   调用点不补 `*`）。
+std::string CodeGenerator::importedEnumNs(const std::string& enumName) const {
+    if (enumName.empty()) return {};
+    std::string alias, bare = enumName;
+    if (const auto pos = enumName.find("::"); pos != std::string::npos) {
+        alias = enumName.substr(0, pos);
+        bare = enumName.substr(pos + 2);
+    }
+    std::string base = bare;
+    if (const auto lt = base.find('<'); lt != std::string::npos) base = base.substr(0, lt);
+    if (registeredTypes_.contains(base) || registeredTypes_.contains(bare)) return {};
+    for (const auto& imp : imports_) {
+        if (imp.isBuiltin || !imp.exports) continue;
+        if (imp.alias != alias) continue;
+        auto tIt = imp.exports->types.find(base);
+        if (tIt == imp.exports->types.end() || !tIt->second) continue;
+        if (dynamic_cast<const EnumSemType*>(tIt->second.get()) == nullptr) continue;
+        return imp.nsName;
+    }
+    return {};
+}
+
+// bug-168：enum 的 C++ 壳名唯一加工点（`mapSemType` 的 Enum 分支与 `StmtMatch` 的
+//   tag 比较共用；详见 CodeGen.h 声明的完整说明）。
+std::string CodeGenerator::enumCppShellName(const EnumSemType& en) const {
+    const std::string& shell = en.canonicalName.empty() ? en.name : en.canonicalName;
+    if (shell.empty()) return {};
+    const std::string safe = safeName(shell);
+    // ① 别名 import：Sema 的 `qualifyRecordTypes` 已把模块**别名**写进 declModule
+    //    （产物顶部有 `namespace <alias> = aura_mod_x;`）⇒ 直接用。
+    if (!en.declModule.empty()) return en.declModule + "::" + safe;
+    // ② 非别名 import：declModule 恒空，查导出表把裸名翻成 `aura_mod_x::`。
+    if (const std::string ns = importedEnumNs(shell); !ns.empty())
+        return ns + "::" + safe;
+    // ③ 本模块声明 ⇒ 裸名（产物逐字节不变）。
+    return safe;
+}
+
 // bug-153：record 的成员是否**方法**（而非字段）—— 方法值物化的唯一判据（见 CodeGen.h）。
 //   为什么需要统一：`recordMethods_` 只登记**本模块**声明的方法（`CodeGen.cpp` 第一遍，
 //   键 = `MethodDecl::receiverType`），跨模块 record 的方法名根本不在表里 ⇒ 三个消费点
@@ -865,6 +905,37 @@ CompileUnit CodeGenerator::generate(const Program& program,
             if (ifaceAdapterCache_.contains(key)) continue;
             ifaceAdapterCache_.insert(key);
             genIfaceAdapter(header, rec, *i);
+        }
+    }
+
+    // bug-170（2026-12-13，外审 BUG-P）：本地 record impl **导入接口**。
+    //   上面那圈只看 `allIfaces_`（本模块 AST 接口 + 内置接口），导入接口不在其中
+    //   ⇒ `genIfaceAdapter` 永不调用 ⇒ `CircShape` 未定义，而调用点照样发射
+    //   `gcConstruct<CircShape>`。这里补一圈，数据源 = `imports_` 的
+    //   `exports->types` 里的 `InterfaceSemType` 条目（与 bug-168 的 `importedEnumNs`、
+    //   bug-147 的接口导入同一张表）。
+    //   ⚠️ 归属判据**不变**：只处理**本模块声明的 record**（`registeredTypes_`）——
+    //      导入 record 的适配器由它自己的模块生成；否则本单元 header 会写出
+    //      `struct lib::PtShape`（而 `.h` 里没有 `namespace lib = …`）⇒ g++ 直接崩。
+    //   ⚠️ 重复生成由 `ifaceAdapterCache_` 挡住：本地同名接口在上面那圈已占键。
+    for (auto& [rec, ifaces] : interfaceImplementations_) {
+        if (!registeredTypes_.contains(rec)) continue;      // 导入 record：归它自己的模块
+        for (auto& [ifaceName, ifaceArgs] : ifaces) {
+            if (ifaceAdapterCache_.contains(rec + ifaceName)) continue;
+            for (const auto& imp : imports_) {
+                if (imp.isBuiltin || !imp.exports) continue;
+                auto tIt = imp.exports->types.find(ifaceName);
+                if (tIt == imp.exports->types.end() || !tIt->second) continue;
+                auto* ifaceSem = dynamic_cast<const InterfaceSemType*>(tIt->second.get());
+                if (!ifaceSem) continue;
+                ifaceAdapterCache_.insert(rec + ifaceName);
+                std::vector<std::string> tparams;
+                if (auto pIt = imp.exports->typeParams.find(ifaceName);
+                    pIt != imp.exports->typeParams.end())
+                    tparams = pIt->second;
+                genIfaceAdapterFromSemType(header, rec, *ifaceSem, tparams);
+                break;
+            }
         }
     }
 

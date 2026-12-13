@@ -892,6 +892,20 @@ private:
     void genIfaceAdapter(std::ostream& h, const std::string& recordName,
                          const InterfaceDecl& iface);
 
+    // bug-170（2026-12-13，外审 BUG-P）：**导入接口**版的适配器生成。
+    //
+    // 场景：本模块声明 `type Circ = { r: int }` + `fun (self Circ impl Shape) area()`，
+    //   而 `Shape` 来自 import。`interfaceImplementations_` 已登记（本地 impl），调用点
+    //   发射 `gcConstruct<CircShape>`，但 `allIfaces_` 只装本模块 AST 接口 + 内置接口
+    //   ⇒ 适配器从未生成 ⇒ g++ `'CircShape' was not declared in this scope`。
+    // 为什么必须另开一个入口：`genIfaceAdapter` 吃的是 `InterfaceDecl`（**AST**），而
+    //   导入接口在本单元只有 `InterfaceSemType`（`ModuleExports::types` 的条目）——
+    //   依赖模块的 AST 不在本单元生命周期内。两条来源的方法签名分别走
+    //   `mapIfaceType(TypeExpr)` 与 `mapSemType(SemType)`，产物模板完全一致。
+    void genIfaceAdapterFromSemType(std::ostream& h, const std::string& recordName,
+                                    const InterfaceSemType& iface,
+                                    const std::vector<std::string>& ifaceTypeParams);
+
     // --- 函数/方法声明 + 实现 ---
     // 清理函数级变量跟踪状态（6 处调用点统一；新增跟踪集合时必须同步此处）
     void clearVarTrackingState();
@@ -1951,6 +1965,26 @@ private:
     //      `genLetStmt` 的无标注声明都必须走它（历史上两处各写 `canonicalName + "*"`，
     //      修一处漏一处 ⇒ 155 第二次实测仍出裸 `Box*`）。
     [[nodiscard]] std::string recordCppName(const std::string& canonicalName) const;
+
+    // bug-168（2026-12-13，外审 BUG-J）：**enum 的 C++ 壳名**唯一加工点（与上面 recordCppName
+    //   对偶）。返回可直接出现在 C++ 里、且能在**本模块命名空间**解析的枚举壳名：
+    //     · 本模块声明的 enum ⇒ 裸 `safeName(canonicalName ?: name)`（产物逐字节不变）；
+    //     · 跨模块（导入）enum ⇒ `aura_mod_<mod>::Color`（非别名 import，经
+    //       `importedEnumNs` 查导出表）或 `declModule::Color`（别名 import，Sema 已填）。
+    //   🔴 为什么必须单源：改前 `mapSemType` 的 Enum 分支与 `StmtMatch` 的 tag 比较**各自**
+    //      用 `declModule` 拼前缀，而 `declModule` 只在**别名** import 时被
+    //      `qualifyRecordTypes` 填（SemAnalyzer.cpp:92，非别名时整体提前返回）
+    //      ⇒ 非别名 import 的枚举在两处都退化成裸 `Color`：
+    //        `_match_val._tag == Color::_Tag::Red` (bug-168)
+    //        `aura_rt::CallableObj<GcString*, Color>` (bug-169)
+    //   ⚠️ 命名带 `Shell`：`StmtMatch` 里有个局部变量就叫 `enumCppName`，同名成员函数会被
+    //      局部变量遮蔽（C++ 名字查找）⇒ 调用点全错。
+    [[nodiscard]] std::string enumCppShellName(const EnumSemType& en) const;
+
+    // bug-168 辅助：跨模块 enum 的 C++ 命名空间名（`aura_mod_<mod>`）；空串 = 本模块 enum。
+    //   形态与 `importedRecordNs` 逐条对齐（只把导出条目的类型判据从 RecordSemType 换成
+    //   EnumSemType）。
+    [[nodiscard]] std::string importedEnumNs(const std::string& enumName) const;
 
     // bug-153：record 的成员是不是**方法**（而非字段）—— 方法值物化（kind3 `__mv_N`）的
     //   唯一判据，`genMemberAccess` / `genFnRefCallableObjValue` / `genErasedInitValue`

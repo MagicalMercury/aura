@@ -289,6 +289,16 @@ void SemAnalyzer::importFuncSymbol(const std::string& name, const FuncExport& f,
     Symbol sym;
     sym.kind = SymKind::Function;
     sym.name = name;
+    // bug-166（2026-12-13，外审 BUG-Q）：**这才是真正置位 isImported 的地方**。
+    //   置位后 `extractExports` 的 `if (sym.isImported) return;`（SemAnalyzer.cpp:452，
+    //   注释写着「import 不透传（C6-1）」）才真正生效。
+    //   🔴 修前实测：`isImported` 字段在全仓**只有声明与读取、从未被赋值**（grep 证据：
+    //      Symbol.h:64 声明；读取点 extractExports / CallGraph:227 / SemAnalyzer.h:734）
+    //      ⇒ C6-1 守卫是一条**死代码** ⇒ 模块把「自己 import 进来的符号」又当成自己的
+    //      导出往下传 ⇒ 传递 import 生效：C `import b` 后用 b 从 a 导入的 `T`，Sema 放行，
+      //      CodeGen 把它限定到直接导入模块 `aura_mod_b` ⇒ g++ `'T' is not a member of
+      //      'aura_mod_b'`（READMEs/12-modules.md:126 明确「import 不透传」）。
+    sym.isImported = true;
     for (auto& p : f.params) {
         SymParam sp;
         sp.name = p.name;
@@ -332,6 +342,9 @@ void SemAnalyzer::importExports(const std::string& alias, const ModuleExports& e
         // P8（T50b 必要项）：泛型形参表 —— 否则 applyTypeArgs 不执行、where 静默跳过
         if (auto it = exports.typeParams.find(name); it != exports.typeParams.end())
             sym.typeParams = it->second;
+        // bug-166：导入符号一律标记「来自 import」，使 `extractExports` 的 C6-1
+        //   「import 不透传」守卫真正生效（详见 importFuncSymbol 处的完整说明）。
+        sym.isImported = true;
         symtab_.defineGlobal(std::move(sym));
     }
     // feature-21 P8（P1-8）：显式 impl 合并进本模块 map（键 = alias + "::" + recordKey，
@@ -424,6 +437,7 @@ void SemAnalyzer::importExports(const std::string& alias, const ModuleExports& e
         aliasSym.name = alias;
         aliasSym.belongsToModule = alias;
         aliasSym.type = ErrorSemType::make();
+        aliasSym.isImported = true;          // bug-166：别名占位符号同样不透传
         symtab_.defineGlobal(std::move(aliasSym));
     }
 }

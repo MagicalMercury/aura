@@ -44,9 +44,15 @@ void CodeGenerator::genMatchStmt(std::ostream& cpp, const MatchStmt& stmt,
         //   导入 enum 的 match 产物 `error: 'Color' has not been declared`）。
         //   R-4 不受影响：**判据**仍用原始名 `enumRawName` / `tp->typeName`，前缀只加在
         //   C++ 产出侧；本单元声明的 enum `declModule` 为空 ⇒ 产出串逐字不变。
-        const std::string enumShell =
-            safeName(en->canonicalName.empty() ? en->name : en->canonicalName);
-        enumCppName = en->declModule.empty() ? enumShell : (en->declModule + "::" + enumShell);
+        // bug-168（2026-12-13，外审 BUG-J）：壳名改走 `enumCppName` **单源**。
+        //   历史：批 6（B2）在此按 `declModule` 拼 `alias::Color`，但 `declModule` 只在
+        //   **别名** import 时被填（`qualifyRecordTypes`，非别名 import 整体提前返回）
+        //   ⇒ 非别名 import 的枚举写裸 `Color::_Tag::Red`（本模块命名空间内不可见 ⇒
+        //   g++ `'Color' has not been declared`）。`enumCppName` 对非别名 import 会查
+        //   导出表补 `aura_mod_x::`。
+        //   R-4 不受影响：**判据**仍用原始名 `enumRawName` / `tp->typeName`，前缀只加在
+        //   C++ 产出侧；本单元声明的 enum 仍产出裸名 ⇒ 产物逐字不变。
+        enumCppName = enumCppShellName(*en);
     } else if (auto* u = dynamic_cast<const UnionSemType*>(mt)) {
 
         for (auto& v : u->variants) {

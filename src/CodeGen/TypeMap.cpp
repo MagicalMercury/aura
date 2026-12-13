@@ -688,6 +688,15 @@ std::string CodeGenerator::mapSemType(const SemType& semType) {
         //   分支），所以直接用别名段作命名空间前缀，与声明侧 `mapType` 逐字一致。
         else if (const auto dot = baseName.find('.'); dot != std::string::npos)
             baseName = baseName.substr(0, dot) + "::" + baseName.substr(dot + 1);
+        // bug-170（2026-12-13，外审 BUG-P）：**非别名** import 的接口。
+        //   上面两条只管「别名形态」（`lib.Shape` 带点 / 内置 `aura_rt::`）；非别名
+        //   import 的接口在 Sema 侧名字仍是裸 `Shape`（`qualifyRecordTypes` 在
+        //   alias 为空时整体提前返回）⇒ 这里必须像 record/enum 一样反查导出表。
+        //   同一张表、同一判据：`importedTypeCppName` 对接口是**值视图**、不补 `*`
+        //   （TypeMap.cpp:197-204 的既有口径）。本模块接口由 `interfaceNames_` 命中 ⇒
+        //   返回空串 ⇒ 产物逐字节不变。
+        else if (const std::string full = importedTypeCppName(baseName); !full.empty())
+            baseName = full;
         if (is->typeArgs.empty()) return baseName;
         std::string result = baseName + "<";
         for (size_t i = 0; i < is->typeArgs.size(); ++i) {
@@ -743,17 +752,15 @@ std::string CodeGenerator::mapSemType(const SemType& semType) {
     //   跨模块限定名只落 `declModule`、**不进** C++ 名（F-1）⇒ 两字段都空时给出可读占位
     //   （不静默产空名）。
     if (auto* en = dynamic_cast<const EnumSemType*>(&semType)) {
-        const std::string& shellName = en->canonicalName.empty() ? en->name : en->canonicalName;
-        if (shellName.empty()) return {"/* unknown_enum */"};
-        // 🔴 批 6（B2）跨模块（导入）enum：C++ 名必须带**模块别名前缀**（`a::Color`）。
-        //   F-1 让 `declModule` 承载模块限定名、**不进** `canonicalName`（SemAnalyzer.cpp:61-67
-        //   的理由是「canonicalName 参与 C++ 名映射」）⇒ 本模块里**唯一**知道「这个 enum
-        //   来自哪个模块」的地方就是 `declModule`。漏掉 ⇒ 产物写裸 `Color`
-        //   （本命名空间内不可见 ⇒ 坏 C++，只有 `g++` 能抓：实测元数据 thunk 的
-        //    `aura_rt::CallableObj<int32_t, Color>` / `static_cast<Color>(…)`）。
-        //   本单元声明的 enum `declModule` 为空 ⇒ 行为逐字不变（F-1 口径不破）。
-        if (!en->declModule.empty()) return en->declModule + "::" + safeName(shellName);
-        return safeName(shellName);
+        // bug-168（2026-12-13）：壳名改走 `enumCppName` **单源**（与 `StmtMatch` 的 tag
+        //   比较共用）。历史：批 6（B2）让本分支按 `declModule` 拼 `alias::Color`，但
+        //   `declModule` 只在**别名** import 时被 `qualifyRecordTypes` 填
+        //   （SemAnalyzer.cpp:92；非别名 import 在 :81 整体提前返回）⇒ 非别名 import 的
+        //   枚举仍退化成裸 `Color`（F-1 的口径本身没错：限定名只落 declModule、不进
+        //   canonicalName）。本单元声明的 enum 仍产出裸名 ⇒ 既有产物逐字节不变。
+        std::string name = enumCppShellName(*en);
+        if (name.empty()) return {"/* unknown_enum */"};
+        return name;
     }
     return "/* unknown_semtype */";
 }
