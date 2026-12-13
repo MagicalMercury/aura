@@ -1,186 +1,136 @@
-# change.md 死锁风险专项审查报告（`AURA_GC_DIAG` 双模式 safepoint）
+# Plan 审查报告：`plan/leftover-batches-2026-12-13.md`
 
-> 审查对象：`change.md`（方案 C 实施稿，§0–§8）。
-> 审查重点：**是否存在死锁风险**（自死锁 / 跨线程锁序 / 诊断路径持锁 sleep）。
-> 裁决（死锁维度）：**通过（Approve）——无新增死锁**。设计已正确吸收 plan 的 T-1 修正，并用「调用点 unlock」进一步消除了诊断自遮挡与 `all_stopped_m_ → threadRootLists_m_` 嵌套。仅 3 项 P2 需在实施时确认。
-
----
-
-## 1. 结论先行
-
-| 检查项 | 结论 |
-| :-- | :-: |
-| T-1（`dumpThreadStates` 内 `lock_guard` 函数作用域 → `collect` 再锁 ⇒ 自死锁） | ✅ **已修**：full 分支整体入 `if (diagFullHeartbeat_) { ... return; }`，`lock_guard` 随块退出（§4.6 :732-760） |
-| sample 分支「持 `threadRootLists_m_` sleep」 | ✅ **不存在**：`collectDiagSnapshot` 短临界区返回即释放（:615），sleep 在锁外（:764），第二次 collect 再短锁（:765） |
-| 调用点持 `all_stopped_m_` 做 25ms 采样（诊断自遮挡） | ✅ **已修**：两处 abort 前先 `lk.unlock()`（§4.4 :517 / §4.5 :543），且 `lk` 是 `unique_lock`，unlock 后析构不再二次解锁 |
-| `all_stopped_m_ → threadRootLists_m_` 嵌套 | ✅ **dump 路径已消除**（unlock 后 dump 不持 `all_stopped_m_`）；其余路径（`waitForRootThreadsStopped` :721 短锁 → :726 `all_stopped_m_`）本就无嵌套 |
-| `threads_m_ → threadRootLists_m_` 嵌套 | ✅ 不嵌套：`threads_m_` 块（:708-711）先释放，full 分支才取 `threadRootLists_m_`（:734） |
-| 反向锁 `threadHandlesM_ → threadRootLists_m_` | ⚠️ 既有代码（`broadcastInterrupt` 等）需 grep 确认；change 的 dump **不持** `threadHandlesM_`，**不新增环**（P2-1） |
-| 诊断路径分配（vector/unordered_map）OOM 抛异常 | ⚠️ P2-2：不是死锁，但会让 abort 分支异常逃逸；建议 dump 外层 `try/catch` 后仍 abort |
+> 审查方式：逐条源码抽验（`文件:行号`），不采信记忆。
+> **裁决：需修改（Changes Requested）——0 项 P0 + 5 项 P1 + 5 项 P2。** 批次划分与大部分事实成立；核心问题集中在 L1 的方案推导（前提表述、a/b 两方案的可行性）与 L1 和 bug-171 单轨的顺序依赖。
 
 ---
 
-## 2. 锁清单与获取顺序（变更后）
+## 一、检索摘要（抽验结果）
 
-| 路径 | 锁序列 |
+| # | 引用 | 实测 | 结论 |
+| :-: | :-- | :-- | :-: |
+| 1 | `ExprClosureArgs.cpp:33-37` `erasedIsPtrCpp` 兜底 | :33-37，末行「其余一律 GC 指针」✓ | ✅ |
+| 2 | `callable.h:127-162` `CallArg` 的 16B 内联槽 | `buf[16]`（:134）、`inlineAs` 的 `static_assert(sizeof(T) <= sizeof(a.v.buf))`（:158-159）；**`sizeof(CallArg)` 已因 ValueVariant 由 16 变 24**（:125-126 注释） | ✅（plan 未提「24」但无碍） |
+| 3 | 多签名守卫 4 处 | `ExprAccess.cpp:358`、`ExprCall.cpp:301`、`StmtLet.cpp:677/1023` **全部准确** | ✅ |
+| 4 | 接口视图 struct 字段顺序 | `DeclGen.cpp:310`（`(*nameFn)(GcObject* self, ...)`）在前、`:316`（`GcObject* self = nullptr;`）在**最后** | ❌ plan §1.5 说「self 第一字段」 |
+| 5 | 探针 `scripts/_tmp/t7/b171_iface_direct.aura` | 内容为**本模块** `NodeRec` + `Node`（非跨模块）；注释「bug-171 验证 B：单轨后发 Adapter::applyImpl」 | ⚠️ 场景是「单轨后」验证件，非既有 171 跨模块复现 |
+| 6 | 元组无字面量（`READMEs/03-types.md:308-330`） | 采信（与既有认知一致） | ✅ |
+| 7 | `Box<Any>` 已工作（`ct_x5`） | 采信（plan 标注实测） | ✅ |
+| 8 | `methodSignature`（L5 引用） | **该函数不存在**（此前 Phase 7 审查已确认；方法签名段在 `DeclFun.cpp:693-734` 的 `genMethodDecl` 内） | ❌ P2 |
+
+---
+
+## 二、逐条比对
+
+### L1（接口视图过 erased thunk）
+
+**成立的部分** ✅
+- 现象与根因准确：视图 struct 不继承 `GcObject`、`static_cast<GcObject*>` 非法；`erasedIsPtrCpp` 兜底判据把视图当指针（:36）；尺寸 = 方法数×8 + 8（self），超过 16B 内联槽（`DeclGen.cpp:310-316` 的字段布局证实）。
+- 「bug-172 的 `Optional<Any>` 装箱不能直接套用」成立（视图无 `Any` 构造面）✅。
+- c（Sema 拒绝）的「砍能力」评估正确 ✅。
+
+**问题** ❌
+1. **因果表述错误（P1）**：plan §1.2 说「接口视图是 C++ 值类型结构体，**由 bug-171 的适配器单轨产出**」——视图 struct 是**既有机制**（`DeclGen.cpp:310-316` 一直在生成，与 171 单轨无关）；171 单轨尚未实施（当前 HEAD 只有旧成员形态）。探针注释「单轨后」也说明它验证的是**未来形态**。L1 的现象在 171 单轨之前同样存在（旧 `Rec::next()` 返回视图也走 thunk）——**L1 不是 171 的产物**。
+2. **L1-a 的施工方向不可行（P1）**：`IfaceViewBox<View>` 的 `View` 是 **CodeGen 生成的接口 struct**（每个接口一个用户 TU 类型），runtime **无法预知**；因此 `GcPtrLayout<IfaceViewBox<View>>` 的 `runtime/builtin/reflect.h:160` 式特化**写不出来**。正确做法：由 **CodeGen 为每个接口生成** `IfaceViewBox<Node>` 的 `desc`（或 `GcPtrLayout` 特化），放在该接口的适配器/视图附近（类似 `desc()` 的生成模式），而不是 runtime 模板特化。
+3. **L1-b 覆盖不了任意方法数（P1）**：视图尺寸 = 方法数×8 + self 8B。3 方法 = **32B**（plan 写「24+」漏了 self 的 8B）；4 方法 = 40B > 32B。把 `buf` 扩到 32 只能覆盖 ≤3 个方法的接口，**固定槽位方案在方法数上不封闭**（plan 只评估了 ABI/对齐风险，漏了这条硬伤）。
+4. **与 bug-171 单轨的顺序依赖（P1）**：L1 的视图/`self` 形态与 171 S2（方法体进适配器、视图 `fn` 指向 `sideFn`）直接相关。若在**旧形态**上修 L1，171 S2 落地后需重做/返工。建议：**L1 排在 171 S2 之后**，或至少把 L1-a 的 `IfaceViewBox` 生成并入 171 S2 的适配器生成批次（一次生成 `desc`/box）。
+5. **§1.5 字段位置错误（P2）**：视图的 `self` 在**最后**（`DeclGen.cpp:316`），不是「第一字段」；`offsetof(View, self)` 可用（字段名 `self`）。
+
+### L2（多签名 Callable 不传 calleeSig）
+
+- 4 处守卫行号**全部准确** ✅；「只在多签名 + 形参含 Any 的交叉暴露」判断合理 ✅。
+- **L2-b 的诊断条件需精确（P1）**：若按「任一 origin 的形参含 `Any`」就报错，会误伤「多签名但实际调用的 origin 不含 Any」的合法场景。应把检查放在**调用点**：实参匹配到哪个 origin，仅当该 origin 的形参含 `Any` 且实参类型无法按该形参打包时才报「ambiguous callable with Any parameters; narrow the callable explicitly」。赋值/收窄点只做信息性提示（或不做）。
+- L2-a 的成本评估正确 ✅。
+
+### L3（方法位同层重声明）
+
+- plan 已如实标注「待本人复核后再采信」（附录末行）+ §3.2 的施工前验证清单 ✅（符合本项目「不自证」纪律）。
+- 补充：§3.2 第 3 点（`Scope::define` 的 `unordered_map<string, Symbol>` 键可改为 `"P.m"`）需同时确认**裸名 lookup**（`Scope::lookup("m")`、方法值/反射/`recordMethods_` 的登记）不依赖旧键——plan 已列「要确认没有别处依赖裸名 `m` 的 lookups」✅。
+- 「不同 receiver 同名合法」的验收用例 ✅。
+
+### L4（三条探明）
+
+- 4.1 元组由多值返回产生（`return 5, 1`）的探针改写正确 ✅（`(5,1)` 不是构造）。
+- 4.2 `Box<Any>` 已工作、`Box<[Any]>` 待探 ✅。
+- 4.3 涉及 171 单轨 + bug-183 ✅。
+- 「只查不改、发现缺口登记新缺陷」的边界 ✅。
+
+### L5 / L6
+
+- 搁置建议合理 ✅；**`methodSignature` 函数不存在（P2）**——应写「`genMethodDecl` 的签名段（`DeclFun.cpp:693-734`）」。
+- L6「闭包返回位需配 feature-06」判断合理 ✅。
+
+### 批次划分与验收
+
+- 批 7（B+K）/ 批 8（L1+L2+L3+L4）划分合理 ✅；顺序「L4 → L2 → L3 → L1」按小到大合理，**但需插入「L1 在 171 S2 之后」的前提（P1，见上）**。
+- 验收判据（`aura_tests`、md5 pass=22、used 1..6、`test.aura` md5 `5f1760…`、修前红修后绿）与项目约定一致 ✅。
+- `python scripts/_tmp/lead_md5_verify.py` 的脚本存在性未核（P2，施工前确认路径）。
+
+---
+
+## 三、全链路风险
+
+| 维度 | 结论 |
 | :-- | :-- |
-| `safepoint()` 热路径 | **无锁**（`diag_ticks` atomic relaxed） |
-| 停靠（Finalize / else 等待循环） | `all_stopped_m_`（cv 等待）；**不取 `threadRootLists_m_`** |
-| `waitForRootThreadsStopped` | `threadRootLists_m_`（短，快照 target，:720-723 释放）→ `all_stopped_m_`（:726）；**无嵌套** |
-| 两处 abort 调用点 | `all_stopped_m_`（unique_lock）→ **`lk.unlock()`** → `dumpThreadStates` → `abort()` |
-| `dumpThreadStates` | `threads_m_`（短，:708-711 释放）→ full：`threadRootLists_m_`（块内，return 释放）/ sample：collect（短）→ sleep（无锁）→ collect（短）→ `printSampledDiff`（**无锁**） |
-| `collectDiagSnapshot` | `threadRootLists_m_`（短，返回即释放） |
-| `ensureThreadRootList` | `diagSeqCounter_`（atomic，无锁）→ `threadRootLists_m_`（:412-414 短）→ `threadHandlesM_`（:87-97 短） |
-| `releaseThreadRootList` | `threadRootLists_m_`（:108-110 短）→ `threadHandlesM_`（:117-125 短）→ `delete`（锁外） |
-| `registerThread` | `threads_m_`（短）→ `ensureTlab()` / `ensureThreadRootList()`（其上序）；**无嵌套** |
-| `unregisterThread` | `releaseThreadRootList()`（上序）→ `threads_m_`（短）；**无嵌套** |
-
-**嵌套边只有一条**：`threadRootLists_m_ → threadHandlesM_`（ensure/release，方向一致）。`all_stopped_m_`、`threads_m_` 均不嵌套任何其他锁（dump 路径已 unlock）。**锁序图无环**。
+| **构建依赖** | L1-a 若在 runtime 加 `IfaceViewBox` 模板本身没问题；但 **desc/特化必须由 CodeGen 生成**（P1-2），否则 runtime 无法预知 `View` |
+| **Runtime 兼容** | L1-b 会改 `CallArg` 布局（已 24B，扩 32 后 40B）——所有 thunk/函数值/跨模块边界重编，`static_assert` 同步；plan 已列 ABI/对齐，漏「任意方法数」 |
+| **测试覆盖** | L1 只有 1 个探针（3 方法视图）；需补「1 方法 / 4 方法 / 空接口」视图的边界探针（若选 a）；L2 的验收探针设计合理 |
+| **顺序/依赖** | **L1 ↔ 171 S2 的依赖缺失**（P1-4）；L3 依赖符号表复核；L4 依赖探针 |
 
 ---
 
-## 3. 死锁场景推演
+## 四、裁决
 
-### 3.1 场景 A：STW 超时 → abort 路径（自死锁检查）
+**Changes Requested**——修完 5 项 P1 后可进入批次施工：
+
+| 编号 | 问题 | 建议 |
+| :-: | :-- | :-- |
+| **P1-1** | L1 把视图说成「171 单轨产出」 | 改为「视图是既有机制（`DeclGen.cpp:310-316`）；171 单轨会改变 `fn` 的实现来源，但视图形态不变」 |
+| **P1-2** | L1-a 的 `GcPtrLayout` 特化位置不可行 | 改为「CodeGen 为每个接口生成 `IfaceViewBox<View>::desc`（含 `offsetof(View, self)`）」，runtime 只放模板 |
+| **P1-3** | L1-b 固定 32B 覆盖不了任意方法数 | 补「视图尺寸随方法数线性增长」的硬伤；b 只能作为「≤3 方法」的受限方案或直接排除 |
+| **P1-4** | L1 与 171 S2 的顺序依赖 | 明确 L1 排在 171 S2 之后（或并入 S2 的适配器生成批次） |
+| **P1-5** | L2-b 的误伤风险 | 诊断条件改为「调用点匹配到含 `Any` 形参的 origin 且无法按该形参打包」 |
+| **P2-1** | `self` 是视图最后字段（`DeclGen.cpp:316`），非第一 | 修正 §1.5 |
+| **P2-2** | `methodSignature` 不存在 | 改为 `genMethodDecl` 签名段（`DeclFun.cpp:693-734`） |
+| **P2-3** | 探针 `b171_iface_direct.aura` 是本模块场景 | 描述改为「171 单轨后的验证件（本模块形态）」 |
+| **P2-4** | L1 尺寸计算漏 self 8B（3 方法 = 32B） | 修正 §1.2 |
+| **P2-5** | `lead_md5_verify.py` 存在性未核 | 施工前确认路径 |
+
+**通过项**：L1 现象/根因、L2 守卫与影响面、L3 待验标注与验证清单、L4 三条探针设计、批 7/批 8 划分、L5/L6 搁置理由、验收判据。
+
+---
+
+## 五、裁定（审查者代裁）
+
+> 依据：本报告已完成的源码抽验 + 语言语义（Sema 已允许 `interfaceMethod -> Interface`、`Callable` 联合签名等写法）。4 个裁定点均可代裁，无遗留业主项。
+
+| 编号 | 事项 | 裁定 | 理由 |
+| :-: | :-- | :-: | :-- |
+| **①** | L1 接口视图过 erased thunk | **a（装箱），按修正路径实施：CodeGen 为每个接口生成 `IfaceViewBox<View>::desc`；runtime 只放模板；L1 排在 171 S2 之后** | 视图是 CodeGen 生成类型，runtime 无法特化（P1-2）；b 的固定 32B 对 4+ 方法不封闭且动全局 ABI；c 砍掉 `next() -> Node` 这类自然写法。**语义上接受「视图经 thunk 时堆装箱」**——它是内部表示，不改变语言的静态类型语义（语言本来就允许接口方法返回接口） |
+| **②** | L2 多签名 `Callable` + Any 形参 | **b（编译期诊断），但条件收窄为：调用点实参匹配到的 origin 形参含 `Any` 且无法按该形参打包时才报** | 符合 `READMEs/03`「收窄赋值 = 编译期报错」的既有设计；a 的运行期分支成本高、覆盖率低。按「任一 origin 含 Any」统一报会误伤，故收窄条件 |
+| **③** | L3 方法位同层重声明 | **做，但优先用「独立登记表」而非改 `Scope` 键**：在 `DeclChecker` 维护 `recordMethodNames_[receiver].insert(method)`，声明时查重；`Scope` 的符号键保持裸名不动 | 重名检查不需要改符号键——改键会波及裸名 lookup/方法值/反射；独立表只增一处检查，风险最小。仍按 §3.2 先复核「同 receiver 重复方法当前行为」再落地 |
+| **④** | L5/L6 | **搁置** | L5 需 `genMethodDecl` + 适配器 + 方法位签名三处同步；L6 需与 feature-06（函数值）一起评估。登记到对应 feature 的待办，不在缺陷批次做 |
+
+### 裁定后的批次顺序
 
 ```
-initiator 持 all_stopped_m_（unique_lock）
-  → 超时（stalls ≥ 200/400）
-  → lk.unlock()                     // 释放
-  → dumpThreadStates()
-      → threads_m_（短）→ 释放
-      → full: threadRootLists_m_（块内）→ 打印 → return（锁释放）
-      → sample: collect（短锁释放）→ sleep 25ms（无锁）→ collect（短）→ print（无锁）
-  → abort()
+批 7（已定：B + K）
+→ 批 8a：L4（只读探明，不改；发现缺口登记新缺陷）
+→ 批 8b：L2（诊断，含收窄条件 + 探针）
+→ 批 8c：L3（独立登记表 + 复核 + 两个验收用例）
+→ 171 S2（单轨切换，改接口方法发射/调用形态）
+→ 批 8d：L1（装箱，CodeGen 生成 desc；补 1/3/4 方法视图探针）
+→ 验收：aura_tests / md5（L1 后重建，逐条说明）/ used 1..6 / test.aura md5
 ```
 
-- **无「持 `threadRootLists_m_` 再取 `threadRootLists_m_`」的路径**（collect 只在 sample 分支；full 分支已 return）。
-- **无「持 `all_stopped_m_` 取 `threadRootLists_m_」**（unlock 在前面）。
-- `unique_lock` 在 unlock 后 `owns_lock()==false`，析构不会二次解锁 ✓。
-- ⇒ **自死锁已消除**。
+### 各裁定的实施要点（施工简报必含）
 
-### 3.2 场景 B：sample 采样期间其他线程的行为
+1. **L1-a**：
+   - runtime 新增 `template <typename View> struct IfaceViewBox final : GcObject { View v; };`（只放模板，不写特化）；
+   - **CodeGen 在接口视图/适配器生成处**为每个接口输出 `desc`（`GcPtrLayout`/`TypeDescriptor`：`offsetof(View, self)`，`self` 是视图**最后**字段，`DeclGen.cpp:316`）；
+   - `erasedIsPtrCpp` 的判定旁加「接口视图」识别（数据源：接口视图 C++ 名集合，CodeGen 已有接口注册），走装箱/拆箱；
+   - 探针补 1 方法 / 4 方法 / 空接口视图（空视图只有 `self`）。
+2. **L2-b**：诊断文案 `ambiguous callable with 'Any' parameters; narrow the callable explicitly`；探针：`cond ? inc : inc2`（一个 origin 形参 `Any`）+ 单签名回归 `ct172_any_param_callable`。
+3. **L3**：`duplicate method 'm' on type 'P'`；验收两例（同 receiver 报错、不同 receiver 合法）；施工前完成 §3.2 三项复核并记录。
+4. **L5/L6**：在 `issues/features/` 或 feature-06 文档登记「待做」，注明触发条件（L5 三处同步 + 探针；L6 擦除层签名）。
 
-- 停靠线程（Finalize/else）只取 `all_stopped_m_` + cv；dump 此时**不持** `all_stopped_m_` ⇒ 它们可正常停靠/唤醒（这正是 unlock 的目的，避免「被诊断的 cycling 线程被挡在锁上 ⇒ delta=0 ⇒ 误标 stuck」）。
-- 注册/注销线程取 `threadRootLists_m_`（短）——dump 的 collect 只短持 ⇒ 短暂等待，无环。
-- **结论**：sleep 25ms 期间 dump 不持任何锁，其他线程最多在 `threadRootLists_m_` 上短暂排队 ⇒ **无死锁**。
-
-### 3.3 场景 C：full 模式（`AURA_GC_DIAG=1`）
-
-- dump 的 full 分支持 `threadRootLists_m_` 打印（含遍历 `rl->head`）——**与属主线程无锁改链竞争是既有 bug-47 风险**（仅 abort 前一刻，change 保留）；
-- 打印期间其他线程取 `threadRootLists_m_`（注册/注销）会短暂等待；停靠路径不取该锁 ⇒ **无环**；
-- `lock_guard` 随块 `return` 释放 ✓。
-
-### 3.4 场景 D：`waitForRootThreadsStopped` 的二次确认（既有路径）
-
-- `:720-723` 的 `threadRootLists_m_` 块先释放，`:726` 才拿 `all_stopped_m_`；`:750` 之后的二次确认在 `unique_lock` 作用域外取 `threadRootLists_m_` ⇒ **无嵌套** ✓。
-- dump 的 unlock 不改变该路径 ✓。
-
-### 3.5 场景 E：`diag_seq` 的分配与发布顺序
-
-- `diag_seq = diagSeqCounter_.fetch_add(...)`（无锁 atomic）在 `tl_roots_ = list` 之前、`push_back` 之前；
-- collect 持 `threadRootLists_m_` 读取 ⇒ 通过 mutex 与 push_back 建立 happens-before，`diag_tid`/`diag_seq` 不会读到半成品 ✓（UAF/撕裂维度安全）。
-
-### 3.6 场景 F：collect 的 list 生命周期
-
-- `releaseThreadRootList` 在 `threadRootLists_m_` 内 erase，**锁外 delete**；collect 持同一锁遍历 vector，**看不到已 erase 的指针** ✓；
-- collect 只拷贝标量（`DiagSnap{tid,seq,parked,ticks}`），**不持任何 list 指针** ⇒ 采样与判定之间线程退出也无 UAF ✓；
-- **不遍历 `rl->head`**（§4.6 注释明确）⇒ 规避了属主线程无锁增删链的 UAF ✓（plan P1-3 的修法）。
-
----
-
-## 4. 残留 P2（不构成死锁，但建议实施时确认）
-
-1. **`threadHandlesM_` 与 `threadRootLists_m_` 的反向路径**：change 新增的 dump/collect 不持 `threadHandlesM_`，不新增环；但既有代码（`broadcastInterrupt`/`notifyIdleWakeups` 等）若存在「持 `threadHandlesM_` 再取 `threadRootLists_m_`」的路径，会与 ensure/release 的 `threadRootLists_m_ → threadHandlesM_` 形成既有反向。**实施前 grep `threadHandlesM_` 的所有持锁区间**，确认无嵌套即可（若有，属既有缺陷，另登记）。
-2. **诊断路径的 OOM 异常**：`collectDiagSnapshot`（vector）与 `printSampledDiff`（unordered_map）会分配；在 abort 分支里若抛 `bad_alloc`，异常会从 `dumpThreadStates` 逃逸（`unique_lock` 已 unlock，不会二次解锁），但进程不再 abort、GC 状态机停在超时点。建议 `dumpThreadStates` 外层 `try { ... } catch (...) { }` 后仍执行 `abort()`（诊断失败不影响终止语义）。
-3. **同 TID 多 list 的 map 覆盖**：`printSampledDiff` 用 `unordered_map<tid, const DiagSnap*>`，若采样瞬间同一 TID 同时存在新旧两个 list（旧未 erase、新已 push_back），后者覆盖前者 ⇒ 少打印一行（诊断精度，非死锁/UAF）。可在注释中注明。
-
----
-
-## 5. 已确认正确（死锁相关）
-
-1. **T-1 修复结构正确**：full 分支「整块 + return」，`lock_guard` 作用域限定；sample 分支在该块之外。
-2. **调用点 unlock 的语义正确**：`lk` 均为 `std::unique_lock`（:202/:726），`unlock()` 合法，析构不会二次解锁；unlock 后只做诊断与 abort，不依赖 `all_stopped_m_` 保护的任何状态（`stopped_threads_`/`phase_` 均 atomic，仅用于打印）。
-3. **collect 短临界区 + sleep 在锁外**：不存在「持锁睡眠」。
-4. **`printSampledDiff` 全程无锁**（纯值处理）。
-5. **`diag_tid`/`diag_seq` 在发布前写入**（push_back 之前）⇒ 锁内读的 happens-before 成立。
-6. **热路径无锁**：`diag_ticks` 单写者 relaxed load/store；`diagFullHeartbeat_` 构造期写、之后只读。
-7. **`releaseThreadRootList` 的 erase 持锁 / delete 锁外**：collect 不会遍历已删 list。
-8. **`selfTid` 与 `diag_tid` 同为 `uint64_t`、`%llu` 格式**（§4.6 :716-728/:753-755）——上轮 P1-1 已修。
-9. **`diag_seq` 的 Restarted 判定**（`classifyDiag` 第 4 条）——上轮 P1-2 已修。
-10. **sample 分支不统计 handles、不碰 head**——上轮 P1-3 已修（避免热路径原子计数，也避免 UAF）。
-11. **`classifyDiag` 纯函数 + 6 条单测**（Stuck/Cycling/Parked/SelfTid/Restarted/ExitedNew）⇒ 判定逻辑可独立验证。
-12. **§8 实施顺序**把「唯一可能引入自死锁」的第 7 步单独列出并强制跑 §6.3 harness——验证策略正确。
-
----
-
-## 6. 最终裁决（死锁维度）
-
-- [x] 通过（Approve）——**无新增死锁风险**
-- [ ] 需修改（死锁维度）
-- [ ] 驳回
-
-**实施时必须执行的两条检查**（已写入 §8）：
-
-1. 第 7 步（dump 重构）落地后立即跑 §6.3 harness 两种模式（预期 abort，检查 `mode=` 行与 `SUSPECT(stuck)`）——这是唯一能实测自死锁的用例；
-2. 实施前用 `rg -n 'threadHandlesM_' runtime/gc` 确认既有锁区间不存在 `threadHandlesM_ → threadRootLists_m_` 的嵌套（P2-1）。
-
-其余 P2（OOM 异常、同 TID map 覆盖）不阻断实施。
-
----
-
-# 附：非死锁问题审查（第二轮补充）
-
-## A. 事实核对（行号 / 环境）
-
-| 项 | 实测 | 结论 |
-| :-- | :-- | :-: |
-| `gc.h:452` `dumpThreadStates` 声明 | 实测 `:452` ✓ | ✅ |
-| `gc.h:40` `<unordered_map>` | 实测 `:40`（change §4.6 注写 `:42`，偏 2） | ⚠️ 行号小偏 |
-| `ThreadRootList` `gc.h:260-274` | 实测 `:260-274` ✓ | ✅ |
-| `class GcHeap {` 位置 | 实测 **`:202`**（`:201` 是 `// =====` 注释行）；change §1.1 写「`:201` 空行处」 | ⚠️ 插入点语义正确、行号需修正 |
-| `gc.cpp` 标准头 include 区 | 实测 `:12-16`（change §2.1 写 `:10-15`，偏 2）；`:9-11` 的三个本地 include 不在替换范围 | ⚠️ 行号小偏，替换范围安全 |
-| `parseGcLogEnv` 结束 / 构造 | 实测 `:128` 结束、`:130-131` 构造函数 ✓ | ✅ |
-| `safepoint.cpp:212 / :738` / `:293` | 实测一致 ✓ | ✅ |
-| 备份文件 / 探针 | `scripts/_tmp/change_md_f15_s5s9_backup.md` 存在 ✓；`.test/perf_suite.exe` 存在 ✓；`test/rt/test_gc_diag_classify.cpp` 尚未创建（预期新增） | ✅ |
-| 基线 `2014 / 2020` | change §0 自述 **S5–S8 已落地**（a01b9e9/7ff3de0/fbfc97f），2014 需实施前实测确认 | ⚠️ 验收数字待实测 |
-
-## B. 代码正确性（非死锁）
-
-1. ⚠️ **`§0.1` 的「本机 -O2 微基准实测 24 倍」**：plan 明确「性能由主人执行、AI 不跑」，change 却写成「本机实测」——请注明来源（谁测的、命令）或改为「待实测」，避免虚假事实。
-2. ✅ `classifyDiag` 判定顺序（Exited/New → Restarted → Parked → self → Stuck/Cycling）与 6 条单测一一对应；`DiagTag : uint8_t` + `static_cast<int>` 比较合法。
-3. ✅ `DiagSnap` 聚合初始化顺序（tid/seq/parked/ticks）与字段顺序一致；`collectDiagSnapshot` 只拷贝标量、不碰 head。
-4. ⚠️ **`printSampledDiff` 的 `ma[s.tid] = &s`**：同一采样内「同 TID 多 list」（旧未 erase、新已 push）时后者覆盖前者 ⇒ 少打印一行、`tids` 也可能重复 push（b 内的重复 tid）——诊断精度问题，建议在注释注明或对 `tids` 去重。
-5. ✅ `printSampledDiff` 的 `cur = pb ? pb : pa` 非空（tids 来自非空一侧）；`delta` 仅同 seq 计算；`stopped_threads_` 只用于打印。
-6. ✅ `parseDiagEnv` 的 `std::tolower`（`<cctype>` 已加）、`std::string`/`getenv`（已含）可用；大小写归一解决了 plan 的 `off` 大小写问题。
-7. ⚠️ **`§4.1` 热路径每次读 `diagFullHeartbeat_`（成员 bool）**：无竞争（构造期写），但可局部化为 `static const bool` 减少一次成员访存（微优化，非必须）。
-8. ✅ `static_assert(is_always_lock_free)` 在类内合法；`diag_seq` 在 `tl_roots_` 发布前就绪；`diag_tid`/`diag_seq` 在 `push_back` 前写入 ⇒ 锁内读无竞争。
-
-## C. 测试 / 验证方案
-
-1. ⚠️ **`§7` 回滚命令**：`git checkout -- test/rt/test_gc_diag_classify.cpp` 对**新增未跟踪文件无效**；应改为 `Remove-Item test/rt/test_gc_diag_classify.cpp`（或 `git clean` 指定路径）。
-2. ⚠️ **`§8` 第 6 步（两处 unlock）与第 7 步（dump 重构）拆分**：第 6 步时 dump 仍是旧实现（无 sample 分支），unlock 的「避免 25ms 自遮挡」理由尚不存在——中间态可编译、无自死锁，但语义半新半旧；建议合并两步或注明中间态可接受。
-3. ⚠️ **`§6.3` harness**：
-   - 只创建 stuck 线程（无 cycling 线程）——端到端不覆盖 cycling（由 `classifyDiag` 单测覆盖，可接受，建议注明）；
-   - `std::thread` 未 join/detach——abort 前不析构 ✓；但若诊断路径 OOM 异常导致未 abort，main 返回时 joinable thread 析构会 `terminate`（与死锁报告 P2-2 联动）。
-4. ✅ `§6.4` 的 diff/used 脚本存在且 `-Group` 支持；S5–S8 已落地，`--root-groups` 可用；`.test/perf_suite.exe` 存在（§6.5 可跑）。
-5. ⚠️ **`§6.2` 的 2014→2020**：需先实测当前基线（见 A 表）；若 S5–S8 后基线已非 2014，期望数字要同步。
-
-## D. 文档一致性
-
-1. ⚠️ `plan §1 判据 2` 要求 full 模式「逐字段一致」，change §4.6 注释写「除 mode 行外」——change 更准确，建议同步回 plan（或验收时明确豁免 mode 行）。
-2. ✅ change 的结构（§0–§8、完整代码、回滚、实施顺序）满足 `change.md` 硬要求；无 placeholder。
-3. ✅ 备份声明（原 change 备份到 `scripts/_tmp`）与文件存在性一致。
-
-## E. 裁决（非死锁维度）
-
-**通过（Approve），附 8 项 P2**，均不阻断实施：
-
-1. 基线 2014 需实测确认（§6.2/§8 第 4 步）；
-2. `§7` 回滚命令对新增文件无效，改 `Remove-Item`；
-3. `§8` 第 6/7 步拆分建议合并或注明中间态；
-4. harness 的 `std::thread` 生命周期（OOM 未 abort 时 terminate）与 cycling 未端到端覆盖需注明；
-5. `printSampledDiff` 同 TID 多 list 的覆盖/重复 tids 需注释；
-6. `class GcHeap`（:202）、`<unordered_map>`（:40）、gc.cpp include（:12-16）三处行号小偏需修正；
-7. `§0.1` 的「本机实测 24 倍」需注明来源或改「待实测」；
-8. 热路径 `diagFullHeartbeat_` 可局部化（微优化，可选）。

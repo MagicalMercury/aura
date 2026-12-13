@@ -3,7 +3,7 @@
 > **本文档替代**：`change.md` 原内容（feature-15 §9 延伸段 S5–S9「GC 根表化」实施文档）已备份至
 > `scripts/_tmp/change_md_f15_s5s9_backup.md`（**1406 行 / 75850 字节 / md5 `3ec1b4f27d22c0f89e98d9356aba6bd7`**）。
 > ⚠️ 其中 **S5–S8 已落地**（提交 `a01b9e9` / `7ff3de0` / `fbfc97f`），**S9 尚未开始**；
-> S9 的完整方案仍保留在 `plan/f15-s9-gc-root-frame.md`（93910 字节），需要时从该 plan 或上面的备份恢复。
+> S9 的完整方案仍保留在 `plan/done/f15-s9-gc-root-frame.md`（93910 字节），需要时从该 plan 或上面的备份恢复。
 >
 > 依据：`plan/aurac_gc_safepoint_plan.md`（v2，已评审）
 > 目标：消除 `GcHeap::safepoint()` 热路径上的 `steady_clock::now()` 调用

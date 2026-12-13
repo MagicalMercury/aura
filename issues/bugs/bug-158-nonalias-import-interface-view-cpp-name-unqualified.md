@@ -28,7 +28,7 @@ tags:
 
 ## 1. 调研背景与发现
 
-- **发现时间**：2026-12-12（外部报告 `plan/COMPILER_ISSUES.md` §4 C 说「非别名仍报
+- **发现时间**：2026-12-12（外部报告 `../../plan/done/COMPILER_ISSUES.md` §4 C 说「非别名仍报
   `does not implement 'to_string'`，位置 0:0」；Lead 本机实测发现**报告方的现象已经不复现**，
   但换成了一个**更糟的形态**：Sema 全过，CodeGen 产出坏 C++）
 - **触发场景**：
@@ -111,7 +111,7 @@ tags:
 ## 7. 附加资源与产物
 
 - **复现目录**：`scripts/_ci_probe/`（`e5_lib.aura` / `e5_main.aura`）
-- **来源报告**：`plan/COMPILER_ISSUES.md` §4 C
+- **来源报告**：`../../plan/done/COMPILER_ISSUES.md` §4 C
 
 ---
 **当前状态**：2026-12-12 **已修复**（适配器名全部收口到 `recordCppName` 单源；同模块/别名产物零漂移）

@@ -22,7 +22,7 @@
 | E | `for ch in s` | **真 bug** | `READMEs/08` §8.2「字符串遍历（字符级）」 | CodeGen：UTF-8 码点循环（bug-163） |
 | F | `io.println(5)` | **真 bug**（Sema 漏校验） | `builtins/io.aurai:21` `println(msg: string)` | Sema：`...` 桥接复用 `CallInfer` 校验（bug-162） |
 | G | `[Any]` 字面量 | **(a) 设计 / (b) 真 bug（已改判）/ (c) 真 bug** | (a) A1「能推断⇒替换」；(b) **A4 容器级装箱缺失**——单值 `Any` 形参早已调用点装箱（`type_of(Any::of_int(...))` 实测），`[Any]` 缺同构能力；(c) A4 使用点装箱 | (b) CodeGen：实参位容器级逐元素装箱；(c) CodeGen：`append` 元素位装箱 |
-| H | 返回 `Any` 的函数 | **真 bug**（归因与报告不同） | `plan/reflect-any-design.md` §2.1「genLet / 形参绑定 / **返回位**」 | CodeGen：A1 返回位特化（**不是** callable adapt 分类） |
+| H | 返回 `Any` 的函数 | **真 bug**（归因与报告不同） | `done/reflect-any-design.md` §2.1「genLet / 形参绑定 / **返回位**」 | CodeGen：A1 返回位特化（**不是** callable adapt 分类） |
 | I | 聚合字面量内联导入类型裸名 | **真 bug** | bug-147 家族：跨模块必须限定 | CodeGen：IIFE 返回类型走单源 |
 | J | `match` 导入枚举裸标签 | **真 bug** | 同上 | CodeGen：变体标签带前缀 |
 | K | `throw` 自定义字段 / `path` | **真 bug**（业主裁定走实现侧） | `READMEs/10` §10.1:17 列入 `path` | 补 `Error.path` + 自定义字段走 `extra` |

@@ -154,7 +154,7 @@ A 只是让 11 处测试与 8 处文档回到本该有的写法，**不是**「�
 ⚠️ 形参不可解析（`"T"` 提取不到元素 / 未知类型名）⇒ 该位跳过，保持既往「无标注即跳过」
 语义，不误伤泛型容器方法；实参 `inferredType` 为空（推断已失败）⇒ 跳过，不级联。
 
-### 8.3 Any 实参语义（`plan/reflect-any-design.md` §1.2）
+### 8.3 Any 实参语义（`../../plan/done/reflect-any-design.md` §1.2）
 
 由 `isAssignable` 的 Any 分支（`Assignability.cpp:23-25`：source 是 Any 时，inner 非空则
 按 inner 判）承载，实测符合要求：

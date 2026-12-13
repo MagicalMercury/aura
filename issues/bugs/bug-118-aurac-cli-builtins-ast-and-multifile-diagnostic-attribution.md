@@ -47,7 +47,7 @@ tags:
   ```
 - 文件/源码片段均指向入口文件，实际错误来自 `bad.aura`（`setSourceView`/`fileName_` 未按模块切换）。
 
-#### 1.3 补测（2026-12-12，`plan/COMPILER_ISSUES.md` §2 E1 复核）
+#### 1.3 补测（2026-12-12，`../../plan/done/COMPILER_ISSUES.md` §2 E1 复核）
 
 - 复现件 `scripts/_ci_probe/e1_main.aura`（`import "e1_bad.aura"`，后者的第 4 行是 `let x = = 5`）：
   ```

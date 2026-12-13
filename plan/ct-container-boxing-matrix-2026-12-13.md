@@ -90,7 +90,7 @@ return aura_rt::make_optional<aura_rt::reflect::Any>(_ox0);   // 模板参数对
 **GC 契约**（照抄 `genAnyElemListExpr` 的注释，别踩）：
 - 列表本体与每个元素落地后都要根化（`_rf_N.add(...)`），因为 `append` 内部 `ArrayChunk::make` 会 alloc、可触发 compact；
 - `Any` 的 `v.p` 是 GC 指针 ⇒ 元素根化要指到 `vi.v.p`（`genAnyElemListExpr:1186` 的写法）；
-- `Array<Any>::desc()` 是 kind-aware 扫描（见 `plan/reflect-any-design.md` §4.1 与 P0-2 布局约定）。
+- `Array<Any>::desc()` 是 kind-aware 扫描（见 `done/reflect-any-design.md` §4.1 与 P0-2 布局约定）。
 
 **不许碰**：
 - `let a: [Any] = [21]` 的 A1 声明点特化（那是零成本契约，#9 的「通过」是对的）；

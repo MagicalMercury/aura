@@ -221,7 +221,7 @@ related_issues:
 
 5. **Phase 4a/4b 实施（2026-11-15）**：✅ **完成**——见 §9 变更日志末行；三支子 Agent（4a 核心 / 4b reflect / 测试批）均经主 Agent 独立复核：编译 `no work to do`、全量 **1746 → 1769/1769**（测试批 +23 用例）、`example/test.aura` md5 未变、example 冒烟通过、4a/4b 探针全 PASS。**下一步：Phase 5**（完整 reflect：`type`/`target`/`metadata`/`invoke`/`call`/运行期静态表 + 五界校验 + `#fun` 返回 `Code` 检查）。
 
-6. **Phase 8（规划中，2026-12-03）**：`plan/feature-21-phase8.md` **v4**（8 阶段 / T1–T50b / F1–F37）已吸收 v3 审查 **3 P0 + 9 P1**；`feature-21-phase8-decisions.md` **D1–D9 全部裁定**（D8=F22 采纳实现+补文档；D9=F25 保留 `bool` 在 `Comparable` 内置表）；`plan/reflect-any-design.md` v2（`Any` A1–A4）；P1-1 探针实测见 `scripts/f21_p8_probe_enum_import/`。**下一步：Plan v4 外审 → 覆盖写 `change.md` → 按阶段实施**（阶段 0 可先动，独立小修）。
+6. **Phase 8（规划中，2026-12-03）**：`plan/feature-21-phase8.md` **v4**（8 阶段 / T1–T50b / F1–F37）已吸收 v3 审查 **3 P0 + 9 P1**；`feature-21-phase8-decisions.md` **D1–D9 全部裁定**（D8=F22 采纳实现+补文档；D9=F25 保留 `bool` 在 `Comparable` 内置表）；`../../plan/done/reflect-any-design.md` v2（`Any` A1–A4）；P1-1 探针实测见 `scripts/f21_p8_probe_enum_import/`。**下一步：Plan v4 外审 → 覆盖写 `change.md` → 按阶段实施**（阶段 0 可先动，独立小修）。
 
 ## 9. 变更日志
 

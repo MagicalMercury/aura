@@ -26,7 +26,7 @@ tags:
 
 ## 1. 调研背景与发现
 
-- **发现时间**：2026-12-12（`plan/COMPILER_ISSUES.md` §3 由外部 Linux 构建实测报告；Lead 用最小件本机复现）
+- **发现时间**：2026-12-12（`../../plan/done/COMPILER_ISSUES.md` §3 由外部 Linux 构建实测报告；Lead 用最小件本机复现）
 - **触发场景**：编译期常量出现在**语句块前**的表达式位置——`if` / `while` 条件为编译期常量：
   ```aura
   #const N = 3
@@ -137,7 +137,7 @@ tags:
 ## 7. 附加资源与产物
 
 - **复现目录**：`scripts/_ci_probe/`（`p3_hash_const.aura`）
-- **来源报告**：`plan/COMPILER_ISSUES.md` §3
+- **来源报告**：`../../plan/done/COMPILER_ISSUES.md` §3
 
 ---
 
@@ -240,7 +240,7 @@ p3c_empty_block    → ok
 
 ## 9. 附：来源报告 §2 E3（「一个错误放大成 6 条」）是本 bug 的**症状**，已随之消失
 
-`plan/COMPILER_ISSUES.md` §2 E3 描述的现象是「对 `#N {` 解析失败时连续输出 6 条
+`../../plan/done/COMPILER_ISSUES.md` §2 E3 描述的现象是「对 `#N {` 解析失败时连续输出 6 条
 （`expected field name...` / `expected '='...` / `expected expression...` / `expected '}'...` /
 `expected '{'...` / `expected declaration...`）」——**触发源就是本 bug**：那 6 条全是
 「`#N` + 语句块被当元数据构造」之后的错误恢复残响。

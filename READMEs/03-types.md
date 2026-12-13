@@ -523,7 +523,7 @@ fun main(io: Io) throws {
 
 ## 3.7 `Any` 类型（reflect 边界，Phase 8）
 
-`Any` 只出现在 **`reflect` 边界**（`[Any]` 实参、`Entry.metadata()` 的字段投影、`VariantSpec.value()` 等）。语义由四条铁律锁定（`plan/reflect-any-design.md` §1.2，Phase 8 全部落地）：
+`Any` 只出现在 **`reflect` 边界**（`[Any]` 实参、`Entry.metadata()` 的字段投影、`VariantSpec.value()` 等）。语义由四条铁律锁定（`../plan/done/reflect-any-design.md` §1.2，Phase 8 全部落地）：
 
 | # | 铁律 | 实现含义 / 实测行为 |
 | :-- | :-- | :-- |

@@ -1,0 +1,186 @@
+name: 特性/任务（Feature）
+description: 提出一个特性、重构、优化或技术债任务（对应 issues/format/Feature_Format.md）
+title: "[Feature] "
+labels:
+  - enhancement
+body:
+  # ---------- 元数据（必填） ----------
+  - type: markdown
+    attributes:
+      value: |
+        ## 元数据
+        以下字段对应 `issues/format/Feature_Format.md` 的 frontmatter，除注明选填外均为必填。
+
+  - type: dropdown
+    id: kind
+    attributes:
+      label: 类型（kind）
+      options:
+        - new_feature
+        - refactor
+        - optimization
+        - tech_debt
+        - api_design
+    validations:
+      required: true
+
+  - type: checkboxes
+    id: modules
+    attributes:
+      label: 涉及模块（module，可多选）
+      options:
+        - label: Sema
+        - label: CodeGen
+        - label: Parser
+        - label: Runtime
+        - label: CompileTime
+        - label: Module
+    validations:
+      required: true
+
+  - type: dropdown
+    id: status
+    attributes:
+      label: 进度（status）
+      options:
+        - planned
+        - designing
+        - in_progress
+        - blocked
+        - review
+      default: 0
+    validations:
+      required: true
+
+  - type: dropdown
+    id: priority
+    attributes:
+      label: 优先级（priority）
+      options:
+        - P0
+        - P1
+        - P2
+        - P3
+    validations:
+      required: true
+
+  - type: dropdown
+    id: effort
+    attributes:
+      label: 预估工作量（estimated_effort）
+      options:
+        - XS
+        - S
+        - M
+        - L
+        - XL
+    validations:
+      required: true
+
+  - type: input
+    id: discover_date
+    attributes:
+      label: 提出日期（discover_date）
+      description: 格式 YYYY-MM-DD
+      placeholder: "2026-12-13"
+    validations:
+      required: true
+
+  - type: input
+    id: blocked_by
+    attributes:
+      label: 阻塞项（blocked_by，选填）
+      description: 被哪个 Issue/TODO 阻塞
+      placeholder: "#123"
+    validations:
+      required: false
+
+  - type: input
+    id: tags
+    attributes:
+      label: 标签（tags，选填）
+      description: 多个用逗号分隔
+      placeholder: "spawn, coroutine, args_binding"
+    validations:
+      required: false
+
+  # ---------- 正文 ----------
+  - type: input
+    id: summary
+    attributes:
+      label: 一句话摘要
+      description: 清晰说明要做什么
+      placeholder: "为 spawn 闭包形态实现显式实参的 Sema 类型校验与 CodeGen 传递"
+    validations:
+      required: true
+
+  - type: textarea
+    id: why
+    attributes:
+      label: 1. 背景与动机（Why）
+      placeholder: |
+        - 业务/用户场景：
+        - 当前短板：
+        - 预期收益：
+    validations:
+      required: true
+
+  - type: textarea
+    id: design
+    attributes:
+      label: 2. 预期行为与规范设计（What & How）
+      placeholder: |
+        - 语法设计（Aura 示例代码）：
+        - 语义要求：
+        - 接口约定：
+    validations:
+      required: true
+
+  - type: textarea
+    id: gap
+    attributes:
+      label: 3. 当前状态与缺口分析（Current State vs Gap）
+      description: 各端现状（Parser / Sema / CodeGen / Runtime）与缺失点
+    validations:
+      required: true
+
+  - type: textarea
+    id: dependencies
+    attributes:
+      label: 4. 依赖与前置条件（Dependencies）
+      placeholder: |
+        - 基础设施依赖：
+        - 被阻塞的子任务：
+        - 外部依赖：无
+    validations:
+      required: true
+
+  - type: textarea
+    id: plan
+    attributes:
+      label: 5. 实现方案与分解步骤（Implementation Plan）
+      placeholder: |
+        - [ ] Step 1：...
+        - [ ] Step 2：...
+    validations:
+      required: true
+
+  - type: textarea
+    id: acceptance
+    attributes:
+      label: 6. 验收标准与回归清单（Acceptance Criteria）
+      placeholder: |
+        - [ ] 功能验收：
+        - [ ] 不误伤验收：
+        - [ ] 全量回归：
+        - [ ] 文档更新：
+    validations:
+      required: true
+
+  - type: textarea
+    id: references
+    attributes:
+      label: 7. 相关资源与参考（References）
+      description: 复现目录、关联笔记、设计文档链接
+    validations:
+      required: false

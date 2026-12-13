@@ -41,7 +41,7 @@ tags:
 
 ## 2. 预期行为与规范设计（What & How）
 
-> **目标终态**：语法与语义来自初稿 `plan/enumerate初稿.md`（v0.1）+ **主人 2026-10-14 的 11 条裁定**（见 §2.5）。
+> **目标终态**：语法与语义来自初稿 `../../plan/done/enumerate初稿.md`（v0.1）+ **主人 2026-10-14 的 11 条裁定**（见 §2.5）。
 
 ### 2.1 基本形式与三种形态
 
@@ -240,7 +240,7 @@ enum type Never = { }           // ✅ 合法：没有任何 variant 的类型
 - **不阻塞**：**形态 1 可独立先行**（整数 tag、零 GC 成本），不必等形态 2/3。
 - **被阻塞的下游**：`#` 族 v0.3 的"受限值域"（§6.3 / §10 现以"固定字符串集"代位）；`feature-11` §2.3 的枚举内建；`feature-10` 的 `kind: "enum"` 与变体遍历。
 - **外部依赖**：无。
-- **本 feature 的来源**：初稿 `plan/enumerate初稿.md`（v0.1，独立于 `#` 元数据体系）+ 主人 2026-10-14 的 11 条裁定。
+- **本 feature 的来源**：初稿 `../../plan/done/enumerate初稿.md`（v0.1，独立于 `#` 元数据体系）+ 主人 2026-10-14 的 11 条裁定。
 
 ## 5. 实现方案与分解步骤（Implementation Plan）
 
@@ -277,7 +277,7 @@ enum type Never = { }           // ✅ 合法：没有任何 variant 的类型
 
 ## 7. 相关资源与参考（References）
 
-- **来源初稿**：`plan/enumerate初稿.md`（`enum` 语法与语义初稿 v0.1；初稿落款 `2026-10-13`〔即昨日〕，本 feature 按今日 `2026-10-14` 登记）。
+- **来源初稿**：`../../plan/done/enumerate初稿.md`（`enum` 语法与语义初稿 v0.1；初稿落款 `2026-10-13`〔即昨日〕，本 feature 按今日 `2026-10-14` 登记）。
 - **裁定来源**：主人 2026-10-14 对话（11 条裁定，见 §2.5(1)）。
 - **`match` 权威文档**：`READMEs/09-pattern-matching.md`（模式种类、`=>` 后表达式需逗号 / 块体可选、强制穷尽）。
 - **下游依赖标注（本 feature 落地后须同步更新）**：`plan/hash-metadata-requirements.md`（v0.3）§6.3 / §10；`issues/features/feature-11-compile-time-functions.md` §2.3；`issues/features/feature-10-reflection-library.md` §11.2。
@@ -286,4 +286,4 @@ enum type Never = { }           // ✅ 合法：没有任何 variant 的类型
 - **格式模板**：`issues/format/Feature_Format.md`。
 
 ---
-**当前状态**：`2026-10-14` 由初稿 `plan/enumerate初稿.md`（落款 `2026-10-13`）整理为 feature，并已并入主人同日 11 条裁定（A–D 追认）；余 1 条待定（reflect `VariantSpec.value` 类型）+ 1 条待实现期定（类型定向解析的冲突报错细节）。
+**当前状态**：`2026-10-14` 由初稿 `../../plan/done/enumerate初稿.md`（落款 `2026-10-13`）整理为 feature，并已并入主人同日 11 条裁定（A–D 追认）；余 1 条待定（reflect `VariantSpec.value` 类型）+ 1 条待实现期定（类型定向解析的冲突报错细节）。

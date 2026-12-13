@@ -502,7 +502,7 @@ error: argument 1 of 'first' expects '[Any]' but got '[int]';
 ### 3.7 已定的结论（无需再裁定）
 
 - **`[Any]` 形参 = 真 `Array<Any>` + 调用点容器级装箱**（G-2）。
-  **不需要**去改 `plan/reflect-any-design.md` 补「A1 例外」——因为 A1 本来就没管形参位（§3.4.4）。
+  **不需要**去改 `done/reflect-any-design.md` 补「A1 例外」——因为 A1 本来就没管形参位（§3.4.4）。
 - **G-1（形参单态化）否决**：与函数值一阶化存在原理性冲突（函数值必须有唯一 erasure 签名）。
 - **仍未定的一条**（与 G(b) 无关，属 C 条延伸）：`Any::as_int()` 等在 kind 不匹配时
   该抛 `TypeError` 还是保持静默返回 `0`。现状是静默（`runtime/builtin/reflect.cpp:351-359`），

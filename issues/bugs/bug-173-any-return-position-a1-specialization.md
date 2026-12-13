@@ -19,7 +19,7 @@ tags:
 
 # [x] bug-173 —— `fun f() -> Any { return 5 }` 未做 A1 返回位特化
 
-> **一句话摘要**：`plan/reflect-any-design.md` §2.1 明文规定「**返回位**：SemType 是
+> **一句话摘要**：`../../plan/done/reflect-any-design.md` §2.1 明文规定「**返回位**：SemType 是
 > `AnySemType` 且 inner 非空 ⇒ 直接用 `mapSemType(*inner)` 渲染，不生成 Any 包装」，
 > 但实现只落了 `genLet` 与形参绑定两侧 ⇒ `fun f() -> Any { return 5 }` 生成
 > `aura_rt::reflect::Any f()`，下游 `__adapt` 的 `static_cast<GcObject*>` 才炸。
