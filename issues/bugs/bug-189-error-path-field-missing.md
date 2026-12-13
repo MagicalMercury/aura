@@ -193,8 +193,13 @@ co_await io.println(e.path);
 
 ## 6. 遗留
 
-1. **三处手工清单无编译期同步机制**（§2.3）。根治方向：`StmtTry` 改由
-   `Error::_desc.ptrFieldOffsets` 驱动根化/拷贝 —— 会改产物形态，需独立评估。
+1. **四处手工清单无编译期同步机制**（§2.3）。
+   ✅ **已沉淀为技能** `aura-error-struct-field-sync`（181 行）—— 含四处清单逐项、
+   「编译通过但值读不到」的静默失效症状、布局断言的 append-only 约束、
+   nullptr vs 空串的判据链、验证配方，以及根治方向的完整草案。
+   **以后谁再给 `Error` 加 GC 指针字段，先加载这个技能**（否则必撞 §2.3 的两个坑）。
+   根治方向摘要：让 `StmtTry` 用 `Error::_desc.ptrFieldOffsets` 驱动根化/拷贝
+   （一处源、零漏配）—— 会改产物形态，需独立评估与全量 md5 重审。
 2. `e.path` 不做 nullptr→空串兜底（§3 已写进 README）。
 3. `Error` 的 `path` 不参与 `formatError` 的首行/栈帧输出（README §10.3 的格式未变，
    本批未要求）。
