@@ -80,16 +80,19 @@ struct Any {
     Kind kind = Kind::Nonev;
 
     Type type() const;
-    // ---- 读取面（A3）：按 kind 取值，不做跨 kind 转换（禁止静默当 int）----
+    // ---- 读取面（A3）：按 kind 取值，不做跨 kind 转换 ----
+    // bug-180（2026-12-13，业主裁定）：跨 kind 读取**抛 TypeError**（不再静默返回默认值）。
+    //   消息形如 `'Any' holds '<实际类型名>', cannot read as <int|float|ptr|string>`。
+    //   与写入面 `any_store`（reflect.cpp）的 TypeError 对称 —— A3「定型后不可换类型」。
     int64_t  as_int() const;
     double   as_float() const;
-    GcObject* as_ptr() const;
-    GcString* as_string() const;   // Ptr + type_ == &meta::kBuiltinString ⇒ (GcString*)v.p；否则空串
+    GcObject* as_ptr() const;      // 任何 Ptr 合法（含 string）；非 Ptr ⇒ 抛
+    GcString* as_string() const;   // 仅 Ptr + type_ == &meta::kBuiltinString；其余（含 Ptr 非 string）⇒ 抛
     // ---- 构造面（测试与 runtime 内部统一入口；避免 union 聚合初始化在各处各写一遍）----
-    static Any of_int(const meta::TypeInfo* t, int64_t x) {
+    static Any of_int(const meta::TypeInfo* t, const int64_t x) {
         Any a; a.type_ = t; a.kind = Kind::I64; a.v.i = x; return a;
     }
-    static Any of_float(const meta::TypeInfo* t, double x) {
+    static Any of_float(const meta::TypeInfo* t, const double x) {
         Any a; a.type_ = t; a.kind = Kind::F64; a.v.f = x; return a;
     }
     static Any of_ptr(const meta::TypeInfo* t, GcObject* x) {
