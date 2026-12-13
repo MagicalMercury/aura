@@ -82,7 +82,11 @@ TEST(CodeGen, ImplIteratorRecordElemNextCodegen) {
         " fun (self Point impl Iterator<Point>) next() -> Optional<Point> { return none() }",
         diag);
     EXPECT_FALSE(diag.hasErrors());
-    EXPECT_CONTAINS(unit.impl, "aura_rt::Optional<Point*>* Point::next()");
+    // bug-171（2026-12-13，业主定稿 out.md）：**适配器单轨**后 impl 方法的承载者从
+    //   record 成员（`Point::next()`）变为适配器静态成员（`PointIterator::nextImpl`）。
+    //   **gap7 的原意不变**：要锁的是「record 元素带 `*`」这个**类型串**
+    //   （`aura_rt::Optional<Point*>*`，与声明侧 mapType 一致）⇒ 只换承载者，类型串保留。
+    EXPECT_CONTAINS(unit.impl, "aura_rt::Optional<Point*>* PointIterator::nextImpl(Point* __owner)");
     // 适配器（PointIterator::nextFn）生成在 header（类型定义区）
     EXPECT_CONTAINS(unit.header, "static aura_rt::Optional<Point*>* nextFn(");
 }

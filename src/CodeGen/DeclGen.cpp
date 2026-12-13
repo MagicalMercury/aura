@@ -531,10 +531,17 @@ void CodeGenerator::emitIfaceRecordForwardDecls(std::ostream& h,
 void CodeGenerator::genIfaceAdapter(std::ostream& h,
                                     const std::string& recordName,
                                     const InterfaceDecl& iface) {
-    std::string adapterName = safeName(recordName) + iface.name;
+    std::string adapterName = ifaceAdapterCppName(recordName, iface.name).bare;
+    // bug-171（2026-12-13）：record 的 C++ 名一律过 `recordCppName`（单源）。
+    //   · 本模块 record ⇒ 原样返回（产物逐字不变）；
+    //   · 导入 record（171 场景）⇒ `aura_mod_x::Pt`。
+    //   ⚠️ 前向声明只对**本模块** record 合法：`struct ns::Type;` 在 C++ 里非法，
+    //      跨模块类型由依赖模块的 header 提供（本 header 已 include 它）。
+    const std::string recCpp = recordCppName(safeName(recordName));
+    if (recCpp == safeName(recordName))
+        h << "struct " << recCpp << ";\n";
     // 适配器可能生成于 record 定义之前（接口 decl 先于 type decl）：
     // 前向声明 record（重复声明无害），保证 GcRootHandle<record*> 成员合法
-    h << "struct " << safeName(recordName) << ";\n";
     // 泛型接口：基类实例化为 Comparable<Point>（类型实参来自 interfaceImplementations_ 收集）
     // 同时构建"泛型形参名 → 具体 C++ 类型"映射（T → Point*），
     // 适配器无模板上下文，方法签名中的泛型引用必须替换为具体类型
@@ -581,7 +588,12 @@ void CodeGenerator::genIfaceAdapter(std::ostream& h,
     // 仅本函数作用域内有效（退出前恢复），不影响其余 CodeGen 对 T 的原样输出。
     auto savedTypeMap = std::exchange(ifaceTypeMap_, tmap);
     // 内置 Iterator：适配器 GC 化（单继承 GcObject），owner 裸指针经 desc 扫描；
-    // 视图 {nextFn, self} 分派到 owner->next()（self 恒为适配器对象起始）
+    // 视图 {nextFn, self} 分派到 `nextImpl(__owner)`（self 恒为适配器对象起始）
+    // bug-171（2026-12-13）：本分支是 Iterator 的**特判**（不走 `iface.methods` 循环），
+    //   单轨后 `next()` 的方法体也搬进了 `Adapter::nextImpl` ⇒ 这里必须同步：
+    //   ① 出 `nextImpl(Rec* __owner)` 声明（定义由 DeclFun.cpp 的 genMethodDecl 产出）；
+    //   ② `nextFn` 只做转发。漏改 ⇒ `nextImpl` 无声明（实测红：
+    //      `CodeGen.ImplIteratorRecordElemNextCodegen` + 链接期 undefined）。
     if (iface.name == "Iterator") {
         std::string elem = "int32_t";
         auto recIt = interfaceImplementations_.find(recordName);
@@ -591,10 +603,14 @@ void CodeGenerator::genIfaceAdapter(std::ostream& h,
                 elem = ifIt->second[0];
         }
         h << "struct " << adapterName << " final : aura_rt::GcObject {\n";
-        h << "  " << recordName << "* owner;\n";
-        h << "  explicit " << adapterName << "(" << recordName << "* o) : owner(o) {}\n";
+        h << "  " << recCpp << "* owner;\n";
+        h << "  explicit " << adapterName << "(" << recCpp << "* o) : owner(o) {}\n";
+        h << "  static aura_rt::Optional<" << elem << ">* nextImpl(" << recCpp
+          << "* __owner);\n";
+        adapterImplDeclared_.insert(recordName + ".next");
         h << "  static aura_rt::Optional<" << elem << ">* nextFn(aura_rt::GcObject* self) {\n";
-        h << "    return static_cast<" << adapterName << "*>(self)->owner->next();\n";
+        h << "    return " << adapterName << "::nextImpl(static_cast<"
+          << adapterName << "*>(self)->owner);\n";
         h << "  }\n";
         h << "  static aura_rt::Iterator<" << elem << "> view(" << adapterName << "* o) {\n";
         h << "    return { &nextFn, o };\n";
@@ -614,26 +630,29 @@ void CodeGenerator::genIfaceAdapter(std::ostream& h,
     // 仅非默认/非 CppBridge 方法生成 static Fn（视图结构体中只有纯虚方法占用 Fn 字段）
     std::string viewType = baseType;   // 泛型接口已实例化（如 Comparable<Point*>）
     h << "struct " << adapterName << " final : aura_rt::GcObject {\n";
-    h << "  " << recordName << "* owner;\n";
-    h << "  explicit " << adapterName << "(" << recordName << "* o) : owner(o) {}\n";
+    h << "  " << recCpp << "* owner;\n";
+    h << "  explicit " << adapterName << "(" << recCpp << "* o) : owner(o) {}\n";
     for (auto& m : iface.methods) {
         // bug-07：含自由裸泛型签名 → 适配器 static Fn 无法表达 std::function<U(U)>，
         // 跳过生成（接口视图 Fn 字段同样已跳过；record 直调不受影响）
         if (m.defaultBody || m.bodyKind == InterfaceMethodSig::BodyKind::CppBridge
             || ifaceMethodHasFreeGeneric(iface, m)) continue;
         std::string retType = m.returnType ? mapIfaceType(m.returnType.get()) : "void";
-        h << "  static " << retType << " " << m.name << "Fn(aura_rt::GcObject* self";
-        for (const auto & param : m.params) {
-            h << ", " << mapIfaceType(param.type.get())
-              << " " << safeName(param.name);
-        }
-        h << ") {\n";
-        h << "    return static_cast<" << adapterName << "*>(self)->owner->"
-          << m.name << "(";
-        for (size_t i = 0; i < m.params.size(); ++i) {
-            if (i > 0) h << ", ";
-            h << safeName(m.params[i].name);
-        }
+        // bug-171：**方法体住在 `methodImpl`**（cpp 定义，DeclFun.cpp 的 genMethodDecl 产出）；
+        //   header 只出**声明**，`methodFn` 做接口视图的唯一转发。
+        //   两入口并存不是双轨：方法体只有一份，`Fn` 只是 `{fn, self}` 视图的接线位。
+        std::string params;
+        for (const auto & param : m.params)
+            params += ", " + mapIfaceType(param.type.get()) + " " + safeName(param.name);
+        h << "  static " << retType << " " << m.name << "Impl(" << recCpp << "* __owner"
+          << params << ");\n";
+        adapterImplDeclared_.insert(recordName + "." + m.name);
+        h << "  static " << retType << " " << m.name << "Fn(aura_rt::GcObject* self"
+          << params << ") {\n";
+        h << "    return " << adapterName << "::" << m.name << "Impl(static_cast<"
+          << adapterName << "*>(self)->owner";
+        for (size_t i = 0; i < m.params.size(); ++i)
+            h << ", " << safeName(m.params[i].name);
         h << ");\n";
         h << "  }\n";
     }
@@ -680,8 +699,12 @@ void CodeGenerator::genIfaceAdapterFromSemType(
     // （BuiltinRegistry::auraiInterfaces 装填）⇒ 本入口不重复处理。
     if (iface.name == "Iterator" || iface.name == "Stringer" || iface.name == "Comparable")
         return;
-    const std::string adapterName = safeName(recordName) + iface.name;
-    h << "struct " << safeName(recordName) << ";\n";
+    const std::string adapterName = ifaceAdapterCppName(recordName, iface.name).bare;
+    // bug-171：record C++ 名过 `recordCppName`（本模块原样；导入 record ⇒ `aura_mod_x::Pt`）。
+    //   前向声明只对本模块 record 合法（`struct ns::Type;` 非法）。
+    const std::string recCpp = recordCppName(safeName(recordName));
+    if (recCpp == safeName(recordName))
+        h << "struct " << recCpp << ";\n";
 
     // ① 泛型形参名 → 实例 C++ 类型（实参串来自 interfaceImplementations_，Sema 物化过）
     std::vector<std::string> ifaceArgs;
@@ -722,20 +745,23 @@ void CodeGenerator::genIfaceAdapterFromSemType(
     }
 
     h << "struct " << adapterName << " final : aura_rt::GcObject {\n";
-    h << "  " << safeName(recordName) << "* owner;\n";
-    h << "  explicit " << adapterName << "(" << safeName(recordName) << "* o) : owner(o) {}\n";
+    h << "  " << recCpp << "* owner;\n";
+    h << "  explicit " << adapterName << "(" << recCpp << "* o) : owner(o) {}\n";
     for (const auto* m : emit) {
-        h << "  static " << mapSigType(m->returnType.get()) << " " << m->name
-          << "Fn(aura_rt::GcObject* self";
+        // bug-171：`methodImpl`（cpp 定义）持有方法体；`methodFn` 只做接口视图转发。
+        std::string params;
         for (size_t i = 0; i < m->paramTypes.size(); ++i)
-            h << ", " << mapSigType(m->paramTypes[i].get()) << " _p" << i;
-        h << ") {\n";
-        h << "    return static_cast<" << adapterName << "*>(self)->owner->"
-          << m->name << "(";
-        for (size_t i = 0; i < m->paramTypes.size(); ++i) {
-            if (i > 0) h << ", ";
-            h << "_p" << i;
-        }
+            params += ", " + mapSigType(m->paramTypes[i].get()) + " _p" + std::to_string(i);
+        const std::string retCpp = mapSigType(m->returnType.get());
+        h << "  static " << retCpp << " " << m->name << "Impl(" << recCpp << "* __owner"
+          << params << ");\n";
+        adapterImplDeclared_.insert(recordName + "." + m->name);
+        h << "  static " << retCpp << " " << m->name << "Fn(aura_rt::GcObject* self"
+          << params << ") {\n";
+        h << "    return " << adapterName << "::" << m->name << "Impl(static_cast<"
+          << adapterName << "*>(self)->owner";
+        for (size_t i = 0; i < m->paramTypes.size(); ++i)
+            h << ", _p" << i;
         h << ");\n";
         h << "  }\n";
     }

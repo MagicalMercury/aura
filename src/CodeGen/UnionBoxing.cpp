@@ -162,7 +162,22 @@ std::string CodeGenerator::genRecordToViewIIFE(const std::string& expr,
     if (const size_t lt = ifaceBaseName.find('<'); lt != std::string::npos) ifaceBaseName = ifaceBaseName.substr(0, lt);
     if (const size_t sc = ifaceBaseName.rfind("::"); sc != std::string::npos)
         ifaceBaseName = ifaceBaseName.substr(sc + 2);
-    const std::string adName = (recNs.empty() ? std::string() : (recNs + "::"))
+    // bug-171（2026-12-13，Lead 简报 §1.1）：**适配器的归属模块 = impl 声明所在模块**，
+    //   不是 record 的模块。改前这里一律用 `importedRecordNs(recName)`（record 的模块）拼
+    //   适配器前缀 ⇒ 171 场景（导入 record `Pt`、impl 声明在**本模块**）会把本模块生成的
+    //   适配器写成 `aura_mod_ct_lib::PtLocalShape` ⇒ g++ 未声明（171 的 ③ 号损坏）。
+    //   现在分两步：
+    //     · 归属：本模块有该 record 的 impl 方法体（`recordMethodIface_` 命中）⇒ 裸名（本模块）；
+    //             否则维持 `importedRecordNs(recName)`（跨模块 impl，既有形态，零漂移）
+    //     · 名字：`safeName(recBare) + ifaceBaseName`（沿用剥前缀后的裸名拼接）
+    //   ⚠️ 归属查询必须用**两种键形态**都试：`recordMethodIface_` 的键是 AST 的
+    //      `m->receiverType`（可能是 `Pt` 或 `alias.Pt`），而这里的 `recName` 是 Sema
+    //      canonicalName（别名 import 形如 `alias::Pt`）⇒ 只查一种会漏（实测：漏了会让
+    //      `aura_mod_modA::AShow` 丢掉前缀，3 条既有 CodeGen 测试红）。
+    const bool localImpl = recordMethodIface_.contains(recBare)
+                        || recordMethodIface_.contains(recName);
+    const std::string adNs = localImpl ? std::string() : importedRecordNs(recName);
+    const std::string adName = (adNs.empty() ? std::string() : (adNs + "::"))
                              + safeName(recBare) + ifaceBaseName;
     // feature-15 S7-B4（G2 点 #42）：`_ah` 的根化改走帧槽（IIFE 自带 Scope，退出即清槽；
     //   产物直线代码，运行期只 add 一次）。旧轨 g2=false ⇒ 原句柄 + `.get()` 逐字保留。

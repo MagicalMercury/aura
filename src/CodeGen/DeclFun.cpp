@@ -722,6 +722,12 @@ void CodeGenerator::genMethodDecl(std::ostream& h, std::ostream& cpp,
     //   只有 `g++` 能抓；§4.7.4 的 `CodeGenEnumMatchEnumNameSafeName` 明写「不含 `class::`」）。
     //   窄守卫（仅 enum 接收者）⇒ record / 接口接收者签名**逐字不变**。
     if (valueReceiver) recvFullType = safeName(recvFullType);
+    // bug-171（2026-12-13）：**record 接收者的 C++ 名必须过 `recordCppName`**。
+    //   修前 `recvFullType` 恒为 Sema 源名 ⇒ 对**导入 record** 产出
+    //   `aura_rt::FrameSlot<Pt*> _this(_rf_0, this)`（裸 `Pt`）⇒ g++ `'Pt' has not been
+    //   declared`（171 的 ② 号损坏；简报初版只列了 ①③，这条是探针额外暴露的）。
+    //   本模块 record 由 `recordCppName` 原样返回 ⇒ 产物逐字不变。
+    else recvFullType = recordCppName(recvFullType);
 
     // 跟踪方法接收者 self 的类型
     if (!decl.receiverTypeArgs.empty() || !registeredTypes_.contains(decl.receiverType) || registeredTypes_[decl.receiverType])
@@ -784,32 +790,70 @@ void CodeGenerator::genMethodDecl(std::ostream& h, std::ostream& cpp,
     if (isCoro && sigRet != "auto") {
         sigRet = "aura_rt::task<" + sigRet + ">";
     }
-    std::string sig = sigRet + " " + recvFullType + "::" + methodCppName + "(";
-    for (size_t i = 0; i < decl.params.size(); ++i) {
-        if (i > 0) sig += ", ";
-        sig += (decl.params[i].type ? mapParamType(*decl.params[i].type) : "auto")
-             + " " + safeName(decl.params[i].name);
-        // Bug B 同步修复：堆类型参数加 _raw 后缀，方法体入口用 GcRootHandle 包装
-        // P1：接口视图参数同样加 _raw，方法体入口用 ViewRoot 包裹（self 跨 GC 保护）
-        if (decl.params[i].type) {
-            if (std::string ptype = mapParamType(*decl.params[i].type); isGcPointerType(ptype) || isIfaceViewTypeName(ptype)) {
-                sig += "_raw";
-            }
+    // ============================================================
+    // bug-171（2026-12-13，业主定稿 `out.md` §4.1）：**适配器单轨**的签名
+    //
+    //   impl 方法不再生成 `Rec::method` 成员定义 —— 那等于给**别的模块的 struct** 加成员，
+    //   C++ 根本不可能（171 的 ① 号损坏：`int32_t Pt::side()` ⇒ `'Pt' has not been declared`）。
+    //   改为适配器静态成员：`Adapter::methodImpl(Rec* __owner, ...)`：
+    //     · 定义在 **cpp**（方法体不膨胀 header，out.md §6-2）
+    //     · `Rec* __owner` 取代隐式 `this`；body 里 `_this` 帧槽绑 `__owner`，
+    //       方法体其余代码**零改动**（`self` 仍经 `mctx.methodThisHandle` → `_this.get()`）
+    //     · `methodFn(GcObject* self)` 只做转发（`self->owner` → `methodImpl`）——
+    //       接口视图 `{fn, self}` 仍以 `Fn` 为字段，故两入口并存，但**方法体只有一份**
+    //   只对「非构造 / 有 impl 接口 / 非泛型 record / 非 enum 值接收者」生效；
+    //   enum 值接收者的适配器形态不同（owner 是值、desc 无指针扫描）⇒ 保持旧路径。
+    // ============================================================
+    // bug-171：**最终门槛**再加一条「适配器确实声明过 Impl」——`genIfaceAdapter*` 会跳过
+    //   默认方法 / CppBridge / 含自由泛型的方法（如 `apply(f: fun(U) -> U)`，视图里无法
+    //   表达 `std::function<U(U)>`）⇒ 它们没有 `Impl` 声明，必须保持旧 `Rec::method` 路径，
+    //   否则「有定义无声明」⇒ g++ `no declaration matches`（实测踩到）。
+    const bool adapterTrack = !decl.isConstructor && !decl.implInterface.empty()
+        && decl.receiverTypeArgs.empty() && !valueReceiver
+        && adapterImplDeclared_.contains(decl.receiverType + "." + decl.name);
+    auto appendParams = [&](std::string& s) {
+        for (size_t i = 0; i < decl.params.size(); ++i) {
+            if (i > 0) s += ", ";
+            const std::string ptype = decl.params[i].type
+                ? mapParamType(*decl.params[i].type) : std::string("auto");
+            s += ptype + " " + safeName(decl.params[i].name);
+            // Bug B 同步修复：堆类型参数加 _raw 后缀，方法体入口用 GcRootHandle 包装
+            // P1：接口视图参数同样加 _raw，方法体入口用 ViewRoot 包裹（self 跨 GC 保护）
+            if (decl.params[i].type
+                && (isGcPointerType(ptype) || isIfaceViewTypeName(ptype)))
+                s += "_raw";
         }
+    };
+    std::string sig;
+    if (adapterTrack) {
+        const AdapterName an = ifaceAdapterCppName(decl.receiverType, decl.implInterface);
+        sig = sigRet + " " + an.full() + "::" + safeName(decl.name) + "Impl("
+            + recvFullType + "* __owner";
+        // ⚠️ `appendParams` 只在 i>0 时加 ", " ⇒ 这里有前置参数 `__owner`，
+        //    必须**先补逗号**，否则粘连成 `__ownerPoint* other_raw`（实测 used/6 红：
+        //    `expected ',' or '...' before '*' token`）。171 的 `side()` 无参数 ⇒ 探针不暴露。
+        if (!decl.params.empty()) sig += ", ";
+        appendParams(sig);
+        sig += ")";
+    } else {
+        sig = sigRet + " " + recvFullType + "::" + methodCppName + "(";
+        appendParams(sig);
+        // 🔴 硬约束 (d)（本轮重写 A-1 时发现的**相邻缺口**，不在主人原话的三条内）：
+        //   enum 壳的成员函数必须 ` const`。理由：变体单例声明为 `static const Color Red;`，
+        //   而 Aura 侧 `Color.Red.hex()`（在**变体单例**上调方法）生成的 C++ 是 `Color::Red.hex()`
+        //   ⇒ 非 const 成员函数会报 "passing 'const Color' as 'this' argument discards
+        //   qualifiers" ⇒ 坏 C++（既有形态 2 的 `ErrorCode.not_found.describe()` 同样中招）。
+        //   值接收者无任何可变状态（壳只有 `_tag`；Sema 的深只读也禁止经 enum 值写字段）
+        //   ⇒ 加 const 无语义损失；`self` 是入口按值拷贝出来的 `const Color` 局部副本取字段/比较均合法。
+        sig += valueReceiver ? ") const" : ")";
     }
-    // 🔴 硬约束 (d)（本轮重写 A-1 时发现的**相邻缺口**，不在主人原话的三条内）：
-    //   enum 壳的成员函数必须 ` const`。理由：变体单例声明为 `static const Color Red;`，
-    //   而 Aura 侧 `Color.Red.hex()`（在**变体单例**上调方法）生成的 C++ 是 `Color::Red.hex()`
-    //   ⇒ 非 const 成员函数会报 "passing 'const Color' as 'this' argument discards
-    //   qualifiers" ⇒ 坏 C++（既有形态 2 的 `ErrorCode.not_found.describe()` 同样中招）。
-    //   值接收者无任何可变状态（壳只有 `_tag`；Sema 的深只读也禁止经 enum 值写字段）
-    //   ⇒ 加 const 无语义损失；`self` 是入口按值拷贝出来的 `const Color` 局部副本取字段/比较均合法。
-    sig += valueReceiver ? ") const" : ")";
 
     // 模板方法 / 返回类型推导方法（auto）：体放入头文件（跨模块可见）——
     // 模板参数非空（模板方法）或返回类型为 auto（泛型闭包/函数式别名，返回类型依赖
     // 闭包体推导，定义须在使用点可见，否则跨模块调用点无法推导 auto）
-    std::ostream& out = (!tparams.empty() || retType == "auto")
+    // bug-171：单轨方法的定义**恒进 cpp**（adapter 的 `methodImpl` 声明在 header、
+    //   定义在 cpp 才不会多 TU 重复定义；且方法体可引用 cpp 内的 thunk/闭包）。
+    std::ostream& out = (!adapterTrack && (!tparams.empty() || retType == "auto"))
         ? static_cast<std::ostream&>(h)
         : static_cast<std::ostream&>(cpp);
 
@@ -839,8 +883,10 @@ void CodeGenerator::genMethodDecl(std::ostream& h, std::ostream& cpp,
         // feature-15 S9-C2（形态统一）：接收者 = FrameSlot 薄句柄（带 `.get()`）。
         //   帧链是全局侵入链（与线程无关）⇒ 不再需要 Global/ThreadLocal 区分。
         //   S9-C7：旧轨的 GcRootHandle 分支已删除。
+        // bug-171：单轨的 `methodImpl` 是**静态成员**（没有隐式 this）⇒ 帧槽绑显式参数
+        //   `__owner`；方法体里 `self` 仍解析成 `_this.get()` ⇒ body 零改动。
         out << "  aura_rt::FrameSlot<" << recvFullType << "*> _this(_rf_"
-            << currentFrameId_ << ", this);\n";
+            << currentFrameId_ << ", " << (adapterTrack ? "__owner" : "this") << ");\n";
         gcRootTypes_["_this"] = recvFullType + "*";
     }
     // Bug B 同步修复：方法体入口为堆类型参数生成 GcRootHandle 包装

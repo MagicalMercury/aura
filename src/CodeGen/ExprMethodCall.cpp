@@ -1103,6 +1103,32 @@ std::string CodeGenerator::genMethodCall(const MethodCallExpr& e, bool isCorouti
         }
         return ph;
     };
+    // ============================================================
+    // bug-171（2026-12-13，业主定稿 out.md §4.3 调用点 1）：**impl 方法直调适配器**
+    //
+    // 单轨后 impl 方法**不再有** `Rec::method` 成员（方法体住在 `Adapter::methodImpl`）
+    // ⇒ 直接调用 `p.side()` 必须发成 `Adapter::sideImpl(p)`。
+    // 判据 = 编译期映射 `recordMethodIface_`（键与 `interfaceImplementations_` 同源）。
+    // 采纳 Lead 简报 §1.2：**直调走 `methodImpl`（零分配）**，只有「真的需要接口值」
+    //   （接口视图 / 方法值）才构造适配器 —— 循环里 `p.side()` 不再每次一次 gcConstruct。
+    // 非空 = 命中，值为适配器 C++ 全名。
+    // ============================================================
+    std::string implAdapterFull;
+    if (!isNs && !isNsCtor && e.object && e.object->inferredType) {
+        std::string recvKey;
+        if (auto* r = dynamic_cast<const RecordSemType*>(e.object->inferredType))
+            recvKey = r->canonicalName;
+        if (!recvKey.empty()) {
+            if (auto it = recordMethodIface_.find(recvKey); it != recordMethodIface_.end()) {
+                if (auto mIt = it->second.find(e.method); mIt != it->second.end()) {
+                    // bug-171 最终门槛：只有适配器**确实声明过** `Impl` 的方法才走单轨
+                    //   （默认方法 / CppBridge / 含自由泛型的方法被 adapter 跳过 ⇒ 走旧路径）。
+                    if (adapterImplDeclared_.contains(recvKey + "." + e.method))
+                        implAdapterFull = ifaceAdapterCppName(recvKey, mIt->second).full();
+                }
+            }
+        }
+    }
     auto buildRawCall = [&]() {
         std::ostringstream raw;
         if (isNsCtor) {
@@ -1133,6 +1159,13 @@ std::string CodeGenerator::genMethodCall(const MethodCallExpr& e, bool isCorouti
         if (closureFieldCall) {
             const std::string m = obj + access + safeName(e.method);
             raw << prefix << m << "->invoke(" << m;
+            for (size_t i = 0; i < mArgExprs.size(); ++i)
+                raw << ", " << argPlaceholder(i, i);
+            raw << ")";
+        } else if (!implAdapterFull.empty()) {
+            // bug-171：`Adapter::methodImpl(recv, args...)` —— recv 不参与实参根化，
+            //   直接内联 obj 文本（`obj` 已含 `.get()` 等访问形态）。
+            raw << prefix << implAdapterFull << "::" << safeName(e.method) << "Impl(" << obj;
             for (size_t i = 0; i < mArgExprs.size(); ++i)
                 raw << ", " << argPlaceholder(i, i);
             raw << ")";
@@ -1198,7 +1231,11 @@ std::string CodeGenerator::genMethodCall(const MethodCallExpr& e, bool isCorouti
             gcCall << ", {" << (i + 1) << "}";
         gcCall << ")";
     } else {
-        gcCall << prefix << "{0}" << access << safeName(e.method) << "(";
+        // bug-171：impl 方法 ⇒ `Adapter::methodImpl({0}, args...)`（{0} 是接收者槽）
+        if (!implAdapterFull.empty())
+            gcCall << prefix << implAdapterFull << "::" << safeName(e.method) << "Impl({0}";
+        else
+            gcCall << prefix << "{0}" << access << safeName(e.method) << "(";
         for (size_t i = 0; i < mArgExprs.size(); ++i) {
             if (i > 0) gcCall << ", ";
             gcCall << argPlaceholder(i, i + 1);

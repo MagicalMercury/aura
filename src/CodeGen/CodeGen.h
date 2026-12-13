@@ -892,6 +892,28 @@ private:
     void genIfaceAdapter(std::ostream& h, const std::string& recordName,
                          const InterfaceDecl& iface);
 
+    // ============================================================
+    // bug-171（2026-12-13）：适配器 C++ 名的**两个维度**（Lead 简报 §1.1）
+    // ------------------------------------------------------------
+    // out.md §4.1 只要求「名字拼接单源」（`<Rec><Iface>`）。但 171 暴露了**第二个维度**：
+    //   **归属模块** —— 适配器的生成模块 = **impl 声明所在模块**，而不是 record 的模块。
+    //   现状 `UnionBoxing.cpp:149` 用 `importedRecordNs(recName)`（record 的模块）算前缀
+    //   ⇒ 171 场景下把适配器名写成 `aura_mod_ct_lib::PtLocalShape`，而它实际由
+    //   `ct_s_main` 生成 ⇒ g++ `'aura_mod_ct_lib::PtLocalShape' has not been declared`。
+    // 两个维度必须同时由**同一处**给出（否则迟早各自漂移）：
+    //   · bare = `safeName(recordKey) + ifaceName`（既有拼接规则）
+    //   · ns   = 空 ⇒ 本模块（裸名即可；impl 在**本编译单元**声明）
+    //            非空 ⇒ 跨模块 impl（S3 形态），按 `importedRecordNs` 反查
+    struct AdapterName {
+        std::string bare;
+        std::string ns;
+        [[nodiscard]] std::string full() const {
+            return ns.empty() ? bare : (ns + "::" + bare);
+        }
+    };
+    [[nodiscard]] AdapterName ifaceAdapterCppName(const std::string& recordKey,
+                                                 const std::string& ifaceName) const;
+
     // bug-170（2026-12-13，外审 BUG-P）：**导入接口**版的适配器生成。
     //
     // 场景：本模块声明 `type Circ = { r: int }` + `fun (self Circ impl Shape) area()`，
@@ -1415,6 +1437,26 @@ private:
     std::set<std::string> ifaceAdapterCache_;
     // receiverType → 非构造方法名集合（结构匹配组合收集 + 适配器默认方法转发判定）
     std::map<std::string, std::set<std::string>> recordMethods_;
+    // ============================================================
+    // bug-171（2026-12-13，业主定稿 `out.md`）：**适配器单轨**的编译期映射
+    // ------------------------------------------------------------
+    // `recordKey → 方法名 → 接口名`。**调用点分派依据**：命中即表示「这个方法是某个接口的
+    //   impl 方法」，调用点必须发成 `Adapter::methodImpl(recv, args)`，而不是 record 成员调用。
+    // 键归一与 `interfaceImplementations_` **完全一致**（同一循环、同一 `m->receiverType`），
+    //   不另造第二套（项目纪律：同一语义单源）。
+    // 只登记**本模块有方法体**的 impl（`MethodDecl` 带 body）；跨模块 impl 的方法名导出属 S3。
+    // 与 `recordMethods_` 的分工：后者回答「record 有哪些方法名」（字段/方法同名判定仍需要），
+    //   本表回答「方法属于哪个接口」。
+    std::map<std::string, std::map<std::string, std::string>> recordMethodIface_;
+    // bug-171：适配器**实际声明过** `methodImpl` 的组合集（键 `recordKey + "." + methodName`）。
+    //   为什么需要：`genIfaceAdapter*` 会**跳过**某些接口方法（默认方法 / CppBridge /
+    //   `ifaceMethodHasFreeGeneric`——如 `apply(f: fun(U) -> U)`，`std::function<U(U)>` 无法
+    //   在视图里表达）⇒ 这些方法**没有** `Impl` 声明。若 `genMethodDecl` 仍把它们发成单轨，
+    //   就得到「有定义无声明」⇒ g++ `no declaration matches`（实测踩到）。
+    //   时序**允许**：适配器在「第三遍 A 之后、第三遍 B 之前」生成，而方法定义/调用点都在
+    //   第三遍 B ⇒ 查询时本表已填好。
+    //   单轨的**唯一最终门槛** = `recordMethodIface_` 命中 **且** 本表含键。
+    std::set<std::string> adapterImplDeclared_;
     // 泛型接口适配器上下文的"接口泛型形参名 → 具体 C++ 类型"映射（tmap，如 T → "Point*"）。
     // 仅 genIfaceAdapter 期间非空（构造后设置、退出前恢复）；非空时 mapType / mapGenericRef
     // 对泛型形参名做代换——含容器/复合类型内嵌 T（Optional<T> / [T] / Iterator<T> /

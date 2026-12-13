@@ -380,10 +380,37 @@ std::string CodeGenerator::genCallableObjValueWrap(const ErasedWrapSpec& spec) {
         oss << ") {\n";
         indentLevel_++;
         oss << indentStr() << "auto* __c = static_cast<" << cls << "*>(__self);\n";
+        // ============================================================
+        // bug-171（2026-12-13）：impl 方法的方法体住在 `Adapter::methodImpl` 里
+        //   ⇒ 方法值转发必须走适配器，不能再发 `cap_recv->side()`（record 已无该成员）。
+        // 形态选择：`__c->cap_recv` **就是 owner** ⇒ 直接 `Adapter::sideImpl(__c->cap_recv, …)`
+        //   （零分配）。这与 out.md §4.3 的「装箱 + sideFn」**语义等价**
+        //   （`sideFn(self)` 内部也只是 `sideImpl(self->owner)`），但省掉一次 gcConstruct。
+        //   只有接口视图/接口值才真的需要适配器对象。
+        // ============================================================
+        std::string implTarget;
+        {
+            std::string recvBare = spec.recvCppType;
+            if (!recvBare.empty() && recvBare.back() == '*') recvBare.pop_back();
+            if (const auto sc = recvBare.rfind("::"); sc != std::string::npos)
+                recvBare = recvBare.substr(sc + 2);
+            if (!recvBare.empty()) {
+                if (auto it = recordMethodIface_.find(recvBare); it != recordMethodIface_.end()) {
+                    // bug-171 最终门槛：适配器确实声明过 `Impl` 才走单轨（同 ExprMethodCall）
+                    if (auto mIt = it->second.find(spec.member);
+                        mIt != it->second.end()
+                        && adapterImplDeclared_.contains(recvBare + "." + spec.member))
+                        implTarget = ifaceAdapterCppName(recvBare, mIt->second).full()
+                                     + "::" + safeName(spec.member) + "Impl";
+                }
+            }
+        }
         oss << indentStr() << (retCpp == "void" ? "" : "return ")
-            << "__c->cap_recv->" << safeName(spec.member) << "(";
+            << (implTarget.empty()
+                    ? ("__c->cap_recv->" + safeName(spec.member) + "(")
+                    : (implTarget + "(__c->cap_recv"));
         for (size_t i = 0; i < paramCpp.size(); ++i) {
-            if (i > 0) oss << ", ";
+            if (i > 0 || !implTarget.empty()) oss << ", ";
             oss << "a" << i;
         }
         oss << ");\n";

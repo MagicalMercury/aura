@@ -291,6 +291,23 @@ std::string CodeGenerator::enumCppShellName(const EnumSemType& en) const {
     return safe;
 }
 
+// bug-171：适配器 C++ 名的两维度（名字 + **归属模块**；完整说明见 CodeGen.h 的声明处）。
+//   归属判据（Lead 简报 §1.1）：
+//     · `recordMethodIface_` 有该 record 的键 ⇒ **本模块**声明了它的 impl 方法
+//       ⇒ 适配器由**本编译单元**生成 ⇒ 裸名（生成点与调用点都在本模块命名空间内）；
+//     · 否则维持既有 `importedRecordNs`（跨模块 impl 的适配器住在**record 的模块**里，
+//       这是 bug-145 的既有形态；S3 才涉及「其他模块调用本模块 impl」的反向场景）。
+//   🔴 这条判据是 171 的 ③ 号损坏点的根：改前 `genRecordToViewIIFE` 一律按 record 的模块
+//      算前缀 ⇒ 把本模块生成的适配器写成 `aura_mod_ct_lib::PtLocalShape`。
+CodeGenerator::AdapterName CodeGenerator::ifaceAdapterCppName(
+        const std::string& recordKey, const std::string& ifaceName) const {
+    AdapterName out;
+    out.bare = safeName(recordKey) + ifaceName;
+    if (!recordMethodIface_.contains(recordKey))
+        out.ns = importedRecordNs(recordKey);
+    return out;
+}
+
 // bug-153：record 的成员是否**方法**（而非字段）—— 方法值物化的唯一判据（见 CodeGen.h）。
 //   为什么需要统一：`recordMethods_` 只登记**本模块**声明的方法（`CodeGen.cpp` 第一遍，
 //   键 = `MethodDecl::receiverType`），跨模块 record 的方法名根本不在表里 ⇒ 三个消费点
@@ -614,6 +631,13 @@ CompileUnit CodeGenerator::generate(const Program& program,
                 for (auto& ta : m->implTypeArgs)
                     argCpp.push_back(ta ? mapType(*ta) : "???");
                 interfaceImplementations_[m->receiverType][m->implInterface] = std::move(argCpp);
+                // bug-171（2026-12-13，业主定稿 out.md §3.2）：方法名 → 接口名。
+                //   **调用点分派的唯一来源**：命中即表示「这个 impl 方法的方法体住在适配器里」
+                //   ⇒ 直接调用发 `Adapter::methodImpl(recv, args)`（零分配），
+                //     方法值发「装箱 + methodFn」。
+                //   键归一与上一行 `interfaceImplementations_` **逐字同源**（同一 receiverType）。
+                //   只登记**有方法体**的 `MethodDecl`：跨模块 impl 的方法名导出属 S3。
+                recordMethodIface_[m->receiverType][m->name] = m->implInterface;
             }
         }
     }
@@ -900,7 +924,13 @@ CompileUnit CodeGenerator::generate(const Program& program,
     for (auto* i : allIfaces_) {
         for (auto& [rec, ifaces] : interfaceImplementations_) {
             if (!ifaces.contains(i->name)) continue;
-            if (!registeredTypes_.contains(rec)) continue;   // 跨模块 record：不是本单元的事
+            // bug-171（2026-12-13）：归属守卫必须把「记录在**本模块**的 impl」也算进来。
+            //   改前只认 `registeredTypes_`（本模块**声明**的类型）⇒ 171 场景
+            //   （导入 record `Pt` + 本模块 impl `LocalShape`）被误跳过 ⇒ 适配器从未生成
+            //   ⇒ g++ `'PtLocalShape' has not been declared`（171 的 ③ 号损坏的后半）。
+            //   判据：本模块有该 record 的 impl **方法体**（`recordMethodIface_` 有键）
+            //   ⇒ 适配器由本单元生成（out.md「适配器归属 = impl 声明所在模块」）。
+            if (!registeredTypes_.contains(rec) && !recordMethodIface_.contains(rec)) continue;
             std::string key = rec + i->name;
             if (ifaceAdapterCache_.contains(key)) continue;
             ifaceAdapterCache_.insert(key);
