@@ -846,6 +846,43 @@ TEST(SemaRecord, ListIndexStillWorks) {
 }
 
 // ============================================================
+// bug-164（2026-12-13，外审 BUG-L）：`string` 的 `[]` 被 inferIndexExpr
+// 静默放行 → CodeGen 发射 `(*s.get())[0]`，而 GcString 没有 operator[]
+// ⇒ 到 g++ 才报 `no match for 'operator[]'`。
+// 修复口径（README 从未承诺字符串索引）：Sema 拒绝，**不**给 GcString 补
+// operator[]（那会凭空增加语言能力，并与 .len() 字节口径 / for-in 码点口径打架）。
+// ============================================================
+TEST(SemaRecord, StringIndexRejected) {
+    Aura::DiagnosticEngine diag;
+    analyzeSource(
+        "fun main(io: Io) { let s = \"hi\"; let r = s[0]; io.println(r) }",
+        diag);
+    EXPECT_TRUE(diag.hasErrors());
+    EXPECT_TRUE(hasErrorContaining(diag, "'string' does not support indexing"));
+    // 引导按码点切片，而不是让用户猜
+    EXPECT_TRUE(hasErrorContaining(diag, "use '.slice(i, i+1)'"));
+}
+
+TEST(SemaRecord, StringIndexWriteRejected) {
+    // 写侧同源：target 走 inferExpr ⇒ 同一处判据（不允许只拦读侧）
+    Aura::DiagnosticEngine diag;
+    analyzeSource(
+        "fun main(io: Io) { let s = \"hi\"; s[0] = \"x\"; io.println(s) }",
+        diag);
+    EXPECT_TRUE(diag.hasErrors());
+    EXPECT_TRUE(hasErrorContaining(diag, "'string' does not support indexing"));
+}
+
+TEST(SemaRecord, StringSliceStillWorks) {
+    // bug-164 对照：字符串切片（README 承诺的能力）不许误伤
+    Aura::DiagnosticEngine diag;
+    analyzeSource(
+        "fun main(io: Io) { let s = \"hello\"; io.println(s.slice(0, 2)) }",
+        diag);
+    EXPECT_FALSE(diag.hasErrors());
+}
+
+// ============================================================
 // bug-68（2026-09-12）：Union record 变体字段直访的 Sema 校验
 // ============================================================
 

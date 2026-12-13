@@ -31,7 +31,7 @@ TEST(SemaChannel, AnnotatedReceive) {
 TEST(SemaChannel, AnnotatedForIn) {
     Aura::DiagnosticEngine diag;
     analyzeSource(
-        "fun main(io: Io) { let ch: channel<int> = channel(10); for v in ch { io.println(v) } }",
+        "fun main(io: Io) { let ch: channel<int> = channel(10); for v in ch { io.println(str(v)) } }",
         diag);
     EXPECT_FALSE(diag.hasErrors());
 }
@@ -144,7 +144,7 @@ TEST(SemaChannel, SyncChannelForInInThread) {
     analyzeSource(
         "fun main(io: Io) {"
         " let ch: sync.Channel<int> = sync.Channel(10);"
-        " sync thread { spawn (ch: sync.Channel<int>, io: Io) { for val in ch { io.println(val) } } } }",
+        " sync thread { spawn (ch: sync.Channel<int>, io: Io) { for val in ch { io.println(str(val)) } } } }",
         diag);
     EXPECT_FALSE(diag.hasErrors());
 }

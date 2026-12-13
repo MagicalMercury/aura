@@ -40,6 +40,60 @@ TEST(SemaFunctions, ValidCall) {
 }
 
 // ============================================================
+// bug-162（2026-12-13，外审 BUG-F）：内置 `...` 桥接方法的实参类型校验
+//
+// 现象：`builtins/*.aurai` 的 `fun (self Io) println(msg: string) ...` 此前只做
+//   期望推断、从不比对实参类型 ⇒ `io.println(5)` 到 g++ 才报
+//   `invalid conversion from 'int' to 'GcString*'`。
+// 设计裁定（Lead，2026-12-13）：println 只收 string（`io.aurai:21` 实现签名 +
+//   `READMEs/13-io-api.md:6` 的 `io.println(value: string)` + `READMEs/07` 用 `str(i)`）；
+//   `READMEs/08` 旧示例里的 int 直传已一并订正。
+// 修法：复用 isAssignable（不另写判据、不在 CodeGen 补检查）。
+// ============================================================
+TEST(SemaFunctions, BuiltinBridgeMethodWrongArgType) {
+    Aura::DiagnosticEngine diag;
+    analyzeSource("fun main(io: Io) { io.println(5) }", diag);
+    EXPECT_TRUE(diag.hasErrors());
+    EXPECT_TRUE(hasErrorContaining(diag, "argument type mismatch: expected 'string', got 'int'"));
+}
+
+TEST(SemaFunctions, BuiltinBridgeMethodValidArgs) {
+    // 对照：正确实参不受影响（字面量 + str() 转换）
+    Aura::DiagnosticEngine diag;
+    analyzeSource("fun main(io: Io) { io.println(\"ok\"); io.println(str(5)) }", diag);
+    EXPECT_FALSE(diag.hasErrors());
+}
+
+TEST(SemaFunctions, BuiltinBridgeMethodAnyStringInnerOk) {
+    // plan/reflect-any-design.md §1.2：Any→T 若 inner 非空按 inner 判
+    // Any{inner=string} 传给 string 形参 ⇒ 通过
+    Aura::DiagnosticEngine diag;
+    analyzeSource("fun main(io: Io) { let a: Any = \"x\"; io.println(a) }", diag);
+    EXPECT_FALSE(diag.hasErrors());
+}
+
+TEST(SemaFunctions, BuiltinBridgeMethodAnyIntInnerRejected) {
+    // 同一 §1.2 规则的反面：Any{inner=int} 传给 string 形参 ⇒ 报错（含 inner 显示）
+    Aura::DiagnosticEngine diag;
+    analyzeSource("fun main(io: Io) { let b: Any = 5; io.println(b) }", diag);
+    EXPECT_TRUE(diag.hasErrors());
+    EXPECT_TRUE(hasErrorContaining(diag, "argument type mismatch: expected 'string', got 'Any<int>'"));
+}
+
+TEST(SemaFunctions, BuiltinBridgeMethodOverloadAware) {
+    // bug-162 的重载感知：`string.append` 有 4 个重载（GcString* / int / float / bool），
+    // 而 BuiltinRegistry::findMethod 只返回注册顺序第一个 ⇒ 单候选校验会把合法的
+    // `s.append(7)` 误判成 expected 'string', got 'int'（本次实测踩到）。
+    // 正确语义 =「存在某个候选使其实参全部可赋值」。
+    Aura::DiagnosticEngine diag;
+    analyzeSource(
+        "fun main(io: Io) { let s = \"ab\"; let r = s.append(7); io.println(r);"
+        " let w = s.append(\"x\"); io.println(w); let b = s.append(true); io.println(b) }",
+        diag);
+    EXPECT_FALSE(diag.hasErrors());
+}
+
+// ============================================================
 // throws 违规（E016）
 // ============================================================
 TEST(SemaFunctions, CallThrowsFromNonThrowing) {

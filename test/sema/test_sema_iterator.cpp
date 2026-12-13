@@ -83,7 +83,7 @@ TEST(SemaIterator, FromFunctionGenerator) {
     analyzeSource(
         "fun main(io: Io) {"
         " let countdown = Iterator.from(fun () -> Optional<int> { return none() });"
-        " for v in countdown { io.println(v) } }",
+        " for v in countdown { io.println(str(v)) } }",
         diag);
     EXPECT_FALSE(diag.hasErrors());
 }
@@ -118,21 +118,21 @@ TEST(SemaIterator, FromFunctionGeneratorUnknownElemRejected) {
 TEST(SemaIterator, RangeOneArg) {
     Aura::DiagnosticEngine diag;
     analyzeSource(
-        "fun main(io: Io) { for i in range(5) { io.println(i) } }", diag);
+        "fun main(io: Io) { for i in range(5) { io.println(str(i)) } }", diag);
     EXPECT_FALSE(diag.hasErrors());
 }
 
 TEST(SemaIterator, RangeTwoArgs) {
     Aura::DiagnosticEngine diag;
     analyzeSource(
-        "fun main(io: Io) { for i in range(2, 6) { io.println(i) } }", diag);
+        "fun main(io: Io) { for i in range(2, 6) { io.println(str(i)) } }", diag);
     EXPECT_FALSE(diag.hasErrors());
 }
 
 TEST(SemaIterator, RangeThreeArgs) {
     Aura::DiagnosticEngine diag;
     analyzeSource(
-        "fun main(io: Io) { for i in range(1, 10, 2) { io.println(i) } }", diag);
+        "fun main(io: Io) { for i in range(1, 10, 2) { io.println(str(i)) } }", diag);
     EXPECT_FALSE(diag.hasErrors());
 }
 

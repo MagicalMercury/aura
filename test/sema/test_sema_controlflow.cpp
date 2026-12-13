@@ -133,7 +133,7 @@ TEST(SemaControlFlow, ContinueInLoop) {
 TEST(SemaControlFlow, ForRange) {
     Aura::DiagnosticEngine diag;
     analyzeSource(
-        "fun main(io: Io) { for i in range(1, 5) { io.println(i) } }",
+        "fun main(io: Io) { for i in range(1, 5) { io.println(str(i)) } }",
         diag);
     EXPECT_FALSE(diag.hasErrors());
 }
@@ -141,7 +141,7 @@ TEST(SemaControlFlow, ForRange) {
 TEST(SemaControlFlow, ForList) {
     Aura::DiagnosticEngine diag;
     analyzeSource(
-        "fun main(io: Io) { let a = [1, 2, 3]; for x in a { io.println(x) } }",
+        "fun main(io: Io) { let a = [1, 2, 3]; for x in a { io.println(str(x)) } }",
         diag);
     EXPECT_FALSE(diag.hasErrors());
 }
@@ -149,7 +149,7 @@ TEST(SemaControlFlow, ForList) {
 TEST(SemaControlFlow, ForChannel) {
     Aura::DiagnosticEngine diag;
     analyzeSource(
-        "fun main(io: Io) { let ch: channel<int> = channel(10); for v in ch { io.println(v) } }",
+        "fun main(io: Io) { let ch: channel<int> = channel(10); for v in ch { io.println(str(v)) } }",
         diag);
     EXPECT_FALSE(diag.hasErrors());
 }
@@ -180,7 +180,7 @@ TEST(SemaControlFlow, TryCatchNoThrowsFunction) {
 TEST(SemaControlFlow, SyncForValid) {
     Aura::DiagnosticEngine diag;
     analyzeSource(
-        "fun main(io: Io) { let a = [1, 2, 3]; sync for x in a { io.println(x) } }",
+        "fun main(io: Io) { let a = [1, 2, 3]; sync for x in a { io.println(str(x)) } }",
         diag);
     EXPECT_FALSE(diag.hasErrors());
 }

@@ -15,6 +15,7 @@
 #include <string>
 #include <string_view>
 #include <unordered_map>
+#include <utility>
 #include <vector>
 
 namespace Aura {
@@ -49,6 +50,25 @@ struct BuiltinTypeInfo {
 struct ParamInfo {
     std::string name;
     std::string typeName;       // 参数类型名（"int", "[T]", "string", "Path" 等）
+    // bug-165（2026-12-13，外审 BUG-M）：C++ 侧形参的**声明形态**（可选）。
+    //
+    // 为空 = CodeGen 按 typeName 推出的 GC 指针/值原样传递（既有全部形参的约定）。
+    // 非空 = 该形参在 runtime 侧按这个 C++ 形态接收，实参发射必须据此调适。
+    //   现存唯一用途：`GcString* concat(const GcString& other) const`
+    //   （runtime/builtin/string.h:54）——引用形参拿不到 GC 指针，CodeGen 须解引用，
+    //   否则 g++ `cannot convert 'aura_rt::GcString*' to 'const aura_rt::GcString&'`。
+    //
+    // ⚠️ 这**不是**按方法名打特例：判据在**声明处**（本注册行）单源给出，CodeGen 只按
+    //   「末尾是 &」这条通用规则处理；将来新增同形态的内置方法只需在此标注一行。
+    std::string cppDecl;
+
+    // 构造函数（显式给出，而不是聚合初始化）：使既有 `{"name","type"}` 两元写法
+    // 不再触发 -Wmissing-field-initializers（新增第三个字段曾让全仓 TU 刷出数百条告警）。
+    ParamInfo() = default;
+    ParamInfo(std::string n, std::string t)
+        : name(std::move(n)), typeName(std::move(t)) {}
+    ParamInfo(std::string n, std::string t, std::string cpp)
+        : name(std::move(n)), typeName(std::move(t)), cppDecl(std::move(cpp)) {}
 };
 
 struct ReturnTypeInfo {
@@ -335,7 +355,7 @@ private:
         methods_ = {
             // --- string 方法 ---
             {"string", "len",    {},                           ReturnTypeInfo::Named("int")},
-            {"string", "concat", {{"other", "string"}},        ReturnTypeInfo::Generic(0, "string")},
+            {"string", "concat", {{"other", "string", "const aura_rt::GcString&"}}, ReturnTypeInfo::Generic(0, "string")},
             {"string", "append", {{"other", "string"}},        ReturnTypeInfo::Named("string")},
             {"string", "append", {{"i", "int"}},               ReturnTypeInfo::Named("string")},
             {"string", "append", {{"f", "float"}},             ReturnTypeInfo::Named("string")},

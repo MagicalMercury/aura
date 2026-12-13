@@ -86,6 +86,31 @@ struct GcString : GcObject {
 };
 
 // ============================================================
+// utf8CodepointLen — for-in 字符串遍历的 UTF-8 码点长度判定
+//
+// bug-163（2026-12-13，外审 BUG-E）：`READMEs/08-control-flow.md` §8.2 承诺
+//   「for-in — 字符串遍历（字符级）」，但 CodeGen 把 string 当容器发 `for (auto ch : *s.get())`
+//   ⇒ `'begin' was not declared`（GcString 没有 begin/end）。
+// 口径（Lead 裁定）：按 **UTF-8 码点**遍历，`ch` 是 `string`（每个码点的 UTF-8 子串）：
+//   `"你好"` ⇒ 2 次（不是 6 次），`"Aura"` ⇒ 4 次。
+// ❌ 不提供 begin/end 让 range-for 按字节跑——那与「字符级」语义不符。
+//
+// 返回自 p 起一个码点占用的字节数（1..4）。只读首字节、不校验合法性（Aura 字符串
+// 按字节口径存 UTF-8，输入不做校验）；avail 不足以构成完整码点时返回 1，使截断/非法
+// 序列逐字节推进而不吞掉后续字符。
+// inline 且定义在头文件 ⇒ 不进 libaura_rt.a（产物 md5 基线不受影响）。
+// ============================================================
+inline size_t utf8CodepointLen(const char* p, size_t avail) {
+    if (!p || avail == 0) return 1;
+    const unsigned char c = static_cast<unsigned char>(p[0]);
+    size_t n = 1;
+    if (c >= 0xF0)      n = 4;   // 4 字节（U+10000..U+10FFFF）
+    else if (c >= 0xE0) n = 3;   // 3 字节（U+0800..U+FFFF）
+    else if (c >= 0xC0) n = 2;   // 2 字节（U+0080..U+07FF）
+    return n > avail ? 1 : n;
+}
+
+// ============================================================
 // GcRopeNode — Rope 节点（继承 GcString，不增加 GcString 头部）
 // ============================================================
 struct GcRopeNode : GcString {

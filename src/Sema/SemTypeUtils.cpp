@@ -392,6 +392,12 @@ bool SemAnalyzer::isIteratorType(const SemType* t) const {
 
 std::unique_ptr<SemType> SemAnalyzer::elemTypeOf(const SemType* iterType) const {
     if (!iterType) return ErrorSemType::make();
+    // bug-163：`for ch in s`（字符串遍历）——元素类型是 **string**（每个 UTF-8 码点的子串）。
+    // 口径与 CodeGen genForStmt 的 string 分支一致（码点口径，`"你好"` ⇒ 2 次）。
+    // 修前无此分支 ⇒ 落到末尾 ErrorSemType ⇒ 循环变量 ch 无类型（`io.println(ch)` 只能
+    // 靠 Error 短路放行，`.len()` 等也拿不到 string 方法表）。
+    if (auto* primTy = dynamic_cast<const PrimSemType*>(iterType))
+        if (primTy->kind == PrimSemType::String) return stringType();
     if (auto* listTy = dynamic_cast<const ListSemType*>(iterType))
         return listTy->elementType ? listTy->elementType->clone() : ErrorSemType::make();
     if (auto* iterTy = dynamic_cast<const IterSemType*>(iterType))

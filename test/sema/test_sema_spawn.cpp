@@ -126,7 +126,7 @@ TEST(SemaSpawn, SyncMaxWithSpawn) {
 TEST(SemaSpawn, SyncForMax) {
     Aura::DiagnosticEngine diag;
     analyzeSource(
-        "fun main(io: Io) { let a = [1, 2, 3]; sync for(max = 2) x in a { io.println(x) } }",
+        "fun main(io: Io) { let a = [1, 2, 3]; sync for(max = 2) x in a { io.println(str(x)) } }",
         diag);
     EXPECT_FALSE(diag.hasErrors());
 }

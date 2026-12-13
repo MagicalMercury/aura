@@ -24,7 +24,7 @@ if score >= 90 {
 // while — 条件循环
 let i = 0
 while i < 5 {
-    io.println(i)
+    io.println(str(i))
     i = i + 1
 }
 
@@ -36,33 +36,33 @@ loop {
 // for-in — 列表遍历
 let nums = [1, 2, 3]
 for n in nums {
-    io.println(n)
+    io.println(str(n))
 }
 
 // for-in — range 整数迭代
 for i in range(5) {
-    io.println(i)   // 0 1 2 3 4
+    io.println(str(i))   // 0 1 2 3 4
 }
 
 for i in range(2, 6) {
-    io.println(i)   // 2 3 4 5
+    io.println(str(i))   // 2 3 4 5
 }
 
 for i in range(0, 10, 2) {
-    io.println(i)   // 0 2 4 6 8
+    io.println(str(i))   // 0 2 4 6 8
 }
 
 // for-in — 通道遍历
 for val in ch {
-    io.println(val)
+    io.println(str(val))
 }
 
 // for-in — Iterator 接口（含 record impl）
 for v in fib {                 // fib: Fib impl Iterator<int>
-    io.println(v)
+    io.println(str(v))
 }
 for v in range(5).map(process) {   // 惰性链式迭代器
-    io.println(v)
+    io.println(str(v))
 }
 
 // for-in — 字符串遍历（字符级）

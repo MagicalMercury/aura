@@ -618,6 +618,58 @@ void CodeGenerator::genForStmt(std::ostream& cpp, const ForStmt& stmt,
         return;
     }
 
+    // ============================================================
+    // bug-163（2026-12-13，外审 BUG-E）：`for ch in s`（字符串的字符级遍历）
+    //
+    // 现象：`READMEs/08-control-flow.md` §8.2 承诺「for-in — 字符串遍历（字符级）」，
+    //   但 string 此前落进下方「容器 range-for」兜底 ⇒ 发 `for (auto ch : *(s.get()))`，
+    //   而 GcString 没有 begin/end ⇒ g++ `'begin' was not declared in this scope`。
+    // 口径（Lead 裁定）：按 **UTF-8 码点**遍历，`ch` 是 `string`（每个码点的 UTF-8 子串）：
+    //   `"你好"` ⇒ 2 次（不是 6 次）、`"Aura"` ⇒ 4 次。
+    // ❌ 不给 GcString 加 begin/end 让 range-for 按字节跑（与「字符级」语义不符）。
+    //
+    // GC 安全（本分支的 `ch` 与默认分支不同——它是**每轮新分配**的对象，没有容器持有它）：
+    //   1. `_s_raw` 帧槽 root（与 channel 分支同款）：compact 会移动 GcString，每轮经
+    //      帧槽句柄重取基址；
+    //   2. `ch` **先在块外层声明 + 单次帧槽登记**，每轮赋值 —— 只登记一个槽；
+    //      （若每轮 `auto ch = ...` 再 add，则 N 轮登记 N 个槽，只在块退出才清）
+    //   3. 码点字节**先 memcpy 到栈缓冲** `_cbuf` 再 `GcString::make`：make 内部 alloc
+    //      可能触发 GC 移动 `_s_raw`，裸指针 `_sp` 在 alloc 之后不可信；
+    //   4. `len()` 缓存为 `_slen`（int32_t 值，不受 GC 影响）。
+    // `data()` 对 Rope 走 flatten（内部有 GcCompactSuspendGuard + flat_cache_ 写屏障），
+    //   对 Slice 递归加 offset，因此必须用 `data()` 而不是 `raw_data()`。
+    // ============================================================
+    if (stmt.iterable->inferredType) {
+        if (auto* primIter = dynamic_cast<const PrimSemType*>(stmt.iterable->inferredType);
+            primIter && primIter->kind == PrimSemType::String) {
+            const std::string var = safeName(stmt.itemName);
+            const std::string rf = "_rf_" + std::to_string(currentFrameId_);
+            cpp << indentStr() << "{\n";
+            indentLevel_++;
+            writeLine(cpp, "auto _s_raw = " + genExpr(*stmt.iterable, isCoroutine, c) + ";");
+            writeLine(cpp, rf + ".add((aura_rt::GcObject**)&_s_raw);");
+            writeLine(cpp, "int32_t _slen = _s_raw->len();");
+            writeLine(cpp, "aura_rt::GcString* " + var + " = nullptr;");
+            writeLine(cpp, rf + ".add((aura_rt::GcObject**)&" + var + ");");
+            writeLine(cpp, "int32_t _si = 0;");
+            cpp << indentStr() << "while (_si < _slen) {\n";
+            indentLevel_++;
+            writeLine(cpp, "const char* _sp = _s_raw->data() + _si;");
+            writeLine(cpp, "int32_t _sn = (int32_t)aura_rt::utf8CodepointLen(_sp, (size_t)(_slen - _si));");
+            writeLine(cpp, "char _cbuf[4] = { 0, 0, 0, 0 };");
+            writeLine(cpp, "for (int32_t _k = 0; _k < _sn; ++_k) _cbuf[_k] = _sp[_k];");
+            writeLine(cpp, var + " = aura_rt::GcString::make(_cbuf, (size_t)_sn);");
+            writeLine(cpp, "_si += _sn;");
+            if (stmt.body) genBlock(cpp, *stmt.body, isCoroutine, c, /*opensScope=*/true);
+            writeLine(cpp, "aura_rt::gc_safepoint();");  // L2 safepoint
+            indentLevel_--;
+            cpp << indentStr() << "}\n";
+            indentLevel_--;
+            cpp << indentStr() << "}\n";
+            return;
+        }
+    }
+
     // 默认：数组/列表遍历
     std::string iter = genExpr(*stmt.iterable, isCoroutine, c);
     // feature-06（B3a）：列表元素为函数值（CallableObj）时注册元素名为函数值变量

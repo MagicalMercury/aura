@@ -292,11 +292,19 @@ std::unique_ptr<SemType> SemAnalyzer::inferIndexExpr(const IndexExpr& e) {
     // bug-41：int/float/bool 值类型不可索引 → 干净报错，不再静默放行生成
     // `(*x)[0]` 坏 C++（与 bug-08/bug-40 值类型成员/方法修复同源）。
     if (auto* p = dynamic_cast<const PrimSemType*>(objType.get())) {
-        if (p->kind != PrimSemType::String) {
-            if (e.index) (void)inferExpr(*e.index);
-            error(e, "type '" + p->toString() + "' is not indexable");
+        if (e.index) (void)inferExpr(*e.index);
+        // bug-164：`string` 同样不可索引。READMEs/ 全库**从未承诺**字符串索引
+        // （字符串章节列出的操作是 `+` / `.slice(a,b)` / `.len()` / `==` / `str()`）；
+        // 此前在这里对 String 静默放行 ⇒ CodeGen 发射 `(*s.get())[0]`，而 GcString 没有
+        // `operator[]` ⇒ 到 g++ 才报 `no match for 'operator[]'`。
+        // 修法口径（Lead 裁定）：Sema 拒绝，**不**给 GcString 补 operator[]——那等于凭空
+        // 增加语言能力，且与 `.len()` 的字节口径、for-in（bug-163）的码点口径都会打架。
+        if (p->kind == PrimSemType::String) {
+            error(e, "'string' does not support indexing; use '.slice(i, i+1)'");
             return ErrorSemType::make();
         }
+        error(e, "type '" + p->toString() + "' is not indexable");
+        return ErrorSemType::make();
     }
     // P4：联合接收者索引——各 ListSemType 变体的元素类型并集（与 inferMethodCallOnVariant 合并一致）
     if (auto* u = dynamic_cast<const UnionSemType*>(objType.get())) {

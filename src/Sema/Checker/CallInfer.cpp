@@ -1114,6 +1114,72 @@ std::unique_ptr<SemType> SemAnalyzer::inferMethodCall(const MethodCallExpr& e) {
                 (void)inferExpr(*e.args[ai], formal);
             }
         }
+        // ============================================================
+        // bug-162（2026-12-13，外审 BUG-F）：内置桥接方法的实参类型校验
+        //
+        // 现象：`builtins/*.aurai` 的 `...` 体方法（`fun (self Io) println(msg: string) ...`）
+        //   此前**只**用形参做期望推断、**从不**比对实参类型 ⇒ `io.println(5)` 一路到
+        //   g++ 才报 `invalid conversion from 'int' to 'aura_rt::GcString*'`。
+        // 修法（Lead 裁定）：复用**同一段**比对（isAssignable），不另写判据、不在 CodeGen
+        //   补检查（那是第二份判据）。文案与 checkCallArgs 逐字同源。
+        //
+        // ⚠️ 必须**重载感知**：`findMethod` 只返回注册顺序第一个候选，而 `string.append`
+        //   有 4 个重载（GcString* / int / float / bool）⇒ 单候选校验会把合法的
+        //   `s.append(7)` 误判成 expected 'string', got 'int'（本次实测踩到）。
+        //   正确语义 =「存在某个候选使其实参全部可赋值」。
+        // ⚠️ 形参不可解析（`"T"` 提取不到元素 / 未知类型名）⇒ 该位跳过，保持既往
+        //   「无标注即跳过」语义 ⇒ 不误伤泛型容器方法。
+        // ⚠️ 实参推断失败（inferredType 为空）⇒ 已有诊断，跳过不级联。
+        // Any 实参语义（plan/reflect-any-design.md §1.2）由 Assignability.cpp:23-25 的
+        //   inner 规则承载：`let a: Any = "x"; println(a)` 按 inner=string 通过；
+        //   `let b: Any = 5; println(b)` 按 inner=int 报错。
+        // ============================================================
+        {
+            std::vector<const BuiltinMethod*> candidates;
+            for (auto* m : BuiltinRegistry::get().listMethods(typeKey)) {
+                if (!m || m->methodName != e.method) continue;
+                const int argc  = static_cast<int>(e.args.size());
+                const int total = static_cast<int>(m->params.size());
+                if (argc >= total - m->defaultCount && argc <= total) candidates.push_back(m);
+            }
+            if (candidates.empty() && entry) candidates.push_back(entry);
+            if (!candidates.empty()) {
+                bool anyOk = false;
+                bool haveBad = false;
+                size_t badIdx = 0;
+                std::string badExpected, badActual;
+                for (auto* cand : candidates) {
+                    bool allOk = true;
+                    size_t badHereIdx = 0;
+                    std::string badHereExpected, badHereActual;
+                    for (size_t ai = 0; ai < e.args.size() && allOk; ++ai) {
+                        const ASTNode* argNode = e.args[ai].get();
+                        if (!argNode || !argNode->inferredType) continue;   // 推断失败 ⇒ 已有诊断
+                        if (ai >= cand->params.size()) continue;
+                        auto formal = semTypeFromBuiltinParam(cand->params[ai].typeName,
+                                                              objType.get());
+                        if (!formal) continue;                              // 形参不可解析 ⇒ 跳过
+                        if (!isAssignable(*formal, *argNode->inferredType)) {
+                            allOk = false;
+                            badHereIdx = ai;
+                            badHereExpected = formal->toString();
+                            badHereActual = argNode->inferredType->toString();
+                        }
+                    }
+                    if (allOk) { anyOk = true; break; }
+                    if (!haveBad && !badHereExpected.empty()) {
+                        haveBad = true;
+                        badIdx = badHereIdx;
+                        badExpected = badHereExpected;
+                        badActual = badHereActual;
+                    }
+                }
+                if (!anyOk && haveBad) {
+                    error(*e.args[badIdx], "argument type mismatch: expected '" +
+                          badExpected + "', got '" + badActual + "'");
+                }
+            }
+        }
         if (entry) {
             checkThrowsContext(e, e.method, entry->throws);
             auto& ret = entry->returns;

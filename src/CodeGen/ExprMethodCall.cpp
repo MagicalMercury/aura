@@ -736,6 +736,39 @@ std::string CodeGenerator::genMethodCall(const MethodCallExpr& e, bool isCorouti
             }
         }
     }
+    // ============================================================
+    // bug-165（2026-12-13，外审 BUG-M）：内置方法形参按**引用**收时的实参调适
+    //
+    // 现象：`runtime/builtin/string.h:54` 是 `GcString* concat(const GcString& other) const`，
+    //   而 CodeGen 发 `_a0_0->concat(_a0_1)`（`_a0_1` 是 `GcString*`）
+    //   ⇒ g++ `cannot convert 'aura_rt::GcString*' to 'const aura_rt::GcString&'`。
+    // 根因：内置方法的实参发射约定只有「GC 指针直传」一种，没有「按 C++ 形参种类调适」。
+    // 修法（Lead 裁定）：**不在 CodeGen 里按方法名打特例**，而是从声明处单源取形态——
+    //   BuiltinRegistry 的 ParamInfo.cppDecl（`string.concat` 的注册行标注了
+    //   `"const aura_rt::GcString&"`）⇒ 末尾是 `&` 即按引用解引用实参。
+    // 为什么必须查表而不是「string 实参一律解引用」：同一份 runtime 里
+    //   `GcString* append(const GcString* other)` 是**指针**形参（原样直传才对），
+    //   两者只能靠声明区分。实测 `append` 在 concat 修好后照旧正常工作。
+    // 影响面（已 grep 全 runtime/builtin）：语言可及的内置方法里「引用形参 + GC 指针
+    //   实参」只有 concat 这一处；`Path` 系的 `const Path&` 是值类型（走既有
+    //   pathArgWrap / bug-38 的 string→Path 包装，不受本规则影响）。
+    // ============================================================
+    const BuiltinMethod* builtinMethodEntry = nullptr;
+    if (!isNs && !isNsCtor && e.object && e.object->inferredType) {
+        std::string typeKey;
+        if (auto* p = dynamic_cast<const PrimSemType*>(e.object->inferredType)) {
+            if (p->kind == PrimSemType::String) typeKey = "string";
+        } else if (dynamic_cast<const ListSemType*>(e.object->inferredType)) {
+            typeKey = "[T]";
+        } else if (auto* g = dynamic_cast<const GenericSemType*>(e.object->inferredType)) {
+            if (BuiltinRegistry::get().findType(g->name)) typeKey = g->name;
+        } else if (dynamic_cast<const AnySemType*>(e.object->inferredType)) {
+            typeKey = "Any";
+        }
+        if (!typeKey.empty())
+            builtinMethodEntry = BuiltinRegistry::get().findMethod(
+                typeKey, e.method, static_cast<int>(e.args.size()));
+    }
     for (size_t i = 0; i < e.args.size(); ++i) {
         std::string marg = genExpr(*e.args[i], isCoroutine, c);
         // G3：接口参数转换——record 实参直传接口视图形参 → genRecordToViewIIFE
@@ -1055,6 +1088,21 @@ std::string CodeGenerator::genMethodCall(const MethodCallExpr& e, bool isCorouti
 
     // Io 调用、值类型对象、命名空间调用：obj 本身无需 GcRootHandle，但参数需要保护
     // （参数可能是返回 GC 指针的临时表达式，方法内部可能触发 GC 回收）
+    // bug-165：实参位的**调用串占位符**（{slot}）——内置方法形参若在 C++ 侧按引用收
+    // （ParamInfo::cppDecl 末尾是 '&'），调用点必须解引用。
+    // ⚠️ 解引用**不能**加在 mArgExprs/marg 上：marg 会先被 genGcRootedArgs 物化成
+    //   `auto _aX_Y = (<marg>);` 并登记为 GC 根 —— 若 marg 已是 `(*p)`，物化产物就是
+    //   GcString **值拷贝**（栈对象），把它的地址当 GcObject** 注册（假根），且 concat
+    //   收到的引用指向栈上对象、raw_data() 读出垃圾字节（实测产出 "ab" + 0x80 0xF6）。
+    //   正确做法：物化保持 `GcString*`，只在调用串里写 `(*{slot})`。
+    auto argPlaceholder = [&](size_t argIdx, size_t slotIdx) -> std::string {
+        std::string ph = "{" + std::to_string(slotIdx) + "}";
+        if (builtinMethodEntry && argIdx < builtinMethodEntry->params.size()) {
+            const std::string& cppDecl = builtinMethodEntry->params[argIdx].cppDecl;
+            if (!cppDecl.empty() && cppDecl.back() == '&') return "(*" + ph + ")";
+        }
+        return ph;
+    };
     auto buildRawCall = [&]() {
         std::ostringstream raw;
         if (isNsCtor) {
@@ -1077,7 +1125,7 @@ std::string CodeGenerator::genMethodCall(const MethodCallExpr& e, bool isCorouti
             raw << "(";
             for (size_t i = 0; i < mArgExprs.size(); ++i) {
                 if (i > 0) raw << ", ";
-                raw << "{" << i << "}";
+                raw << argPlaceholder(i, i);
             }
             raw << ")";
             return raw.str();
@@ -1086,7 +1134,7 @@ std::string CodeGenerator::genMethodCall(const MethodCallExpr& e, bool isCorouti
             const std::string m = obj + access + safeName(e.method);
             raw << prefix << m << "->invoke(" << m;
             for (size_t i = 0; i < mArgExprs.size(); ++i)
-                raw << ", {" << i << "}";
+                raw << ", " << argPlaceholder(i, i);
             raw << ")";
         } else {
             raw << prefix << obj << access << safeName(e.method) << "(";
@@ -1153,7 +1201,7 @@ std::string CodeGenerator::genMethodCall(const MethodCallExpr& e, bool isCorouti
         gcCall << prefix << "{0}" << access << safeName(e.method) << "(";
         for (size_t i = 0; i < mArgExprs.size(); ++i) {
             if (i > 0) gcCall << ", ";
-            gcCall << "{" << (i + 1) << "}";
+            gcCall << argPlaceholder(i, i + 1);
         }
         gcCall << ")";
     }
