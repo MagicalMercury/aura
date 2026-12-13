@@ -692,6 +692,26 @@ std::string CodeGenerator::genCallExpr(const CallExpr& e, bool isCoroutine,
                 if (auto* listArg = dynamic_cast<const ListExpr*>(e.args[i].get())) {
                     std::string anyList = genAnyElemListExpr(*listArg, isCoroutine, c);
                     if (!anyList.empty()) arg = anyList;
+                } else if (e.args[i] && e.args[i]->inferredType) {
+                    // ============================================================
+                    // bug-181（G(b)，业主已定）：`[Any]` 形参收**列表值**（非字面量）——
+                    //   `first(a)`，`a: [Any] = [21]`（A1 ⇒ C++ `Array<int32_t>*`）
+                    //   ⇒ g++ `cannot convert 'Array<int32_t>*' to 'Array<reflect::Any>*'`。
+                    //   这是 A4「使用点装箱」在**容器级**缺失（形参位 inner 恒空、从不走 A1）。
+                    //   修法：容器级逐元素装箱（genAnyListConvertExpr，复用 genAnyBoxing）。
+                    //   元素已是动态 Any（inner 空）⇒ 两侧 C++ 同型 ⇒ 跳过（零开销）。
+                    //   ⚠️ **不改**声明点 A1（`let a: [Any] = [21]` 仍生成 `Array<int>`），
+                    //      也不动字面量实参路径（上面 genAnyElemListExpr 已是对的那条）。
+                    // ============================================================
+                    if (auto* al = dynamic_cast<const ListSemType*>(e.args[i]->inferredType)) {
+                        const SemType* inner = al->elementType.get();
+                        while (auto* ae = dynamic_cast<const AnySemType*>(inner))
+                            inner = ae->inner.get();
+                        if (inner) {   // nullptr = 已是动态 Any 元素 ⇒ 无需转换
+                            std::string conv = genAnyListConvertExpr(inner, arg, c);
+                            if (!conv.empty()) arg = conv;
+                        }
+                    }
                 }
                 boxable = false;
             }

@@ -163,8 +163,20 @@ TEST(ReflectEnumVariant, T36ValueRecordReadBack) {
     EXPECT_TRUE(a.kind == Any::Kind::Ptr);
     ASSERT_TRUE(a.as_ptr() != nullptr);
     EXPECT_EQ(std::string(a.type().name()->view()), std::string("T9bPoint"));
-    // 不是内置 string ⇒ as_string() 必须返回空串（禁止静默按 string 转型）
-    EXPECT_EQ(std::string(a.as_string()->view()), std::string(""));
+    // bug-180：不是内置 string ⇒ as_string() **抛 TypeError**（旧语义「静默返回空串」已废弃）
+    //   本文件没有跨 TU 的 catchTypeError 辅助，就地 try/catch（brief 允许）。
+    bool threw = false;
+    std::string msg;
+    try {
+        (void)a.as_string();
+    } catch (const Error& e) {
+        threw = e.kind && e.kind->view() == "TypeError";
+        msg = e.message ? std::string(e.message->view()) : std::string();
+    } catch (...) {
+        threw = false;
+    }
+    EXPECT_TRUE(threw);
+    EXPECT_CONTAINS(msg, "cannot read as string");
 }
 
 // ============================================================

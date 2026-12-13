@@ -347,15 +347,46 @@ Optional<Type>* Entry::owner() const {
 
 // ============================================================
 // feature-21 P8：Any 的读取面 / 写入校验 / type_of
+//
+// bug-180（2026-12-13，Lead 复核 + 业主裁定）：读取面**跨 kind 一律抛 TypeError**。
+//   修前四个读取面在 kind 不匹配时静默返回默认值（0 / 0.0 / nullptr / 空串）——
+//   写面 `any_store` 有校验而读面没有，读写不对称；且静默返回 = 静默数据损坏。
+//   依据 plan/reflect-any-design.md:28 A3「定型后不可换类型 ⇒ 运行期 TypeError」。
+//   消息与 `any_store` 同族风格，且**必须含实际持有的类型名**。
+//   ⚠️ runtime 内部**零调用点**（2026-12-13 全仓 grep 实证：只有 test/ 与生成的 Aura
+//      代码调用）⇒ 改为抛不会影响 runtime 自身业务逻辑。
 // ============================================================
-int64_t  Any::as_int()   const { return kind == Kind::I64 ? v.i : 0; }
-double   Any::as_float() const { return kind == Kind::F64 ? v.f : 0.0; }
-GcObject* Any::as_ptr()  const { return kind == Kind::Ptr ? v.p : nullptr; }
+namespace {
+// 读取面消息里的「实际持有的类型名」（type_ 可能为空 = 动态 Any 未定型）
+std::string heldTypeName(const meta::TypeInfo* t) {
+    return t && t->name ? std::string(t->name) : std::string("<unknown>");
+}
+// 跨 kind 读取的统一出口：拼好消息后抛（不返回默认值）
+[[noreturn]] void throwReadMismatch(const meta::TypeInfo* t, const char* want) {
+    const std::string msg = "'Any' holds '" + heldTypeName(t) + "', cannot read as " + want;
+    throw make_type_error(msg.c_str());
+}
+} // namespace
+
+int64_t Any::as_int() const {
+    if (kind == Kind::I64) return v.i;
+    throwReadMismatch(type_, "int");
+}
+double Any::as_float() const {
+    if (kind == Kind::F64) return v.f;
+    throwReadMismatch(type_, "float");
+}
+GcObject* Any::as_ptr() const {
+    // ⚠️ 任何 Ptr 都合法（含 string —— string 也是 Ptr 通道）
+    if (kind == Kind::Ptr) return v.p;
+    throwReadMismatch(type_, "ptr");
+}
 GcString* Any::as_string() const {
-    // 只有「Ptr 通道 + 类型是内置 string」才转型；其余返回空串（与 as_int/as_float 的默认值语义一致）
-    return (kind == Kind::Ptr && type_ == &meta::kBuiltinString)
-               ? static_cast<GcString*>(v.p)
-               : GcString::make("");
+    // 判据必须**完整**：只有「Ptr 通道 + 类型是内置 string」才返回；
+    // 其余（含「Ptr 但不是 string」，如 record 指针）一律抛 —— 禁止静默按 string 转型
+    if (kind == Kind::Ptr && type_ == &meta::kBuiltinString)
+        return static_cast<GcString*>(v.p);
+    throwReadMismatch(type_, "string");
 }
 
 // A2/A3：动态 Any 的首次定型 + 后续 kind/type 固定（design §4.1 / §7）

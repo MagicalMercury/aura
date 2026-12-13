@@ -289,18 +289,27 @@ void SemAnalyzer::checkMetaMounts() {
                       + "' (its '#where' restricts targets)");
             continue;
         }
+        // ============================================================
+        // bug-178（2026-12-13，外审 BUG-T）：interface 挂载**无条件**报诊断。
+        //   修前这段检查嵌在下面 `if (rec.meta->mountWhere)` 里 ⇒ 只有带 `#where`
+        //   声明的元数据才会走到 ⇒
+        //     `#type Mark = { tag: string = "x" }` + `#Mark{}` + `interface BadI { m() -> int }`
+        //   编译通过，但 `reflect.collect("Mark")` 返回 0 条 —— **既不报错也不生效**，
+        //   是静默 no-op。文档 §17.6.4 / §17.7 明确「interface 不是运行期元数据目标」。
+        //   ⇒ 移出 `#where` 守卫：任何元数据挂到 interface 上都报，不依赖 `#where`。
+        //   ⚠️ 运行期侧无需处理：interface 不进 kTypeTable，挂载到不了运行期（§8.3）。
+        //   ⚠️ `#where { interface }` 是**注解器**的筛选目标，与「把元数据挂到 interface」
+        //      是两件事 —— 本诊断只拦后者（`rec.decl` 自身是 InterfaceDecl）。
+        // ============================================================
+        if (rec.meta && dynamic_cast<const InterfaceDecl*>(rec.decl)) {
+            const ASTNode& at = rec.at ? *rec.at : *rec.decl;      // 前缀锚点（第 18 条 B）
+            error(at, "annotating an interface is not supported (interfaces are not runtime "
+                      "metadata targets; '#where { interface }' selects annotators, it does not "
+                      "make interfaces mountable)");
+            continue;
+        }
         if (rec.meta->mountWhere) {
             const ASTNode& at = rec.at ? *rec.at : *rec.decl;            // 前缀锚点（第 18 条 B）
-            // M2/K5：interface 挂载**本轮不做**（D18 记录缺口）——Sema 报专门诊断，不静默丢失；
-            // 运行期侧无需处理（interface 不进 kTypeTable，挂载到不了运行期，见 §8.3）
-            // feature-21 P8（5.5/F21）：维持报错，只更正文案（旧「Phase 5 暂缺」措辞已过时）。
-            //   `#where { interface }` 是**注解器**的筛选目标，不代表 interface 可被挂载。
-            if (dynamic_cast<const InterfaceDecl*>(rec.decl)) {
-                error(at, "annotating an interface is not supported (interfaces are not runtime "
-                          "metadata targets; '#where { interface }' selects annotators, it does not "
-                          "make interfaces mountable)");
-                continue;
-            }
             if (!checkWhere(rec, *rec.decl, *rec.meta->mountWhere)) {
                 // B2（5c-4）：`cannot be mounted here` 仍是**唯一**一条诊断；原因经
                 // `lastMountFail_` 拼接（F7 覆盖写后保留最后一个失败项），不另发 error，

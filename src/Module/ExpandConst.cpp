@@ -852,11 +852,16 @@ private:
                     diag_.error(s->line, s->col, "declaration expected in unquoted block");
                     errors_ = true;
                 } else if (sink.stmts) {
-                    deliverStmt(std::unique_ptr<Stmt>(dynamic_cast<Stmt*>(s->clone().release())), sink, depth);
+                    auto st = std::unique_ptr<Stmt>(dynamic_cast<Stmt*>(s->clone().release()));
+                    if (st) st->fromQuote = true;         // bug-177：标记「引述展开产物」
+                    deliverStmt(std::move(st), sink, depth);
                 }
                 continue;
             }
             auto cloned = std::unique_ptr<Decl>(dynamic_cast<Decl*>(d->clone().release()));
+            // bug-177：引述展开产出的声明要能被 Sema 识别为「非用户手写」
+            //   ⇒ 同作用域撞名报诊断（用户手写 shadowing 仍按语言规则放行）。
+            if (cloned) cloned->fromQuote = true;
             if (!sink.isStmt()) {
                 if (auto* imp = dynamic_cast<ImportDecl*>(cloned.get())) fixupSplicedImport(*imp, &e);
             }
@@ -869,7 +874,10 @@ private:
         if (!q || !q->block) return;
         for (const auto& s : q->block->stmts) {
             if (!s) continue;
-            deliverStmt(std::unique_ptr<Stmt>(dynamic_cast<Stmt*>(s->clone().release())), sink, depth);
+            auto cloned = std::unique_ptr<Stmt>(dynamic_cast<Stmt*>(s->clone().release()));
+            // bug-177：同上 —— 语句位展开产物打标记（Sema 只对这些检查作用域撞名）
+            if (cloned) cloned->fromQuote = true;
+            deliverStmt(std::move(cloned), sink, depth);
         }
     }
 

@@ -1190,6 +1190,52 @@ std::string CodeGenerator::genAnyElemListExpr(const ListExpr& e, bool isCoroutin
     return oss.str();
 }
 
+// ============================================================
+// bug-181（G(b)，2026-12-13，业主已定方向）：`[Any]` 形参的**容器级逐元素装箱**。
+// ------------------------------------------------------------
+// 缺口实测（u_any4_both.cpp:123 / 探针 first(a)）：
+//     `fun first(xs: [Any]) -> Any { return xs[0] }`
+//     `let a: [Any] = [21]`            // A1 ⇒ C++ `Array<int32_t>*`（这是对的，不许改）
+//     `first(a)`                       ⇒ g++ `cannot convert 'aura_rt::Array<int32_t>*'
+//                                          to 'aura_rt::Array<aura_rt::reflect::Any>*'`
+// 定性：**A4「所有能推断的类型都在使用点装箱」在容器级缺失**，不是 A1 违背 ——
+//   形参位的 `[Any]` inner 恒空（动态 Any、C++ 侧就是 `Array<Any>*`），从不走 A1。
+//   单值 `Any` 形参早就是调用点装箱（`show(Any::of_int(...))` 实测），本函数只是把
+//   同一能力补到容器级（**复用** genAnyBoxing，不另造装箱发射）。
+// 语义：新建 `Array<Any>::make(n)`，逐元素 `append(<genAnyBoxing(元素类型, 源元素)>)`。
+// GC：源数组与目标数组都是 GC 堆值 ⇒ 各自 GcRootHandle 根化；每轮 append 可能 alloc
+//   （含 compact）⇒ 两者都在根上，装箱出的 Any 值先落地再 append（append 期间由
+//   `Array<Any>::desc()` 的 kind-aware 扫描追踪，与 genAnyElemListExpr 同款契约）。
+// ⚠️ 元素类型已是动态 Any（inner 空）⇒ C++ 两侧同型 ⇒ 调用方直接跳过（零开销）。
+// ============================================================
+std::string CodeGenerator::genAnyListConvertExpr(const SemType* srcElem,
+                                                 const std::string& srcExpr,
+                                                 FunctionGenContext& c) {
+    if (!srcElem || srcExpr.empty()) return "";
+    const int idx = listCounter_++;
+    const std::string src = "_asrc_" + std::to_string(idx);
+    const std::string dst = "_adst_" + std::to_string(idx);
+    const std::string iv  = "_ai" + std::to_string(idx);
+    // 元素表达式：`(*src)[i]`（Array<T>::operator[] 返回元素引用）
+    const std::string ev = "(*" + src + ")[" + iv + "]";
+    std::string boxed = genAnyBoxing(*srcElem, ev, c);   // ← 唯一装箱通道（含 P0-8 登记）
+    std::ostringstream oss;
+    oss << "[&]() -> aura_rt::Array<aura_rt::reflect::Any>* {\n";
+    oss << "    auto* " << src << " = (" << srcExpr << ");\n";
+    oss << "    aura_rt::GcRootHandle<decltype(" << src << ")> _asr" << idx
+        << "(" << src << ");\n";
+    oss << "    auto* " << dst << " = aura_rt::Array<aura_rt::reflect::Any>::make("
+        << src << "->length);\n";
+    oss << "    aura_rt::GcRootHandle<decltype(" << dst << ")> _adr" << idx
+        << "(" << dst << ");\n";
+    oss << "    for (size_t " << iv << " = 0; " << iv << " < " << src << "->length; ++"
+        << iv << ")\n";
+    oss << "        " << dst << "->append(" << boxed << ");\n";
+    oss << "    return " << dst << ";\n";
+    oss << "  }()";
+    return oss.str();
+}
+
 bool CodeGenerator::containsAnySemType(const SemType* t) {
     if (!t) return false;
     if (dynamic_cast<const AnySemType*>(t)) return true;

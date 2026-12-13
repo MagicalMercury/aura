@@ -71,33 +71,50 @@ GcString* makeStr(const char* s) { return GcString::make(s); }
 
 // ============================================================
 // T10 —— `Any` 四类装箱与读取
-// 断言：四类各自 kind 正确；跨 kind 读取返回零值（**不**做转换）。
+// 断言（bug-180 起）：四类各自 kind 正确；**跨 kind 读取抛 TypeError**
+//   （旧语义「静默返回 0 / 0.0 / nullptr / 空串」已被业主裁定废弃，见 bug-180）。
 // ============================================================
 TEST(ReflectAnyRuntime, T10FourKindsBoxingAndReading) {
     const meta::TypeInfo* ti = &meta::kBuiltinInt;
     Any a = Any::of_int(ti, 42);
     EXPECT_TRUE(a.kind == Any::Kind::I64);
-    EXPECT_EQ(a.as_int(), static_cast<int64_t>(42));
-    EXPECT_TRUE(a.as_float() == 0.0);
-    EXPECT_TRUE(a.as_ptr() == nullptr);
-    EXPECT_TRUE(a.as_string() != nullptr);                  // 非 string 类型 ⇒ 空串（不是 nullptr）
+    EXPECT_EQ(a.as_int(), static_cast<int64_t>(42));       // 正例：I64 读 int
+
+    // bug-180：int 读 float / ptr / string ⇒ 全部抛 TypeError（不再返回默认值）
+    std::string msg;
+    EXPECT_TRUE(catchTypeError([&] { (void)a.as_float(); }, msg));
+    EXPECT_CONTAINS(msg, "holds 'int'");
+    EXPECT_CONTAINS(msg, "cannot read as float");
+    msg.clear();
+    EXPECT_TRUE(catchTypeError([&] { (void)a.as_ptr(); }, msg));
+    EXPECT_CONTAINS(msg, "cannot read as ptr");
+    msg.clear();
+    EXPECT_TRUE(catchTypeError([&] { (void)a.as_string(); }, msg));
+    EXPECT_CONTAINS(msg, "cannot read as string");
 
     Any f = Any::of_float(&meta::kBuiltinFloat, 1.5);
     EXPECT_TRUE(f.kind == Any::Kind::F64);
-    EXPECT_TRUE(f.as_float() == 1.5);
-    EXPECT_EQ(f.as_int(), static_cast<int64_t>(0));         // 跨 kind 不转换
+    EXPECT_TRUE(f.as_float() == 1.5);                      // 正例：F64 读 float
+    msg.clear();
+    EXPECT_TRUE(catchTypeError([&] { (void)f.as_int(); }, msg));   // 跨 kind 不转换 ⇒ 抛
+    EXPECT_CONTAINS(msg, "holds 'float'");
+    EXPECT_CONTAINS(msg, "cannot read as int");
 
     GcString* s = makeStr("boxed");
     GcRootHandle<GcString*> hs(s);
     Any p = Any::of_ptr(&meta::kBuiltinString, s);
     EXPECT_TRUE(p.kind == Any::Kind::Ptr);
-    EXPECT_TRUE(p.as_ptr() == s);
-    EXPECT_EQ(std::string(p.as_string()->view()), std::string("boxed"));
+    EXPECT_TRUE(p.as_ptr() == s);                          // 正例：Ptr 读 ptr（string 也是 Ptr）
+    EXPECT_EQ(std::string(p.as_string()->view()), std::string("boxed"));   // 正例：Ptr+string 读 string
 
     Any n = Any::none(&meta::kBuiltinInt);
     EXPECT_TRUE(n.kind == Any::Kind::Nonev);
-    EXPECT_EQ(n.as_int(), static_cast<int64_t>(0));
-    EXPECT_TRUE(n.as_ptr() == nullptr);
+    msg.clear();
+    EXPECT_TRUE(catchTypeError([&] { (void)n.as_int(); }, msg));   // Nonev 读 int ⇒ 抛
+    EXPECT_CONTAINS(msg, "cannot read as int");
+    msg.clear();
+    EXPECT_TRUE(catchTypeError([&] { (void)n.as_ptr(); }, msg));   // Nonev 读 ptr ⇒ 抛
+    EXPECT_CONTAINS(msg, "cannot read as ptr");
 }
 
 // ============================================================

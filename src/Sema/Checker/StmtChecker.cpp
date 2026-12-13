@@ -154,7 +154,13 @@ void SemAnalyzer::checkLetDecl(const LetDecl& decl) {
             sym.name = decl.names[i];
             sym.type = rs->fields[i].type ? rs->fields[i].type->clone()
                                           : ErrorSemType::make();
-            symtab_.define(std::move(sym));
+            // bug-177：解构绑定的每个名字同样要在本作用域去重
+            // （`let a, a = f()` / 与本作用域既有变量重名）
+            //   ⚠️ 只在**引述展开**产物上报：语言允许用户手写同作用域 shadowing
+            //   （test/sema/test_sema_types.cpp 的 SemaTypes.ShadowingAllowed 锁定）。
+            if (!symtab_.define(std::move(sym)) && decl.fromQuote)
+                error(decl, "duplicate declaration of '" + decl.names[i]
+                      + "' in the same scope; rename one of them");
         }
         return;
     }
@@ -168,7 +174,18 @@ void SemAnalyzer::checkLetDecl(const LetDecl& decl) {
         placeholder.kind = SymKind::Variable;
         placeholder.name = decl.name;
         placeholder.type = decl.type ? resolveType(*decl.type) : ErrorSemType::make();
-        symtab_.define(std::move(placeholder));
+        // bug-177：同作用域**重复声明**必须在此报诊断。
+        //   根因：`Scope::define` 对重复名返回 false，但**所有调用方都忽略了返回值**
+        //   ⇒ 两条 `let y` 都进 CodeGen ⇒ g++ `redeclaration of 'int32_t y'`。
+        //   引述展开（`#Q = Aura{ let y = 1 }`）把 `let y` 直接拼进当前块 ⇒ 走的是
+        //   同一条 checkLetDecl ⇒ 此处一并覆盖（不是 ExpandConst 的独立缺口）。
+        //   ⚠️ 作用域天然隔离：for/if/while 体各有块作用域，`#Q` 在循环体内展开时
+        //     每轮/每次都是**新 scope**（Sema 只静态检查一次）⇒ 不会误杀。
+        //   ⚠️ 只对**引述展开**产物报（`decl.fromQuote`）：语言允许用户手写同作用域
+        //     shadowing（SemaTypes.ShadowingAllowed 锁定），报用户代码会误杀。
+        if (!symtab_.define(std::move(placeholder)) && decl.fromQuote)
+            error(decl, "duplicate declaration of '" + decl.name
+                  + "' in the same scope; rename one of them");
     }
 
     // 期望类型：提前解析声明类型并保活（生命周期需覆盖 inferExpr 及其内部闭包 checkBlock）
@@ -301,7 +318,10 @@ void SemAnalyzer::checkConstDecl(const ConstDecl& decl) {
             sym.name = decl.names[i];
             sym.type = rs->fields[i].type ? rs->fields[i].type->clone()
                                           : ErrorSemType::make();
-            symtab_.define(std::move(sym));
+            // bug-177：与 checkLetDecl 的解构位同款去重（仅引述展开产物）
+            if (!symtab_.define(std::move(sym)) && decl.fromQuote)
+                error(decl, "duplicate declaration of '" + decl.names[i]
+                      + "' in the same scope; rename one of them");
         }
         return;
     }
@@ -380,7 +400,11 @@ void SemAnalyzer::checkConstDecl(const ConstDecl& decl) {
     sym.name = decl.name;
     sym.type = inferredType->clone();
     if (decl.initializer && enumValueRootOf(decl.initializer.get())) sym.readOnly = true;
-    symtab_.define(std::move(sym));
+    // bug-177：同作用域重复声明 ⇒ 报诊断（`define` 的 false 返回值此前被忽略）
+    //   仅限**引述展开**产物（`decl.fromQuote`）：用户手写 shadowing 合法。
+    if (!symtab_.define(std::move(sym)) && decl.fromQuote)
+        error(decl, "duplicate declaration of '" + decl.name
+              + "' in the same scope; rename one of them");
     auto* stored = symtab_.lookup(decl.name);
     if (stored) {
         const_cast<ConstDecl&>(decl).inferredType = stored->type.get();

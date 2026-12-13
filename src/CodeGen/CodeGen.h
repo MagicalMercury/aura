@@ -638,6 +638,16 @@ private:
     // 时把列表**字面量**逐元素装箱成 Array<Any>（A3 的元素联合推断只给出元素的具体类型，
     // 由本函数补元素位装箱）。返回 "" = 空列表/元素类型缺失（调用方保留 genListExpr 产物）。
     std::string genAnyElemListExpr(const ListExpr& e, bool isCoroutine, FunctionGenContext& c);
+    // bug-181（G(b)，业主已定）：`[Any]` 形参收**非 Any 元素**的列表**值**（`first(a)`，
+    //   `a: [int]` ⇒ C++ `Array<int32_t>*`）时做**容器级逐元素装箱**：新建
+    //   `Array<Any>::make(n)`，逐元素经 genAnyBoxing（唯一装箱通道）后 append，再整体传入。
+    //   srcElem = 实参列表的元素 SemType（已剥 Any 壳；nullptr 表示元素不可知）。
+    //   返回 "" = 无法静态判定（防御，调用方回退原逻辑）。
+    //   ⚠️ 与 genAnyElemListExpr 的分工：那个管**字面量**实参（元素数是编译期常量），
+    //      本函数管**任意列表值**实参（元素数运行期才知道 ⇒ 必须 for 循环）。
+    std::string genAnyListConvertExpr(const SemType* srcElem,
+                                      const std::string& srcExpr,
+                                      FunctionGenContext& c);
     // 类型是否含 AnySemType（递归；StmtLet/DeclFun/StmtControl 的「真出现 Any」判定）
     static bool containsAnySemType(const SemType* t);
     // bug-06：mapSemType 的「保留裸泛型名」变体——未解析的 GenericSemType 输出其泛型名
