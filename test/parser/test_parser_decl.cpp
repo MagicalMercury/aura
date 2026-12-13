@@ -565,3 +565,88 @@ TEST(ParserDecl, ImplicitTParamOnWhereTarget) {
     if (fn->typeParams.size() == 1)
         EXPECT_EQ(fn->typeParams[0], "Widget");
 }
+
+// ============================================================
+// bug-198（批 16）：receiver 泛型实参**不支持嵌套**
+//
+// `fun (self Stack<Array<int>>) m()` 字面意思是「只给这一个特化写方法」——
+// Aura 没有「单方法特化」语义（笔记 §0 语义定论）。写这种代码的人 99% 是误以为
+// 「要把类型写具体」⇒ 诊断必须**引导改写 `Stack<T>`**。
+//
+// 修前：`consume` 失败只记诊断不中断 ⇒ 拿错位 token 一路猜 ⇒ **8 条**（1 根因 + 7 级联）。
+// 修后：**1 条**可执行建议 + 吞掉整个 `<...>` 后继续正常解析（token 必前进 ⇒ 不触发
+//   `parseAurai()` 的 nullptr 无恢复死循环风险）。
+// ============================================================
+
+namespace {
+std::size_t errorCountOf(const DiagnosticEngine& d) {
+    return static_cast<std::size_t>(d.errorCount());
+}
+} // namespace
+
+// N1：嵌套实参 ⇒ **恰好 1 条**（修前 8 条）
+TEST(ParserDecl, NestedReceiverTypeArgSingleDiagnostic) {
+    DiagnosticEngine diag;
+    auto prog = parseSource(
+        "type Stack<T> = { items: [T] }\n"
+        "fun (self Stack<Array<int>>) m() -> int { return 1 }\n",
+        diag);
+    ASSERT_TRUE(prog != nullptr);
+    EXPECT_TRUE(diag.hasErrors());
+    EXPECT_EQ(errorCountOf(diag), (std::size_t)1);
+    EXPECT_TRUE(hasErrorContaining(diag, "type parameter names"));
+    // 文案必须给出可执行的正确写法（本条的真正价值）
+    EXPECT_TRUE(hasErrorContaining(diag, "'Stack<T>'"));
+}
+
+// N2：吞掉 `<...>` 之后**后续声明仍能正常解析**（证明错误恢复停在了正确边界）
+TEST(ParserDecl, NestedReceiverTypeArgKeepsParsingFollowingDecl) {
+    DiagnosticEngine diag;
+    auto prog = parseSource(
+        "type Stack<T> = { items: [T] }\n"
+        "fun (self Stack<Array<int>>) bad() -> int { return 1 }\n"
+        "fun (self Stack<T>) good(x: T) -> int { return 2 }\n",
+        diag);
+    ASSERT_TRUE(prog != nullptr);
+    EXPECT_EQ(errorCountOf(diag), (std::size_t)1);      // 只有嵌套那条
+    // 后面那条方法必须被解析出来（真实 AST 证据，不只是「没报错」）
+    bool foundGood = false;
+    for (std::size_t i = 0; i < prog->decls.size(); ++i)
+        if (auto* md = as<MethodDecl>(prog->decls[i].get()); md && md->name == "good")
+            foundGood = true;
+    EXPECT_TRUE(foundGood);
+}
+
+// N3（反控）：形参名形态仍必须解析正确（receiverTypeArgs 逐字）
+TEST(ParserDecl, ReceiverTypeArgParamNamesStillParsed) {
+    DiagnosticEngine diag;
+    auto prog = parseSource(
+        "type Pair<A, B> = { first: A, second: B }\n"
+        "fun (self Pair<A, B>) swap() -> int { return 0 }\n",
+        diag);
+    ASSERT_TRUE(prog != nullptr);
+    EXPECT_FALSE(diag.hasErrors());
+    auto* md = as<MethodDecl>(declAt(*prog, 1));
+    ASSERT_TRUE(md != nullptr);
+    EXPECT_EQ(md->receiverTypeArgs.size(), (size_t)2);
+    EXPECT_EQ(md->receiverTypeArgs[0], "A");
+    EXPECT_EQ(md->receiverTypeArgs[1], "B");
+}
+
+// N4（反控）：`impl` 之后的 `<Point>` 是**接口实参，允许具体类型** ——
+//     只改了 receiver 那段，这一段一个字都没动（简报 §2.4 红线）。
+TEST(ParserDecl, ImplTypeArgsAllowConcreteType) {
+    DiagnosticEngine diag;
+    auto prog = parseSource(
+        "interface Cmp<T> { cmp(other: T) -> int }\n"
+        "type Point = { x: int }\n"
+        "fun (self Point impl Cmp<Point>) cmp(other: Point) -> int { return 0 }\n",
+        diag);
+    ASSERT_TRUE(prog != nullptr);
+    EXPECT_FALSE(diag.hasErrors());
+    auto* md = as<MethodDecl>(declAt(*prog, 2));
+    ASSERT_TRUE(md != nullptr);
+    EXPECT_TRUE(md->receiverTypeArgs.empty());          // receiver 无泛型
+    EXPECT_EQ(md->implInterface, "Cmp");
+    EXPECT_EQ(md->implTypeArgs.size(), (size_t)1);      // 接口实参保留
+}

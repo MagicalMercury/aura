@@ -973,12 +973,64 @@ std::unique_ptr<MethodDecl> Parser::parseMethodDecl() {
     decl->receiverType = (hashRecv ? "#" : "") + recvType.lexeme;
 
     // 泛型接收者类型参数：fun (self Stack<T>) 中的 <T>
+    //
+    // ============================================================
+    // bug-198（批 16）：`fun (self Stack<Array<int>>) m()` ⇒ 修前报 **8 条**（1 根因 + 7 级联），
+    //   用户完全看不懂。
+    //
+    // 语义定论（笔记 §0，业主 2026-12-13 裁定）：
+    //   `Stack<Array<int>>` 字面意思是「只给**这一个特化**写 `m`」——Aura 从未设计
+    //   「单方法特化」（Rust 有 concrete impl，C++ 只能特化整个类型，Swift 用 where 约束）。
+    //   ⇒ **不支持，也不该支持**。写这种代码的人 99% 是误以为「要把类型写具体」。
+    //   所以本段的价值不是「拦住非法输入」，而是**把用户引导到 `Stack<T>`**。
+    //
+    // 根因：`consume(TokType::Identifier)` / `consume(TokType::Greater)` 失败**只记诊断、
+    //   不中断**，于是拿错位的 token 一路往下猜（方法名 / 参数表 / 方法体各报一条）⇒ 级联。
+    //   项目已有 `Parser::synchronize()`（Parser.cpp:85），但 `parse()`（:127-133）自带的
+    //   恢复链只在 `parseDecl()` 返回 nullptr 时生效；而 `parseAurai()`（:141-151）**没有**
+    //   nullptr 恢复分支 ⇒ 若这里直接 `return nullptr` 且 token 未前进，`.aurai` 解析会**死循环**。
+    //   ⇒ 采用「报一条 + 吞掉整个 `<...>`（含嵌套）+ 继续正常解析」：token **必然前进**，
+    //     本条声明仍能解析完，既不级联也不影响任何恢复机制。
+    //
+    // ⚠️ 只改**这一段**。紧随其后的 `impl` 分支（下一个 `match(TokType::Less)`）是
+    //   **接口的类型实参**，**允许具体类型**（`fun (self Point impl Comparable<Point>)`、
+    //   `builtins/path.aurai` 的 `fun (self Path impl Stringer)`）⇒ 那里一个字都不能动。
+    // ============================================================
     if (match(TokType::Less)) {
+        bool wellFormed = true;
         do {
-            auto& tp = consume(TokType::Identifier, "expected type parameter name");
+            if (!check(TokType::Identifier)) { wellFormed = false; break; }
+            auto& tp = advance();
             decl->receiverTypeArgs.push_back(tp.lexeme);
         } while (match(TokType::Comma));
-        consume(TokType::Greater, "expected '>' after type parameters");
+        // 拿到名字后若不是 `,`/`>`（典型：`Array<int>` 的 `<`）⇒ 嵌套/畸形实参
+        if (wellFormed && !check(TokType::Greater)) wellFormed = false;
+        if (!wellFormed) {
+            // 一条**可执行**的建议：直接告诉用户该写什么（而不是「语法不合规」）
+            error("receiver type arguments must be type parameter names (e.g. '"
+                  + decl->receiverType + "<T>'), not a concrete type; write '"
+                  + decl->receiverType + "<T>' to define a method for all '"
+                  + decl->receiverType + "' instantiations");
+            // 吞到与本 receiver 的 `<` 配对的那个 `>`（含嵌套层数），保证不再级联；
+            // 遇 `)` / `{` / `;` 也停（畸形输入如漏写 `>`，让既有的 `consume(RParen)` 报）
+            int depth = 1;                      // 进入时已消费外层 `<`
+            while (!atEnd()) {
+                if (check(TokType::Less)) { ++depth; advance(); }
+                else if (check(TokType::Greater)) {
+                    --depth; advance();
+                    if (depth == 0) break;
+                }
+                else if (check(TokType::RParen) || check(TokType::LBrace) || check(TokType::Semicolon)) {
+                    break;                      // 不吞过接收者边界
+                }
+                else advance();
+            }
+            // 别把半截名字留给 Sema —— 否则 bug-197 会再报一条
+            // `method receiver must be ... not an instantiation ('Stack<Array>')` ⇒ 2 条。
+            decl->receiverTypeArgs.clear();
+        } else {
+            advance();                          // 消费配对的 '>'
+        }
     }
 
     // 接口实现声明：fun (self User impl Greetable) greet() -> string
