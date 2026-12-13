@@ -493,3 +493,87 @@ TEST(SemaFunctions, MethodGenericReceiverBaseResolved) {
         diag);
     EXPECT_FALSE(diag.hasErrors());
 }
+
+// ============================================================
+// 批 15（bug-196 / bug-197）：receiver 的两种**非法形态**（Sema 收紧，路线 A）
+//
+// 共同背景：两者在批 13 的「receiver 存在性校验」里都是**放行**的
+//   （196 走内置接口兜底、197 基础名命中），但流到 CodeGen 必炸：
+//   196 ⇒ `aura_rt::GcString* Stringer::describe()`（缺 `aura_rt::` 限定）
+//   197 ⇒ `template<typename int>`
+// 语义裁定：接口是抽象类型，默认方法体写在 `interface { ... }` 内部；
+//   泛型方法应写 `Stack<T>`，给某个特化单独定义方法 Aura 无对应设计。
+// ⇒ 一律拒绝 + 精确诊断（指明怎么改），且**各报一条**。
+// ============================================================
+
+// B1：用户接口作 receiver ⇒ 报（判据 SymKind::Interface）
+TEST(SemaFunctions, MethodOnInterfaceReceiverRejected) {
+    Aura::DiagnosticEngine diag;
+    analyzeSource(
+        "interface G { greet() -> string }"
+        " fun (self G) describe() -> string { return \"g\" }"
+        " fun main(io: Io) { io.println(\"ok\") }",
+        diag);
+    EXPECT_TRUE(diag.hasErrors());
+    EXPECT_TRUE(hasErrorContaining(diag, "cannot define a method on interface 'G'"));
+    EXPECT_TRUE(hasErrorContaining(diag, "default method"));
+}
+
+// B2：**内置**接口作 receiver ⇒ 报（判据 BuiltinRegistry::auraiInterfaces 兜底）
+TEST(SemaFunctions, MethodOnBuiltinInterfaceReceiverRejected) {
+    Aura::DiagnosticEngine diag;
+    analyzeSource(
+        "fun (self Stringer) describe() -> string { return \"s\" }"
+        " fun main(io: Io) { io.println(\"ok\") }",
+        diag);
+    EXPECT_TRUE(diag.hasErrors());
+    EXPECT_TRUE(hasErrorContaining(diag, "cannot define a method on interface 'Stringer'"));
+}
+
+// B3：泛型**实例化**作 receiver ⇒ 报，且诊断给出正确写法 `Stack<T>`
+TEST(SemaFunctions, MethodOnGenericInstantiatedReceiverRejected) {
+    Aura::DiagnosticEngine diag;
+    analyzeSource(
+        "type Stack<T> = { items: [T] }"
+        " fun (self Stack<int>) peekInt() -> int { return 2 }"
+        " fun main(io: Io) { io.println(\"ok\") }",
+        diag);
+    EXPECT_TRUE(diag.hasErrors());
+    EXPECT_TRUE(hasErrorContaining(diag, "method receiver must be a generic type declaration"));
+    EXPECT_TRUE(hasErrorContaining(diag, "\'Stack<T>\'"));
+    EXPECT_TRUE(hasErrorContaining(diag, "instantiation (\'Stack<int>\')"));
+}
+
+// B4（反控）：同一 receiver 的**形参**形态仍合法 —— 不得误伤 `Stack<T>`
+TEST(SemaFunctions, MethodOnGenericParamReceiverStillOk) {
+    Aura::DiagnosticEngine diag;
+    analyzeSource(
+        "type Stack<T> = { items: [T] }"
+        " fun (self Stack<T>) push(x: T) -> int { return 1 }"
+        " fun main(io: Io) { io.println(\"ok\") }",
+        diag);
+    EXPECT_FALSE(diag.hasErrors());
+}
+
+// B5（反控）：多形参 `Pair<A, B>` 仍合法（`example/math_utils.aura:5` 同形态）
+TEST(SemaFunctions, MethodOnMultiParamReceiverStillOk) {
+    Aura::DiagnosticEngine diag;
+    analyzeSource(
+        "type Pair<A, B> = { first: A, second: B }"
+        " fun (self Pair<A, B>) swap() -> Pair<B, A> { return { first = self.second, second = self.first } }"
+        " fun main(io: Io) { io.println(\"ok\") }",
+        diag);
+    EXPECT_FALSE(diag.hasErrors());
+}
+
+// B6（反控）：`fun (self <record> impl <内置接口>)` 仍合法
+// —— receiver 是 **record**（Path/Thing），不是接口；`builtins/path.aurai:22` 同形态。
+TEST(SemaFunctions, MethodOnRecordImplBuiltinInterfaceStillOk) {
+    Aura::DiagnosticEngine diag;
+    analyzeSource(
+        "type Thing = { v: int }"
+        " fun (self Thing impl Stringer) to_string() -> string { return \"t\" }"
+        " fun main(io: Io) { io.println(\"ok\") }",
+        diag);
+    EXPECT_FALSE(diag.hasErrors());
+}

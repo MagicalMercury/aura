@@ -239,16 +239,74 @@ void SemAnalyzer::buildTypeMethods(const Program& program) {
                                                : m->receiverType.substr(0, lt);
             }();
             bool recvKnown = !recvBase.empty() && symtab_.lookup(recvBase) != nullptr;
+            bool recvBuiltinIface = false;     // 批 15（bug-196）：兜底命中的是内置接口视图名
             if (!recvKnown) {
                 // ② 内置接口视图名（Stringer / Comparable / Iterator …）不是 symtab_ 符号
                 for (auto& bi : BuiltinRegistry::get().auraiInterfaces()) {
-                    if (bi->name == recvBase) { recvKnown = true; break; }
+                    if (bi->name == recvBase) { recvKnown = true; recvBuiltinIface = true; break; }
                 }
             }
             if (!recvKnown) {
                 error(*m, "unknown receiver type '" + m->receiverType
                           + "' in method declaration; declare the type or fix the import");
                 continue;
+            }
+            // ============================================================
+            // 批 15（bug-196 / bug-197）：receiver 的两种**非法形态**。
+            //   批 13 的存在性校验对它们是**放行**的（前者走内置接口兜底、后者基础名命中），
+            //   但流到 CodeGen 必炸：
+            //     · bug-196 `fun (self Stringer) describe()`
+            //         ⇒ `aura_rt::GcString* Stringer::describe()` —— 缺 `aura_rt::` 限定，
+            //           且接收者被当 GC 指针 `static_cast<aura_rt::Stringer>(GcObject*)`（值视图不对）
+            //     · bug-197 `fun (self Stack<int>) peekInt()`
+            //         ⇒ `template<typename int>` —— CodeGen 把实参名当模板形参名
+            //   ⇒ 语义上都不应支持，按**拒绝 + 精确诊断**（简报路线 A）：
+            //     · 接口是抽象类型，默认方法体写在 `interface { ... }` **内部**，
+            //       外部的 `fun (self I) m()` 没有对应语义（接口不是一等实现）；
+            //     · 泛型方法应写 `Stack<T>`；给某个特化单独定义方法，Aura 无此设计
+            //       （C++ 的模板特化成员是另一套机制，CodeGen 也没这条路）。
+            //   ⚠️ 顺序：必须放在 `recordTypeKey` / 重名检查**之前**并 `continue` ⇒
+            //     一条源码只报最贴切的一条（不与 duplicate / 泛型路径叠加）。
+            //   📋 §2.1 全仓扫描（test/example/builtins/scripts，按 TEST 块粒度判名字归属，
+            //     避免不同用例复用同名 P/Box）：
+            //       接口作 receiver 仅 2 处 —— `scripts/_tmp/b13/{boundary5,recv_builtin_iface}.aura`，
+            //         两者都是批 13 的探针，**无既有合法用例**；
+            //       `fun (self <接口名> impl J)` 0 处；
+            //       泛型 receiver 的实参全部是声明形参（Box<T>/Box<A>/Pair<A,B>/ListBox<T>…），
+            //         唯一具体类型形态就是 bug-197 的探针 `Stack<int>`。
+            // ============================================================
+            const Symbol* recvSym = symtab_.lookup(recvBase);
+            // ---- bug-196：接口作 receiver（用户接口看 SymKind，内置接口看兜底命中）----
+            if ((recvSym && recvSym->kind == SymKind::Interface) || recvBuiltinIface) {
+                error(*m, "cannot define a method on interface '" + recvBase
+                          + "'; declare it inside the interface as a default method instead");
+                continue;
+            }
+            // ---- bug-197：泛型**实例化**作 receiver ----
+            // `receiverType` 是裸名（Parser 只存 `recvType.lexeme`），实参名单独在
+            // `receiverTypeArgs`（Parser 只收 Identifier ⇒ 嵌套实参 `Stack<Array<int>>`
+            // 在 Parser 阶段就报 "expected '>' after type parameters"，到不了这里）。
+            // 判据：每个实参名必须是该接收者**类型声明的形参**（`Symbol::typeParams`）。
+            // 形参表拿不到（内置类型如 `channel<T>` 的符号无 typeParams）⇒ 无法判定，保守放行。
+            if (!m->receiverTypeArgs.empty() && recvSym && !recvSym->typeParams.empty()) {
+                std::string badArg;
+                for (const auto& a : m->receiverTypeArgs) {
+                    bool isParam = false;
+                    for (const auto& tp : recvSym->typeParams)
+                        if (tp == a) { isParam = true; break; }
+                    if (!isParam) { badArg = a; break; }
+                }
+                if (!badArg.empty()) {
+                    std::string paramList;
+                    for (std::size_t k = 0; k < recvSym->typeParams.size(); ++k) {
+                        if (k) paramList += ", ";
+                        paramList += recvSym->typeParams[k];
+                    }
+                    error(*m, "method receiver must be a generic type declaration ('"
+                              + recvBase + "<" + paramList + ">'), not an instantiation ('"
+                              + recvBase + "<" + badArg + ">')");
+                    continue;
+                }
             }
             std::string key = recordTypeKey(m->receiverType);
             if (key.empty()) continue;
