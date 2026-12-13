@@ -100,6 +100,18 @@ void CodeGenerator::genReturnStmt(std::ostream& cpp, const ReturnStmt& stmt,
         // 优先从表达式 inferredType 取类型，其次从当前函数返回类型
         std::string recType;
         const auto* rs = dynamic_cast<const RecordSemType*>(stmt.expr->inferredType);
+        // bug-188（批 8）：**字段类型来源**优先用「声明返回类型」的 SemType（c.ret.declRetSem，
+        //   由 fillReturnCtx 从 TypeExpr::inferredType 取得）。理由：
+        //   多值返回 `return 5, 1` 且声明 `(Any, int)` 时，RecordExpr.inferredType 是
+        //   **按值自身**推断的元组 `{_0: int, _1: int}` —— 用它查字段类型会得到 `int`
+        //   而非 `Any`，genRecordFieldValue 因而不进 Any 装箱分支，直赋
+        //   `_raw->_0 = 5;`，而 C++ 目标字段是 `aura_rt::reflect::Any`
+        //   ⇒ `no match for 'operator=' (operands 'aura_rt::reflect::Any' and 'int')`。
+        //   取不到（Sema 未填 / 非 RecordSemType）⇒ 回退值自身，既有行为逐字不变。
+        // ⚠️ 只换**字段类型来源**；下方的 recType 串仍按既有判据从 rs/c.ret.cppType 推，
+        //    不动（rs 仍是「值的记录类型」，canonicalName 语义属它）。
+        const auto* fieldRs = dynamic_cast<const RecordSemType*>(c.ret.declRetSem);
+        if (!fieldRs) fieldRs = rs;
         if (returnIsOptional) {
             recType = optElem;
         } else if (rs && !rs->canonicalName.empty()) {
@@ -138,12 +150,13 @@ void CodeGenerator::genReturnStmt(std::ostream& cpp, const ReturnStmt& stmt,
                 writeLine(cpp, "aura_rt::GcRootHandle<decltype(_raw)> " + var + "(_raw, aura_rt::GcRootScope::ThreadLocal);");
             }
             for (auto& f : rec->fields) {
-                // #10：按字段声明类型（rs->fields）装箱（Optional/Variant 字段）；
-                // rs 为 nullptr（returnIsOptional 等场景）时直赋不误伤
+                // #10：按字段声明类型（fieldRs->fields）装箱（Optional/Variant/Any 字段）；
+                // fieldRs 为 nullptr（returnIsOptional 等场景）时直赋不误伤
+                // bug-188：fieldRs = 声明返回类型的 SemType，优先于值自身的 rs（见上）
                 // #3：接口视图字段（值类型）→ outViewValue 置 true，跳过 GcRootHandle
                 bool isViewField = false;
                 std::string fval = f.value
-                    ? genRecordFieldValue(rs, *f.value, f.name, isCoroutine, c, &isViewField) : "???";
+                    ? genRecordFieldValue(fieldRs, *f.value, f.name, isCoroutine, c, &isViewField) : "???";
                 bool isHeapF = f.value && isHeapSemType(f.value->inferredType, &c.tParams) && !isViewField;
                 bool deferredF = isHeapF && f.value && isDeferredGcRoot(f.value->inferredType, &c.tParams);
                 if (isHeapF && !deferredF) {

@@ -350,8 +350,16 @@ void CodeGenerator::fillReturnCtx(const TypeExpr* retType, const std::string& re
     out.ret.cppType = retCppType;
     out.ret.variantCppTypes.clear();
     out.ret.hasNoneVariant = false;
+    // bug-188（批 8）：声明返回类型的 SemType —— 逐项重置（同族字段一并清，防上一个
+    //   函数体的残留）。真正的写入在 `if (!retType) return;` 之后。
+    out.ret.declRetSem = nullptr;
     out.ret.elem = optionalElemOf(retType);   // C3.2：Optional<T> 的 T（none() → make_none<T>）
     if (!retType) return;
+    // bug-188（批 8）：声明返回类型的 SemType（元组情形是 RecordSemType{isTuple}，
+    //   字段类型**带 Any**）。供 genReturnStmt 的 record 字面量分支按声明类型取字段
+    //   类型 —— 多值返回 `return 5, 1` 的 RecordExpr.inferredType 是按值自身推断的
+    //   `{_0: int, _1: int}`，拿它查字段类型会漏掉 Any 装箱。
+    out.ret.declRetSem = retType->inferredType;
 
     // ① 首选：SemType 路径（E1/E2 —— BodyChecker 已填 inferredType）
     if (retType->inferredType) {

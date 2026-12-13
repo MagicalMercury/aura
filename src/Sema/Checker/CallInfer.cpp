@@ -485,6 +485,36 @@ std::unique_ptr<SemType> SemAnalyzer::inferCallableCall(
             if (!isAssignable(*sig.paramTypes[i], *e.args[i]->inferredType)) ok = false;
         }
         if (!ok) continue;
+        // ============================================================
+        // 批 8 T3（L2）：多签名 `Callable` 的 `Any` 形参 ⇒ **调用点**诊断。
+        //   背景：批 5（bug-172）给 genErasedInvoke 加了 `calleeSig`，让「形参是 Any」的
+        //   实参按**形参**类型打包（先装箱成 Any 值）；但 4 处调用点都有
+        //   `origins.size() == 1` 守卫（ExprAccess.cpp / ExprCall.cpp / StmtLet.cpp ×2）
+        //   ⇒ 多签名不传签名 ⇒ 实参退回按**自身**类型打包。若被调 origin 的某个形参是
+        //   动态 `Any`，实参打包出的 CallArg 标签就是具体类型（如 int），运行期 adapt
+        //   校验必然失配：
+        //     `callable expects (...Any...), got mismatched arguments`
+        //   ⇒ 在调用点静态拦截，别把它留给运行期。
+        //
+        //   ⚠️ 判据**必须收窄到调用点**：只判「本实参列表匹配成功的那个 origin」。
+        //      按「任一 origin 含 Any」统一报会误伤——同一个 `Callable` 在**另一处**
+        //      用别的实参调用（匹配的是无形参 Any 的 origin）是完全合法的。
+        //   ⚠️ 实参本身就是**动态 Any 值**时不报：按自身类型打包出的标签就是 Any，能匹配上
+        //      （这正是「按自身类型打包」在多签名下唯一还工作的形态）。
+        //   ⚠️ 单签名路径（上面 origins.size()==1 分支）不受影响：它传了 calleeSig，
+        //      装/拆箱由 genErasedInvoke 按形参类型正确完成。
+        // ============================================================
+        for (size_t i = 0; i < sig.paramTypes.size() && i < e.args.size(); ++i) {
+            const auto* pa = dynamic_cast<const AnySemType*>(sig.paramTypes[i].get());
+            if (!pa || pa->inner) continue;   // 非 Any / Any{inner} （后者 C++ 侧就是 inner，不需装箱）
+            const SemType* at = e.args[i] ? e.args[i]->inferredType : nullptr;
+            const auto* aa = dynamic_cast<const AnySemType*>(at);
+            if (aa && !aa->inner) continue;   // 实参已是动态 Any ⇒ 打包标签即 Any
+            error(e, "ambiguous callable with 'Any' parameters; narrow the callable explicitly "
+                     "(variant '" + sig.toString() + "' takes 'Any' at argument "
+                     + std::to_string(i + 1) + ", which cannot be packed for a multi-signature call)");
+            return ErrorSemType::make();
+        }
         // feature-21 P8 阶段 6 补批（B4/F27）：多签名候选必须逐个绑定 genericMap 并判定
         // `sig.where`。`isAssignable` 对未绑定泛型形参是宽容的（具体类型 → T 放行），
         // 只做实参检查会让约束**静默放行**。绑定口径直接复用 checkCallArgs 的

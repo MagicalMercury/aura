@@ -457,6 +457,16 @@ private:
         bool                     hasNoneVariant = false;  // ③ 返回类型含 None 变体
         std::string              elem;             // ④ Optional<T> 的元素 T（"" = 非 Optional）
         std::string              coroTaskRetCpp;   // ⑤ 协程闭包 task 的内层返回类型（非协程 = 空）
+        // ⑥ bug-188（批 8）：**声明返回类型**的 SemType（= TypeExpr::inferredType）。
+        //    只服务于「return 记录/元组字面量」按**声明类型**取字段类型这一个消费点：
+        //    多值返回 `return 5, 1` 的 RecordExpr.inferredType 是**按值自身**推断的
+        //    `{_0: int, _1: int}`（不是声明的 `(Any, int)`）⇒ 若拿它查字段类型，
+        //    genRecordFieldValue 得到 `int` 而非 `Any` ⇒ 不装箱 ⇒ 目标字段是
+        //    `aura_rt::reflect::Any` 时坏 C++（`no match for 'operator='`）。
+        //    消费：genReturnStmt 的 record 字面量分支（StmtControl.cpp）。
+        //    写入：fillReturnCtx（4 个函数体入口共用）。取不到 ⇒ 消费点回退值自身。
+        //    ⚠️ 闭包体由 makeClosureReturnCtx 整体替换 ⇒ 该路径恒为 nullptr（保持既有行为）。
+        const SemType* declRetSem = nullptr;
     };
     // feature-15 S3：函数体生成期的完整显式状态（顶层 11 字段、语义 16 —— ret 内 5）。
     //   逐域收编进度：S3a-1 返回族（ret 5 项）→ S3a-2 协程身份 → S3a-3 三控制标志

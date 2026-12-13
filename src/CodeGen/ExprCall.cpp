@@ -671,6 +671,30 @@ std::string CodeGenerator::genCallExpr(const CallExpr& e, bool isCoroutine,
                 for (const auto& g : fnCallMat | std::views::keys)
                     if (containsBareToken(pCpp, g)) { boxable = false; break; }
             }
+            // ============================================================
+            // bug-187（缺陷 X，批 8）：**实参位的具名函数引用**传给「具体函数类型」形参
+            //   （C++ `aura_rt::CallableObj<...>*`）时，此前直传裸函数指针：
+            //     `take2(inc)` ⇒ `take2(inc)`（类型 `int (*)()`）
+            //     ⇒ g++ `cannot convert 'int (*)()' to 'aura_rt::CallableObj<int32_t>*'`。
+            //   范围**只有这一格**：let 赋值位（`let g: fun() -> int = inc`）、返回位
+            //   （`return inc`）、裸 `Callable` 实参位（`let c: Callable = inc`）都早已
+            //   正常，分别走 genFnRefCallableObjValue / genErasedInitValue。
+            //   修法：**复用 `genFnRefCallableObjValue`**（bug-176 已含跨模块 kind1 转发），
+            //   把 let 赋值位那套 CallableObj 构造接到实参位，不另造包装。
+            //   ⚠️ 与 bug-186（批 7：返回 `Any` 被 A1 特化后值化）**判据不同、互不重叠**：
+            //      bug-186 看「返回位是动态 Any」，本条看「形参是具体函数类型」
+            //      ⇒ 本条**不传** declaredAnyRet（默认 false），具名函数的返回位特化由它
+            //      自己的签名决定，与形参类型无关。别把两条混成一条判据。
+            //   ⚠️ 只对「具名函数 / 方法值 / 构造器引用」生效：genFnRefCallableObjValue 对
+            //      闭包字面量、已是 CallableObj 的值变量、普通调用一律返回空串
+            //      ⇒ 既有通路零影响。
+            // ============================================================
+            if (boxable && pCpp.rfind("aura_rt::CallableObj<", 0) == 0) {
+                if (std::string wrapped = genFnRefCallableObjValue(*e.args[i], c);
+                    !wrapped.empty())
+                    arg = wrapped;
+                boxable = false;   // 已包装为 CallableObj 值，跳过后续 Optional/Union 装箱
+            }
             // feature-06（阶段 C）：CallableErased* 形参（裸 Callable）——函数形态实参
             // 包装为 CallableErased（值拷贝直接透传：Callable 值 inferredType 分支）
             if (boxable && pCpp == "aura_rt::CallableErased*") {

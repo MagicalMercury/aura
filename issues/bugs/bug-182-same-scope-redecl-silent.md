@@ -105,8 +105,60 @@ TEST(SemaTypes, SameScopeRedeclRejected) {
    `gcRootTypes_` 等按**名字**映射 ⇒ 内层遮蔽既可能编不过、也可能用错类型。
    要支持裁定里的「允许跨作用域遮蔽」，CodeGen 需要按**符号身份**做名字 mangling
    （如内层 `x` → `x_1`）—— 这是独立的中等工程，不在本批。
-2. 方法位同层重声明未检查（需按 `Receiver.method` 建键）。
+2. ~~方法位同层重声明未检查（需按 `Receiver.method` 建键）。~~ ⇒ **批 8 T4（L3）已补上**，见 §6。
 3. `importExports` 的跨模块重名仍是「先到先得」。
 
+## 6. 批 8（L3）后续：方法位同层重声明已补上
+
+§2 末尾「刻意不做的」里第 1 条（方法位跳过）在批 8 被补上。**未改 `Scope` 的键**，
+而是另起一张旁路表 —— 改键会波及裸名 lookup / 方法值 / 反射 / CodeGen 的 `recordMethods_`。
+
+### 6.1 施工前三问复核（业主强制）
+
+| # | 问题 | 答案（代码/实测） |
+| :-: | :-- | :-- |
+| 1 | 方法符号是否按裸名登记在同一个 `Scope`？ | **是**。`DeclChecker.cpp` 的 `MethodDecl` 分支：`sym.name = m->name`（裸名），`symtab_.defineGlobal(...)`（第 1 遍末尾），返回的 `Symbol&` 指向全局 Scope。 |
+| 2 | 同一 receiver 重复方法当前行为？ | `aurac` **放行**（Sema 静默），g++ 炸：`'int32_t P::m()' cannot be overloaded with 'int32_t P::m()'` + `redefinition of 'int32_t P::m()'`（探针 `u_t4_same_receiver_dup`）。 |
+| 3 | `Scope::define` 对方法返回什么？ | **`false` 且不覆盖**：`SymbolTable.cpp:11-16`，`sym.kind` 为 `Function`/`Method` 且同层已有**同种类**同名 ⇒ `return false`。而 `MethodDecl` 分支**忽略返回值** ⇒ 第二个方法既不登记、也不报错。 |
+
+**额外实测（决定判据粒度）**：
+
+| 形态 | 探针 | 结果 |
+| :-- | :-- | :-- |
+| 同 receiver、同名、**参数不同**（疑似重载） | `u_t4_same_receiver_overload` | ❌ 不合法：方法表只保留第一个，`p.m(10)` 报 `method 'm' expects 0 arguments, got 1` ⇒ **Aura 方法不支持重载** ⇒ 判据不做签名区分 |
+| 不同 receiver 同名 | `u_t4_diff_receiver` | ✅ 合法（`1` / `2`）⇒ 判据**必须**按 receiver 分隔 |
+
+### 6.2 改动
+
+| 文件:行 | 内容 |
+| :-- | :-- |
+| `src/Sema/SemAnalyzer.h`（`importedMethods_` 之后） | 新增 `std::map<std::string, std::set<std::string>> recordMethodNames_;`（receiver **规范名** → 已声明方法名集），附完整「为何不碰 Scope 键」注释 |
+| `src/Sema/Checker/DeclChecker.cpp`（`buildTypeMethods`） | `recordMethodNames_.clear();` 与 `typeMethods_.clear()` 同处（同生命周期）；循环内 `key` 求得后 `if (!recordMethodNames_[key].insert(m->name).second) error(...)` |
+
+**落点为什么选 `buildTypeMethods` 而不是 `declareDecl`**：它跑在**第 1 遍末尾**，
+所有类型都已声明 ⇒ `recordTypeKey(m->receiverType)` 一定能拿到规范名；
+`declareDecl` 是第一遍中途逐个走的，那时本文件后面的类型可能还没占位。
+此外它与 `typeMethods_` 共享 clear 时机（每模块一遍），跨模块不会串味。
+
+诊断文案：`duplicate method 'm' on type 'P'; a record can declare a method name only once (methods do not support overloading)`。
+
+### 6.3 验收（实测）
+
+| 探针 | 期望 | 实际 |
+| :-- | :-- | :-- |
+| `u_t4_same_receiver_dup`（同 receiver 同签名 ×2） | 编译期诊断 | ✅ `duplicate method 'm' on type 'P'; ...` |
+| `u_t4_diff_receiver`（P.m + Q.m） | 保持合法 | ✅ `1` / `2` |
+| `u_t4_same_receiver_overload`（同 receiver 同名不同参数） | 报重名 | ✅ 报 duplicate（同时仍有既有的 `expects 0 arguments` 级联噪音，非新增误报） |
+
+全量零漂移：`aura_tests` 2086/2086、`md5` 22/22、`example/used/1..6` ok=6。
+
+### 6.4 遗留
+
+- 本条检测的是**同一模块内**同一 receiver 的重名（表随 `buildTypeMethods` 每模块清空）。
+  跨模块给同一类型加同名方法的语义另案评估。
+- 一个 receiver 上「普通方法」与「`impl` 方法」同名时，只要两者 `receiverType`
+  解析到同一规范名就会被抓住；若 `impl` 方法的 `receiverType` 形态不同则可能漏抓
+  （漏抓不影响正确性，只是少一条提示）。
+
 ---
-**当前状态**：2026-12-13 已修复并验证（Sema 语义）；CodeGen 遮蔽支持见 §5-1
+**当前状态**：2026-12-13 已修复并验证（Sema 语义）；CodeGen 遮蔽支持见 §5-1；方法位见 §6

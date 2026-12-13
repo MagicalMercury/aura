@@ -692,6 +692,23 @@ private:
     // 本模块声明），而 importedMethods_ 由 importExports 注入且须在 analyze 全程存活，
     // 否则跨模块 record 方法调用被 bug-01 E013 误伤。
     std::map<std::string, std::vector<InterfaceSemType::MethodSig>> importedMethods_;
+    // 批 8 T4（L3）：方法位同层重声明登记表 —— receiver **规范名** → 已声明的方法名集合
+    //   （由 buildTypeMethods 填充与清空，与 typeMethods_ 同生命周期：每模块一遍）。
+    //   为什么必须另起一张表、而不是复用 Scope 的键：
+    //     方法符号在 SymbolTable 里按**裸名**登记（DeclChecker.cpp 的 MethodDecl 分支），
+    //     同种同名 `Scope::define` 直接返回 false（不覆盖、也不报错 —— 返回值被忽略），
+    //     所以「同一 receiver 两个同名方法」在 Sema 侧完全静默，一路到 g++ 才炸：
+    //       error: 'int32_t P::m()' cannot be overloaded with 'int32_t P::m()'
+    //       error: redefinition of 'int32_t P::m()'
+    //     （实测 scripts/_ct2_probe/u_t4_same_receiver_dup.aura）。若把 Scope 的键改成
+    //     限定名，会波及裸名 lookup / 方法值 / 反射 / CodeGen 的 recordMethods_ ——
+    //     故**只加这张旁路表**。
+    //   判据只回答「同一 receiver 上同一个方法名出现了两次吗」：**不同 receiver 同名
+    //   必须保持合法**（实测 u_t4_diff_receiver ⇒ 1 / 2）。Aura 方法**不支持重载**
+    //   （实测 u_t4_same_receiver_overload：同 receiver 同名不同参数时，方法表只保留
+    //   第一个，调用 `p.m(10)` 报 `method 'm' expects 0 arguments, got 1`）⇒ 一律按
+    //   重名报，不做签名区分。
+    std::map<std::string, std::set<std::string>> recordMethodNames_;
 
     // feature-13 C0-5 (2026-09-17): builtin import alias -> real module name
     // (e.g. "p" -> "path"), filled by registerBuiltinImportAliases from

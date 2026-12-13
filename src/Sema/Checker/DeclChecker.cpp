@@ -186,12 +186,31 @@ std::string SemAnalyzer::recordTypeKey(const std::string& receiverType) const {
 // 构建 receiverType → 方法签名映射（接口结构匹配数据源）
 void SemAnalyzer::buildTypeMethods(const Program& program) {
     typeMethods_.clear();
+    recordMethodNames_.clear();   // 批 8 T4：同生命周期（每模块一遍）
     for (auto& d : program.decls) {
         if (isComptimeDecl(*d)) continue;   // feature-21：`#` 接收者方法不进接口结构匹配数据
         if (auto* m = dynamic_cast<const MethodDecl*>(d.get())) {
             if (m->isConstructor || m->receiverType.empty()) continue;
             std::string key = recordTypeKey(m->receiverType);
             if (key.empty()) continue;
+            // ============================================================
+            // 批 8 T4（L3）：同一 receiver 上同一方法名声明两次 ⇒ 报诊断。
+            //   bug-182（批 5）给 let/const/fun 加了同层重名检查，方法位**刻意跳过**
+            //   （那时理由是「方法符号按裸名登记，不同 receiver 同名合法」）—— 但真正的
+            //   「同一 receiver 两个同名方法」因此查不出来，一路生成坏 C++。
+            //   判据见 SemAnalyzer.h 里 recordMethodNames_ 的长注释：
+            //   · 键用 recordTypeKey 规范名（跨模块/泛型实例化后仍同一键）；
+            //   · 不同 receiver 同名照旧合法（表按 receiver 分隔）；
+            //   · 方法不支持重载 ⇒ 同名不同参数也报（两者共用一个方法名槽，后者静默失效）。
+            //   落点选在 buildTypeMethods 而不是 declareDecl：这里跑在**第 1 遍末尾**，
+            //   所有类型都已声明 ⇒ recordTypeKey 一定拿得到规范名（declareDecl 是在
+            //   第一遍中途逐个走的，那时本文件后面的类型可能还没占位）。
+            // ============================================================
+            if (!recordMethodNames_[key].insert(m->name).second) {
+                error(*m, "duplicate method '" + m->name + "' on type '" + m->receiverType
+                          + "'; a record can declare a method name only once "
+                            "(methods do not support overloading)");
+            }
             InterfaceSemType::MethodSig sig;
             sig.name = m->name;
             // 签名直接 resolveType 解析（第 1 遍末尾所有类型已声明，resolveType 安全）
