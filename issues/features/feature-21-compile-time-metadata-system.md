@@ -2,7 +2,7 @@
 type: todo_feature
 kind: new_feature
 module: Lexer/Parser/Sema/CodeGen/Runtime
-status: designing
+status: finished
 priority: P1
 estimated_effort: XL
 blocked_by: []

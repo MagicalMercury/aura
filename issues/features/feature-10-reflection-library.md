@@ -2,7 +2,7 @@
 type: todo_feature
 kind: new_feature
 module: Runtime/Sema/CodeGen
-status: designing
+status: finished
 priority: P2
 estimated_effort: L
 blocked_by: []

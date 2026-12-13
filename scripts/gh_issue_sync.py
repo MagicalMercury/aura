@@ -68,6 +68,25 @@ def aura_id_of(fname):
     return m.group(1) if m else None
 
 
+def progress_verdict(aid):
+    """读 `<aid>*-progress.md` 的 current_step，判断该 feature 是否已实际完成。
+
+    ⚠️ 血泪（2026-12-13）：feature 主文件的 `status:` 常年不更新（feature-10/20/21
+    都写着 designing，实际早已完成）⇒ **绝不能只信主文件 status**。
+    `-progress.md` 是长任务的进度锚点，才是真实进度。
+    """
+    for p in glob.glob(os.path.join(ROOT, 'issues/features',
+                                    '*%s*progress*.md' % aid)):
+        try:
+            t = open(p, encoding='utf-8').read()
+        except Exception:
+            continue
+        m = re.search(r'^current_step:\s*(.+)$', t, re.M)
+        if m and re.search(r'已完成|全部完成|收官|全绿|完成（待|收口补批', m.group(1)):
+            return 'finished'
+    return None
+
+
 def collect():
     items = []
     for kind, pat in (('bug', 'issues/bugs/*.md'), ('feature', 'issues/features/*.md')):
@@ -97,6 +116,10 @@ def collect():
                 h = re.sub(r'^\[\s*[xX]?\s*\]\s*', '', h)   # 去掉 `[ ]` / `[x]`（GitHub 用 open/closed 表达）
                 body_lines[0] = '## ' + h
             status = [s for s in fm.get('status', []) if s]
+            # feature：进度锚点说完成了 ⇒ 覆盖主文件的陈旧 status
+            if kind == 'feature':
+                if progress_verdict(aid) == 'finished':
+                    status = ['finished']
             sev = [s for s in fm.get('severity', [])] or fm.get('priority', [])
             items.append({
                 'kind': kind, 'path': p, 'aura_id': aid,
