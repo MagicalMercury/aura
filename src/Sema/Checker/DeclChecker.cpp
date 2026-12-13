@@ -282,6 +282,27 @@ void SemAnalyzer::buildTypeMethods(const Program& program) {
                           + "'; declare it inside the interface as a default method instead");
                 continue;
             }
+            // ---- bug-199（批 17）：泛型类型的方法**省略**了 receiver 实参 ----
+            //   `type Pair<A, B>` + `fun (self Pair) plain()` ⇒ 修前 Sema 零诊断，
+            //   CodeGen 生成缺模板实参的 `Pair::plain()` ⇒ g++ 13+ 条。
+            //   与 bug-197 严格区分（两条**互不吞并**、各报一条）：
+            //     · 实参**一个都没写** ⇒ 本条（199）
+            //     · 实参非空但含非形参名 ⇒ 197
+            //   判定顺序写死：196（接口）→ 199（为空）→ 197（有错名）。
+            //   文案必须给出正确写法（用户 99% 只是漏了尖括号，与 bug-198 同一取向）。
+            //   ⚠️ 形参表拿不到（内置 `channel<T>` 之类，`Symbol::typeParams` 为空）⇒ 保守不报，
+            //     延续批 15「形参表拿不到就放行」的铁律。
+            if (m->receiverTypeArgs.empty() && recvSym && !recvSym->typeParams.empty()) {
+                std::string paramList;
+                for (std::size_t k = 0; k < recvSym->typeParams.size(); ++k) {
+                    if (k) paramList += ", ";
+                    paramList += recvSym->typeParams[k];
+                }
+                error(*m, "method receiver '" + recvBase + "' is generic; specify its type "
+                          "parameters explicitly (e.g. 'fun (self " + recvBase + "<"
+                          + paramList + ">) ...')");
+                continue;
+            }
             // ---- bug-197：泛型**实例化**作 receiver ----
             // `receiverType` 是裸名（Parser 只存 `recvType.lexeme`），实参名单独在
             // `receiverTypeArgs`（Parser 只收 Identifier ⇒ 嵌套实参 `Stack<Array<int>>`

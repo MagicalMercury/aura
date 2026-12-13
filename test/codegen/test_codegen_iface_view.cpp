@@ -689,4 +689,48 @@ TEST(CodeGen, IfaceViewRootFrameIsMethodLocal) {
     EXPECT_TRUE(all.substr(fp).find("aura_rt::RootFrame") != std::string::npos);
 }
 
+// ============================================================
+// bug-200（批 17）：用户**泛型**接口的视图装箱 `<View>Box` 必须带自己的模板实参
+//
+// 修前：`Cmp v;` / `offsetof(Cmp, self)` —— box 是模板（`template<typename T>`），
+//   而成员类型与 offsetof 的类型名都是**裸模板名** ⇒ g++：
+//   `invalid use of template-name 'Cmp' without an argument list`
+//   （`scripts/_tmp/b16/n5_impl_concrete_arg.aura` 实测；当时报「rc=0」是假绿 ——
+//    `aurac --cpp X.cpp` 不带 `-o` 只生成 C++、不调 g++）。
+// 修后：`Cmp<T> v;` / `offsetof(Cmp<T>, self)`，与 runtime 侧 `ComparableBox`
+//   （`runtime/builtin/interfaces.h:171-175`）逐字同款。
+// ============================================================
+TEST(CodeGen, GenericUserIfaceViewBoxCarriesTypeArgs) {
+    Aura::DiagnosticEngine diag;
+    auto unit = compileSource(
+        "interface Cmp<T> { cmp(other: T) -> int }"
+        " type Point = { x: int }"
+        " fun (self Point impl Cmp<Point>) cmp(other: Point) -> int { return self.x - other.x }",
+        diag);
+    EXPECT_FALSE(diag.hasErrors());
+    if (diag.hasErrors()) aura_test::fail(__FILE__, __LINE__, "unexpected errors");
+    // 成员类型带实参
+    EXPECT_CONTAINS(unit.header, "Cmp<T> v;");
+    // offsetof 的类型名也带实参（依赖类型 ⇒ 延到实例化期求值）
+    EXPECT_CONTAINS(unit.header, "offsetof(Cmp<T>, self)");
+    // 修前的坏形态不得残留
+    EXPECT_NOT_CONTAINS(unit.header, "  Cmp v;");
+    EXPECT_NOT_CONTAINS(unit.header, "offsetof(Cmp, self)");
+}
+
+// 反控：**非泛型**接口的 box 产物必须与修前逐字一致（无 `<...>` 噪声）
+TEST(CodeGen, NonGenericIfaceViewBoxUnchanged) {
+    Aura::DiagnosticEngine diag;
+    auto unit = compileSource(
+        "interface Named { name() -> string }"
+        " type Point = { x: int }"
+        " fun (self Point impl Named) name() -> string { return \"p\" }",
+        diag);
+    EXPECT_FALSE(diag.hasErrors());
+    if (diag.hasErrors()) aura_test::fail(__FILE__, __LINE__, "unexpected errors");
+    EXPECT_CONTAINS(unit.header, "struct NamedBox final : aura_rt::GcObject {");
+    EXPECT_CONTAINS(unit.header, "  Named v;");
+    EXPECT_CONTAINS(unit.header, "offsetof(NamedBox, v) + offsetof(Named, self)");
+}
+
 

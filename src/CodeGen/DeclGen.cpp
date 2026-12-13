@@ -451,11 +451,32 @@ void CodeGenerator::genInterfaceDecl(std::ostream& h,
     // ============================================================
     {
         const std::string boxName = name + "Box";
+        // bug-200（批 17）：泛型接口的 box 是**模板**（`tprefix` 非空），其成员类型与
+        //   `offsetof` 的类型名都**必须带上自己的模板实参**。
+        //   修前：`Cmp v;` / `offsetof(Cmp, self)` ⇒ g++ `invalid use of template-name 'Cmp'
+        //   without an argument list`（`n5_impl_concrete_arg` 实测；注意那时的「rc=0」是假绿——
+        //   `aurac --cpp X.cpp` 不带 `-o` 只生成 C++、不调 g++）。
+        //   修后：`Cmp<T> v;` / `offsetof(Cmp<T>, self)`。
+        //   📐 与 runtime 侧 `builtin/interfaces.h:171-175` 的 `ComparableBox` 逐字同款
+        //     （那里注释已明说「`offsetof(Comparable<T>, self)` 是**依赖类型**上的偏移
+        //      ⇒ 延到实例化期求值，与 `iterator.h:149` 同款」）⇒ 不是新发明。
+        //   ⚠️ 实参就是 box 自己的模板形参名 —— box 的 `tprefix` 与视图共用
+        //     `decl.typeParams`，所以直接复用这组名字（不可能出现「形参名不同」的情况）。
+        //   ⚠️ 非泛型接口：`targs` 为空 ⇒ 产物与修前**逐字一致**。
+        std::string targs;
+        if (!decl.typeParams.empty()) {
+            targs = "<";
+            for (size_t i = 0; i < decl.typeParams.size(); ++i) {
+                if (i > 0) targs += ", ";
+                targs += decl.typeParams[i];
+            }
+            targs += ">";
+        }
         h << tprefix << "struct " << boxName << " final : aura_rt::GcObject {\n";
-        h << "  " << name << " v;\n";
+        h << "  " << name << targs << " v;\n";
         h << "  static const aura_rt::TypeDescriptor& desc() {\n";
         h << "    static const size_t _o[] = { offsetof(" << boxName << ", v) + offsetof("
-          << name << ", self) };\n";
+          << name << targs << ", self) };\n";
         h << "    static const aura_rt::TypeDescriptor d = { sizeof(" << boxName
           << "), 1, _o, 0, nullptr, 0, nullptr, nullptr };\n";
         h << "    return d;\n";

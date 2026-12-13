@@ -577,3 +577,58 @@ TEST(SemaFunctions, MethodOnRecordImplBuiltinInterfaceStillOk) {
         diag);
     EXPECT_FALSE(diag.hasErrors());
 }
+
+// ============================================================
+// 批 17（bug-199）：泛型类型的方法**省略** receiver 实参
+//
+// `type Pair<A, B>` + `fun (self Pair) plain()` ⇒ 修前 Sema 零诊断，
+// CodeGen 生成缺模板实参的 `Pair::plain()` ⇒ g++ 13+ 条。
+// 与 bug-197 的严格区分（两条互不吞并、各报一条）：
+//   · 实参**一个都没写** ⇒ 199（本条组）
+//   · 实参非空但含非形参名 ⇒ 197（B3，已锁）
+//   · receiver 是**接口** ⇒ 196 优先（B9 锁）
+// ============================================================
+
+// B7：泛型类型 + 省略实参 ⇒ 报，文案给出正确写法
+TEST(SemaFunctions, MethodOnGenericReceiverOmittedArgsRejected) {
+    Aura::DiagnosticEngine diag;
+    analyzeSource(
+        "type Pair<A, B> = { first: A, second: B }"
+        " fun (self Pair) plain() -> int { return 4 }"
+        " fun main(io: Io) { io.println(\"ok\") }",
+        diag);
+    EXPECT_TRUE(diag.hasErrors());
+    EXPECT_TRUE(hasErrorContaining(diag, "method receiver 'Pair' is generic"));
+    EXPECT_TRUE(hasErrorContaining(diag, "Pair<A, B>"));
+    if (diag.errorCount() != 1)
+        aura_test::fail(__FILE__, __LINE__,
+                        "bug-199 must report exactly 1 diagnostic, got " +
+                            std::to_string(diag.errorCount()));
+}
+
+// B8（反控）：**非泛型**类型省略实参 ⇒ 不报（既有大量用例依赖）
+TEST(SemaFunctions, MethodOnNonGenericReceiverOmittedArgsStillOk) {
+    Aura::DiagnosticEngine diag;
+    analyzeSource(
+        "type Point = { x: int }"
+        " fun (self Point) dist() -> int { return self.x }"
+        " fun main(io: Io) { io.println(\"ok\") }",
+        diag);
+    EXPECT_FALSE(diag.hasErrors());
+}
+
+// B9（顺序锁）：receiver 是**接口**且也「省略实参」⇒ 只报 196，不被 199 抢走
+TEST(SemaFunctions, InterfaceReceiverTakesPrecedenceOverOmittedArgs) {
+    Aura::DiagnosticEngine diag;
+    analyzeSource(
+        "interface Cmp<T> { cmp(other: T) -> int }"
+        " fun (self Cmp) m() -> int { return 1 }"
+        " fun main(io: Io) { io.println(\"ok\") }",
+        diag);
+    EXPECT_TRUE(diag.hasErrors());
+    EXPECT_TRUE(hasErrorContaining(diag, "cannot define a method on interface 'Cmp'"));
+    EXPECT_TRUE(diag.errorCount() == 1);
+    if (diag.errorCount() != 1)
+        aura_test::fail(__FILE__, __LINE__,
+                        "196 must win over 199, got " + std::to_string(diag.errorCount()));
+}
