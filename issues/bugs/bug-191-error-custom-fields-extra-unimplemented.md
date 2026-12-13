@@ -3,7 +3,7 @@ type: bug_report
 module: runtime/types.h + src/CodeGen（Error 自定义字段）
 sub_module: 自定义字段（e.code）无具名成员 —— 本质是 feature 级
 status:
-  - pending_fix
+  - blocked
 severity:
   - low
 discover_date: 2026-12-13
@@ -24,6 +24,10 @@ tags:
 >
 > **这不是普通缺陷修复** —— 要支持它等于给 `Error` 引入「动态字段」语义，属 feature 级。
 > 业主 2026-12-13 裁定：批 9 只做 `path`（bug-189），本条转 feature 级单独评估。
+>
+> **2026-12-13 二次裁定（业主）**：「暂不做，等待 error 大更新的 feature。可以现在写一个
+> error 大更新的 feature 占位。」⇒ 已建 **`issues/features/feature-23-error-model-overhaul.md`**
+> 承接全部语义决策。**本条状态改为 `blocked`（等 feature-23）**，不再单独修。
 
 ## 1. 现状（实测）
 
