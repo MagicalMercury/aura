@@ -66,6 +66,14 @@ void CodeGenerator::genFunDecl(std::ostream& h, std::ostream& cpp,
                                 const FunDecl& decl, const bool declarationsOnly) {
     const bool isCoro = coroutineFunctions_.contains(decl.name);
 
+    // bug-184：函数层 C++ 名作用域（= 形参层）。
+    //   Aura：形参属 `checkFunBody` 的 Function 层，函数体 `checkBlock` 再开一层（两层）；
+    //   C++：形参与函数体首层是同一个函数作用域（一层）⇒ 体首层同名 `let` 会遮蔽形参。
+    //   ⇒ 形参**保留原名**（本层首次出现，且签名/registerRawParamTracking 全按原名走），
+    //     体首层同名 `let` 才在 genBlock 的块层里拿到 `<名>_1`。
+    CgNameScopeGuard cgFnScope(*this);
+    for (const auto& cgp : decl.params) registerCgName(cgp.name);
+
     std::vector<std::string> tparams = collectFunTParams(decl);
     // feature-15 S3a-6：ctx 声明**上移**（原在下方 funSignature 之前）——tParams 现是
     //   ctx 字段，写点必须先有对象；Guard 仍在 genBlock 之前（原位置不动）。
@@ -471,6 +479,11 @@ std::string CodeGenerator::funSignature(const FunDecl& decl,
 void CodeGenerator::genMethodDecl(std::ostream& h, std::ostream& cpp,
                                    const MethodDecl& decl,
                                    bool declarationsOnly) {
+    // bug-184：方法层 C++ 名作用域（同 genFunDecl 说明）：形参保留原名并占据本层，
+    //   方法体首层的同名 `let` 由 genBlock 的块层拿到 `<名>_1`。
+    CgNameScopeGuard cgMethScope(*this);
+    for (const auto& cgp : decl.params) registerCgName(cgp.name);
+
     // C5.3: 收集方法默认参数表（调用点补实参用；键 = ReceiverType 或 ReceiverType.methodName）
     // 必须在 declarationsOnly（A 遍）收集：调用点函数可能先于方法定义生成（如 main 在前）
     {
@@ -958,6 +971,10 @@ void CodeGenerator::genMethodDecl(std::ostream& h, std::ostream& cpp,
 // ============================================================
 
 void CodeGenerator::genConstructor(std::ostream& cpp, const MethodDecl& decl) {
+    // bug-184：构造器层 C++ 名作用域（同 genFunDecl 说明）。
+    CgNameScopeGuard cgCtorScope(*this);
+    for (const auto& cgp : decl.params) registerCgName(cgp.name);
+
     // 默认参数表已在 genMethodDecl A 遍收集（methodDefaultArgs_[receiverType]）
     // 提取泛型类型参数（统一用 collectMethodTParams）
     std::vector<std::string> tparams = collectMethodTParams(decl);

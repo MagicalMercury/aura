@@ -97,7 +97,7 @@ void CodeGenerator::genLetStmt(std::ostream& cpp, const LetDecl& decl, FunctionG
                       + tvar + "(" + tvar + "_raw, aura_rt::GcRootScope::ThreadLocal);");
         }
         for (size_t i = 0; i < decl.names.size() && i < rs->fields.size(); ++i) {
-            std::string varName = safeName(decl.names[i]);
+            std::string varName = declareCgName(decl.names[i]);
             std::string fldType = rs->fields[i].type ? mapSemType(*rs->fields[i].type) : "auto";
             std::string getter = (g2Tup ? tvar + "_raw->_" : tvar + ".get()->_")
                                + std::to_string(i);
@@ -289,7 +289,8 @@ void CodeGenerator::genLetStmt(std::ostream& cpp, const LetDecl& decl, FunctionG
                 if (isPtr) recType.pop_back();
                 if (isPtr) {
                     init = "aura_rt::gc_alloc<" + recType + ">(&" + recType + "::_desc)";
-                    std::string var = safeName(decl.name);
+                    // bug-184：解构/record-init 的源码名变量走声明点分配（外层同名 ⇒ 改 `<名>_1`）。
+                    std::string var = declareCgName(decl.name);
                     writeLine(cpp, type + " " + var + "_raw = " + init + ";");
                     // feature-15 S7-B5（方案 E，G2 点 #34）：record-init let 的**源码名变量**
                     //   改为帧槽薄句柄。旧轨 `GcRootHandle<type> var(var_raw, ThreadLocal)`
@@ -687,7 +688,8 @@ void CodeGenerator::genLetStmt(std::ostream& cpp, const LetDecl& decl, FunctionG
         if (!wrapped.empty()) init = wrapped;
     }
 
-    std::string varName = safeName(decl.name);
+    // bug-184：let 声明点的 C++ 名分配 —— 外层已有同名 ⇒ `<名>_1`，无冲突恒等于原名。
+    std::string varName = declareCgName(decl.name);
 
     // feature-06（阶段 B）：无标注 let 推断为函数类型（FuncSemType）→ 值是 GC 堆
     // CallableObj：按类型根化存储（GcRootHandle 包装——机制性消灭闭包手工包根
@@ -709,7 +711,9 @@ void CodeGenerator::genLetStmt(std::ostream& cpp, const LetDecl& decl, FunctionG
     if (gcULetVarNames_.contains(safeName(decl.name))
         && !decl.type && !init.empty()) {
         // 标记为「按 decltype 定型」——由下方统一生成（见 funValueLetDecltype 之后的尾段）
-        gcULetDecltypeVars_.insert(safeName(decl.name));
+        // bug-184：本集合与下方 :862 的 `contains(varName)` 必须同一键 ⇒ 用 C++ 名登记
+        //   （无冲突时 == safeName(decl.name)，行为不变）。
+        gcULetDecltypeVars_.insert(varName);
     } else if (cp.isGcU && !cp.gcUBase.empty() && !init.empty()
                && decl.initializer
                && dynamic_cast<const FunExpr*>(decl.initializer.get())) {
@@ -1034,7 +1038,8 @@ void CodeGenerator::genConstStmt(std::ostream& cpp, const ConstDecl& decl, Funct
         type = "aura_rt::CallableErased*";
     }
 
-    std::string varName = safeName(decl.name);
+    // bug-184：const 声明点的 C++ 名分配（同 genLetStmt）。
+    std::string varName = declareCgName(decl.name);
 
     // feature-06（阶段 B）：无标注 const 推断为函数类型（具体 FuncSemType）→
     // CallableObj 值按静态类型根化（与 genLetStmt 同机制；旧 lambda 产物保持 auto）。

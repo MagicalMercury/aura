@@ -978,6 +978,23 @@ private:
     // --- 函数体 ---
     void genBlock(std::ostream& cpp, const BlockStmt& block, bool isCoroutine,
                   FunctionGenContext& c, bool opensScope = false);
+
+    // ---- bug-184：C++ 名作用域栈（详见 cgNameScopes_ 成员注释）----
+    //   push/pop 必须成对；函数入口与 genBlock 用 RAII（CgNameScopeGuard）。
+    //   铁律：**只有「存在外层同名」的内层声明才改名**（`<base>_<n>`），其余 cppName
+    //   恒等于 `safeName(auraName)` ⇒ 无冲突代码的产物逐字不变（md5 零漂移）。
+    //   ⚠️ `friend`：RAII 守卫 CgNameScopeGuard 是命名空间级 struct（不在本类内），
+    //      只需访问下面两个 push/pop；其余方法都只由本类成员函数调用。
+    friend struct CgNameScopeGuard;
+    void pushCgNameScope();
+    void popCgNameScope();
+    // 占据当前层但**不需要改名**的名字（形参 / for 迭代变量 / 接收者）：
+    //   它们在自己那层必然首次出现 ⇒ 只登记，C++ 名保持 `safeName`。
+    void registerCgName(const std::string& auraName);
+    // 声明点：分配 C++ 名。从内向外查同名 ⇒ 有冲突才 `<safeName>_<n>`，否则原样返回。
+    std::string declareCgName(const std::string& auraName);
+    // 引用点：从当前层向外查找登记；未登记 ⇒ `safeName(auraName)`（全局名 / 内置名回落）。
+    [[nodiscard]] std::string resolveCgName(const std::string& auraName) const;
     // feature-15 S7-B0：IIFE 清理守卫语句。IIFE 的 lambda 体是独立 C++ 作用域，但**不经
     //   `genBlock`** ⇒ 没有 `RootFrame::Scope`。块内 `_rf_.add(...)` 的槽在 IIFE 返回后仍留在
     //   外层帧 ⇒ 表达式在循环里每次求值都累积槽 + 保留死对象（隐蔽资源泄漏）。
@@ -1989,6 +2006,23 @@ private:
     //   （原独立名字集已删除；本表登记范围与之逐点一致，见 S9-C3 门禁实证）。
     std::unordered_map<std::string, std::string> gcRootTypes_;
 
+    // ---- bug-184：C++ 名作用域栈（bug-182「同层重复声明诊断」的 CodeGen 侧对偶）----
+    //   语言层存在**两层作用域而 C++ 只有一层/同名**的形态：
+    //     · 形参 vs 函数体首层的 `let`（Sema: checkFunBody 进 Function 层后 checkBlock 再进块层）
+    //     · for 迭代变量 vs 循环体首层的 `let`
+    //     · 嵌套块的同名 `let`（内层遮蔽外层）
+    //   若二者映射到同一个 C++ 名，内层声明会**遮蔽**外层 ⇒
+    //     ① 按名表（本表、viewRootTypes_ 等）被内层类型覆盖，块退出无恢复 ——
+    //        外层后续引用读到内层的类型 ⇒ 生成错的 `.get()` / 错根化；
+    //     ② `<var>_raw` / 句柄对象同名同址，C++ 侧语义即错。
+    //   故：**内层同名声明改用 `<base>_<n>`**；外层永远保留原名。
+    //   合法性：Aura 的 Sema 已禁止同层重复声明（bug-182）⇒ 本栈每层至多一个同名。
+    //   ⚠️ 只承担「源码名 → C++ 名」的映射；**不**参与成员/字段名（那些不过栈）。
+    std::vector<std::unordered_map<std::string, std::string>> cgNameScopes_;
+    // 冲突后缀计数（按 base 名）：保证 `x_1`、`x_2` 全局唯一前缀递增。
+    // 只在真发生冲突时推进 ⇒ 不影响无冲突代码的产物。
+    std::unordered_map<std::string, int> cgNameSeq_;
+
     // 导入的命名空间名集合（路径名 + 别名，用于 genMethodCall 判断是否用 ::）
     std::set<std::string> importNsNames_;
 
@@ -2196,6 +2230,17 @@ struct IterVarGuard {
     ~IterVarGuard() {
         if (hadType) types[name] = savedType;
     }
+};
+
+// ---- bug-184：C++ 名作用域的 RAII 守卫 ----
+//   用于「函数层」（形参层）与其它需要独立命名层、但出口有多处 return 的场合。
+//   与 genBlock 内的块层 push/pop 配对规则一致：C++ 真开了 `{}` 才可有新层。
+struct CgNameScopeGuard {
+    CodeGenerator& g;
+    explicit CgNameScopeGuard(CodeGenerator& gen) : g(gen) { g.pushCgNameScope(); }
+    ~CgNameScopeGuard() { g.popCgNameScope(); }
+    CgNameScopeGuard(const CgNameScopeGuard&) = delete;
+    CgNameScopeGuard& operator=(const CgNameScopeGuard&) = delete;
 };
 
 } // namespace Aura

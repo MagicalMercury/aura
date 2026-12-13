@@ -388,6 +388,14 @@ void CodeGenerator::genInterfaceDecl(std::ostream& h,
             const bool savedIoInScope = ioInScope_;
             for (const auto& p : m.params)
                 if (p.name == "io") ioInScope_ = true;
+            // bug-184：接口默认方法体的 C++ 名作用域。
+            //   ⚠️ 本入口**不经** genMethodDecl/genConstructor ⇒ 原先没有任何命名层，
+            //      体内的 `let` 会登记到**全局层**且永久残留。H5 实测：`P.run` 的
+            //      `let t = 1` 残留后，随后生成的 `f` 的 `let t` 被误判为冲突并改名
+            //      `t_1`（产物漂移 md5 H5）。故此处显式开一层，形参（含 self）保留原名。
+            CgNameScopeGuard cgIfaceScope(*this);
+            registerCgName("self");
+            for (const auto& cgp : m.params) registerCgName(cgp.name);
             genBlock(h, *m.defaultBody, /*isCoroutine=*/ifaceCoro, c);
             ioInScope_ = savedIoInScope;
             viewRootVarNames_.erase("self");

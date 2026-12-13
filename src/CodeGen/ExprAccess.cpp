@@ -438,8 +438,13 @@ std::string CodeGenerator::genAssignExpr(const AssignExpr& e, bool isCoroutine, 
         if (auto* binExpr = dynamic_cast<const BinaryExpr*>(e.value.get())) {
             if (binExpr->op == "+") {
                 if (auto* leftId = dynamic_cast<const Identifier*>(binExpr->left.get())) {
-                    std::string targetBase = stripGet(targetId->name);
-                    if (std::string leftBase   = stripGet(leftId->name); targetBase == leftBase && stringVarNames_.contains(targetBase)) {
+                    // bug-184：本段以 **C++ 名** 比较与查表（`stringVarNames_` 在声明点由
+                    //   `varName`＝cppName 登记）。直接取 `targetId->name`（Aura 原名）在
+                    //   内层遮蔽改名后会生成 `s.get() = ...`，而真实声明是 `s_2`
+                    //   ⇒ g++ `'s' is not captured`（used/4 实测）。
+                    std::string targetBase = stripGet(resolveCgName(targetId->name));
+                    if (std::string leftBase = stripGet(resolveCgName(leftId->name));
+                        targetBase == leftBase && stringVarNames_.contains(targetBase)) {
                         std::string rightExpr = genExpr(*binExpr->right, isCoroutine, c);
                         // 用 GcRootHandle 保护 rightExpr 求值期间 targetBase.get() 的裸指针
                         std::vector<std::pair<std::string, const SemType*>> gcArgs;

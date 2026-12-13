@@ -415,6 +415,14 @@ void CodeGenerator::genWhileStmt(std::ostream& cpp, const WhileStmt& stmt,
 
 void CodeGenerator::genForStmt(std::ostream& cpp, const ForStmt& stmt,
                                 bool isCoroutine, FunctionGenContext& c) {
+    // bug-184：for 迭代变量占据**独立命名层**（覆盖整个 for 语句，含循环体）。
+    //   形态：`for i in ...` 的 i 与循环体首层 `let i` 在 Aura 是两层，而 C++ 里
+    //   `for (auto i : ...) { T i = ...; }` 的 i 与体首层 let 同处一个 C++ 作用域
+    //   ⇒ 同名遮蔽 ⇒ 内层必须改 `i_1`。
+    //   迭代变量本身是外层 ⇒ 保留原名（register 而非 declare），产物零漂移。
+    CgNameScopeGuard cgForScope(*this);
+    registerCgName(stmt.itemName);
+
     IterVarGuard iterGuard(gcRootTypes_, safeName(stmt.itemName));
 
     // 检测 range() 调用 — 展开为 std::views::iota 或 step 循环

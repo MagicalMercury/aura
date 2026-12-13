@@ -177,6 +177,12 @@ void CodeGenerator::genBlock(std::ostream& cpp, const BlockStmt& block,
     futureBlockStack_.push_back(FutureBlockFrame{});
     futureBlockStack_.back().opensScope = opensScope;
 
+    // bug-184：块层 C++ 名作用域 —— 与 `opensScope` **严格对齐**。
+    //   裸块（opensScope=false）不生成 `{}`，块内声明在本层可见、在 C++ 里提升到外层
+    //   ⇒ **不得**开新层：否则「内层 let 与外层同名」会漏判（以为不同层），
+    //     反而本该同层的重声明又会被当成跨层。
+    if (opensScope) pushCgNameScope();
+
     // feature-15 S6（plan §4.4.2.2 / P0-1）：块级根表守卫。
     //   · 必须在块内任何语句**之前**构造 ⇒ 保证它在块内变量**之后**析构；
     //   · break / continue / return / 内层 catch / 异常展开都会析构它 ⇒ 槽一定被清；
@@ -198,6 +204,10 @@ void CodeGenerator::genBlock(std::ostream& cpp, const BlockStmt& block,
 
     FutureBlockFrame frame = std::move(futureBlockStack_.back());
     futureBlockStack_.pop_back();
+
+    // bug-184：块层名作用域出栈（与上面的 `if (opensScope) pushCgNameScope()` 成对；
+    //   块内语句已全部生成完，此处之后再无引用本块声明的代码）。
+    if (opensScope) popCgNameScope();
 
     if (opensScope) {
         // 本块真的开了 C++ `{}` → 块尾（调用方的 `}` 之前、变量析构之前）驱动。

@@ -430,6 +430,12 @@ std::string CodeGenerator::genIdentifier(const Identifier& e, FunctionGenContext
     }
 
     std::string name = safeName(e.name);
+    // bug-184：C++ 侧名字（从当前块层向外解析声明点的分配结果）。
+    //   无外层同名时恒等于 `name` ⇒ 产物逐字不变；只有内层遮蔽才得到 `<名>_1`。
+    //   ⚠️ `name`（Aura 原名）仍用于 **闭包捕获槽查找**（该映射按 `auraKey` 登记，
+    //      见 ExprClosureCallableObj.cpp:258 / ExprClosureOldPath.cpp:305），
+    //      以及定义域相关的辅助查询；C++ 文本与按 C++ 名索引的**类型表**用 cppName。
+    const std::string cppName = resolveCgName(e.name);
 
     // feature-06（阶段 B）：CallableObj 闭包体内捕获名映射——body 内经
     // currentClosureCaptures_ 将捕获变量引用改为槽位访问（"__c->cap_x"）。
@@ -442,14 +448,14 @@ std::string CodeGenerator::genIdentifier(const Identifier& e, FunctionGenContext
 
     // 已注册为 GC 根（类型表命中）的变量 → 生成 .get() 解引用
     // feature-15 S9-C3：判据统一到 `gcRootTypes_`（原独立名字集已删，登记范围逐点一致）
-    if (gcRootTypes_.count(name) > 0) {
-        return name + ".get()";
+    if (gcRootTypes_.count(cppName) > 0) {
+        return cppName + ".get()";
     }
 
     // ViewRoot 包裹的视图变量（接口视图/迭代器视图）→ .get() 重建视图
     // （GC compact 后 self 由 ViewRoot 内 GcRootHandle 更新为新地址）
-    if (viewRootVarNames_.contains(name)) {
-        return name + ".get()";
+    if (viewRootVarNames_.contains(cppName)) {
+        return cppName + ".get()";
     }
 
     // ---- bug-147 遗留（函数值取值）：非别名 import 的函数名作为**值**被取用 ----
@@ -462,10 +468,10 @@ std::string CodeGenerator::genIdentifier(const Identifier& e, FunctionGenContext
     //        （`lib.double` 走既有 `::`）、本模块 let 绑定的可调用值都已在那里排除。
     if (e.inferredType && dynamic_cast<const FuncSemType*>(e.inferredType)) {
         if (std::string impNs = importedSymbolNs(e.name); !impNs.empty())
-            return impNs + "::" + name;
+            return impNs + "::" + cppName;
     }
 
-    return name;
+    return cppName;
 }
 
 std::string CodeGenerator::receiverThisSourceExpr(const FunctionGenContext& c) const {

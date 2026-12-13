@@ -347,6 +347,12 @@ void CodeGenerator::genSyncForStmt(std::ostream& cpp, const SyncForStmt& stmt, b
             const std::string g4Decls = crossThreadSlotDecls(freeVars);
             if (!g4Decls.empty()) cpp << g4Decls;
         }
+        // bug-184：`sync thread` 的 lambda 体是**独立的 C++ 作用域**（体内声明在提交端
+        //   不可见），而 `genBlock` 以 opensScope=false 调用（不能额外生成 `{}`/帧守卫，
+        //   否则产物变）⇒ 命名层必须在此手动开。否则体内 `let s` 会登记到外层函数层并
+        //   跨提交累积，多个提交块的同名 `let` 互相判冲突而改名（used/4 实测 `s`→`s_4`，
+        //   而体内引用仍按原名生成 ⇒ `'s' is not captured` 坏 C++）。
+        CgNameScopeGuard cgSyncThreadScope(*this);
         if (stmt.body) genBlock(cpp, *stmt.body, false, c);   // 非协程！
         currentClosureThisHandle_ = savedClosureHandle;
         c.methodThisHandle = savedMethodHandle;
