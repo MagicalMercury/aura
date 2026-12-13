@@ -21,7 +21,7 @@
 | D | interface 挂载静默通过 | **真 bug** | `READMEs/17` §17.7 明确有该诊断 | `MetaMountChecker`：interface 检查**移出** `if (rec.meta->mountWhere)` |
 | E | `for ch in s` | **真 bug** | `READMEs/08` §8.2「字符串遍历（字符级）」 | CodeGen：UTF-8 码点循环（bug-163） |
 | F | `io.println(5)` | **真 bug**（Sema 漏校验） | `builtins/io.aurai:21` `println(msg: string)` | Sema：`...` 桥接复用 `CallInfer` 校验（bug-162） |
-| G | `[Any]` 字面量 | **(a) 设计 / (b) 未覆盖 / (c) 真 bug** | (a) A1「能推断⇒替换」；(b) §2.2 只覆盖单个 `Any`；(c) A4 使用点装箱 | (c) CodeGen：`append` 元素位装箱 |
+| G | `[Any]` 字面量 | **(a) 设计 / (b) 真 bug（已改判）/ (c) 真 bug** | (a) A1「能推断⇒替换」；(b) **A4 容器级装箱缺失**——单值 `Any` 形参早已调用点装箱（`type_of(Any::of_int(...))` 实测），`[Any]` 缺同构能力；(c) A4 使用点装箱 | (b) CodeGen：实参位容器级逐元素装箱；(c) CodeGen：`append` 元素位装箱 |
 | H | 返回 `Any` 的函数 | **真 bug**（归因与报告不同） | `plan/reflect-any-design.md` §2.1「genLet / 形参绑定 / **返回位**」 | CodeGen：A1 返回位特化（**不是** callable adapt 分类） |
 | I | 聚合字面量内联导入类型裸名 | **真 bug** | bug-147 家族：跨模块必须限定 | CodeGen：IIFE 返回类型走单源 |
 | J | `match` 导入枚举裸标签 | **真 bug** | 同上 | CodeGen：变体标签带前缀 |
@@ -46,18 +46,37 @@
 ## 3. 统计与排期
 
 ```
-真 bug          17 条（A D E F G(c) H I J K L M N O P Q R S）
+真 bug          18 条（A D E F G(b) G(c) H I J K L M N O P Q R S）
 设计            1 条（C）
-设计未覆盖      2 条（B、G(b)）
+设计未覆盖      1 条（B）
 ```
+
+> **2026-12-13 改判**：G(b) 从「设计未覆盖」改为**真 bug**。触发是业主提醒「reflect 有一条链路
+> 会用 `Any` 作参数变量」——查证发现单值 `Any` 形参**早已在调用点装箱**
+> （`type_of(Any::of_int(typeInfoOf("int"), x))`），而 `[Any]` 缺同构能力。
+> 取证与更正见 `plan/ct-uncovered-design-2026-12-13.md` §3.4。
 
 | 批次 | 内容 | 状态 |
 | :-- | :-- | :-- |
-| 批 1 | F · E · L · M（bug-162..165） | 进行中 |
-| 批 2 | I · J · O · P · S · Q | 待排 |
-| 批 3 | H · G(c) · N · R | 待排 |
-| 批 4 | A · D · K | 待排 |
-| 文档 | C（README §17.6.6）· B（补注） | 待排 |
+| 批 1 | F · E · L · M（bug-162..165） | ✅ `a9553ae` |
+| 批 2 | I · J · O · P · Q（bug-166..170）+ S（bug-171 适配器单轨） | ✅ `5ecb4c6` / `8facf8f` |
+| 批 3 | H · G(c) · N · R（bug-173..176） | ✅ `8c6de2b` |
+| 批 4 | A · D · G(b) + bug-180（Any 读取面抛 TypeError） | ✅ `05fbb72` |
+| 批 5 | bug-172（Any 经 thunk 装箱保真）+ bug-182（同层重声明报错） | ✅ `1c2058d` |
+| 批 6 | bug-183（容器字面量装箱 6 条）+ bug-184（CodeGen 作用域栈） | ✅ `b6ff073` / `da548e3` |
+| 批 7 | 外审 **B**（bug-185）+ 缺陷 Y（bug-186：bug-173 返回位特化后不能值化） | ✅ `297667f`（B 的约束校验缺口另登记 bug-190） |
+| 批 8 | 缺陷 X（bug-187）+ 元组 Any（bug-188）+ L2（多签名诊断）+ L3（方法重声明） | ✅ `82c7c79` |
+| 批 9 | **K**（bug-189：`Error.path`）—— 外审最后一条；自定义字段拆出 bug-191（feature 级） | ✅ `f4740b0` / `8185ec3` |
+| 批 10 | **L1**（bug-192：接口视图过 erased thunk；CodeGen 生成 `<View>Box` + desc） | ✅ `6f0d971`（跨模块 Lead 补验 114） |
+| 批 11 | 内置接口视图补 box（bug-193：`Stringer`/`Comparable<T>`/`Iterator<T>`） | ✅ `0fbdb82`（Lead 复验全绿） |
+| 文档 | C（README §17.6.6 列表语义）✅ + `as_int` 抛 TypeError 同步 §17.6.5 ✅ | 完成 |
+
+> **编号对照**：A→177、D→178、G(b)→181、S→171、F→162、E→163、L→164、M→165、I→166、J→167、
+> O→168、P→169、Q→170、H→173、G(c)→174、N→175、R→176、**B→185**、**K→189**；
+> 批 4 新发现 →180（Any 读取面）；批 5 →182（同层重声明）；批 6 →183/184；
+> 批 7 →186（Y）；批 8 →187（X）/188（元组）；批 9 →189；批 10 →192（L1）；
+> 批 11 →193（内置接口视图无 box，批 10 §8 遗留 1 的正式登记）。
+> **bug-179 未使用**（原预留位，已顺延到 189）；**bug-190/191 已登记待办**（泛型元数据约束 / `Error` 自定义字段）。
 
 ## 4. §一 EventLoop Linux 版
 
