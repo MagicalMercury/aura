@@ -104,7 +104,27 @@ std::string erasedKindName(const std::string& t, bool isEnum, bool isInlineU) {
 // 实参表达式 → CallArg::of 参数（值提升 / GC 指针上转 GcObject* / enum 取 _tag）
 // ⚠️ inlineU 分支要求 `expr` 是**左值**（取地址）：调用点必须先物化临时变量。
 std::string erasedArgToCallArg(const std::string& cppTy, const std::string& expr,
-                               bool isEnum, bool isInlineU) {
+                               bool isEnum, bool isInlineU,
+                               const std::string& viewBoxTy) {
+    // 批 10（bug-192，L1）：**接口视图是 C++ 值类型**（{ 方法Fn..., GcObject* self }，
+    //   不继承 GcObject）⇒ 既不能 `static_cast<GcObject*>(视图值)`（坏 C++），也可能超
+    //   `CallArg::Inline` 的 16B 槽（2 个 Fn + self = 24B）⇒ 堆装箱进 `<View>Box`、Ptr 槽承载。
+    //   `viewBoxTy` 由**调用点**用 `ifaceViewBoxCppOf(cppTy)` 算出（非视图 ⇒ 空串 ⇒
+    //   以下既有分支逐字不变，零漂移）；本函数保持文件内静态函数、不接触 CodeGenerator 成员。
+    //   GC 顺序与 `anyBoxToCallArg` **同构**（视图的 self 是 GC 指针，alloc 期间 compact
+    //   会改写根槽）：① 视图值落地到局部量；② self 取进 `GcObject*` 并立即根化；
+    //   ③ gc_alloc（可能 GC）；④ 之后**无 GC 点**，把新地址写回视图再装进 box。
+    if (!viewBoxTy.empty()) {
+        return "[&]() -> aura_rt::CallArg { "
+               "auto __iv = (" + expr + "); "
+               "aura_rt::GcObject* __is = __iv.self; "
+               "aura_rt::GcRootHandle<aura_rt::GcObject*> __ig(__is); "
+               "auto* __ib = aura_rt::gc_alloc<" + viewBoxTy + ">(&" + viewBoxTy + "::desc()); "
+               "__iv.self = __ig.get(); "
+               "__ib->v = __iv; "
+               "return aura_rt::CallArg::of(static_cast<aura_rt::GcObject*>(__ib)); "
+               "}()";
+    }
     // bug-172：`Any` 纯值 → 装箱进 Optional<Any>* 走 Ptr 槽（保 type_/kind 完整）
     if (cppTy == "aura_rt::reflect::Any") return anyBoxToCallArg(expr);
     if (isInlineU)
@@ -116,7 +136,12 @@ std::string erasedArgToCallArg(const std::string& cppTy, const std::string& expr
 }
 // 适配函数内：CallArg 槽值 → 目标形参 C++ 值
 std::string erasedSlotToParam(const std::string& cppTy, const std::string& slot,
-                              bool isEnum, bool isInlineU) {
+                              bool isEnum, bool isInlineU,
+                              const std::string& viewBoxTy) {
+    // 批 10（bug-192）：CallArg 的 Ptr 槽 → `<View>Box*` → 取回视图值（与装箱侧配套）。
+    //   box 由装箱侧保证非空 ⇒ 不判空（与旧 `static_cast<View>(v.p)` 同款，不新增 null 路径）。
+    if (!viewBoxTy.empty())
+        return "static_cast<" + viewBoxTy + "*>(" + slot + ".v.p)->v";
     // bug-172：`Any` 形参 ← Optional<Any>* 容器解箱（与 anyBoxToCallArg 配套）
     if (cppTy == "aura_rt::reflect::Any") return anyUnboxFromCallArg(slot);
     // Scheme B 批 1：内联槽按 T 尺寸 memcpy 出值（`inlineAs` 内有 static_assert ≤16）
@@ -131,9 +156,23 @@ std::string erasedSlotToParam(const std::string& cppTy, const std::string& slot,
 }
 // 适配函数内：invoke 返回值 → CallArg（void/None 先执行调用后返回 none）
 std::string erasedRetToCallArg(const std::string& retCpp, const std::string& call,
-                               bool isEnum, bool isInlineU) {
+                               bool isEnum, bool isInlineU,
+                               const std::string& viewBoxTy) {
     if (retCpp == "void" || retCpp == "aura_rt::NoneType")
         return call + ";\n" + std::string(10, ' ') + "return aura_rt::CallArg::none();";
+    // 批 10（bug-192，L1）：**接口方法返回视图值** ⇒ 堆装箱后再进 Ptr 槽。
+    //   GC 顺序与 `anyBoxToCallArg` / `erasedArgToCallArg` 同构：视图值先落地，
+    //   self 取进 GcObject* 并根化，gc_alloc 之后把新地址写回视图再装进 box。
+    //   续行缩进 `std::string(10, ' ')` 与 isInlineU 分支同款（对齐 adapt 函数体）。
+    if (!viewBoxTy.empty())
+        return "auto __rv = (" + call + ");\n" + std::string(10, ' ')
+             + "aura_rt::GcObject* __rs = __rv.self;\n" + std::string(10, ' ')
+             + "aura_rt::GcRootHandle<aura_rt::GcObject*> __rg(__rs);\n" + std::string(10, ' ')
+             + "auto* __rb = aura_rt::gc_alloc<" + viewBoxTy + ">(&" + viewBoxTy + "::desc());\n"
+             + std::string(10, ' ')
+             + "__rv.self = __rg.get();\n" + std::string(10, ' ')
+             + "__rb->v = __rv;\n" + std::string(10, ' ')
+             + "return aura_rt::CallArg::of(static_cast<aura_rt::GcObject*>(__rb));";
     // bug-172：`Any` 返回值 → 装箱进 Optional<Any>*（保真 type_/kind），Ptr 槽承载
     if (retCpp == "aura_rt::reflect::Any")
         return "return " + anyBoxToCallArg(call) + ";";
@@ -150,7 +189,11 @@ std::string erasedRetToCallArg(const std::string& retCpp, const std::string& cal
 }
 // 调用端：invokeErased 返回 CallArg → 期望 C++ 返回类型
 std::string erasedResultUnpack(const std::string& retCpp, const std::string& var,
-                               bool isEnum, bool isInlineU) {
+                               bool isEnum, bool isInlineU,
+                               const std::string& viewBoxTy) {
+    // 批 10（bug-192）：期望值是视图 ⇒ 从 Ptr 槽的 `<View>Box*` 取回 `v`（与装箱侧配套）。
+    if (!viewBoxTy.empty())
+        return "static_cast<" + viewBoxTy + "*>(" + var + ".v.p)->v";
     // bug-172：`Any` 期望返回 ← Optional<Any>* 容器解箱（与 anyBoxToCallArg 配套）
     if (retCpp == "aura_rt::reflect::Any") return anyUnboxFromCallArg(var);
     if (isInlineU) return "aura_rt::inlineAs<" + retCpp + ">(" + var + ")";
@@ -207,9 +250,17 @@ std::string CodeGenerator::genErasedWrap(const ErasedWrapSpec& spec) {
     // 签名 C++ 参数/返回
     std::string retCpp = sig.returnType ? mapSemType(*sig.returnType) : "void";
     if (retCpp == "aura_rt::NoneType") retCpp = "void";   // 对齐 funSignature None→void
+    // 批 10（bug-192，L1）：返回位是接口视图 ⇒ 装箱容器名（非视图 ⇒ 空串 ⇒ 零漂移）。
+    const std::string retViewBox = ifaceViewBoxCppOf(retCpp);
     std::vector<std::string> paramCpp;
-    for (auto& p : sig.paramTypes)
-        paramCpp.push_back(p ? mapSemType(*p) : "auto");
+    // 批 10：逐参的视图装箱容器名 —— 判据吃的是与 `paramCpp` **同一个** mapSemType 结果
+    //   （与 paramIsEnum / paramIsInlineU 同款「判据同源」纪律）。
+    std::vector<std::string> paramViewBox;
+    for (auto& p : sig.paramTypes) {
+        std::string pCpp = p ? mapSemType(*p) : "auto";
+        paramViewBox.push_back(ifaceViewBoxCppOf(pCpp));
+        paramCpp.push_back(std::move(pCpp));
+    }
     // 🔴 feature-20 批 8（bug-108）：逐参/返回的 **enum 值语义** 标记 —— 判据同源
     //   （`isEnumValueSemType(sig.paramTypes[i])` / `(sig.returnType)`），输入就是**生成
     //   `paramCpp` / `retCpp` 用的同一个 SemType** ⇒ 判据与 C++ 类型串**不可能漂移**。
@@ -379,10 +430,10 @@ std::string CodeGenerator::genErasedWrap(const ErasedWrapSpec& spec) {
         : "__t->invoke(__t";
     for (size_t i = 0; i < paramCpp.size(); ++i) {
         if (spec.kind != 4 || i > 0) call += ", ";
-        call += erasedSlotToParam(paramCpp[i], "__v[" + std::to_string(i) + "]", paramIsEnum[i], paramIsInlineU[i]);
+        call += erasedSlotToParam(paramCpp[i], "__v[" + std::to_string(i) + "]", paramIsEnum[i], paramIsInlineU[i], paramViewBox[i]);
     }
     call += ')';
-    oss << indentStr() << erasedRetToCallArg(retCpp, call, retIsEnum, retIsInlineU) << "\n";
+    oss << indentStr() << erasedRetToCallArg(retCpp, call, retIsEnum, retIsInlineU, retViewBox) << "\n";
     indentLevel_--;
     oss << indentStr() << "}\n";
     indentLevel_--;
@@ -632,6 +683,8 @@ std::string CodeGenerator::genErasedInvoke(
     else
         retCpp = "void";
     if (retCpp == "aura_rt::NoneType") retCpp = "void";
+    // 批 10（bug-192，L1）：期望返回类型是接口视图 ⇒ 拆箱走 `<View>Box`（非视图 ⇒ 空串）。
+    const std::string retViewBox = ifaceViewBoxCppOf(retCpp);
 
     const int n = static_cast<int>(erasedCounter_++);
     std::ostringstream oss;
@@ -653,7 +706,7 @@ std::string CodeGenerator::genErasedInvoke(
         if (isErasedInlineU(args[i].sem)) {
             const std::string cv = "__cv_" + std::to_string(n) + "_" + std::to_string(i);
             oss << indentStr() << "auto " << cv << " = (" << args[i].text << ");\n";
-            packs.push_back(erasedArgToCallArg(cppTy, cv, false, true));
+            packs.push_back(erasedArgToCallArg(cppTy, cv, false, true, ""));
             continue;
         }
         // ============================================================
@@ -680,6 +733,17 @@ std::string CodeGenerator::genErasedInvoke(
             packs.push_back(anyBoxToCallArg(anyVal));
             continue;
         }
+        // ============================================================
+        // 批 10（bug-192，L1）：接口视图实参 ⇒ `<View>Box` 堆装箱后进 Ptr 槽。
+        //   ⚠️ **必须挡在下面 `erasedIsPtrCpp` 分支之前**：视图是 C++ 值类型，但
+        //   `erasedIsPtrCpp` 的末行「其余一律 GC 指针」对它返回 true ⇒ 若掉进去会生成
+        //   `GcRootHandle<Node>`（值类型 ⇒ 坏 C++）+ `static_cast<GcObject*>(视图值)`
+        //   （= 本条 bug 的原始症状）。视图也不是 inlineU / enum ⇒ 放这儿优先级正确。
+        // ============================================================
+        if (const std::string vBox = ifaceViewBoxCppOf(cppTy); !vBox.empty()) {
+            packs.push_back(erasedArgToCallArg(cppTy, args[i].text, false, false, vBox));
+            continue;
+        }
         if (const bool isEnum = isEnumValueSemType(args[i].sem); !isEnum && erasedIsPtrCpp(cppTy) && !cppTy.empty() && cppTy != "auto") {
             std::string hn = "__ca_" + std::to_string(n) + "_" + std::to_string(i);
             // s6-fix2：右值实参（`c("z")` 的 intern_string(...) / 调用返回的堆值）不能
@@ -693,8 +757,9 @@ std::string CodeGenerator::genErasedInvoke(
             packs.push_back("aura_rt::CallArg::of(static_cast<aura_rt::GcObject*>("
                             + hn + ".get()))");
         } else {
+            // 批 10：视图实参已被上方分支拦走 ⇒ 此处第五参恒空（判据单点，不重复求值）。
             packs.push_back("aura_rt::CallArg::of("
-                            + erasedArgToCallArg(cppTy, args[i].text, isEnum, false) + ")");
+                            + erasedArgToCallArg(cppTy, args[i].text, isEnum, false, "") + ")");
         }
     }
     oss << indentStr() << "aura_rt::CallArg __av_" << n << "[] = { ";
@@ -709,7 +774,7 @@ std::string CodeGenerator::genErasedInvoke(
     if (retCpp != "void")
         oss << indentStr() << "return "
             << erasedResultUnpack(retCpp, "__r_" + std::to_string(n),
-                                  isEnumValueSemType(retTy), isErasedInlineU(retTy)) << ";\n";
+                                  isEnumValueSemType(retTy), isErasedInlineU(retTy), retViewBox) << ";\n";
     else
         oss << indentStr() << "(void)__r_" << n << ";\n";
     indentLevel_--;

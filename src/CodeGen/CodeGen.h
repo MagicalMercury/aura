@@ -774,6 +774,16 @@ private:
 
     // 判定 C++ 类型名是否为接口视图类型（aura_rt::Iterator<T> / 用户接口名[<...>] / 内置接口名[<...>]）
     [[nodiscard]] bool isIfaceViewTypeName(const std::string& cppType) const;
+    // 批 10（bug-192，L1）：接口视图的 GC 装箱容器 `<View>Box`。
+    //   erased thunk 的 CallArg 只有 I64/F64/Ptr/Nonev/Inline 五种槽，而接口视图是
+    //   **C++ 值类型**（{ 方法Fn..., GcObject* self }，不继承 GcObject）⇒ 既不能进 Ptr 槽
+    //   （`static_cast<GcObject*>(视图值)` 坏 C++），也可能超 Inline 的 16B 槽（2 个 Fn
+    //   + self = 24B）⇒ 必须堆装箱。
+    //   ifaceViewBoxName：**纯机械推导**（`Node`→`NodeBox`、`Comparable<P*>`→`ComparableBox<P*>`），
+    //     与生成侧 `genInterfaceDecl` 的 `name + "Box"` 互逆；
+    //   ifaceViewBoxCppOf：视图判据 + 推导，**非视图返回空串**（消费点据此走既有分支）。
+    [[nodiscard]] static std::string ifaceViewBoxName(const std::string& viewCpp);
+    [[nodiscard]] std::string ifaceViewBoxCppOf(const std::string& cppType) const;
 
     // bug-22/bug-11：判定 channel 接收者/迭代对象是否为 sync.Channel（同步 ThreadChannel，
     // 阻塞调用非协程 awaitable）。主判定查 inferredType 为 GenericSemType{name=="sync.Channel"}

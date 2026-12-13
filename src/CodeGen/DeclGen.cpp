@@ -420,6 +420,49 @@ void CodeGenerator::genInterfaceDecl(std::ostream& h,
     }
     h << "};\n\n";
 
+    // ============================================================
+    // 批 10（bug-192，L1）：视图的 GC 装箱容器 `<View>Box`。
+    //
+    // **为什么需要**：erased thunk 的 `CallArg` 只有 I64/F64/Ptr/Nonev/Inline 五槽，
+    //   而视图是 **C++ 值类型**（{ 方法Fn..., GcObject* self }，不继承 GcObject）：
+    //     · 进 Ptr 槽 ⇒ `static_cast<GcObject*>(视图值)` 坏 C++
+    //       （实测 `b171_iface_direct.cpp: invalid 'static_cast' from type 'Node' to
+    //        'aura_rt::GcObject*'`）；
+    //     · 进 Inline 槽 ⇒ 只有 16B，而 2 个 Fn + self 已 24B（方法数一多必爆）。
+    //   ⇒ 堆装箱。
+    //
+    // **为什么由 CodeGen 生成、而不是 runtime 模板特化**：`View` 是 CodeGen 为每个接口
+    //   造的用户 TU 类型，runtime 预知不了它 ⇒ 写不出 `GcPtrLayout<IfaceViewBox<View>>`
+    //   的特化。（本批按业主指令走「CodeGen 直接生成具体 struct」，连 runtime 模板都不加
+    //   —— 与 plan 里「runtime 放模板 + CodeGen 生成 desc 特化」相比少一层间接，语义等价。）
+    //
+    // **desc 为什么只有一条偏移**：视图的 GC 指针**只有 self 一个**（`Fn` 字段是裸函数
+    //   指针、不是 GC 指针）；且 self 恒为视图**最后一个**字段（上方 `:316` 的生成契约，
+    //   本批红线 3 不许动）。offsetof 用「复合偏移」= box 里 v 的位置 + 视图里 self 的位置。
+    //
+    // **空接口 / 含自由泛型方法的接口**：视图只有 self（Fn 全跳过）⇒ `_o` 仍是一条 self，
+    //   形状不变（审查报告特意点的两个边界）。
+    //
+    // ⚠️ 与 adapter 的 desc()（`genIfaceAdapter` / `genIfaceAdapterFromSemType`）同款形状：
+    //   `{ sizeof, ptrFieldCount, offsets, 0, nullptr, 0, nullptr, nullptr }`。
+    // ⚠️ 泛型接口：视图是模板 ⇒ box 也是模板（`tprefix` 同源），实例化时 `ComparableBox<P*>`。
+    // ⚠️ 跨模块接口：视图 struct 生成在依赖模块的 header 里 ⇒ box 也自动跟着在那里，
+    //   导入方按 `aura_mod_x::ShapeBox` 引用（`ifaceViewBoxName` 机械推导保证一致）。
+    // ============================================================
+    {
+        const std::string boxName = name + "Box";
+        h << tprefix << "struct " << boxName << " final : aura_rt::GcObject {\n";
+        h << "  " << name << " v;\n";
+        h << "  static const aura_rt::TypeDescriptor& desc() {\n";
+        h << "    static const size_t _o[] = { offsetof(" << boxName << ", v) + offsetof("
+          << name << ", self) };\n";
+        h << "    static const aura_rt::TypeDescriptor d = { sizeof(" << boxName
+          << "), 1, _o, 0, nullptr, 0, nullptr, nullptr };\n";
+        h << "    return d;\n";
+        h << "  }\n";
+        h << "};\n\n";
+    }
+
     // 2. 闭包适配器（XFunc）——仅**纯虚单方法**接口（泛型接口无类型参数可绑定）
     // bug-117（D2）：条件由 `ifaceHasClosureAdapter()` 单点给出（含「默认方法不收」）。
     //   默认方法接口的 `view()` 返回 `{ &fFn, o }` 与 `{ self }` 布局错配 ⇒ 整个 TU 编不过。

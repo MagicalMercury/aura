@@ -31,6 +31,50 @@ bool CodeGenerator::isHeapType(const std::string& auraName) const {
     return it->second;
 }
 
+// ============================================================
+// 批 10（bug-192，L1）：接口视图的 GC 装箱容器名 —— 从视图 C++ 名**机械推导**。
+//
+// 形如 `<View>Box`（无泛型实参）/ `<View>Box<Args...>`（泛型接口）：
+//   `Node`               → `NodeBox`
+//   `aura_mod_x::Shape`  → `aura_mod_x::ShapeBox`     （跨模块：box 生成在依赖模块 header）
+//   `Comparable<Point*>` → `ComparableBox<Point*>`
+//   `lib::Shape<Pt*>`    → `lib::ShapeBox<Pt*>`       （别名 import）
+//
+// ⚠️ 推导规则必须与**生成侧**（DeclGen.cpp 的 `genInterfaceDecl`：`name + "Box"`，
+//    其中 `name` 恒为裸视图名 / 模板名，不带实参）严格互逆 —— 任一方改规则都要同步。
+// ⚠️ 为什么不能简单 `cppTy + "Box"`：泛型接口的视图名带实参（`Comparable<Point*>`），
+//    直接拼会产出 `Comparable<Point*>Box` —— 坏 C++。
+// ============================================================
+std::string CodeGenerator::ifaceViewBoxName(const std::string& viewCpp) {
+    if (viewCpp.empty()) return "";
+    const auto lt = viewCpp.find('<');
+    if (lt == std::string::npos) return viewCpp + "Box";
+    return viewCpp.substr(0, lt) + "Box" + viewCpp.substr(lt);
+}
+
+// 视图判据 + 容器名：**非视图 ⇒ ""**（消费点据此走既有分支 ⇒ 非视图形态零漂移）。
+//
+// ⚠️ 这里**不能**直接用 `isIfaceViewTypeName` —— 它对**内置接口**也返回 true
+//   （`aura_rt::Stringer` / `aura_rt::Comparable<T>` / `aura_rt::Iterator<T>`，
+//    见 TypeMap.cpp 的 17/19 前缀判定 + auraiInterfaces 循环）。内置接口的视图 struct
+//    是 runtime **手写**的（`runtime/builtin/interfaces.h:56/88`、`iterator.h`），
+//    **不经 `genInterfaceDecl`** ⇒ 根本没有对应的 `<View>Box`；若在此放行，消费点会生成
+//    `aura_rt::StringerBox` 这种不存在的类型（坏 C++，且比原 bug 更难懂）。
+//   本批**不覆盖**内置接口过 thunk（给 runtime 手写视图补 box 是独立的一件事），
+//    它们保持既有行为不变 ⇒ 记进 bug-192 的遗留。
+std::string CodeGenerator::ifaceViewBoxCppOf(const std::string& cppType) const {
+    if (cppType.empty()) return "";
+    if (cppType.rfind("aura_rt::", 0) == 0) return "";   // 内置接口：无 box（见上）
+    // ① 本模块接口：视图由 genInterfaceDecl 生成 ⇒ box 紧随其后生成。
+    for (auto& in : interfaceNames_) {
+        if (cppType == in || cppType.rfind(in + "<", 0) == 0)
+            return ifaceViewBoxName(cppType);
+    }
+    // ② 跨模块导入接口：视图生成在依赖模块的 header 里 ⇒ box 也在那儿（名字同推导）。
+    if (isImportedIfaceViewTypeName(cppType)) return ifaceViewBoxName(cppType);
+    return "";
+}
+
 bool CodeGenerator::isGcPointerType(const std::string& cppType) {
     if (cppType.empty() || cppType.back() != '*') return false;
     if (cppType == "int32_t*" || cppType == "double*" || cppType == "bool*")
