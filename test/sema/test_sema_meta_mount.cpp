@@ -329,3 +329,104 @@ TEST(SemaMetaMount, A11GenericFieldSkipped) {
     EXPECT_FALSE(diag.hasErrors());
     if (!ok) aura_test::fail(__FILE__, __LINE__, "diag: " + allErrorsOf(diag));
 }
+
+// ============================================================
+// bug-190（批 14）：`#type` 的**泛型** `where`（继承自 `Decl` 的 AND 约束）实例化校验。
+//
+// 修前：`Decl::where`（Stmt.h:417）**从未被任何消费者读取** —— 元数据挂载校验只查了
+//   `MetaTypeDecl::mountWhere`（`#where`，OR，约束**挂载点**）。两个子句语义完全不同：
+//     `where { T impl Cmp }`   ⇒ 约束**类型参数**（本组用例）
+//     `#where { fun, method }` ⇒ 约束**能贴到哪些声明类别**（A 组既有用例）
+// 修法：两条路径（显式 `<...>` / 推断）汇到 `checkMetaTypeWhere`，判定复用 `evaluateWhere`。
+// 反控口径：**无 `where` 的 `#type` 行为逐字不变**（A11 即此项，已绿）。
+// ============================================================
+
+namespace {
+// 公共前缀：两个接口 + 实现 Cmp 的 User / 未实现的 Point。
+// `#type` 各用例自带（B5 需要不同的 where 形态）。
+constexpr const char* kWherePrelude =
+    "interface Cmp { cmp(other: int) -> int }\n"
+    "interface Named { name() -> string }\n"
+    "type User = { v: int }\n"
+    "fun (self User impl Cmp) cmp(other: int) -> int { return 0 }\n"
+    "type Point = { x: int }\n";
+} // namespace
+
+// B1：推断路径 —— `#Container{ value = 5 }` 反推出 T=int，int 不实现 Cmp ⇒ 报
+//     （修前编译通过；这条正是 bug-190 的原始正控形态）
+TEST(SemaMetaMount, B1GenericMetaWhereRejectedOnInferPath) {
+    DiagnosticEngine diag;
+    const bool ok = runMetaPipeline(
+        std::string(kWherePrelude) +
+            "#type Container<T> where { T impl Cmp } = { value: T }\n"
+            "#Container{ value = 5 }\n"
+            "fun f() { }\n",
+        diag);
+    EXPECT_FALSE(ok);
+    EXPECT_DIAG_CONTAINS(diag, "does not implement 'Cmp'");
+}
+
+// B2：显式路径 —— `#Container<Point>{ ... }` 走 `MetaConstructExpr::typeArgs` ⇒ 同一处报，
+//     且**恰好 1 条**（红线 #2：显式/推断两条路径不得各报一次）
+TEST(SemaMetaMount, B2GenericMetaWhereRejectedOnExplicitPath) {
+    DiagnosticEngine diag;
+    const bool ok = runMetaPipeline(
+        std::string(kWherePrelude) +
+            "#type Container<T> where { T impl Cmp } = { value: T }\n"
+            "#Container<Point>{ value = Point{ x = 1 } }\n"
+            "fun f() { }\n",
+        diag);
+    EXPECT_FALSE(ok);
+    EXPECT_DIAG_CONTAINS(diag, "'Point' does not implement 'Cmp'");
+    if (diag.errorCount() != 1)
+        aura_test::fail(__FILE__, __LINE__,
+                        "explicit path must report exactly 1 diagnostic, got " +
+                            std::to_string(diag.errorCount()) + ": " + allErrorsOf(diag));
+}
+
+// B3：显式路径通过 —— User 实现了 Cmp ⇒ 不报
+TEST(SemaMetaMount, B3GenericMetaWhereExplicitPathPasses) {
+    DiagnosticEngine diag;
+    const bool ok = runMetaPipeline(
+        std::string(kWherePrelude) +
+            "#type Container<T> where { T impl Cmp } = { value: T }\n"
+            "#Container<User>{ value = User{ v = 1 } }\n"
+            "fun f() { }\n",
+        diag);
+    EXPECT_TRUE(ok);
+    EXPECT_FALSE(diag.hasErrors());
+    if (!ok) aura_test::fail(__FILE__, __LINE__, "diag: " + allErrorsOf(diag));
+}
+
+// B4：推断路径通过（**具名** record 字面量）—— `Thing{...}` 的 `Value::s` 非空才反推得出；
+//     匿名 `{ ... }` 的 `typeName` 为空 ⇒ 推不出 ⇒ 放行（边界见 bug-190 笔记 §7）
+TEST(SemaMetaMount, B4GenericMetaWhereInferPathPassesOnNamedRecord) {
+    DiagnosticEngine diag;
+    const bool ok = runMetaPipeline(
+        std::string(kWherePrelude) +
+            "#type Container<T> where { T impl Cmp } = { value: T }\n"
+            "#Container{ value = User{ v = 1 } }\n"
+            "fun f() { }\n",
+        diag);
+    EXPECT_TRUE(ok);
+    EXPECT_FALSE(diag.hasErrors());
+    if (!ok) aura_test::fail(__FILE__, __LINE__, "diag: " + allErrorsOf(diag));
+}
+
+// B5：多界包 `T : {impl Cmp, impl Named}` 对 int **两个界都失败** ⇒ 仍只报 1 条。
+//     判别力：`evaluateBound` 的 Pack 分支**不短路**（`ok = f(sub) && ok`），若整包
+//     quiet=false 重放会报 2 条 ⇒ 本用例锁死「递归下潜到第一个失败叶界」的写法。
+TEST(SemaMetaMount, B5GenericMetaWherePackReportsSingleDiagnostic) {
+    DiagnosticEngine diag;
+    const bool ok = runMetaPipeline(
+        std::string(kWherePrelude) +
+            "#type Two<T> where { T : {impl Cmp, impl Named} } = { value: T }\n"
+            "#Two{ value = 5 }\n"
+            "fun f() { }\n",
+        diag);
+    EXPECT_FALSE(ok);
+    if (diag.errorCount() != 1)
+        aura_test::fail(__FILE__, __LINE__,
+                        "pack with two failing bounds must report exactly 1 diagnostic, got " +
+                            std::to_string(diag.errorCount()) + ": " + allErrorsOf(diag));
+}

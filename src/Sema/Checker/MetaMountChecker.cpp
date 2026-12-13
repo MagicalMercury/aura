@@ -18,8 +18,10 @@
 #include "CompileTime/MountTable.h"   // ct::MountRecord
 #include "CompileTime/MountTarget.h"  // feature-21 P5c（F10）：四界目标单一来源
 #include "CompileTime/Value.h"        // ct::Value
+#include <functional>                 // bug-190：界树递归扫描（std::function）
 #include <map>
 #include <set>
+#include <string_view>                // bug-190：valueTypeNameForInfer 的 Code 哨兵比较
 #include <utility>
 
 namespace Aura {
@@ -104,6 +106,34 @@ static bool builtinImpl(const std::string& typeName, const std::string& iface) {
     };
     auto it = kBuiltin.find(typeName);
     return it != kBuiltin.end() && it->second.count(iface) > 0;
+}
+
+// bug-190（批 14）· 推断路径：从**已求值**的字段值反推类型名（推不出 ⇒ 返回空）。
+// ⚠️ 不能依赖 `ct::Value::type`：它只在部分求值路径被填（`Evaluator.cpp:570/585/610/…`），
+//   而字面量走 `evalExpr` 的早退分支（`Evaluator.cpp:197-201`，`Value::makeInt` 等）⇒ `type`
+//   恒为 nullptr，实测确认（这正是本批最需要调研的点）。故只覆盖「类型名可由 kind 直接
+//   确定」的形态：标量 / record / enum。
+// ⚠️ List / Optional / Union 的元素类型不可得（`[1, 2]` 的 T 应为 `Array<int>`）⇒ 放弃推断，
+//   由调用方「宁漏勿误报」放行（边界见 bug-190 笔记 §7）。
+std::string valueTypeNameForInfer(const Value& v) {
+    switch (v.kind) {
+        case Value::Kind::Int:    return "int";
+        case Value::Kind::Float:  return "float";
+        case Value::Kind::Bool:   return "bool";
+        case Value::Kind::String: return "string";
+        case Value::Kind::None:   return "None";
+        case Value::Kind::Record:
+        case Value::Kind::Enum: {
+            std::string s = v.s;
+            if (s.rfind("\x1fmeta.", 0) == 0) s = s.substr(6);     // 与 matchDeclaredType 同款哨兵
+            if (s.empty() || std::string_view(s) == ct::kCodePrefix) return {};  // Code 值：类型不可得
+            return s;                                              // record / enum 用类型名
+        }
+        case Value::Kind::List:
+        case Value::Kind::Optional:
+        case Value::Kind::Union:  return {};
+    }
+    return {};
 }
 
 } // namespace
@@ -273,6 +303,105 @@ bool SemAnalyzer::checkWhere(const ct::MountRecord& rec, const Decl& decl, const
     return false;
 }
 
+bool SemAnalyzer::checkMetaTypeWhere(const ct::MountRecord& rec, const ASTNode& at) {
+    if (!rec.meta || !rec.meta->where) return true;    // 无泛型约束 ⇒ 零改动（既有 #type 用例全在此列）
+    if (rec.meta->typeParams.empty()) return true;      // 防御：无类型参数却写 where（checkWhereTargets 已拦）
+    const WhereClause& where = *rec.meta->where;
+
+    // 前置门（bug-190 实测修正）：界里若引用了**不存在的接口名**，声明期已由
+    // `checkWhereTargets` 报 `unknown interface '<X>' in 'where'`（本文件同源判据 `isInterfaceName`）。
+    // 此时再求值只会补一条「'int' does not implement '<X>'」的**噪音**（实测：u_b3_where_probe
+    // 从 1 条变 2 条）⇒ 直接放行，让声明期那条唯一负责（「宁漏勿误报」）。
+    {
+        bool unknownIface = false;
+        std::function<void(const Bound&)> scan = [&](const Bound& b) {
+            if (b.kind == Bound::Kind::Impl && !isInterfaceName(b.name)) unknownIface = true;
+            if (b.kind == Bound::Kind::Pack)
+                for (const auto& sub : b.pack) scan(sub);
+        };
+        for (const auto& item : where.items)
+            if (item.hasBound) scan(item.bound);
+        if (unknownIface) return true;
+    }
+
+    std::map<std::string, std::unique_ptr<SemType>> gmap;
+
+    // ── ① 显式路径：`#Container<int>{ ... }` ──────────────────────────
+    // 实参在 `MetaConstructExpr::typeArgs`（bug-185 加的载体，`Expr.h:126`）；
+    // `MountRecord::at` 就是该前缀节点（`EvalPass.cpp:216` 的 `rec.at = mc`）。
+    // 个数不匹配已在 `EvalPass.cpp:197-204` 报过 ⇒ 此处等长才配对，**不重复报**。
+    if (const auto* mc = dynamic_cast<const MetaConstructExpr*>(rec.at)) {
+        if (mc->typeArgs.size() == rec.meta->typeParams.size()) {
+            for (std::size_t k = 0; k < mc->typeArgs.size(); ++k) {
+                const TypeExpr* te = mc->typeArgs[k].get();
+                if (!te) continue;
+                auto st = resolveType(*te);
+                // 解析失败（含跨模块不可见）⇒ 不填充：宁漏勿误报，由既有 undefined type 诊断负责
+                if (!st || dynamic_cast<const ErrorSemType*>(st.get())) continue;
+                gmap[rec.meta->typeParams[k]] = std::move(st);
+            }
+        }
+    }
+
+    // ── ② 推断路径：`#Container{ value = 5 }` ─────────────────────────
+    // 只补显式没给的 typeParam（显式优先）。字段「类型是 typeParam」是 `MetaMountChecker`
+    // 字段校验里 `continue` 跳过的那一支（本文件 `:324` 附近）—— 那条 `continue` 保留不动：
+    // 字段**值 ↔ 类型**的匹配对未物化的 T 仍无意义，这里只做「T ↦ 实参」的绑定。
+    for (const auto& fld : rec.meta->fields) {
+        if (!fld.type) continue;
+        const auto* nt = dynamic_cast<const NamedType*>(fld.type.get());
+        if (!nt) continue;
+        bool isTypeParam = false;
+        for (const auto& tp : rec.meta->typeParams)
+            if (tp == nt->name) { isTypeParam = true; break; }
+        if (!isTypeParam) continue;
+        if (gmap.count(nt->name)) continue;                     // 显式已给 ⇒ 以显式为准
+        const Value* v = rec.field(fld.name);
+        if (!v) continue;                                       // 字段未提供 ⇒ 推不出
+        const std::string tn = valueTypeNameForInfer(*v);
+        if (tn.empty()) continue;                               // 形态不可推（List/Optional/Union/Code）
+        NamedType namedOf;
+        namedOf.name = tn;
+        auto st = resolveType(namedOf);
+        if (!st || dynamic_cast<const ErrorSemType*>(st.get())) continue;
+        gmap[nt->name] = std::move(st);
+    }
+
+    if (gmap.empty()) return true;    // 一个类型参数都定不下来 ⇒ 静默放行（宁漏勿误报，见笔记 §7）
+
+    // ── ③ 判定：完全复用 `evaluateWhere`（§5.3 的 impl / by #f / 多界包全形态）────
+    // 先 quiet 整体探测（筛选语义的唯一来源：目标未绑定 / 未物化泛型变量都跳过）。
+    if (evaluateWhere(where, gmap, at, /*quiet=*/true)) return true;
+
+    // 失败 ⇒ 用 quiet=false **只重放第一个**失败界 ⇒ 同一实例化点恰好一条诊断（红线 #2）。
+    // 文案沿用 evaluateBound 既有款式：`'int' does not implement 'Named' (required by 'where { T ... }')`。
+    // ⚠️ Pack（多界包）内部必须**递归下潜到第一个失败的叶子**：`evaluateBound` 的 Pack 分支
+    //   不短路（`ok = f(sub) && ok`，逐个求值）⇒ 整包 quiet=false 重放会一包报多条
+    //   （实测：`T : {impl Named, by #is_named}` 对 int 报 2 条）。
+    for (const auto& item : where.items) {
+        auto it = gmap.find(item.target);
+        if (it == gmap.end() || !it->second) continue;          // 与 evaluateWhere 同款筛选
+        if (auto* g = dynamic_cast<const GenericSemType*>(it->second.get());
+            g && g->resolvedName.empty()) continue;
+        if (!item.hasBound) continue;
+        if (evaluateBound(item.bound, *it->second, item.target, at, &gmap, /*quiet=*/true)) continue;
+        // 已确认「整体不满足」⇒ 找到第一个失败叶界并让它出**唯一**一条诊断
+        std::function<bool(const Bound&)> replayFirstFailed = [&](const Bound& b) -> bool {
+            if (b.kind == Bound::Kind::Pack) {
+                for (const auto& sub : b.pack)
+                    if (replayFirstFailed(sub)) return true;
+                return false;
+            }
+            if (evaluateBound(b, *it->second, item.target, at, &gmap, /*quiet=*/true)) return false;
+            evaluateBound(b, *it->second, item.target, at, &gmap, /*quiet=*/false);
+            return true;
+        };
+        replayFirstFailed(item.bound);
+        return false;
+    }
+    return false;   // 整体失败但定位不到具体界（不应发生）：不额外报，避免噪音
+}
+
 void SemAnalyzer::checkMetaMounts() {
     for (const auto& rec : metaMounts_->records()) {
         if (rec.modulePath != modulePath_) continue;             // 多文件：只处理本模块
@@ -319,6 +448,14 @@ void SemAnalyzer::checkMetaMounts() {
                 lastMountFail_.clear();
                 continue;
             }
+        }
+        // bug-190（批 14）：`#type` 的**泛型** `where`（继承自 `Decl` 的 AND 约束）实例化校验。
+        //   与上面 `#where`（`mountWhere`，OR）是**两个不同子句**：前者约束类型参数，后者约束挂载点。
+        //   需求依据：plan/done/question.txt §5.1（:258，`#type` 在可挂列表）+ §5.6（:313，实例化时检查）。
+        //   失败时 continue ⇒ 同一实例化点只保留一条诊断（红线 #2）。
+        {
+            const ASTNode& at = rec.at ? *rec.at : *rec.decl;            // 前缀锚点（第 18 条 B）
+            if (!checkMetaTypeWhere(rec, at)) continue;
         }
         for (const auto& fld : rec.meta->fields) {
             // 泛型 T：本阶段不实例化 ⇒ 跳过（plan §4.7；审查 🔴-1 终审）

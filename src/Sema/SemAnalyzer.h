@@ -662,6 +662,13 @@ private:
     // 只读消费 EvalPass B 阶段产出的全局挂载表；`modulePath_` 用于过滤本模块记录
     // （多文件：每个模块的 SemAnalyzer 拿到同一张表，不过滤会重复报错）。
     void checkMetaMounts();
+    // bug-190（批 14）：`#type` 的**泛型** `where`（`Decl::where`，AND）实例化校验。
+    // 与 `MetaTypeDecl::mountWhere`（`#where`，OR，约束**挂载点**）是两个不同子句；
+    // 后者由 checkWhere 校验，前者此前**从未被任何消费者读取**（本函数补上）。
+    // 绑定构造：显式 `#Container<int>{...}` 取 `MetaConstructExpr::typeArgs`（经 rec.at），
+    //   推断 `#Container{value = 5}` 从「字段类型 = typeParam」的字段值反推。
+    // 判定复用 `evaluateWhere`（§5.3 三界全形态）。返回 false = 已报**恰好一条**诊断。
+    bool checkMetaTypeWhere(const ct::MountRecord& rec, const ASTNode& at);
     // ============ feature-21 Phase 7：`where` 结构校验 ============
     // feature-21 Phase 7：`where` 结构校验 + `Self` 的声明期约束检查
     void checkGenericWhere(const Decl& decl);
