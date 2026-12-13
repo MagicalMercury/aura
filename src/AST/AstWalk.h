@@ -101,7 +101,10 @@ inline void forEachExprChild(ASTNode& node,
         for (auto& t : e->typeArgs) visitTypeSlot(t, fn);
         return;
     }
-    if (auto* e = dynamic_cast<MetaConstructExpr*>(&node)) {        // fields[].value（§8.4）
+    if (auto* e = dynamic_cast<MetaConstructExpr*>(&node)) {        // typeArgs, fields[].value（§8.4）
+        // bug-185（批 7）：显式类型实参 `#Container<int>{...}` 也是类型槽 —— 必须走
+        // visitTypeSlot，否则泛型替换/限定名改写/深拷贝都会漏掉它。
+        for (auto& t : e->typeArgs) visitTypeSlot(t, fn);
         for (auto& f : e->fields) visitExprSlot(f.value, fn);
         return;
     }

@@ -121,12 +121,17 @@ struct RecordExpr : ASTNode {
 // ============================================================
 struct MetaConstructExpr : ASTNode {
     std::string typeName;
+    // bug-185（外审 B，批 7）：`#Container<int>{ ... }` 的显式类型实参（可省略）。
+    // 旧式 `#Container{ ... }` 恒为空 ⇒ 既有行为逐字不变（与 MetaCallExpr::typeArgs 同形态）。
+    std::vector<std::unique_ptr<TypeExpr>> typeArgs;
     std::vector<RecordField> fields;   // 复用 { name, value }
 
     void print(std::ostream& os, int indent) const override;
     [[nodiscard]] std::unique_ptr<ASTNode> clone() const override {
         auto n = std::make_unique<MetaConstructExpr>();
         n->typeName = typeName;
+        for (auto& t : typeArgs)
+            n->typeArgs.emplace_back(t ? std::unique_ptr<TypeExpr>(dynamic_cast<TypeExpr*>(t->clone().release())) : nullptr);
         for (auto& f : fields) {
             RecordField c;
             c.name = f.name;

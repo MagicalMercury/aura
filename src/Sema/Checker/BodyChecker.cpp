@@ -247,7 +247,7 @@ void SemAnalyzer::checkMethodBody(const MethodDecl& decl) {
     // 5. 解析返回类型（用 FnCtxGuard 保存/恢复外层上下文）
     auto retType = decl.returnType ? resolveType(*decl.returnType) : nullptr;
     // P1-2：保存解析后的返回类型到 returnType->inferredType（typeStore_ 保活），
-    // 供 CodeGen methodSignature 读取（currentReturnVariantCppTypes_ / HasNoneVariant_ 装箱）
+    // 供 CodeGen genMethodDecl 读取（currentReturnVariantCppTypes_ / HasNoneVariant_ 装箱）
     if (retType && decl.returnType) {
         typeStore_.push_back(retType->clone());
         const_cast<TypeExpr*>(decl.returnType.get())->inferredType = typeStore_.back().get();
@@ -273,7 +273,7 @@ void SemAnalyzer::checkMethodBody(const MethodDecl& decl) {
     }
     // bug-173：A1 返回位特化**只在顶层函数位落地**（见 checkFunBody）。
     //   方法位暂不做：方法符号在符号表里是另一套键（receiver 区分同名方法），
-    //   与其声明侧（methodSignature / 接口适配器）的一致性需要单独设计；
+    //   与其声明侧（genMethodDecl / 接口适配器）的一致性需要单独设计；
     //   半同步会造成「定义 int32_t get()、调用点仍按 Any 定型」的坏 C++。
     //   ⇒ 方法 `-> Any` 保持动态 Any（与改造前逐字一致，无回归）。见 issues/bugs/bug-173。
     fnGenericStack_.pop_back();

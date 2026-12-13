@@ -185,6 +185,23 @@ void EvalPass::collectMounts(Program& program) {
                             "metadata '" + info->decl->name + "' is mounted twice on the same declaration");
                 continue;
             }
+            // bug-185（外审 B，批 7）：显式类型实参 `#Container<int>{...}` 的个数必须与
+            //   声明的泛型形参个数一致，**不能静默**（简报要求）。
+            //   ⚠️ 本处**只做个数校验**：`plan §4.7` 明文「泛型 T 本阶段不实例化」
+            //      （`MetaMountChecker.cpp:324` 同款跳过字段类型校验），因此**不存在**
+            //      「把实参送进现有 where 约束校验」的通道 —— 推断路径 `#Container{...}`
+            //      同样不校验 `T impl X`（实测：`interface Named` + `#Container{value=5}`
+            //      编译通过）。将来若实现实例化，应在 MetaTypeInfo 里带上 T 绑定后在此
+            //      统一校验，让显式与推断**汇到同一处**，而不是只给显式路径加一套。
+            //   非泛型 #type 被传实参（`#Tag<int>`）⇒ typeParams 为空 ⇒ 自然报 "expects 0"。
+            if (!mc->typeArgs.empty()
+                && mc->typeArgs.size() != info->decl->typeParams.size()) {
+                diag_.error(mc->line, mc->col,
+                            "compile-time type '" + info->decl->name + "' expects "
+                            + std::to_string(info->decl->typeParams.size())
+                            + " type argument(s), got "
+                            + std::to_string(mc->typeArgs.size()));
+            }
             // 未知字段
             for (const auto& ef : mc->fields) {
                 bool known = false;

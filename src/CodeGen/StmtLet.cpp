@@ -684,7 +684,15 @@ void CodeGenerator::genLetStmt(std::ostream& cpp, const LetDecl& decl, FunctionG
         // 去掉守卫后与无标注路径共用同一入口：genFnRefCallableObjValue 只对
         // 「具名函数名 / 方法值 / 构造器引用」返回包装 IIFE（闭包字面量 / 函数值变量 /
         // 普通调用返回空串 ⇒ 保持原值透传），不会再写第三份包装。
-        std::string wrapped = genFnRefCallableObjValue(*decl.initializer, c);
+        // bug-186（批 7，bug-173 的回归）：目标 C++ 类型是 `CallableObj<...reflect::Any...>*`
+        //   （用户写了 `fun() -> Any`）而 `f` 的返回位被 A1 特化成了 `int32_t`
+        //   ⇒ 值化点按**声明类型**构造并在 thunk 内装箱。**不改特化本身**
+        //   （直接调用仍 `int32_t f()`，bug-173 的零成本收益保住）。
+        //   判据用**目标 C++ 类型串前缀**：`type` 已由上面的标注/推断算出，比回头
+        //   解析 decl.type 更直接，且对「无标注但推断为 fun() -> Any」同样成立。
+        const bool declaredAnyRet =
+            type.rfind("aura_rt::CallableObj<aura_rt::reflect::Any", 0) == 0;
+        std::string wrapped = genFnRefCallableObjValue(*decl.initializer, c, declaredAnyRet);
         if (!wrapped.empty()) init = wrapped;
     }
 
@@ -1030,7 +1038,15 @@ void CodeGenerator::genConstStmt(std::ostream& cpp, const ConstDecl& decl, Funct
         // 去掉守卫后与无标注路径共用同一入口：genFnRefCallableObjValue 只对
         // 「具名函数名 / 方法值 / 构造器引用」返回包装 IIFE（闭包字面量 / 函数值变量 /
         // 普通调用返回空串 ⇒ 保持原值透传），不会再写第三份包装。
-        std::string wrapped = genFnRefCallableObjValue(*decl.initializer, c);
+        // bug-186（批 7，bug-173 的回归）：目标 C++ 类型是 `CallableObj<...reflect::Any...>*`
+        //   （用户写了 `fun() -> Any`）而 `f` 的返回位被 A1 特化成了 `int32_t`
+        //   ⇒ 值化点按**声明类型**构造并在 thunk 内装箱。**不改特化本身**
+        //   （直接调用仍 `int32_t f()`，bug-173 的零成本收益保住）。
+        //   判据用**目标 C++ 类型串前缀**：`type` 已由上面的标注/推断算出，比回头
+        //   解析 decl.type 更直接，且对「无标注但推断为 fun() -> Any」同样成立。
+        const bool declaredAnyRet =
+            type.rfind("aura_rt::CallableObj<aura_rt::reflect::Any", 0) == 0;
+        std::string wrapped = genFnRefCallableObjValue(*decl.initializer, c, declaredAnyRet);
         if (!wrapped.empty()) init = wrapped;
     } else if (!decl.type && decl.initializer
                && dynamic_cast<const CallableSemType*>(decl.inferredType)) {

@@ -248,7 +248,7 @@ void CodeGenerator::genReturnStmt(std::ostream& cpp, const ReturnStmt& stmt,
         // 配套 C：NoneType（非 void）闭包体中裸 `return;` 是 g++ 编译错误
         // （return-statement with no value）→ 补 `return aura_rt::NoneType{};`。
         // 仅闭包内生效：顶层函数/方法 None 返回已映射为 void 签名（funSignature/
-        // methodSignature），裸 `return;` 合法不得改写；协程闭包仅显式 `-> None`
+        // genMethodDecl），裸 `return;` 合法不得改写；协程闭包仅显式 `-> None`
         // （task<NoneType>，promise 只有 return_value）补 `co_return aura_rt::NoneType{};`，
         // 推断 None（task<void>，有 return_void）保持 `co_return;`
         // （bug-27 配套 C + bug-34 + bug-39 协程闭包）

@@ -736,6 +736,12 @@ void CodeSpliceStmt::print(std::ostream& os, int indent) const {
 void MetaConstructExpr::print(std::ostream& os, int indent) const {
     printIndent(os, indent);
     os << "MetaConstructExpr: " << typeName << '\n';
+    // bug-185（批 7）：显式类型实参 `#Container<int>{...}`（旧式无实参时整段不输出）
+    for (auto& t : typeArgs) {
+        printIndent(os, indent + 1);
+        os << "typeArg\n";
+        if (t) t->print(os, indent + 2);
+    }
     for (auto& f : fields) {
         printIndent(os, indent + 1);
         os << "field " << f.name << '\n';

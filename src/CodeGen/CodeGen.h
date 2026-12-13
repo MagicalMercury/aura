@@ -1660,12 +1660,23 @@ private:
         //   和两段一起做名字处理 ⇒ 得到错误的 C++ 名。
         std::string fnNs;
         const FuncSemType* sig = nullptr;
+        // bug-186（批 7）：**返回位 `Any` 被 A1 特化**的函数作为**值**绑定到
+        // `CallableObj<...Any...>*` 目标时，按**声明类型**（动态 `Any`）而不是特化后的
+        // `int32_t` 构造 CallableObj。**只由用户值化点显式置位**
+        //（`StmtLet` 的 `let g: fun() -> Any = f`）；符号表 materialize
+        //（`CodeGen.cpp:1131` 生成 `_aura_mat_*`）与其它调用点恒 false ⇒ 产物不变。
+        bool declaredAnyRet = false;
+        // 非空 ⇒ thunk 返回时按它装箱成 `Any`（复用 `genAnyBoxing`，不另造发射）。
+        const SemType* boxRetInner = nullptr;
     };
     [[nodiscard]] std::string genErasedWrap(const ErasedWrapSpec& spec);
     // 把函数名/方法值/构造器引用包装为 CallableObj<sig>* 值（第 2 层目标：
     // `let f = double` / `let h = p.next` / `let k = Point`——无标注 let 存储）。
     // spec.kind 限 1/2/3；返回 alloc 派生包装的 IIFE（值为 CallableObj 基指针）。
-    [[nodiscard]] std::string genCallableObjValueWrap(const ErasedWrapSpec& spec);
+    // bug-186（批 7）：`c` 用于「返回位 `Any` 被 A1 特化」时在 thunk 内部装箱
+    // （genAnyBoxing 需要 tParams）。缺省 nullptr ⇒ 不装箱（回退既有行为，防御）。
+    [[nodiscard]] std::string genCallableObjValueWrap(const ErasedWrapSpec& spec,
+                                                     FunctionGenContext* c = nullptr);
     // CallableErased* 目标存储点统一 init 值生成：函数形态 → erased 包装（C4e/f）；
     // functor record → kind4（需 sig）；Callable 值拷贝 → 透传。sig 可空
     //（仅 functor 需要；函数/方法值从 init.inferredType FuncSemType 自取）。
@@ -1673,7 +1684,11 @@ private:
                                                  const FuncSemType* sig, FunctionGenContext& c);
     // 无标注 let/const 绑定"函数形态引用"（函数名/方法值/构造器名）→ CallableObj
     // 值包装（第 2 层目标）；非引用形态返回空串。
-    [[nodiscard]] std::string genFnRefCallableObjValue(const ASTNode& init, FunctionGenContext& c);
+    // bug-186（批 7）：`declaredAnyRet = true` ⇒ 该引用被绑定到 `fun() -> Any` 类型的
+    //   目标，按**声明类型**（动态 Any）构造 CallableObj 并在 thunk 内装箱。
+    //   缺省 false ⇒ 既有行为逐字不变（符号表 materialize 等调用点不传）。
+    [[nodiscard]] std::string genFnRefCallableObjValue(const ASTNode& init, FunctionGenContext& c,
+                                                       bool declaredAnyRet = false);
     // bug-128（B3）：初始化器是否为「返回 CallableObj 值」的调用（具名函数 / 方法）。
     // 判定成立 ⇒ let/const 按 mapSemType(fst) 静态定型并根化，值调用走 `->invoke`。
     // 实现见 StmtLet.cpp（let / const 两处共用，禁止各写一份）。

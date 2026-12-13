@@ -610,7 +610,7 @@ CodeGenerator::ClosureExprResult CodeGenerator::genFunExpr(const FunExpr& e, boo
     // 检测闭包体内是否包含 io.xxx 调用 — 若有则在协程上下文中生成协程 lambda
     // Bug 2-A: 外层函数返回 std::function<...>（fun 类型）时，闭包必须是普通 lambda
     // （协程闭包返回 task<T>，与 std::function<T()> 不兼容），不能协程化。
-    // 返回族：ctx().ret.cppType 由 funSignature/methodSignature 经入口 Guard 建立。
+    // 返回族：ctx().ret.cppType 由 funSignature/genMethodDecl 经入口 Guard 建立。
     // feature-15 S3a-1：读点由成员改为 ctx().ret。
     const bool outerRetIsFunction = c.ret.cppType.find("std::function<") != std::string::npos;
     // bug-78：改用 closureBodyIsCoro（CoroScanner 同源判据 + 闭包信号集），替代原

@@ -240,7 +240,10 @@ private:
     // 与 N2 的 lookaheadTypeArgsBeforeCall（只认 `>` 后 `(`）分工：本函数认 `>` 后
     // `{ Ident =` / `{}`（record 字面量体）。语句头抑制（inStmtHeaderExpr_）
     // 下恒 false（`{` 属语句体，与既有具名 record 分支判据一致）。只读不消费 token。
-    bool lookaheadTypeArgsBeforeRecord() const;
+    // bug-185：`ltOffset` = 当前 token 到 `<` 的偏移（默认 0 ⇒ 当前即 `<`，既有调用点不变）。
+    //   语句位 `#X<...>{...}` 的 currentIdx_ 指向 `#` ⇒ 传 2 —— **复用的仍是同一套扫描**，
+    //   不另写第二份前瞻（两套前瞻必然漂移）。
+    bool lookaheadTypeArgsBeforeRecord(std::size_t ltOffset = 0) const;
 
     // --- 解析闭包 ---
     std::unique_ptr<ASTNode> parseFunExpr();

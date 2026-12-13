@@ -408,10 +408,26 @@ std::string CodeGenerator::genErasedWrap(const ErasedWrapSpec& spec) {
 // genCallableObjValueWrap — 函数名/方法值/构造器引用 → CallableObj<sig>* 值
 //（第 2 层目标：无标注 `let f = double` / `let h = p.next` / `let k = Point`）。
 // 只处理 kind1/2/3；返回 alloc 派生包装的 IIFE 文本。
-std::string CodeGenerator::genCallableObjValueWrap(const ErasedWrapSpec& spec) {
+std::string CodeGenerator::genCallableObjValueWrap(const ErasedWrapSpec& spec,
+                                                   FunctionGenContext* c) {
     const FuncSemType& sig = *spec.sig;
     std::string retCpp = sig.returnType ? mapSemType(*sig.returnType) : "void";
     if (retCpp == "aura_rt::NoneType") retCpp = "void";
+    // bug-186（批 7，bug-173 的回归）：**返回位 `Any` 被 A1 特化**的函数作为值被取用
+    //   ⇒ 按**声明类型**（动态 `Any`）构造 `CallableObj<...Any...>`，thunk 内部调特化后
+    //   的 `f()` 再装箱。核心洞察：**Sema 眼里 `f` 的类型始终是 `fun() -> Any`**（声明
+    //   如此），特化只是 CodeGen 的内部优化，不能改变对外可见的函数类型。
+    //   ⚠️ **只在 `spec.declaredAnyRet` 显式置位时生效**，不能无条件按
+    //      `AnySemType{inner 非空}` 判定 —— 符号表 materialize 的 `_aura_mat_*`
+    //      （`CodeGen.cpp:1131`）走同一入口，它要的是**特化后的真实类型**
+    //      （`CallableObj<int32_t>` + `__adapt` 里按 int 转发）。无条件改会让
+    //      `GcRootHandle<CallableObj<int32_t>*>` 收到 `CallableObj<Any>*` ⇒ 实测编译失败。
+    //   ⚠️ 只覆盖「返回 `Any` 且 inner 非空」这一种；其它函数类型的值化形态不动
+    //      （缺陷 X：命名函数作 `fun(...)` 实参生成裸指针 —— 批 8 的活）。
+    const SemType* anyRetInner = spec.boxRetInner;   // 非空 ⇒ 返回位要装箱成 Any 值
+    if (spec.declaredAnyRet) {
+        retCpp = "aura_rt::reflect::Any";            // 对外可见类型 = Aura 声明类型
+    }
     std::vector<std::string> paramCpp;
     for (auto& p : sig.paramTypes)
         paramCpp.push_back(p ? mapSemType(*p) : "auto");
@@ -499,12 +515,18 @@ std::string CodeGenerator::genCallableObjValueWrap(const ErasedWrapSpec& spec) {
         oss << ") {\n";
         indentLevel_++;
         oss << indentStr() << "(void)__self;\n";
-        oss << indentStr() << (retCpp == "void" ? "" : "return ") << fwd << "(";
+        // bug-186：返回位 `Any` 被 A1 特化时，转发调用的结果要先**装箱**成 Any 值
+        //   再返回（`fwd` 是特化后的 `int32_t f`，直接 return 会 from int 到 Any 编译失败）。
+        //   复用 genAnyBoxing（唯一装箱通道），不另造发射。
+        std::string callArgs;
         for (size_t i = 0; i < paramCpp.size(); ++i) {
-            if (i > 0) oss << ", ";
-            oss << "a" << i;
+            if (i > 0) callArgs += ", ";
+            callArgs += "a" + std::to_string(i);
         }
-        oss << ");\n";
+        const std::string callExpr = fwd + "(" + callArgs + ")";
+        oss << indentStr() << (retCpp == "void" ? "" : "return ")
+            << (anyRetInner && c ? genAnyBoxing(*anyRetInner, callExpr, *c) : callExpr)
+            << ";\n";
         indentLevel_--;
         oss << indentStr() << "}\n";
         oss << indentStr() << "static const aura_rt::TypeDescriptor& desc() {\n";
@@ -699,13 +721,23 @@ std::string CodeGenerator::genErasedInvoke(
 // 方法值 / 构造器名）→ CallableObj<sig>* 值（第 2 层，let f = double 等）。
 // 非引用形态（闭包 IIFE / 函数工厂调用 / 值变量拷贝——init 自身已是 CallableObj 值
 // 或走其它路径）返回空串。
-std::string CodeGenerator::genFnRefCallableObjValue(const ASTNode& init, FunctionGenContext& c) {
+std::string CodeGenerator::genFnRefCallableObjValue(const ASTNode& init, FunctionGenContext& c,
+                                                    bool declaredAnyRet) {
     const SemType* it = init.inferredType;
     if (!it || !dynamic_cast<const FuncSemType*>(it)) return "";
     const auto* f = dynamic_cast<const FuncSemType*>(it);
     if (!semTypeIsConcrete(f)) return "";   // 泛型上下文签名无法静态生成包装
     ErasedWrapSpec sp;
     sp.sig = f;
+    // bug-186：用户值化点要求「按声明类型 Any 构造」时，从 A1 特化的 inner 取出装箱源类型。
+    //   返回位不是 Any、或没有 inner（未经 bug-173 特化）⇒ 不置位（回退既有行为）。
+    if (declaredAnyRet && f->returnType) {
+        if (const auto* any = dynamic_cast<const AnySemType*>(f->returnType.get());
+            any && any->inner) {
+            sp.declaredAnyRet = true;
+            sp.boxRetInner = any->inner.get();
+        }
+    }
     if (auto* id = dynamic_cast<const Identifier*>(&init)) {
         if (declaredFunNames_.contains(id->name)) { sp.kind = 1; sp.fnCppName = id->name; }
         else if (registeredTypes_.contains(id->name)) { sp.kind = 2; sp.fnCppName = id->name; }
@@ -764,7 +796,7 @@ std::string CodeGenerator::genFnRefCallableObjValue(const ASTNode& init, Functio
                 sp.kind = 1;
                 sp.fnNs = mid->name;
                 sp.fnCppName = ma->member;
-                return genCallableObjValueWrap(sp);
+                return genCallableObjValueWrap(sp, &c);
             }
             if (importNsNames_.contains(mid->name)) {
                 for (const auto& imp : imports_) {
@@ -780,7 +812,7 @@ std::string CodeGenerator::genFnRefCallableObjValue(const ASTNode& init, Functio
                     } else {
                         continue;
                     }
-                    return genCallableObjValueWrap(sp);
+                    return genCallableObjValueWrap(sp, &c);
                 }
                 // 别名命名空间但该成员不是导出函数/构造（类型名 / 拼错）→ 保持原样：
                 // 交给下游（genMemberAccess / Sema）的既有报错面，不在本函数造二次语义。
@@ -802,7 +834,7 @@ std::string CodeGenerator::genFnRefCallableObjValue(const ASTNode& init, Functio
     } else {
         return "";
     }
-    return genCallableObjValueWrap(sp);
+    return genCallableObjValueWrap(sp, &c);
 }
 
 // genErasedInitValue — CallableErased* 目标（let c: Callable = ... / c = ... / 实参/列表
@@ -888,13 +920,13 @@ std::string CodeGenerator::genErasedInitValue(const ASTNode& init,
         if (auto* id = dynamic_cast<const Identifier*>(&init)) {
             if (declaredFunNames_.contains(id->name)) {
                 sp.kind = 1; sp.fnCppName = id->name;
-                sp.expr = genCallableObjValueWrap(sp);
+                sp.expr = genCallableObjValueWrap(sp, &c);
                 sp.kind = 0;
                 return genErasedWrap(sp);
             }
             if (registeredTypes_.contains(id->name)) {
                 sp.kind = 2; sp.fnCppName = id->name;
-                sp.expr = genCallableObjValueWrap(sp);
+                sp.expr = genCallableObjValueWrap(sp, &c);
                 sp.kind = 0;
                 return genErasedWrap(sp);
             }
@@ -934,7 +966,7 @@ std::string CodeGenerator::genErasedInitValue(const ASTNode& init,
                     sp.expr = genExpr(*ma->object, false, c);
                     sp.recvCppType = recordCppName(ro->canonicalName) + "*";
                     sp.member = ma->member;
-                    sp.expr = genCallableObjValueWrap(sp);
+                    sp.expr = genCallableObjValueWrap(sp, &c);
                     sp.kind = 0;
                     return genErasedWrap(sp);
                 }

@@ -763,7 +763,7 @@ void CodeGenerator::genMethodDecl(std::ostream& h, std::ostream& cpp,
             callableObjVars_.insert(safeName(p.name));
     }
 
-    // bug-173：方法位不做 A1 返回位特化（理由见 methodSignature 同位处注释）
+    // bug-173：方法位不做 A1 返回位特化（理由见 genMethodDecl 同位处注释）
     std::string retType = decl.returnType ? mapType(*decl.returnType) : "void";
     // plan12 对称（对照 funSignature）：返回泛型函数类型别名（如 Mapper<A,U>）或
     // 直接写泛型函数类型（fun(U,T)->U，且含"未在方法模板参数中的闭包自身泛型"）→

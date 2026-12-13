@@ -214,7 +214,19 @@ std::vector<std::unique_ptr<ASTNode>> Parser::parseMountPrefixes() {
         // feature-21 Phase 3（L1）：`#f<int>(...)` —— '<' 同样按编译期调用入口解析；
         // 类型实参前瞻不成立时 parseHashCallAfterHash 按裸名返回且不消费 '<'
         //（与下方裸名分支同结果，`#x < 5` 行为不变）。
-        else if (t2 == TokType::Less)   out.push_back(parseHashCallAfterHash());
+        //
+        // bug-185（外审 B，批 7）：`<...>` 后跟 `{` 的情形是**泛型 `#type` 的构造带显式
+        // 类型实参**（`#Container<int>{ value = 5 }`）。**复用 bug-51 已有的
+        // lookaheadTypeArgsBeforeRecord()**（它只认 `'>'` 后 `{ Ident =` / `{}`，正是
+        // `#Tag{ field = ... }` 的形态），不另写一套前瞻 —— 两套前瞻以后必然漂移。
+        // 两条前瞻都不成立 ⇒ 仍走 parseHashCallAfterHash 的裸名路径（不消费 '<'）。
+        else if (t2 == TokType::Less) {
+            // 偏移 2：currentIdx_ 指向 `#`，`<` 在 +2。
+            if (lookaheadTypeArgsBeforeRecord(/*ltOffset=*/2))
+                out.push_back(parseMetaConstructAfterHash());
+            else
+                out.push_back(parseHashCallAfterHash());
+        }
         else if (t2 != TokType::Dot)    out.push_back(parseMetaValueRefAfterHash()); // 裸名（D2）
         else break;   // #name.member：交给 parseHashDecl 报错
     }
@@ -244,6 +256,18 @@ std::unique_ptr<ASTNode> Parser::parseMetaConstructAfterHash() {
     auto n = std::make_unique<MetaConstructExpr>();
     setNodePos(n.get(), hashTok);
     n->typeName = nameTok.lexeme;
+    // bug-185（外审 B，批 7）：可选显式类型实参 `#Container<int>{ value = 5 }`。
+    //   调用方（parseMountPrefixes 的 `Less` 分支）已用 **lookaheadTypeArgsBeforeRecord()**
+    //   确认 `'<' 后是类型列表、以 '>' 收尾且紧跟 '{'`，故此处可放心消费。
+    //   前瞻不成立时调用方根本不进本函数（走 parseHashCallAfterHash 的裸名路径）
+    //   ⇒ `#x < 5` 的比较语义逐字不变。
+    if (check(TokType::Less)) {
+        advance(); // '<'
+        do {
+            n->typeArgs.push_back(parseType());
+        } while (match(TokType::Comma));
+        consume(TokType::Greater, "expected '>' after type arguments");
+    }
     consume(TokType::LBrace, "expected '{' after metadata type name");
     if (!check(TokType::RBrace)) {
         do {

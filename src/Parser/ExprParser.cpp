@@ -519,8 +519,16 @@ std::unique_ptr<ASTNode> Parser::parseHashExpr() {
         return parseMetaSuffix(parseHashCallAfterHash(), hashTok);        // #f(...)
     // feature-21 Phase 3（L1）：`#f<int>(...)` —— 类型实参前瞻不成立时
     // parseHashCallAfterHash 按裸名返回且不消费 '<'（`#x < 5` 行为不变）
-    if (peekAt(1).type == TokType::Identifier && peekAt(2).type == TokType::Less)
+    //
+    // bug-185（外审 B，批 7）：`<...>` 后跟 `{` 的情形是**泛型 `#type` 的构造带显式
+    // 类型实参**（`#Container<int>{ value = 5 }`）。**复用** lookaheadTypeArgsBeforeRecord
+    // （偏移 2：currentIdx_ 在 `#`，`<` 在 +2），不另写一套前瞻
+    // ⇒ 两条前瞻都不成立时仍走原裸名路径（`#x < 5` 逐字不变）。
+    if (peekAt(1).type == TokType::Identifier && peekAt(2).type == TokType::Less) {
+        if (lookaheadTypeArgsBeforeRecord(/*ltOffset=*/2))
+            return parseMetaSuffix(parseMetaConstructAfterHash(), hashTok);
         return parseMetaSuffix(parseHashCallAfterHash(), hashTok);
+    }
 
     if (peekAt(1).type == TokType::Identifier || isKeywordIdent(peekAt(1).type)) {
         advance(); // '#'
@@ -628,14 +636,15 @@ bool Parser::lookaheadTypeArgsBeforeCall() const {
     return false;
 }
 
-bool Parser::lookaheadTypeArgsBeforeRecord() const {
+bool Parser::lookaheadTypeArgsBeforeRecord(std::size_t ltOffset) const {
     // bug-51：`Box<int> { value = 7 }` record 字面量形态（N2 的 lookaheadTypeArgsBeforeCall
-    // 只认 `>` 后 `(`）。调用方已确认 peek() 是 '<'（currentIdx_ 指向 '<'）。跳过 '<'
-    // 后逐个类型实参，必须以 '>' 收尾且紧跟 `{ Ident =` / `{}` 才判定为 record 字面量
-    // 显式类型实参；任何其他 token 都判定为比较运算（交给 parseComparison）。语句头
-    // 抑制下恒 false（`{` 属语句体，与既有具名 record 分支判据一致）。
+    // 只认 `>` 后 `(`）。`ltOffset` 指出 `<` 相对 currentIdx_ 的偏移（0 = 当前即 `<`；
+    // 语句位 `#X<...>{...}` 的 currentIdx_ 在 `#` ⇒ 调用方传 2）。跳过 `<` 后逐个类型实参，
+    // 必须以 '>' 收尾且紧跟 `{ Ident =` / `{}` 才判定为 record 字面量显式类型实参；
+    // 任何其他 token 都判定为比较运算（交给 parseComparison）。语句头抑制下恒 false
+    // （`{` 属语句体，与既有具名 record 分支判据一致）。
     if (inStmtHeaderExpr_) return false;
-    size_t i = currentIdx_ + 1;  // 跳过 '<'
+    size_t i = currentIdx_ + ltOffset + 1;  // 跳过 '<'
     while (i < tokens_.size()) {
         if (!skipTypeTokens(i)) return false;
         if (i >= tokens_.size()) return false;
