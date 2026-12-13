@@ -227,6 +227,19 @@ std::string CodeGenerator::genOptionalBoxIIFE(const std::string& elemCpp,
         // make_variant 装箱；值已是 union（如 some(u)，u: Iterator<int>|None）保持单层
         std::string ubox = genUnionBoxingImpl(variantTypes, initExpr, isCoroutine, c);
         valueExpr = ubox.empty() ? genExpr(initExpr, isCoroutine, c) : ubox;
+    } else if (elemCpp == "aura_rt::reflect::Any") {
+        // ============================================================
+        // bug-183（批 6）：元素是**动态 Any**（`Optional<Any>` / `[Optional<Any>]` 的元素位）
+        //   ⇒ `make_optional<aura_rt::reflect::Any>(裸值)` 坏 C++：
+        //   g++ `could not convert '_ox0' from 'int' to 'aura_rt::reflect::Any'`。
+        //   目标元素类型由上下文写死为 `Any` ⇒ **没有 A1 特化可依赖**，必须在使用点装箱。
+        //   复用 `genAnyParamBoxing` 的「剥嵌套 Any / 动态 Any 透传」判据（同一装箱通道，
+        //   最终落到 genAnyBoxing），本处只补「目标元素位 = 动态 Any」这一缺失入口。
+        //   ⚠️ 值本身已是动态 Any（`some(<Any 变量>)`）⇒ boxed 为空 ⇒ 原样透传（防双层装箱）。
+        // ============================================================
+        const std::string raw = genExpr(initExpr, isCoroutine, c);
+        std::string boxed = genAnyParamBoxing(elemCpp, initExpr, raw, c);
+        valueExpr = boxed.empty() ? raw : boxed;
     } else {
         valueExpr = genExpr(initExpr, isCoroutine, c);
     }
@@ -247,8 +260,13 @@ std::string CodeGenerator::genOptionalBoxIIFE(const std::string& elemCpp,
     const bool g2 = true;   // S9-C7: 旧轨已删，G2 恒生效
     const std::string ohUse = g2 ? ov : (oh + ".get()");
     if (heap) {
+        // bug-183：元素是动态 **Any 值**（不是指针）时，真正的 GC 指针只活在 `v.p` 里
+        //   ⇒ 根化必须指向 `&_ox.v.p`；指向整个 Any 的地址 GC 读不到（与
+        //   genAnyElemListExpr 的元素根化同款契约）。旧轨已删（g2 恒真），不额外加分支。
+        const bool anyVal = (elemCpp == "aura_rt::reflect::Any");
         if (g2)
-            oss << "    _rf_" << currentFrameId_ << ".add((aura_rt::GcObject**)&" << ov << ");\n";
+            oss << "    _rf_" << currentFrameId_ << ".add((aura_rt::GcObject**)&" << ov
+                << (anyVal ? ".v.p" : "") << ");\n";
         else
             oss << "    aura_rt::GcRootHandle<decltype(" << ov << ")> " << oh
                 << "(" << ov << ");\n";

@@ -495,6 +495,33 @@ std::string CodeGenerator::receiverThisSourceExpr(const FunctionGenContext& c) c
 // ============================================================
 
 std::string CodeGenerator::genListExpr(const ListExpr& e, bool isCoroutine, FunctionGenContext& c) {
+    // ============================================================
+    // bug-183（批 6）：**字面量被推断为「元素是动态 Any 的列表」** ⇒ 目标 C++ 类型
+    //   就是 `aura_rt::Array<aura_rt::reflect::Any>*`，而本函数的通用路径
+    //   （`Array<T>::make(n)` + `append(元素原样)`）**不装箱** ⇒
+    //   g++ `cannot convert 'int' to 'aura_rt::reflect::Any'`。
+    //   命中范围（原先一个都没接）：**返回位**（`fun f() -> [Any] { return [21] }`）、
+    //   **record 字段位**（`{ xs = [21] }`）、**嵌套内层**（`[[21]]` 的内层）、
+    //   **`Optional<[Any]>` 的值**（`some([21])`）—— 这些位置的元素类型都由上下文
+    //   写死为 `[Any]`，**没有 A1 可依赖**，必然需要装箱却无人做。
+    //   ⚠️ **不命中** `let a: [Any] = [21]`：A1 声明点特化把 `[21]` 的 inferredType
+    //      推成 `[int]` ⇒ 仍走通用路径（零成本契约，#9 的「通过」是对的，不许改）。
+    //   ⚠️ 实参位的 4 个调用点已在 ExprCall/ExprMethodCall 里**直接**调
+    //      genAnyElemListExpr，根本进不到本函数 ⇒ 不受影响。
+    //   装箱单元复用 `genAnyElemListExpr`（逐元素 genAnyBoxing + 帧槽根化），
+    //   **不另造装箱发射**（与 bug-181 / bug-174 同一套单元）。
+    // ============================================================
+    if (e.inferredType) {
+        if (const auto* lt = dynamic_cast<const ListSemType*>(e.inferredType)) {
+            if (const auto* anyElem = dynamic_cast<const AnySemType*>(lt->elementType.get());
+                anyElem && !anyElem->inner) {
+                if (std::string boxedList = genAnyElemListExpr(e, isCoroutine, c);
+                    !boxedList.empty())
+                    return boxedList;
+            }
+        }
+    }
+
     // #13：识别 Optional 元素列表（折叠 union `T|None` → OptionalSemType / 显式
     // `Optional<T>` 注解 → GenericSemType{name=="Optional"}）。元素 C++ 名经
     // optionalElemCppName 提取（record 元素统一补 *），列表元素类型为

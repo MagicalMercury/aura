@@ -114,6 +114,15 @@ tags:
 6. **`ops == false` 的裸块不得开新层**：裸块的声明提升到外层 C++ 作用域，若开新层会让
    「内层与外层同名」漏判、又让「本该同层」误判。
 
+7. **通则（Lead 批 6 点出，后续批次通用）：凡是用 `decl.name` / `id->name` 等
+   Aura 原名直接拼 C++ 文本的地方，都是改名机制的漏网口。**
+   本次实测的 `ExprAccess.cpp` 字符串 append 优化只是**一例** —— 这类「旁路优化」为了
+   少一次 AST 分派，跳过 `genIdentifier` 自己拼名字，于是声明侧改了名、引用侧没改。
+   **自查方式**：改完 `declareCgName` 的声明点后，用
+   `grep -n 'safeName(\w*->name)\|targetId->name\|leftId->name\|decl\.name' src/CodeGen/*.cpp`
+   把每一处**拼接 C++ 文本**的地方过一遍，判断它是否需要 `resolveCgName`。
+   L1/L2 改 `ExprClosureArgs`（thunk 捕获面）时同样按此条自查。
+
 ## 5. 验证
 
 **功能（6 条，全绿）**
