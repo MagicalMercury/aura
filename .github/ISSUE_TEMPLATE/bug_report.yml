@@ -1,0 +1,168 @@
+name: 缺陷报告（Bug）
+description: 报告一个缺陷（对应 issues/format/Bug_Format.md）
+title: "[Bug] "
+labels:
+  - bug
+body:
+  # ---------- 元数据（必填） ----------
+  - type: markdown
+    attributes:
+      value: |
+        ## 元数据
+        以下字段对应 `issues/format/Bug_Format.md` 的 frontmatter，除注明选填外均为必填。
+
+  - type: input
+    id: module
+    attributes:
+      label: 模块（module）
+      description: 缺陷所在的模块，如 Sema / CodeGen / Parser / Runtime / Module / CompileTime / 其他
+      placeholder: "Sema"
+    validations:
+      required: true
+
+  - type: dropdown
+    id: severity
+    attributes:
+      label: 严重程度（severity）
+      options:
+        - critical
+        - high
+        - medium
+        - low
+    validations:
+      required: true
+
+  - type: dropdown
+    id: status
+    attributes:
+      label: 状态（status）
+      description: 新提交的缺陷通常为 pending_fix
+      options:
+        - pending_fix
+        - researching
+        - needs_review
+        - fixed
+      default: 0
+    validations:
+      required: true
+
+  - type: input
+    id: discover_date
+    attributes:
+      label: 发现日期（discover_date）
+      description: 格式 YYYY-MM-DD
+      placeholder: "2026-12-13"
+    validations:
+      required: true
+
+  - type: input
+    id: sub_module
+    attributes:
+      label: 子模块（sub_module，选填）
+      placeholder: "Checker / ExprInfer"
+    validations:
+      required: false
+
+  - type: input
+    id: related_issues
+    attributes:
+      label: 关联缺陷/特性（related_issues，选填）
+      description: 多个用逗号分隔，如 "#648, #649"
+    validations:
+      required: false
+
+  - type: input
+    id: tags
+    attributes:
+      label: 标签（tags，选填）
+      description: 多个用逗号分隔
+      placeholder: "spawn, coroutine, args_binding"
+    validations:
+      required: false
+
+  # ---------- 正文 ----------
+  - type: input
+    id: summary
+    attributes:
+      label: 一句话摘要
+      description: 用一句话说清发生了什么
+      placeholder: "Sema 层对闭包显式实参完全缺失校验，导致坏 C++"
+    validations:
+      required: true
+
+  - type: textarea
+    id: background
+    attributes:
+      label: 1. 调研背景与发现
+      description: 发现时间、触发场景、影响范围
+      placeholder: |
+        - 发现时间：YYYY-MM-DD
+        - 触发场景：在什么测试或业务场景下发现
+        - 影响范围：影响了哪些功能路径
+    validations:
+      required: true
+
+  - type: textarea
+    id: root_cause
+    attributes:
+      label: 2. 根因分析（Root Cause Analysis）
+      description: 关键链条 = 文件路径 + 行号 + 核心逻辑
+      placeholder: |
+        ### 2.1 代码路径追踪
+        - Parser 端：`文件路径:行号` - 解析逻辑
+        - Sema 主根因：`文件路径:行号` - 核心漏洞点
+        - CodeGen 路径：`文件路径:行号` - 如何消费错误状态导致坏 C++
+        ### 2.2 关键逻辑细节
+        - 时机问题 / 设计意图（引用注释）
+    validations:
+      required: true
+
+  - type: textarea
+    id: scope
+    attributes:
+      label: 3. 影响范围（Scope）
+      description: 受影响的全部路径 + 不受影响路径（防误伤）
+    validations:
+      required: true
+
+  - type: textarea
+    id: repro
+    attributes:
+      label: 4. 实测复现矩阵（Validation Matrix）
+      description: 最后一列用 Emoji 标注状态（✅/❌/⚠️）
+      placeholder: |
+        | 测试文件 | 测试场景描述 | 预期结果（修复后） | 当前实际结果（修复前） | 状态/备注 |
+        | :--- | :--- | :--- | :--- | :--- |
+        | `repro_xxx.aura` | 场景 | 预期 | 实际 | ❌ |
+        | `control_xxx_ok.aura` | 对照组 | 编译通过 | 编译通过 | ✅ |
+    validations:
+      required: true
+
+  - type: textarea
+    id: fix_plan
+    attributes:
+      label: 5. 修复方案（Fix Plan）
+      placeholder: |
+        - 修复位置：`src/...`（在 LXXX 前插入）
+        - 修复逻辑：1. ... 2. ...
+        - 配套修复 / 关联缺陷
+    validations:
+      required: true
+
+  - type: textarea
+    id: regression
+    attributes:
+      label: 6. 回归验证清单（Regression Checklist）
+      placeholder: |
+        - [ ] 控制用例保持编译通过
+        - [ ] `used/1-6.aura` 全量回归通过
+    validations:
+      required: true
+
+  - type: textarea
+    id: resources
+    attributes:
+      label: 7. 附加资源与产物
+      description: 复现目录、留存产物（.gen.cpp / 日志等）
+    validations:
+      required: false

@@ -1,0 +1,2 @@
+# 关闭空白 issue：强制用户先选择「缺陷报告」或「特性/任务」模板
+blank_issues_enabled: false
