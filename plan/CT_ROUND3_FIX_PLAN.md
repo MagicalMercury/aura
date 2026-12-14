@@ -779,6 +779,33 @@ IOCP 相关声明全部留在 `win_iocp.h`（仍受 `_WIN32` 保护）。
 4. ⚠️ **Linux 的真判据本机无法执行**（本机是 Windows）：需外部机
    `cmake -S runtime -B runtime/build && cmake --build runtime/build` 通过。
 
+#### A1 实施记录（2026-12-14，commit `774bf60`）
+
+**已改**：`runtime/builtin/io.cpp:14-19` —— `#include "../event_loop.h"` 移出 `#ifdef _WIN32`。
+
+**同类核查（业主指示「修的时候顺便查查同类 bug」）**：
+
+| 面 | 扫描方法 | 结果 |
+| :-- | :-- | :-- |
+| **include 条件化** | `grep -rn "win_iocp.h\|event_loop.h" runtime/` 逐个看守卫位置 | ✅ **只有 `io.cpp` 一个漏网**。`task.cpp:9-12` 已正确（`win_iocp.h` 在 `_WIN32` 内、`event_loop.h` 在块外）；`sync_context.h:19` 无条件包含；`win_iocp.h` 自身整个文件被 `#ifdef _WIN32` 包住（误包含也安全）；`runtime/CMakeLists.txt:71-77` 的平台源文件过滤正确（`if(WIN32)` 排 linux 那份，`else()` 排 win 那份） |
+| **`std::ranges` / `std::views` 的 include** | 全仓 30 个文件用到，逐个查 `<algorithm>`/`<ranges>` | ⚠️ **`src/CompileTime/AnnotatePass.cpp` 真缺**（见下方「连带发现」）；`StmtControl.cpp` 的 `std::views::iota` 是**生成的 C++ 字符串**、`builtin/iterator.h` 的是**注释** ⇒ 均不需 include |
+
+**连带发现（阻断验证，已就地修复但未提交）**：工作区存在 **33 个未提交的 clang-tidy 清理改动**
+（`src/CompileTime` 13 / `runtime` 11 / `src/AST` 4 等）。其中 `AnnotatePass.cpp` 被
+`modernize-use-ranges` 改写成 `std::ranges::any_of` + `std::views::keys`，**却没补
+`<algorithm>` / `<ranges>`** ⇒ `test/build` 编译直接失败（`'any_of' is not a member of 'std::ranges'`）。
+本鲸鱼娘补了这两个 include（`:18-19`）才跑通验证。**该文件其余 clang-tidy 改动仍留在工作区，未提交。**
+
+**验证结果**：
+
+| 判据 | 结果 |
+| :-- | :-- |
+| `cmake --build runtime/build` | ✅ 成功 |
+| `cmake --build test/build` | ✅ 162/162（补 include 后） |
+| `aura_tests` | ✅ **2111 / 2111 / 0**（与基线一致） |
+| 产物 md5（`scripts/_tmp/lead_md5_verify.py`） | ✅ **pass=17 / fail=5** —— 5 个 DRIFT 全部是 bug-192 box 插入的已知项（`c29bdb3c`/`de1d12ca`/`5d748eb9`/`aa4f1eb4`/`ef1ba766`），**A1 零漂移** |
+| Linux 构建 | ⏳ 需外部机 |
+
 ### 9.2 A2 —— 5.1 where 回归（**重设计**：AdapterRef trait）
 
 **原修法①②都不成立（复核报告 P0-1）**：
