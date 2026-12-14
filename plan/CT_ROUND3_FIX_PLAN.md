@@ -1058,4 +1058,22 @@ ld: undefined reference to `Circ::area()'
 | **C3**（9.5） | `TypeResolver.cpp:201-275`（union 分支先解析 + `equals` 去重 + 单成员归一化为该类型本身；`T\|None` 折叠与 P0 校验改用去重后列表；None 判定改 `NoneSemType`）+ `TypeMap.cpp:283-420`（**新增的 AST 侧同步**：`mapType` union 分支同样去重 + 单成员直返，`T\|None` 折叠看去重后串） | 多改 `TypeMap.cpp`（只改 Sema 不够，CodeGen AST 驱动仍出 `ValueVariant<int,int>`） |
 | **C4**（8.6） | `ExprCall.cpp:758-776/811-822/1037-1048`：`genCallExpr` 补参链新增「导出表 `params[].defaultExpr`」分支（非别名裸名，归属经 `importedSymbolNs` 核对；字面量与非字面量 `= mk()` 均可，后者靠 `importedSymbolNs` 限定）；导入默认实参保守按堆根化（clone 的 AST 不复制 `inferredType`） | 简报建议「默认值写进导出函数 C++ 头 + 仅字面量补参」：实测导出表已带 clone defaultExpr ⇒ 统一调用点补参、**不改任何头文件签名**（md5 零风险）；别名 `lib.fn(...)` 走既有 `crossDefaults_` 未动 |
 
+---
+
+## 13. 批 D 实施记录（2026-12-14，commit `de8a6f3`）
+
+> 全绿：`aura_tests` **2119/2119/0**（+8 新单测：D3 4 + D4 4）、`used/1-6` **6/6**、md5 `pass=7 fail=15`（**D4 预期漂移**，见下）。
+
+| 项 | 实际落点 | 偏差 / 裁定 |
+| :-- | :-- | :-- |
+| **D1**（5.2） | `StmtChecker.cpp:62-66`（`elementTypeHint` 顶层 `ErrorSemType` ⇒ `cannot infer expression type; add an explicit type annotation for the binding ...`；Optional 嵌套分支保留）；`StmtFlow.cpp:100-109`（`checkReturnStmt` 顶层 Error ⇒ `cannot infer the type of the returned expression` + 已声明返回类型） | ① 嵌套遮蔽（`let x = 1; if … { let x = x + 1 }`）**真根因独立**：`checkLetDecl` 先 define 占位符再推断初始化器（`StmtChecker.cpp:180-207`）⇒ 初始化器的 `x` 解析到自身占位符；按简报「不硬改」未修，**已登记 bug-208**。既有 4 处断言未改、全绿 |
+| **D2**（9.4） | `ExprInferMisc.cpp:740-779`（`isMatchExhaustive` 新增 Optional 分支：双形态 `OptionalSemType` / `GenericSemType{name=="Optional"}`；`None`/`_` 覆盖 None；类型模式/`_` 覆盖 Some） | 裁定：**Some/None 两变体都查**（只写 `None` 单臂也报 E014；与枚举/union 同口径）；常量臂不算覆盖整个 some。既有 9 个 Optional match 全绿、0 改断言 |
+| **D3**（9.11） | `channel.h:31`（include error.h）+ `:217-223`（`send_awaiter::await_ready` 的 `ch->closed_` 分支由 `return true` 改 `throw make_runtime_error("send on closed channel")`）；新增 `test/rt/test_channel_send_closed.cpp`（4 TEST：send-after-close / rendezvous / close 幂等 / close 后缓冲排空） | 对齐 `thread_channel.h:61-63` 与 `READMEs/11-concurrency.md:726`；一条 throw 覆盖全部 send 路径（协程 send 必先过 await_ready）。**首条单测已补** |
+| **D4**（8.11） | `runtime/logical_stack.h:83-143`（`g_callDepth` TLS 计数 + `kDefaultMaxCallDepth=100000` + `AURA_MAX_CALL_DEPTH` env 静态缓存 + `CallDepthGuard` + `throwStackOverflow` 声明）；`runtime/types.cpp:221-226` 定义（`make_runtime_error("stack overflow: call depth limit exceeded")`）；`DeclFun.cpp` 3 处（`genFunDecl`/`genMethodDecl`/`genConstructor`）+ **匿名帧 5 处**（`ExprClosureCallableObj.cpp:213`、`ExprClosureOldPath.cpp:270`、`StmtSpawn.cpp:93/:272`、`StmtSync.cpp:543`）无条件注入；`src/main.cpp:131-137` `linkStackFlag()`（**仅 `_WIN32`** 加 `-Wl,--stack,33554432`，Linux 为空串）+ `:374/:857` 两链接点；新增 `test/rt/test_call_depth_guard.cpp`（4 TEST）；`READMEs/10-error-handling.md` §10.5 | ① 抬栈 32MB：经 Lead 裁定保留（Windows 默认 2MB 下 ~15000 层即 0xC00000FD，不抬栈默认阈值 100000 无意义）。② 匿名帧原估 4 处、实测 **5 处**（spawn 有块/调用两形态）全部注入。③ 计深度 = 函数/方法/构造器 + 匿名帧入口（闭包 `__invoke` / F 域闭包 / spawn×2 / sync-for）。④ 实测（Windows、32MB）：`deep(50000)` 正常、`deep(100000/200000)` ⇒ RuntimeError；递归闭包 200000 层 ⇒ RuntimeError（修前 0xC00000FD）；env 阈值 5000 边界命中 |
+| **新登记** | [bug-208](../../issues/bugs/bug-208-let-initializer-resolves-own-placeholder.md)（嵌套遮蔽初始化器解析到自身占位符） | — |
+
+**md5 漂移说明**：D4 在每个函数/方法/构造器/匿名帧入口注入 `aura_rt::CallDepthGuard _cdg<N>/_cdga<N>;` 一行 ⇒ 含函数体的生成 `.impl` 全部漂移；`baseline.json` 未改（是否重设基线由业主定）。**本次 22 项中 15 项漂移**（含 D4 前既有的 5 项已知漂移：H1–H10 等 hazard 样本）。头文件 / meta 表 / `aura.meta.*` 不变。
+**遗留**：① Linux（8MB 默认栈）下默认阈值 100000 的余量未实测（可能未到阈值即栈溢出）；② `-G1`/`-s` 优化档的崩溃深度余量未实测；③ 计数点不含接口默认方法生成的 thunk/适配器（有调用必经过被调函数自身守卫）。
+
+
 
