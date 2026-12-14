@@ -20,7 +20,9 @@ sync {
 // 所有 spawn 任务完成后才继续
 ```
 
-`sync` 内**未被消费**的 future 若抛异常，编译器会驱动完全部 future、记录**首个**异常、并在块尾重新抛出它；其余异常仅记录到 stderr。由 `spawn` 启动的任务则是**首个异常即中断**（见 §3.5 的 (乙1) 语义）。
+`sync` 内**未被消费**的 future 若抛异常，编译器会驱动完全部 future、记录**首个**异常、并在块尾重新抛出它；其余异常仅记录到 stderr。
+
+`spawn` 启动的任务走的是**同一套**「驱动全部 → 记录首个 → 块尾重抛」路径：块内某个任务抛错时，**其余任务仍会跑完**，异常在 `sync` 块**末尾**才抛出，不会中断块内其他任务。
 
 未捕获错误在终止进程前会打印**逻辑调用栈**（`Unhandled error: [<kind>] <message>` 首行 + 逐帧 `  at <name> (<file>:<line>)`）；`sync` 块内「其余异常」的 stderr 记录形如 `[aura_rt] additional sync error` 后接该错误的栈帧。档位由环境变量 `AURA_ERR_STACK` 控制（`on` / `off` / `on:threshold=N`，默认 `on`），详见 `10-error-handling.md` 的「未捕获错误的诊断输出」。
 
@@ -285,6 +287,72 @@ add an 'io: Io' parameter to the enclosing function
 
 修法：给所在函数加 `io: Io` 形参，并把它列入 `spawn` 的参数列表。
 
+### 任务体的 `throws` 状态与异常去向
+
+`spawn` 的任务体**不是一个独立的 throws 作用域** —— 它继承**外层函数**的 throwing 上下文。外层函数没标 `throws` 时，任务体里连 `throw` 都写不进去：
+
+```aura
+fun worker(io: Io) {                                  // ← 没标 throws
+    sync {
+        spawn (io: Io) {
+            throw { kind = "b", message = "x" }       // ❌
+        }
+    }
+}
+```
+
+```
+error: 'throw' used in non-throwing function
+```
+
+调用 `throws` 函数也一样（缺 `!` 报 `E016`，带 `!` 报 `'!' used in non-throwing function`）。
+
+**异常路径是固定的**：
+
+```
+任务体 throw → 存进协程的 error_ → sync 块尾 co_await wait_all() 抛出 → 从「sync 所在的那个函数」抛出去
+```
+
+所以「外层函数要不要标 `throws`」取决于**这个异常有没有人接**：
+
+| 写法 | 结果 |
+|:---|:---|
+| `sync` 块外层**包 try** | 异常在函数内被接住 ⇒ 外层函数**不用**标 `throws` |
+| `sync` 块外层**不包 try** | 异常会冒出去 ⇒ 外层函数**必须**标 `throws` |
+
+```aura
+// 写法 1：整批兜底 —— 外层函数不用 throws
+fun worker(io: Io) {
+    try {
+        sync { spawn (io: Io) { throw { kind = "b", message = "x" } } }
+    } catch (e) {
+        io.println("batch failed: " + e.message)
+    }
+}
+
+// 写法 2：让调用者处理 —— 外层函数标 throws
+fun worker(io: Io) throws {
+    sync { spawn (io: Io) { throw { kind = "b", message = "x" } } }
+}
+fun main(io: Io) {
+    try { worker(io) } catch (e) { io.println("caught: " + e.message) }
+}
+
+// 写法 3：单任务隔离 —— try 写进任务体
+sync {
+    spawn (io: Io) {
+        try { risky() } catch (e) { io.println("this task failed: " + e.message) }
+    }
+}
+```
+
+> ⚠️ **`try { spawn … } catch` 不成立**：`spawn` 是语句，`try` 只包住「提交任务」这一步，
+> 任务体的抛出点在 `sync` 块尾，早已脱离该 `try` ⇒ catch 是**死代码**，错误反而逃逸到进程顶层。
+> 要处理某一个任务的失败，**必须把 `try` 写进任务体**（写法 3）。
+>
+> ⚠️ `spawn (params) throws { … }` **不是合法语法** —— 任务体没有自己的 `throws` 位。
+
+
 ### `sync` 块内的协程调用 = 隐式 future
 
 在 `sync` 块内直接调用协程函数，不会立即等待；它启动一个**隐式 future**，直到该值被**消费**时才等待。因此多个协程调用会先全部启动，再按消费顺序等待：
@@ -312,6 +380,10 @@ sync {
 ```
 
 ⚠️ 注意：把 future 赋值给新变量（如 `let t2 = t`）会在该处**立即消费**它（编译器就地求值并解包为真正的值），因此别名不再是"延迟句柄"。
+
+⚠️ **已知缺陷（bug-203）**：future 在使用点被消费、且该处的异常被 `try` 接住之后，
+`sync` 块尾的驱动仍会对它**再 `co_await` 一次** ⇒ 同一次失败被上报**两次**，
+第二次越过该 `try` 冒到块外。（若使用点**不**包 `try`，异常当场穿出块体，只报一次。）
 
 ### `sync thread` 块内的额外约束
 
