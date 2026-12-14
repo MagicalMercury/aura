@@ -75,6 +75,10 @@ std::unique_ptr<ASTNode> Parser::parseConditional() {
 }
 
 std::unique_ptr<ASTNode> Parser::parsePipe() {
+    // 批 B（B4，2026-12-14）裁定 (b)：`|>` **语法已解析、语义未实现** ——
+    //   Parser 保留本函数（`PipeExpr` 节点仍产出，供 Sema 给出明确诊断）；
+    //   Sema 的 `inferPipe` 对 `PipeExpr` 直接报 `'|>' is not supported yet`。
+    //   不要在这里删语法：删掉会退化成解析错误、丢失清晰文案。
     auto left = parseOr();
 
     if (!left) return nullptr;

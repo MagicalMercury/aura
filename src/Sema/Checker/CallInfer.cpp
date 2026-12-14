@@ -150,6 +150,38 @@ std::unique_ptr<SemType> SemAnalyzer::inferCall(const CallExpr& e,
                           "'Stringer' (got '" + argT->toString() + "')");
                 }
             }
+            // ============================================================
+            // 批 B（B2，2026-12-14）：`int()` / `float()` 的**实参只收 string**。
+            // ------------------------------------------------------------
+            // 此前本分支对内置函数**零实参类型校验** ⇒ `int(42)` 零诊断通过，
+            // CodeGen 发 `aura_rt::string_to_int(42, 10)` ⇒ **g++ 坏 C++**
+            // （不是运行期错）：`invalid conversion from 'int' to 'GcString*'`。
+            // 形参（builtins/builtin.aurai:16-17）：
+            //   int(s: string, base: int = 10) throws -> int
+            //   float(s: string) throws -> float
+            // 放行清单（与 str 校验同口径，防误伤泛型体）：
+            //   · ErrorSemType —— 已有诊断不叠加
+            //   · 无 inferredType —— 防御（推断失败不级联）
+            //   · 未绑定 GenericSemType{resolvedName=""} —— 泛型体内的 T 实例化后才知
+            // `int(s, base)` 的 **base 位（args[1]）不查**：那是进制，不是被转换值。
+            // ============================================================
+            if ((fn->name == "int" || fn->name == "float") && !e.args.empty() && e.args[0]
+                && e.args[0]->inferredType) {
+                const SemType* argT = e.args[0]->inferredType;
+                bool accepts = false;
+                if (dynamic_cast<const ErrorSemType*>(argT)) {
+                    accepts = true;
+                } else if (auto* p = dynamic_cast<const PrimSemType*>(argT)) {
+                    accepts = (p->kind == PrimSemType::String);
+                } else if (auto* g = dynamic_cast<const GenericSemType*>(argT)) {
+                    accepts = g->resolvedName.empty();
+                }
+                if (!accepts) {
+                    error(*e.args[0],
+                          "'" + fn->name + "' expects a 'string' argument (got '"
+                              + argT->toString() + "')");
+                }
+            }
             // some(v)/none()：Optional 构造（T 从实参 / 未知，返回 Optional）
             if (fn->name == "some") {
                 auto ot = OptionalSemType::make(

@@ -743,6 +743,13 @@ private:
     // 只读访问器：set → vector 的改动收敛到一处（消费者统一走这两个入口）
     bool hasIface(const std::string& recKey, std::string_view iface) const {
         auto it = recordImplIfaces_.find(recKey);
+        if (it == recordImplIfaces_.end()) {
+            // 批 B（B3，2026-12-14）：泛型规范名（`Box<T>` / `Box<int>`）→ 按**基名**回退。
+            //   键 = 声明期基名（DeclChecker 收集 impl 时用 `t->name`）；B3 让含未绑定形参
+            //   的 canonicalName 也落盘为 `Box<T>`，不回退会让 `hasIface(Box<T>, …)` miss。
+            if (const auto lt = recKey.find('<'); lt != std::string::npos)
+                it = recordImplIfaces_.find(recKey.substr(0, lt));
+        }
         if (it == recordImplIfaces_.end()) return false;
         // bug-147 遗留（接口类型名·L2）/ bug-148：接口身份的**模块段必须对齐**。
         //   `ImplRec::iface` 恒为**声明侧裸名**（ImplRec.h:15 契约：「裸名，如 Iterator」，
@@ -789,6 +796,11 @@ private:
     }
     const std::vector<ImplRec>* implsOf(const std::string& recKey) const {
         auto it = recordImplIfaces_.find(recKey);
+        if (it == recordImplIfaces_.end()) {
+            // 批 B（B3）：泛型规范名按基名回退（同 hasIface）
+            if (const auto lt = recKey.find('<'); lt != std::string::npos)
+                it = recordImplIfaces_.find(recKey.substr(0, lt));
+        }
         return it == recordImplIfaces_.end() ? nullptr : &it->second;
     }
     // 显式 impl 完整性验证：record 声明 impl 接口 → 接口所有非默认方法必须已实现

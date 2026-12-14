@@ -301,8 +301,18 @@ void SemAnalyzer::materializeCanonicalName(
         fullName.reserve(fullName.size() + n.typeArgs.size() * 16);
         for (size_t i = 0; i < n.typeArgs.size(); ++i) {
             if (i > 0) fullName += ", ";
-            if (dynamic_cast<const GenericTypeRef*>(n.typeArgs[i].get())) {
-                allConcrete = false; break;
+            if (auto* g = dynamic_cast<const GenericTypeRef*>(n.typeArgs[i].get())) {
+                // 批 B（B3，2026-12-14）：泛型形参实参（如 `Box<T>` 的 `T`）**不能 break**。
+                //   原先遇 GenericTypeRef 即 break ⇒ allConcrete=false ⇒ 不写 canonicalName
+                //   ⇒ 保留裸基名 `Box`；泛型函数体内字面量 `{ value = v }` 于是生成
+                //   `gc_alloc<Box>(&Box::_desc)` ⇒ g++ `'template<class T> struct Box'
+                //   used without template arguments`（坏 C++）。
+                //   改为把形参名原样追加（`Box<T>`），与声明侧 `Box<T>*` 对齐；
+                //   `sealSelfRefs` 仍只在全具体时调用（泛型自引用另有 GenericSubstitution
+                //   路径，不在本批改）。
+                allConcrete = false;
+                fullName += g->name;
+                continue;
             }
             // bug-17：实参统一走 semTypeToCppName(resolveType(...))——与 substitute
             // 实例化路径（GenericSubstitution.cpp:95 semTypeToCppName 补 *）及 CodeGen
@@ -313,8 +323,10 @@ void SemAnalyzer::materializeCanonicalName(
             fullName += semTypeToCppName(*resolveType(*n.typeArgs[i]));
         }
         fullName += ">";
+        // 批 B（B3）：含未绑定形参也落盘 canonicalName（`Box<T>`）——否则字面量丢实参；
+        //   `sealSelfRefs` 保持「仅全具体」原判据（不改变泛型自引用语义）。
+        rec->canonicalName = fullName;
         if (allConcrete) {
-            rec->canonicalName = fullName;
             sealSelfRefs(result, n.name, fullName);
         }
         return;

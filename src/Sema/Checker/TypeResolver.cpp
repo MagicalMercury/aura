@@ -124,11 +124,49 @@ std::unique_ptr<SemType> SemAnalyzer::resolveType(const TypeExpr& astType) {
         //      `DeclFun.cpp:154` 读形参标注的 `inferredType`）。
         //   ⚠️ 只写符号表持有的指针（`sym->type.get()`）：`result` 是 caller 拥有的克隆，
         //      写它会在 CodeGen 期悬垂（`TypeDecl::inferredType` 的先例同理，写 `existing->type`）。
-        if (dynamic_cast<const EnumSemType*>(result.get())) {
+        // 批 B（B1，2026-12-14）：回填**推广到「导入」Record / Interface**。
+        //   导入的 record / interface 不在本单元的 `program.decls` 里 ⇒ CodeGen 的
+        //   `registeredTypes_` / `interfaceNames_`（只收本模块）判断不到 ⇒
+        //   `DeclTParams.cpp` 会把签名里的它们当**泛型形参**（实测伪
+        //   `template<class Ifacy, class Rec> use(...)`）。
+        //   回填后 DeclTParams 的 `dynamic_cast<RecordSemType/InterfaceSemType>(inferredType)`
+        //   能认出「这是已知类型、不是形参」。
+        //   ⚠️ 只写符号表持有的指针（同下方 enum 的注释：写 `result` 克隆会悬垂）。
+        //   🔴 收窄（Lead 复核，2026-12-14）：**仅导入符号回填**（`esym->isImported`）——
+        //      本地类型零行为变化（因形参 inferredType 会进入 metadata 物化判定：
+        //      `CodeGen.cpp:1001-1005` 的既有契约是「Sema 不把**形参** TypeExpr 的解析结果
+        //      写回 inferredType」；本地 record（`esym->type` 非空、`isImported==false`）
+        //      回填后 `semTypeOfDeclType` 物化成功 ⇒ prune 护栏前提被破坏 ⇒
+        //      `CodeGenMeta.PruneDropsSymbolWithoutThunk` / `Meta.PruneKeepsFrameNumbering`
+        //      转红）。本地 record/interface 在 `DeclTParams.cpp:69` 已由
+        //      `registeredTypes_` / `interfaceNames_` 排除，本就不需要这半边回填。
+        //      enum 分支保持历史行为（本地/导入都回填，**不动**）。
+        const bool resultIsEnum = dynamic_cast<const EnumSemType*>(result.get()) != nullptr;
+        if (resultIsEnum
+            || dynamic_cast<const RecordSemType*>(result.get())
+            || dynamic_cast<const InterfaceSemType*>(result.get())) {
             auto* esym = symtab_.lookup(fullName);
-            if (esym && esym->type) {
-                if (auto* src = dynamic_cast<const EnumSemType*>(esym->type.get()))
+            const bool importedOnly = !resultIsEnum && esym && esym->isImported;
+            if (esym && esym->type && (resultIsEnum || importedOnly)) {
+                const SemType* src = esym->type.get();
+                const bool sameKind = resultIsEnum
+                    ? dynamic_cast<const EnumSemType*>(src) != nullptr
+                    : (dynamic_cast<const RecordSemType*>(src) != nullptr
+                       || dynamic_cast<const InterfaceSemType*>(src) != nullptr);
+                if (sameKind)
                     const_cast<NamedType*>(n)->inferredType = src;
+            } else if (importedOnly && esym->kind == SymKind::Interface) {
+                // 批 B（B1，2026-12-14）：**interface 符号的 `type` 恒为空**（bug-147 约定：
+                //   接口由 resolveNamedType 现场构造 InterfaceSemType，不挂在符号上；
+                //   SemAnalyzer.cpp:325 / SemAnalyzer.cpp:521 两条注释明确此约定）⇒
+                //   上面的 `esym->type` 分支对 interface 永远落空，`inferredType` 回填失败，
+                //   DeclTParams 仍把签名里的导入 interface 当泛型形参
+                //   （实测 `template<class Ifacy> use(Rec*, Ifacy)`）。
+                //   这里用既有保活容器 `typeStore_` 存一份 clone 并回填指针（与 BodyChecker
+                //   P1-2 的 returnType->inferredType 同款保活口径；不写 result 克隆本身，
+                //   它随后会被 move 走）。`importedOnly` 保证**只动导入的** interface。
+                typeStore_.push_back(result->clone());
+                const_cast<NamedType*>(n)->inferredType = typeStore_.back().get();
             }
         }
         return result;

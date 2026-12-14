@@ -336,7 +336,13 @@ TEST(SemaFunType, PipeChain) {
         " fun dbl(a: int) -> int { return a * 2 }"
         " fun main(io: Io) { let x = 1 |> inc |> dbl }",
         diag);
-    EXPECT_FALSE(diag.hasErrors());
+    // 批 B（B4，2026-12-14）裁定 (b)：`|>` 语义未实现 ⇒ Sema 明确拒绝。
+    //   旧预期「无错」已过时（测试名沿用历史名；只改预期，不改被测输入）。
+    EXPECT_TRUE(diag.hasErrors());
+    bool pipeDiag = false;
+    for (const auto& d : diag.diagnostics())
+        if (d.message.find("'|>' is not supported") != std::string::npos) { pipeDiag = true; break; }
+    EXPECT_TRUE(pipeDiag);
 }
 
 TEST(SemaFunType, UnionReturnAssign) {

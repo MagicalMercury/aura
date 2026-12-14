@@ -181,7 +181,27 @@ void SemAnalyzer::checkThrowStmt(const ThrowStmt& stmt) {
             for (auto& f : rec->fields)
                 if (f.value) (void)inferExpr(*f.value);
         } else {
-            (void)inferExpr(*stmt.expr);
+            auto argTy = inferExpr(*stmt.expr);
+            // 批 B（B5，2026-12-14）：throw 操作数必须是 **Error**。
+            //   不能要求「RecordExpr 字面量」：`throw e`（catch 变量 / rethrow）合法
+            //   （test_codegen_frames_p4a C11 有断言）。Sema 里 Error 的载体 = ErrorSemType
+            //   （checkTryCatchStmt 的 catch 变量就是它；`Error` 标注 resolveNamedType 未命中
+            //   也落 ErrorSemType）⇒ 判据 = argTy 为 ErrorSemType；另放行未绑定泛型
+            //   （泛型体内 T 实例化后才知）与推断失败（无类型，防御）。
+            //   修前 `throw "err"` 零诊断放行 → CodeGen 生成 `auto _e = intern_string("err");
+            //   if (_e.file == nullptr) … throw _e;` ⇒ GcString* 无 .file ⇒ g++ 坏 C++。
+            bool isError = false;
+            if (!argTy) {
+                isError = true;                                  // 防御：推断失败不叠加
+            } else if (dynamic_cast<const ErrorSemType*>(argTy.get())) {
+                isError = true;
+            } else if (auto* g = dynamic_cast<const GenericSemType*>(argTy.get())) {
+                isError = g->resolvedName.empty();               // 未绑定泛型形参
+            }
+            if (!isError) {
+                error(*stmt.expr, "'throw' expects a value of type 'Error' (got '"
+                      + argTy->toString() + "')");
+            }
         }
     }
 }
@@ -244,6 +264,48 @@ void SemAnalyzer::checkForStmt(const ForStmt& stmt) {
         }
     }
     // 迭代类型默认合法（运行时检查），这里只确保表达式无错误
+    // 批 B（B6，2026-12-14）：**for-in 可迭代校验**（对齐 CodeGen `genForStmt`
+    //   `StmtControl.cpp:456-764` 的分支逐条放行）。此前这里只有 A4 的 channel 标注
+    //   一条检查、其余零校验（旧注「运行时检查」）⇒ `for x in 42` / `for x in Plain{}`
+    //   零诊断，CodeGen 落默认分支 `for (auto x : *iter)` ⇒ g++ 坏 C++。
+    //   放行清单（与 CodeGen 支持面一一对应）：
+    //     · ErrorSemType / 无类型（已有诊断不叠加 / 防御）
+    //     · 未绑定泛型 GenericSemType{resolvedName=""}（泛型体内 T，实例化后才知）
+    //     · Iterator：GenericSemType name==Iterator 或 resolvedName 含 "Iterator"；
+    //       InterfaceSemType name==Iterator；record 显式 impl Iterator
+    //     · channel / sync.Channel（GenericSemType；无标注已由 A4 报错）
+    //     · string（PrimSemType::String ⇒ 码点遍历）
+    //     · ListSemType（默认 range-for）
+    //   ❌ **Optional 不可迭代**（Lead 复核 2026-12-14 按实测纠正）：`genForStmt` 没有
+    //      Optional 分支（`StmtControl.cpp`），放行会落默认分支 `for (auto x : *opt.get())`
+    //      ⇒ g++ `'begin' was not declared in this scope`（坏 C++：`types.h` 的 Optional 无
+    //      begin/end）。READMEs 的 for-in 承诺也只列 list/string/range/channel/Iterator/
+    //      impl Iterator 的 record（`07-methods-interfaces.md` / `appendix-b-cheatsheet.md`）
+    //      ⇒ 判据 = 对齐 CodeGen 能生成的形态，Optional 两形态都不放行。
+    bool iterable = false;
+    if (!iterType) {
+        iterable = true;                                     // 防御：推断失败不叠加
+    } else if (dynamic_cast<const ErrorSemType*>(iterType.get())) {
+        iterable = true;                                     // 已有诊断不叠加
+    } else if (auto* g = dynamic_cast<const GenericSemType*>(iterType.get())) {
+        iterable = g->resolvedName.empty()                   // 未绑定泛型形参
+                || g->name == "Iterator"
+                || g->resolvedName.find("Iterator") != std::string::npos
+                || g->name == "channel"
+                || g->name == "sync.Channel";
+    } else if (auto* is = dynamic_cast<const InterfaceSemType*>(iterType.get())) {
+        iterable = is->name == "Iterator";
+    } else if (auto* r = dynamic_cast<const RecordSemType*>(iterType.get())) {
+        iterable = hasIface(r->canonicalName, "Iterator");
+    } else if (auto* p = dynamic_cast<const PrimSemType*>(iterType.get())) {
+        iterable = p->kind == PrimSemType::String;
+    } else if (dynamic_cast<const ListSemType*>(iterType.get())) {
+        iterable = true;
+    }
+    if (!iterable) {
+        error(stmt, "'for' expects an iterable value (got '"
+              + iterType->toString() + "')");
+    }
     ScopedValue<int> loopGuard(loopDepth_, loopDepth_ + 1);
     symtab_.enterScope();
     Symbol sym;

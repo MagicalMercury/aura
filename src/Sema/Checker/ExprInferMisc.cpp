@@ -480,8 +480,15 @@ std::unique_ptr<SemType> SemAnalyzer::inferErrorPropagation(const ErrorPropagati
 }
 
 std::unique_ptr<SemType> SemAnalyzer::inferPipe(const PipeExpr& e) {
-    auto _ = inferExpr(*e.left);
-    return inferExpr(*e.right);
+    // 批 B（B4，2026-12-14）：裁定 (b) —— **`|>` 语义未实现，Sema 明确拒绝**。
+    //   原实现 `a |> f` 只推断两侧并返回 right 的类型（左边的求值结果被静默丢弃）
+    //   ⇒ 语义错误却零诊断。Parser 的 parsePipe 保留（语法已解析、语义未实现）。
+    //   报错后仍推断两侧（让子表达式自身诊断照常报出），返回 ErrorSemType 向上传播，
+    //   防止上层把 `|>` 表达式当正常值继续做类型推断（不静默继续）。
+    error(e, "'|>' is not supported yet");
+    (void)inferExpr(*e.left);
+    (void)inferExpr(*e.right);
+    return ErrorSemType::make();
 }
 
 std::unique_ptr<SemType> SemAnalyzer::inferConditional(const ConditionalExpr& e,

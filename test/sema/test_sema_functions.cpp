@@ -121,16 +121,23 @@ TEST(SemaFunctions, ThrowInNonThrowing) {
 TEST(SemaFunctions, ThrowInThrowing) {
     Aura::DiagnosticEngine diag;
     analyzeSource("fun f() throws { throw \"err\" }", diag);
-    EXPECT_FALSE(diag.hasErrors());
+    // 批 B（B5，2026-12-14）：`throw` 操作数必须是 Error（ErrorSemType）——旧预期
+    //   「throw "err" 无错」已被取代（CodeGen 会生成 GcString* 的 .file 读取 ⇒ 坏 C++）。
+    EXPECT_TRUE(diag.hasErrors());
+    EXPECT_TRUE(hasErrorContaining(diag, "'throw' expects a value of type 'Error'"));
 }
 
 TEST(SemaFunctions, ThrowInsideTry) {
-    // try 块内 throw 不要求函数声明 throws
+    // try 块内 throw 不要求函数声明 throws（此断言保持）；但 throw "err" 的类型仍须为 Error
     Aura::DiagnosticEngine diag;
     analyzeSource(
         "fun main(io: Io) { try { throw \"err\" } catch (e) { io.println(\"x\") } }",
         diag);
-    EXPECT_FALSE(diag.hasErrors());
+    // 批 B（B5）：旧预期「无错」被取代（throw "err" 非 Error）
+    EXPECT_TRUE(diag.hasErrors());
+    EXPECT_TRUE(hasErrorContaining(diag, "'throw' expects a value of type 'Error'"));
+    // 仍不得报「throws 上下文」错（try 内 throw 合法）
+    EXPECT_FALSE(hasErrorContaining(diag, "'throw' used in non-throwing function"));
 }
 
 // ============================================================
@@ -236,7 +243,13 @@ TEST(SemaFunctions, PipeValid) {
         "fun inc(a: int) -> int { return a + 1 }"
         " fun main(io: Io) { let x = 1 |> inc }",
         diag);
-    EXPECT_FALSE(diag.hasErrors());
+    // 批 B（B4，2026-12-14）裁定 (b)：`|>` 语义未实现 ⇒ Sema 明确拒绝。
+    //   旧预期「无错」已过时（测试名沿用历史名；只改预期，不改被测输入）。
+    EXPECT_TRUE(diag.hasErrors());
+    bool pipeDiag = false;
+    for (const auto& d : diag.diagnostics())
+        if (d.message.find("'|>' is not supported") != std::string::npos) { pipeDiag = true; break; }
+    EXPECT_TRUE(pipeDiag);
 }
 
 // ============================================================

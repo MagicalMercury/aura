@@ -21,7 +21,14 @@ void CodeGenerator::collectTParams(const TypeExpr& type, std::set<std::string>& 
         //   漏掉 ⇒ 标注被当**泛型形参**，产出虚假模板头
         //   （实测 `template<typename Color> … use(a::Color* c_raw);`）。
         //   v1 enum 无泛型实参 ⇒ 直接返回（不递归 typeArgs）。
-        if (dynamic_cast<const EnumSemType*>(n->inferredType)) return;
+        // 批 B（B1，2026-12-14）：除 enum 外，**Record / Interface** 也认 `inferredType`
+        //   —— 导入的 record/interface 不在本模块的 `registeredTypes_`/`interfaceNames_`
+        //   里（两者只收本模块），漏掉会把签名里的它们当泛型形参（实测伪
+        //   `template<class Ifacy, class Rec>`）。`TypeResolver.cpp` 已把回填推广到这两类。
+        //   真泛型 `GenericTypeRef` 走上面的早返回分支，不经过这里（无 inferredType）。
+        if (dynamic_cast<const EnumSemType*>(n->inferredType)
+            || dynamic_cast<const RecordSemType*>(n->inferredType)
+            || dynamic_cast<const InterfaceSemType*>(n->inferredType)) return;
         // 先递归收集 typeArgs 中的泛型变量（这些变量会原样出现在 C++ 形参类型中，
         // 需作为函数/方法模板参数；如 Transform<T> 的 T、Pair<A,B> 的 A/B）。先收集
         // 到独立集合 argGen 供下方「typeArgs 是否含泛型」判定复用（含嵌套，如
