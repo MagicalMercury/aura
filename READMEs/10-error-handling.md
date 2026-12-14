@@ -94,3 +94,13 @@ Unhandled error: [boom] no config file
 - **已知限制**：`sync thread` / 线程版 `spawn` 的任务体抛出 `Error` 时，当前是 `std::terminate`、**零诊断**（`issues/bugs/bug-103-sync-thread-spawn-throw-terminates-with-no-diagnostics.md`）⇒ 上述形态**不适用于该跨线程路径**。
 
 > 实现落点：`runtime/types.h:293-313`（声明）/ `runtime/types.cpp:155-249`（`formatErrorStack` `:199`、`formatError` `:237`）；未捕获路径 `runtime/task.cpp:102`；`additional sync error` 生成器文本 `src/CodeGen/CodeGen.cpp:97` / `:110`。端到端复核见 `scripts/f18_p5_verify_report.md` §2 / §4 / §5 / §6。
+
+## 10.5 运行期调用深度守卫（栈溢出）
+
+深递归不再裸 `0xC00000FD`（SIGSEGV 类）：函数/方法/构造器入口（`_cdg_<行>`）与匿名函数入口（闭包 `__invoke` 两条路径、`spawn` 两形态、`sync for`；`_cdga_<行>`）无条件注入 `aura_rt::CallDepthGuard`（**独立 TLS 计数**，不是逻辑调用栈 `FrameGuard`；不依赖元数据表，未注入 collector 的编译路径同样生效）。递归闭包函数值（`let f: fun(int)->int = fun(n){... f(n-1) ...}`）同样被计数。
+
+- 达到阈值时抛 `RuntimeError`，`message = "stack overflow: call depth limit exceeded"`；可被 `try/catch` 捕获；未捕获时走 §10.4 的 `Unhandled error: [RuntimeError] ...` + 逻辑栈帧。
+- 默认阈值 **100000**（`runtime/logical_stack.h` 的 `kDefaultMaxCallDepth`）；环境变量 `AURA_MAX_CALL_DEPTH=N`（正整数；进程内首次调用时静态读取）可覆盖。
+- 计数含 `aura_main` 一层；`deep(n)` 共 n+1 层递归 ⇒ 阈值 N 下 `deep(N-2)` 可通过、`deep(N-1)` 抛错。
+- Windows 生成的 exe 链接时加 `-Wl,--stack,33554432`（32MB 栈保留；`std::thread` 工作线程继承）：实测 `deep(50000)` 正常、`deep(100000)` / `deep(200000)` 抛 `RuntimeError`（不加时 2MB 栈约 15000 层即崩）。
+- 覆盖的入口：函数 / 方法 / 构造器；闭包 `__invoke`（CallableObj 与 F 域两条路径，含非协程闭包）；`spawn`（块形态 / 调用形态）；`sync for`。未注入：物化 thunk / 接口适配器等编译器内部包装函数（不参与计数；递归若经由它们会多耗少量栈帧）。

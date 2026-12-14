@@ -85,6 +85,67 @@ struct FrameGuard {
 };
 
 // ------------------------------------------------------------
+// 运行期调用深度守卫（批 D D4，2026-12-14，缺陷 8.11）
+// ------------------------------------------------------------
+// 背景：深递归（`fun deep(n: int) -> int { ... 1 + deep(n - 1) }`）没有运行期栈守卫
+//   ⇒ 约 1.5 万层（Windows 2MB 默认栈）就 0xC00000FD（SIGSEGV 类），无任何诊断。
+//   ⚠️ **不能复用 FrameGuard / g_lsDepth**：逻辑栈容量 kMaxLogicalDepth=256 且溢出静默
+//      丢帧（上面的 pushFrame），只能用于错误栈回溯；且 `emitEntryFrame` 被
+//      `metaCollector_` 门控（CodeGen.cpp:1647），不注入 collector 的路径根本没有入口帧。
+//   ⇒ 本守卫是**独立 TLS 计数**（零初始化 POD，无 __tls_init 问题）+ CodeGen 函数/方法
+//      入口**无条件**注入（DeclFun.cpp 的 genFunDecl / genMethodDecl，不依赖 meta）。
+//
+// 语义：
+//   · `CallDepthGuard` 构造时检查「当前深度 >= 阈值」⇒ 抛 RuntimeError（stack overflow）；
+//     否则自增；析构回退（正常返回与异常展开路径都配平）。
+//   · 阈值默认 kDefaultMaxCallDepth，可用环境变量 `AURA_MAX_CALL_DEPTH` 覆盖
+//     （正整数；非法值/0 忽略）。**静态缓存一次**（读 env 只在首次调用时）。
+//   · ⚠️ 抛错出口 `throwStackOverflow` 实现放在 runtime/types.cpp（需 make_runtime_error ⇒
+//      本头不得 include types.h/error.h，否则相互包含）。
+inline thread_local uint32_t g_callDepth = 0;
+
+// 默认阈值：必须小于本平台默认栈的崩溃深度（留足余量），否则守卫来不及触发就
+//   0xC00000FD。**实测（Windows / MSYS2 UCRT64 g++，PE SizeOfStackReserve=0x200000=2MB）**：
+//   `deep` 递归 n=14000 正常、n=15000 崩（注入守卫前后同）；⇒ 2MB 栈下默认值必须 < ~14000。
+//   故 src/main.cpp 的 linkStackFlag() 给生成的 exe 加 `-Wl,--stack,33554432`（32MB，仅保留、
+//   按需提交；std::thread 创建的 worker 线程在 Windows 上继承该默认值）。实测：
+//   n=50000 正常输出 50000；n=100000 / 200000 → RuntimeError（阈值 100000 处触发，不崩）。
+//   ⚠️ 深递归用 `deep(n)` 时实际调用深度 = n+1（另加 aura_main 的 1 层）⇒ 阈值 N 下
+//      `deep(N-2)` 可过、`deep(N-1)` 抛（5000 阈值实测 4999 抛）。
+//   ⚠️ 计数点 = Aura 函数/方法/构造器入口（CodeGen DeclFun.cpp 三处无条件注入，
+//      变量 `_cdg_<defLine>`）+ 匿名函数入口（闭包 `__invoke` 两条路径 / spawn 块与
+//      调用两形态 / sync-for，5 处调用点无条件注入，变量 `_cdga_<defLine>`）——
+//      递归闭包函数值（`let f: fun(int)->int = fun(n){...f(n-1)...}`）同样被计数。
+inline constexpr uint32_t kDefaultMaxCallDepth = 100000;
+
+inline uint32_t maxCallDepth() noexcept {
+    static const uint32_t v = []() noexcept -> uint32_t {
+        const char* env = std::getenv("AURA_MAX_CALL_DEPTH");
+        if (env && *env) {
+            long n = std::strtol(env, nullptr, 10);
+            if (n > 0 && n <= 1000000000L) return static_cast<uint32_t>(n);
+        }
+        return kDefaultMaxCallDepth;
+    }();
+    return v;
+}
+
+// 抛 RuntimeError("stack overflow ...")；实现见 runtime/types.cpp。
+[[noreturn]] void throwStackOverflow();
+
+struct CallDepthGuard {
+    CallDepthGuard() {
+        if (g_callDepth >= maxCallDepth()) throwStackOverflow();
+        ++g_callDepth;
+    }
+    ~CallDepthGuard() noexcept {
+        if (g_callDepth) --g_callDepth;
+    }
+    CallDepthGuard(const CallDepthGuard&)            = delete;
+    CallDepthGuard& operator=(const CallDepthGuard&) = delete;
+};
+
+// ------------------------------------------------------------
 // 档位：AURA_ERR_STACK
 //   （未设置）            = on，threshold=256
 //   on                    = 同上

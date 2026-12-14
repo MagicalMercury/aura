@@ -117,6 +117,26 @@ std::string gccFlags(const CliOptions& opts) {
 }
 
 // ============================================================
+// 批 D（D4，2026-12-14，缺陷 8.11）：生成 exe 的线程栈保留大小（Windows）
+// ------------------------------------------------------------
+// 实测（Windows / MSYS2 UCRT64 g++，PE SizeOfStackReserve = 0x200000 = 2MB）：
+//   `deep` 递归 n=14000 正常、n=15000 → 0xC00000FD（SIGSEGV 类），无任何诊断。
+//   而运行期调用深度守卫（runtime/logical_stack.h 的 CallDepthGuard，默认阈值
+//   kDefaultMaxCallDepth=100000）在 2MB 栈下**来不及触发**（守卫在 10 万层才抛）。
+//   ⇒ 把生成 exe 的栈保留抬到 32MB（仅虚拟地址保留、按需提交；`std::thread`
+//   创建的 worker 线程在 Windows 上也继承该默认值）：
+//   n=50000 正常、n=100000/200000 在阈值处抛 RuntimeError（实测）。
+//   Linux 默认 8MB 栈且 ld 不认 `--stack` ⇒ 仅 _WIN32 加该参数。
+// ============================================================
+static const char* linkStackFlag() {
+#ifdef _WIN32
+    return " -Wl,--stack,33554432";
+#else
+    return "";
+#endif
+}
+
+// ============================================================
 // 并行度计算：-j 指定 / 硬件并发，与任务数取 min；任务数 <2 → 1（串行）
 // ============================================================
 static int parallelJobs(const CliOptions& opts, size_t taskCount) {
@@ -351,6 +371,7 @@ int compileSingleFile(const CliOptions& opts, Aura::DiagnosticEngine& diag) {
         std::string exePath = Aura::pathString(Aura::fsPath(cppPath).replace_extension(".exe"));
         std::ostringstream compileCmd;
         compileCmd << cxxCompiler() << " -std=gnu++20 -fcoroutines " << gccFlags(opts)
+                   << linkStackFlag()          // 批 D（D4）：Windows 栈保留 32MB（见上）
                    << " -w -I runtime"
                    << " \"" << cppPath << "\""
                    << " build/runtime/libaura_rt.a"
@@ -833,6 +854,7 @@ int compileMultiFile(const CliOptions& opts, bool keepIntermediate, Aura::Diagno
     // 8. 链接
     std::ostringstream compileCmd;
     compileCmd << cxxCompiler() << " -std=gnu++20 -fcoroutines " << gccFlags(opts)
+               << linkStackFlag()          // 批 D（D4）：Windows 栈保留 32MB（见上）
                << " -w -I " << outDir
                << " -I runtime";
     for (auto& cpp : allCppPaths)

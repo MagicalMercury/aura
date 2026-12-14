@@ -88,6 +88,10 @@ void CodeGenerator::genSpawnStmt(std::ostream& cpp, const SpawnStmt& stmt,
     // 🔵 feature-18 P4b-1 B5 ①（change.md 裁定④/⑧、§8.2 B0b）：**协程上下文 lambda 头注入**
     //   —— 注入点 = lambda 头的 `{` 之后（本行即 `…task<void> {`）⇒ 匿名帧区编号。
     //   🔴 门控：`emitAnonFrame` 内部随 `metaCollector_` 门控（`NullMetadata` ⇒ 零注入）。
+    // 批 D（D4 补，2026-12-14）：spawn 协程 lambda 入口同样无条件注入调用深度守卫
+    //   （与 emitAnonFrame 的 FrameGuard 同相对位置；不随 metaCollector_ 门控）。
+    out << indentStr() << "aura_rt::CallDepthGuard _cdga_"
+        << static_cast<uint32_t>(stmt.line) << ";\n";
     emitAnonFrame(out, "spawn", static_cast<uint32_t>(stmt.line), stmt);
     // feature-15 S7-B0：块形态 spawn 的协程 lambda 是**逃逸**作用域（提交 sync 域驱动，
     //   捕获列表不含 `_rf_`）⇒ 必须有自己的帧，否则体内引用外层 `_rf_N` 会
@@ -264,6 +268,9 @@ void CodeGenerator::genSpawnCallAsCoro(std::ostream& cpp, const SpawnStmt& stmt,
     cpp << ") -> aura_rt::task<void> {\n";
     // 🔵 feature-18 P4b-1 B5 ②（change.md 裁定④/⑧、§8.2 B0b / §6.2 C7）：**调用形态 spawn**
     //   的协程 lambda 头注入（与块形态①**同款同源**：同一 `emitAnonFrame`）。
+    // 批 D（D4 补）：调用形态 spawn 的协程 lambda 入口同样无条件注入调用深度守卫。
+    cpp << indentStr() << "aura_rt::CallDepthGuard _cdga_"
+        << static_cast<uint32_t>(stmt.line) << ";\n";
     emitAnonFrame(cpp, "spawn(call)", static_cast<uint32_t>(stmt.line), stmt);
     indentLevel_++;
     // feature-15 S7-B0：调用形态 spawn 的协程 lambda 是**逃逸到 sync 域**的协程 ⇒ 必须有自己的帧

@@ -93,7 +93,21 @@ void SemAnalyzer::checkReturnStmt(const ReturnStmt& stmt) {
             // 返回表达式元素类型不可解析（[] / none() 无上下文，且无法从返回类型反推）
             // 或错误类型被 isAssignable 静默放行（Error 元素）→ 干净报错，避免 error_type 泄漏到 CodeGen
             // （!diag_.hasErrors() 守卫：返回表达式自身已报错时不再叠加）
-            error(*stmt.expr, "cannot infer return value type; add explicit return type annotation (e.g. -> [int])");
+            // 批 D（D1，2026-12-14）：区分「返回表达式类型本身推断失败」（顶层 ErrorSemType）
+            //   与「返回值元素类型不可知」——原实现一律报 `cannot infer return value type;
+            //   add explicit return type annotation (e.g. -> [int])`，在返回类型已写时
+            //   自相矛盾（实测 `return a.apply(2)` under `where { T impl Calc }`，明明写了
+            //   `-> int`）。顶层 Error ⇒ 报「返回表达式类型无法推断 + 已声明的返回类型」，
+            //   不复用「加返回类型标注（如 -> [int]）」的列表模板。
+            const SemType* inferredRet = typeStore_.back().get();
+            if (dynamic_cast<const ErrorSemType*>(inferredRet)) {
+                error(*stmt.expr, "cannot infer the type of the returned expression"
+                      + std::string(currentReturnType_
+                            ? "; the declared return type is '" + currentReturnType_->toString() + "'"
+                            : " (no return type annotation is declared)"));
+            } else {
+                error(*stmt.expr, "cannot infer return value type; add explicit return type annotation (e.g. -> [int])");
+            }
         } else if (!diag_.hasErrors() && currentReturnType_ && stmt.expr) {
             // #10：return 上下文字段值 canonical 下钻（对齐 checkLetDecl 的
             // propagateCanonicalName 调用）：否则返回 record 字面量的字段值

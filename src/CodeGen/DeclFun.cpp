@@ -259,8 +259,14 @@ void CodeGenerator::genFunDecl(std::ostream& h, std::ostream& cpp,
     //   (throwSiteModuleIdx_, frameSeqOf_[decl.name]) 二元组，运行期由 aura_rt::meta::symbolIndexAt 换算。
     // ⚠️ 只在真函数体路径注入（decl.body 非空才 genBlock）；A 遍 declarationsOnly 已在
     //   `:163-165` 早退，不触及本行 ⇒ R3（不得插到 declarationsOnly 路径上）。
-    if (decl.body)
+    // 批 D（D4，2026-12-14，缺陷 8.11）：运行期调用深度守卫 —— **无条件**注入（与
+    //   emitEntryFrame 的 FrameGuard 是两套独立设施：后者被 metaCollector_ 门控且逻辑栈
+    //   只有 256 容量；本守卫的 TLS 计数/阈值见 runtime/logical_stack.h）。放在函数体
+    //   入口（形参包装之后、genBlock 之前），RAII 析构在正常返回与异常展开路径都回退。
+    if (decl.body) {
+        out << "  aura_rt::CallDepthGuard _cdg_" << static_cast<uint32_t>(decl.line) << ";\n";
         emitEntryFrame(out, decl.name, static_cast<uint32_t>(decl.line), decl);
+    }
     if (decl.body) genBlock(out, *decl.body, isCoro, c);
     const bool lastIsReturn = decl.body && !decl.body->stmts.empty()
         && dynamic_cast<const ReturnStmt*>(decl.body->stmts.back().get());
@@ -950,9 +956,12 @@ void CodeGenerator::genMethodDecl(std::ostream& h, std::ostream& cpp,
     // 同 genFunDecl；键 = `ReceiverType.method`（与 A 遍钩子 CodeGen.cpp:748 的 rec.name 同源）。
     // ⚠️ 构造器**不走此处**：`:524-542` 的 `if (decl.isConstructor) { …; return; }` 已早退
     //   ⇒ 不得为构造器补注入（红线 R6 / change.md §3.1.2 缺口 D，留 P4b）。
-    if (decl.body)
+    // 批 D（D4）：方法体入口同样无条件注入调用深度守卫（同 genFunDecl 口径）。
+    if (decl.body) {
+        out << "  aura_rt::CallDepthGuard _cdg_" << static_cast<uint32_t>(decl.line) << ";\n";
         emitEntryFrame(out, decl.receiverType + "." + decl.name,
                        static_cast<uint32_t>(decl.line), decl);
+    }
     if (decl.body) genBlock(out, *decl.body, isCoro, c);
     bool lastIsReturn = decl.body && !decl.body->stmts.empty()
         && dynamic_cast<const ReturnStmt*>(decl.body->stmts.back().get());
@@ -1031,6 +1040,9 @@ void CodeGenerator::genConstructor(std::ostream& cpp, const MethodDecl& decl) {
         : *headerStream_;
 
     out << tprefix << sig << " {\n";
+    // 批 D（D4）：构造器入口同样无条件注入调用深度守卫（与 genFunDecl/genMethodDecl 同口径；
+    //   构造器在 genMethodDecl :652-669 早退经 genConstructor 生成，故单独在此注入）。
+    out << "  aura_rt::CallDepthGuard _cdg_" << static_cast<uint32_t>(decl.line) << ";\n";
     // feature-15 S6-B1（change.md §6.6）：进入本构造函数帧（必须早于 self/形参根化）。
     FrameIdGuard _fg(*this, out);
     // #52：ctor receiver self 包装为 GcRootHandle + 类型表注册——

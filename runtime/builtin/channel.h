@@ -28,6 +28,7 @@
 #include "../gc/gc.h"            // gc_tryAlloc / gc_write_barrier
 #include "../gc/ptr_layout.h"    // GcPtrLayout<T>（元素形态判据，与 array.tcc 同源）
 #include "../coro_snapshot.h"    // feature-18 P4b-2（B4/B5）：挂起面快照 + 同步唤醒路径的 scoped 恢复
+#include "error.h"               // 批 D（D3，2026-12-14）：send 到已关闭通道抛 make_runtime_error
 
 namespace aura_rt {
 
@@ -213,7 +214,13 @@ struct Channel : GcObject {
         Channel* ch;
         T value;
         bool await_ready() {
-            if (ch->closed_) return true;
+            // 批 D（D3，2026-12-14，缺陷 9.11）：向已关闭 channel `send` 原先 `return true`
+            //   ⇒ 静默成功、值被丢弃（消费端少收数据却完全无感）。对齐
+            //   `ThreadChannel::send`（thread_channel.h:61-63）与 READMEs/11-concurrency.md:726
+            //   的「已关闭时抛 RuntimeError」承诺：此处直接抛。覆盖全部 send 路径——
+            //   协程 send 生成 `co_await ch->send(v)`（ExprMethodCall.cpp:469-493），
+            //   同步成功（buffer 有空位）与挂起（await_suspend 配对）两分支都必先经 await_ready。
+            if (ch->closed_) throw make_runtime_error("send on closed channel");
             if (ch->len_ < ch->cap_) {
                 // 有空位 → 入队
                 ch->push_buffer(std::move(value));

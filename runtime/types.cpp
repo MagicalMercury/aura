@@ -4,6 +4,7 @@
 
 #include "types.h"
 #include "builtin/array.h"      // Array<uint64_t>::make（captureLogicalStack 用）
+#include "builtin/error.h"      // 批 D（D4）：make_runtime_error（throwStackOverflow 用）
 #include "builtin/string.h"     // GcString::data()（feature-18 P5 诊断输出）
 #include "meta.h"               // FrameDesc / frameByIndex（feature-18 P5 逻辑栈打印）
 #include <cstdio>
@@ -212,6 +213,16 @@ void formatError(const Error& e, std::FILE* out) noexcept {
     } catch (...) { /* 退化：沿用默认 kind/msg */ }
     std::fprintf(out, "Unhandled error: [%s] %s\n", kind, msg);
     formatErrorStack(e, out);
+}
+
+// ============================================================
+// 批 D（D4，2026-12-14，缺陷 8.11）：运行期调用深度守卫的抛错出口
+//   声明见 logical_stack.h（该头不得 include types.h/error.h ⇒ 实现放这里）。
+//   Error kind = RuntimeError，message 含 "stack overflow"（与 thread_channel.h:62 的
+//   throw make_runtime_error(...) 同款；可被 Aura 的 try/catch 捕获）。
+// ============================================================
+[[noreturn]] void throwStackOverflow() {
+    throw make_runtime_error("stack overflow: call depth limit exceeded");
 }
 
 } // namespace aura_rt

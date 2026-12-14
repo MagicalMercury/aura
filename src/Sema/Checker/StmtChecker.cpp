@@ -47,12 +47,22 @@ static void bindAnyInnerInto(SemType& declared, const SemType& inferred,
 
 // bug-123：元素类型不可知的提交点提示。最外层是 Optional（`none()` 无上下文 /
 // `some(none())`）时给 Optional 专用文案；其余（空列表 []、嵌套列表等）保持列表文案。
+// 批 D（D1，2026-12-14）：**顶层就是 ErrorSemType**（表达式类型本身推断失败，不是容器
+//   元素不可知）⇒ 给通用「无法推断表达式类型」文案。原实现落末尾列表文案
+//   （`cannot infer element type from initializer; ... (e.g. let x: [int] = [])`）会误导
+//   用户去加列表标注——实测 `let x = a.apply(k)`（`where { T impl Calc }`）与
+//   嵌套块遮蔽 `let x = x + 1` 都走这里，而它们跟列表毫无关系。
+//   Optional 嵌套 error（`some(none())` 赋给 `X | None`）不进本分支（外层是 Optional，
+//   元素是 Optional 而非 Error）⇒ 仍保留列表文案（test_sema_optional.cpp:222 锁定）。
 static std::string elementTypeHint(const SemType* t) {
     if (auto* o = dynamic_cast<const OptionalSemType*>(t)) {
         if (o->elementType && dynamic_cast<const ErrorSemType*>(o->elementType.get()))
             return "cannot infer element type of 'Optional'; add explicit type annotation "
                    "(e.g. let a: Optional<int> = none())";
     }
+    if (dynamic_cast<const ErrorSemType*>(t))
+        return "cannot infer expression type; add an explicit type annotation for the binding "
+               "(the expression's type could not be determined)";
     return "cannot infer element type from initializer; add explicit type annotation "
            "(e.g. let x: [int] = [])";
 }

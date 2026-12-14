@@ -737,6 +737,46 @@ bool SemAnalyzer::isMatchExhaustive(const SemType& matchedType,
         }
         return true;
     }
+    // 批 D（D2，2026-12-14）：Optional 也参与穷尽检查（§9.4：缺 None 分支原来静默落空，
+    //   编译通过、运行只走 some 分支，none 被跳过）。口径与 union/enum 一致：
+    //   Some / None 两个变体都必须被覆盖。
+    //   · 双形态识别：OptionalSemType（`T | None` 堆类型折叠）+ GenericSemType{name=="Optional"}
+    //     （显式 `Optional<T>` 注解物化，见 test_sema_optional.cpp:647-651）。
+    //   · None 覆盖：None 常量（`|` 分组内含亦可）/ `_` 通配符。
+    //   · Some 覆盖：TypePattern（CodeGen StmtMatch.cpp:265-266 对 Optional 的类型模式
+    //     cond 恒为 `!is_none()`，即吞掉整个 some）/ `_` 通配符；常量模式（如 `5 =>`）
+    //     只命中 `unwrap()==5`，不覆盖整个 some。
+    //   · `_` 同时覆盖两个变体（test_sema_optional.cpp:761 `int v / _` 不误红）。
+    bool optionalMatched = dynamic_cast<const OptionalSemType*>(&matchedType) != nullptr;
+    if (!optionalMatched) {
+        if (auto* g = dynamic_cast<const GenericSemType*>(&matchedType))
+            optionalMatched = g->name == "Optional";
+    }
+    if (optionalMatched) {
+        bool noneCovered = false;
+        bool someCovered = false;
+        for (auto& c : cases) {
+            // `_` 通配符兜底：两个变体一并覆盖
+            if (dynamic_cast<const WildcardPattern*>(c.pattern.get())) {
+                noneCovered = true;
+                someCovered = true;
+                break;
+            }
+            auto coverOf = [&](const Pattern* p) {
+                if (!p) return;
+                if (auto* cp = dynamic_cast<const ConstantPattern*>(p)) {
+                    if (cp->value && dynamic_cast<const NoneLiteral*>(cp->value.get()))
+                        noneCovered = true;
+                } else if (dynamic_cast<const TypePattern*>(p)) {
+                    someCovered = true;
+                }
+            };
+            coverOf(c.pattern.get());
+            if (auto* gp = dynamic_cast<const GroupPattern*>(c.pattern.get()))
+                for (auto& alt : gp->alts) coverOf(alt.get());
+        }
+        return noneCovered && someCovered;
+    }
     // 非联合类型：默认穷尽
     return true;
 }

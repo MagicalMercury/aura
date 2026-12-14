@@ -539,6 +539,9 @@ void CodeGenerator::genSyncForStmt(std::ostream& cpp, const SyncForStmt& stmt, b
     //   **sync-for** 的 `addTask(...)` 协程 lambda 头注入。
     //   ⚠️ `sync { }`（`genSyncStmt`）**没有 lambda**（它是普通作用域 + `co_await`）⇒
     //      本文件唯一的协程上下文 lambda 就在这里（与 change.md CP4 的 `:448` 锚点一致）。
+    // 批 D（D4 补，2026-12-14）：sync-for 协程 lambda 入口同样无条件注入调用深度守卫。
+    forBuf << indentStr() << "aura_rt::CallDepthGuard _cdga_"
+           << static_cast<uint32_t>(stmt.line) << ";\n";
     emitAnonFrame(forBuf, "sync", static_cast<uint32_t>(stmt.line), stmt);
     indentLevel_++;
     // feature-15 S7-B0：sync-for 的 `addTask([...](auto v, ...) -> task<void> {...}(x, io))`

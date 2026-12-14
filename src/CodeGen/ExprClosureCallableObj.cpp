@@ -206,6 +206,12 @@ CodeGenerator::ClosureExprResult CodeGenerator::genFunExprCallableObj(const Clos
     //      IIFE（`:221` 的 `[&]() -> base* {`）⇒ 帧会跟着**闭包对象构造**而不是**调用**
     //      压/弹，语义错位。⇒ 本批取「**调用边界**」= `__invoke` 体首（与 P4a 的函数帧同语义）。
     //   ⚠️ 门控：仅 `closureIsCoro`（**协程上下文**；非协程闭包不注入 ⇒ 收窄影响面）。
+    // 批 D（D4 补，2026-12-14）：闭包 `__invoke`（调用边界）无条件注入调用深度守卫——
+    //   与 emitAnonFrame 的 FrameGuard 同相对位置（先于 FrameGuard）；**不随 closureIsCoro**：
+    //   非协程闭包不调 emitAnonFrame（无 FrameGuard），递归闭包函数值照样会被计数
+    //   （`let f: fun(int)->int = fun(n){ ... f(n-1) ... }`）。
+    oss << indentStr() << "aura_rt::CallDepthGuard _cdga_"
+        << static_cast<uint32_t>(e.line) << ";\n";
     if (closureIsCoro)
         emitAnonFrame(oss, "closure", static_cast<uint32_t>(e.line), e);
     // GC 安全（feature-06 核心 + bug-79 A 方案）：__c 局部变量由 GcRootHandle

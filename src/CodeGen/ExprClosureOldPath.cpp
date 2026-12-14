@@ -265,6 +265,10 @@ CodeGenerator::ClosureExprResult CodeGenerator::genGcUClosure(const FunExpr& e,
     //      `.h` 必须能看到 `aura_rt::meta::anonFrameIndexAt`：Inline 模式 header 有
     //      `#include "meta.h"`（CodeGen.cpp:187）、External 模式首行 `#include "aura.meta.h"`
     //      （其中含 meta.h）⇒ 两模式均可见（R6 的真编译验证覆盖此点）。
+    // 批 D（D4 补，2026-12-14）：F 域闭包 `operator()` 体首同样无条件注入调用深度守卫
+    //   （同 ④-a 的调用边界；不随 closureIsCoro / metaCollector_ 门控）。
+    hdr << indentStr() << "aura_rt::CallDepthGuard _cdga_"
+        << static_cast<uint32_t>(e.line) << ";\n";
     if (closureIsCoro)
         emitAnonFrame(hdr, "closure", static_cast<uint32_t>(e.line), e);
     closureHeaderStack_.emplace_back();
