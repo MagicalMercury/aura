@@ -166,7 +166,7 @@ Lead 已抽查核实，以下与报告一致：
 | F2 | **8.10** 注解器括号 | 该位置识别注解器名并提示 `did you mean '#Outer()'?` |
 | F3 | **9.6** `str(float)` 精度 | 可往返表示（`to_chars` 最短表示），或提供 `str(x, digits)` |
 | F4 | **9.7** 转义/未闭合字符串 | 词法报 `unknown escape sequence` / `unterminated string literal` |
-| F5 | **9.8** spawn throws | **裁定：应当支持**（已确认为真问题：throws 只能继承外层函数，无法局部声明）+ 先研究协程报错机制（**已完成**，见 §7.2）；同批并入 **bug-201**（`try { spawn }` 陷阱）/ **bug-202**（`!` 坏 C++） |
+| F5 | **9.8** spawn throws | **待业主重新裁定**：① 加 `spawn … throws` 语法位 → 会绕过 throws 检查（见 §7.2 反方论证）；② 建议改为「诊断文案列三条出路 + 补文档」；同批并入 **bug-201** / **bug-202** |
 | F6 | **9.12** `str(enum)` | 无关联值时返回变体名（或 `类型.变体`） |
 | F7 | **9.13** 空白裁剪 | **裁定 (a)**：`string_to_int` / `string_to_float` 两边都 trim，对齐 Python 3 |
 | F8 | **BUG-C** metadata 文案 | `#reflect.metadata().config` 失败时的文案改为「metadata() 返回 List，需先取元素」 |
@@ -451,7 +451,7 @@ spawn (io: Io) { throw { kind = "boom", message = "x" } }
 | ② | **(b) Sema 明确拒绝 + 从 `02-lexical.md` 运算符表删掉** | 批 B 的 9.1 按「拒绝」做（工作量小） |
 | ③ | **待调研**：先找「外部 impl」的既有类似缺陷怎么处理的，再定是「类似处理」还是「C++ 预留坑位 + 编译期元数据表」 | 批 E 的 5.3 先调研后定 |
 | ④ | **挂起**：等 feature-22（连带 feature-19，fiber 执行模型）一起处理 | 批 E 移出 5.4 |
-| ⑤ | **应当支持**（已确认为真问题：throws 只能继承外层函数、无法局部声明，且异常实际从 sync 块尾抛出 ⇒ 签名与传播路径不一致）+ **协程报错机制已调研完成**（§7.2） | 批 F 的 9.8 按「新增 `spawn … throws` 语法位」做，同批并入 bug-201/202 |
+| ⑤ | **待重新裁定**。原裁定「应当支持」的前提（子协程内无法抛异常）已查明为**表述不准**：外层函数标 `throws` 即可抛（t6/t7）。而 `spawn … throws` 语法位会**绕过 throws 检查**（§7.2 反方论证）⇒ 建议改为「诊断文案 + 文档」 | 批 F 的 9.8 **暂挂**，等业主拍板；同批 bug-201/202 不受影响 |
 | ⑥ | **(a) 两边都 trim**（对齐 Python 3） | 批 F 的 9.13 按「改实现」做 |
 
 ---
@@ -601,23 +601,77 @@ fun (self P) bump() -> P { ... }
 **根本不会从该函数抛出去**（它在 `sync` 块尾 `wait_all` 处抛出，属于 `sync` 所在函数）。
 **签名与真实传播路径不一致。**
 
-**修法方向**：`spawn (params) throws { … }` 语法位 —— 让 spawn 自己声明，
-Sema 按该标记（而非外层函数）判定体内 `throw` / `!` / 调用 throws 函数的合法性。
-**即 9.8 报告的建议，方向正确，予以采纳。**
+**⚠️ 但「加 `spawn … throws` 语法位」这个解法站不住（2026-12-14 三次实测后的反方论证）**：
 
-### 批 F 的 9.8 工作量
+假设按报告建议加上语法位、而外层函数**不**标 `throws`：
 
-1. **Parser**：`spawn (params) throws { … }` —— 接受 `throws` 软关键字位并记录到 `SpawnStmt`
-   （注意 README §11.4 已把无参 `spawn { … }` 移除，此处只加「参数列表后的可选 `throws`」）；
-2. **Sema**：spawn 体的 throwing 上下文 = **外层函数 `throws` ∪ spawn 自身 `throws`**（取并集 ——
-   这样 t6/t7 两条既有可行路径不回归）；
-3. **文档**：`READMEs/11-concurrency.md` §11.4 补一栏「spawn 体的 `throws` 从哪来」，
-   给出「外层 `throws`」（现可行）与 `spawn … throws`（新增）的取舍；
-   同时修掉 §11.1 第 23 行那个**坏引用**「见 §3.5 的 (乙1) 语义」（全仓无此文）；
-4. **bug-201 / bug-202** 与本条同批（同一片代码面：`StmtSpawn.cpp` / `StmtSync.cpp` / `StmtTry.cpp`）。
+```aura
+fun worker(io: Io) {                              // 不标 throws
+    sync { spawn (io: Io) throws { throw {…} } }  // 局部声明
+}
+```
 
-⚠️ 反控面（改完必须仍通过）：**t6 / t7**（外层 `throws` 形态）、
-`sync { spawn { try {…} catch {…} } }`（任务体内自捕，形态 B）。
+异常仍然从 `wait_all()` 抛出、**从 `worker` 漏出去** —— 但 `worker` 没标 `throws`
+⇒ **throws 检查被绕过**。要堵这个洞就得再加一条「用了 `spawn throws` 就必须自己兜住」，
+那等于强制用户回任务体内写 `try` —— 语法位**白加**。
+
+**⇒ 建议的正确处置：不改语法，改诊断 + 补文档。**
+
+| 现状 | 问题 |
+| :-- | :-- |
+| `'throw' used in non-throwing function` | 只说了「不行」，没说「怎么才行」；且指向 `spawn` 体内的 `throw` 行，让人误以为是 `spawn` 的毛病 |
+
+应改为（把三条出路直接写进 help）：
+
+```
+error: 'throw' used in non-throwing context
+help: the spawn task body inherits the throwing context of 'worker'; the error
+      escapes from the end of the enclosing 'sync' block, i.e. out of 'worker'.
+      1) wrap the spawn body in try/catch        (handle this task only)
+      2) wrap the whole 'sync' block in try/catch (handle the batch)
+      3) mark 'worker' as 'throws'                (let it escape to the caller)
+```
+
+**⇒ 批 F 的 9.8 工作量（第三版，待业主重新裁定）**：
+
+1. **Sema 诊断文案**：上述 help 文本（`E` 族诊断补 `help:` 段）；
+2. **文档**：`READMEs/11-concurrency.md` §11.4 补一节「spawn 体的 throws 从哪来 + 异常往哪走」，
+   给出三种写法的取舍；顺带修掉 §11.1 第 23 行那个**坏引用**「见 §3.5 的 (乙1) 语义」（全仓无此文），
+   以及「由 `spawn` 启动的任务则是**首个异常即中断**」这句 —— **实测不成立**（见 t8）；
+3. **不加** `spawn (…) throws` 语法位（理由见上）；
+4. **bug-201 / bug-202** 仍与本条同批（同一片代码面：`StmtSpawn.cpp` / `StmtSync.cpp` / `StmtTry.cpp`）。
+
+### t8 实测：spawn 是不是「首个异常即中断」？
+
+```aura
+fun t8(io: Io) {
+    try {
+        sync {
+            spawn (io: Io) { io.println("A: start"); throw { kind="b", message="A failed" } }
+            spawn (io: Io) { io.println("B: start"); io.println("B: end") }
+            spawn (io: Io) { io.println("C: start"); io.println("C: end") }
+        }
+    } catch (e) { io.println("caught: " + e.message) }
+    io.println("after sync")
+}
+```
+
+实跑输出：
+
+```
+A: start
+B: start
+B: end
+C: start
+C: end
+caught: A failed
+after sync
+```
+
+⇒ **B / C 都跑完了**，`sync` 块也正常退出（`after sync` 打印），异常在块尾才抛出。
+所以 README §11.1 第 23 行「由 `spawn` 启动的任务则是**首个异常即中断**」**与实现不符** ——
+实现走的是与隐式 future 相同的「驱动全部 → 记录首个 → 块尾重抛」。
+（这条独立于 9.8，属文档纠错，可并入批 F 的文档项。）
 
 ### 7.3 协程错误的 catch 落点矩阵（2026-12-14 实测）
 
