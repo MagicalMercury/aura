@@ -518,7 +518,16 @@ std::string CodeGenerator::genUnionBoxingImpl(
             else if (dynamic_cast<const BoolLiteral*>(&init))      initCpp = "bool";
             else initCpp = mapSemType(*init.inferredType);
         } else {
-            initCpp = mapSemType(*init.inferredType);
+            // 批 C（C2 的 CodeGen 半，2026-12-14）：未绑定泛型形参作为装箱初值
+            //   （`fun g<T>(x: T) -> T | string { return x }`）：`mapSemType` 对未绑定泛型
+            //   返回 "auto"（TypeMap.cpp 的 GenericSemType 未实例化兜底）⇒ 匹配不到
+            //   cppTypes 里的泛型名 `T`（fillReturnCtx 经 unionVariantCppType 产出）
+            //   ⇒ idx<0 返回空 ⇒ genReturnStmt 回退裸 `return x;` ⇒ g++ 坏 C++
+            //   （`invalid conversion from 'int' to 'Variant<int, GcString*>*'`）。
+            //   改用泛型形参名本身匹配（模板实参上下文合法）。
+            auto* gsInit = dynamic_cast<const GenericSemType*>(init.inferredType);
+            initCpp = (gsInit && gsInit->resolvedName.empty()) ? gsInit->name
+                                                               : mapSemType(*init.inferredType);
         }
         for (size_t k = 0; k < cppTypes.size(); ++k) {
             if (cppTypes[k] == initCpp) { idx = static_cast<int>(k); break; }

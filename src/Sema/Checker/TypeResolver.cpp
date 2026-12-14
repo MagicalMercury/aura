@@ -198,36 +198,55 @@ std::unique_ptr<SemType> SemAnalyzer::resolveType(const TypeExpr& astType) {
         return t;
     }
     if (auto* u = dynamic_cast<const UnionType*>(&astType)) {
+        // 批 C（C3，2026-12-14）：**先解析 + 按 equals 去重**（`int | int` ⇒ `int`）——
+        //   原实现把 AST 的 u->types 原样展开 ⇒ `UnionSemType{int, int}` ⇒
+        //   `let u: int | int = 1` 生成 `aura_rt::ValueVariant<int, int>`（g++ 坏 C++：
+        //   `conversion from 'int' to non-scalar type 'ValueVariant<int, int>' required`）。
+        //   表达式路径（mergeAnyListElem，ExprInfer.cpp:75-87）早已「去重 + 折叠单成员」，
+        //   类型标注路径缺。去重后：
+        //     · 单成员 ⇒ 归一化为该类型本身（`int | int` ≡ `int`，非 union/非 Optional）；
+        //     · 多成员 ⇒ 以去重后的列表继续既有流程（None 折叠 / P0 校验 / 构造 UnionSemType）。
+        //   `uniqAst` 与 `uniq` 平行：供 P0 报错定位（原用 AST TypeExpr 指针）+
+        //   `p0ReportedVariants_` 的 AST 节点去重 key（同节点多次 resolve 只报一次）。
+        std::vector<std::unique_ptr<SemType>> uniq;
+        std::vector<const TypeExpr*> uniqAst;
+        for (auto& v : u->types) {
+            auto vt = v ? resolveType(*v) : ErrorSemType::make();
+            bool dup = false;
+            for (auto& w : uniq) if (w && vt && w->equals(*vt)) { dup = true; break; }
+            if (dup) continue;
+            uniq.push_back(std::move(vt));
+            uniqAst.push_back(v.get());
+        }
+        if (uniq.size() == 1 && uniq[0]) return std::move(uniq[0]);
         // P3a：`T | None`（恰 2 变体、其一为 None、另一为堆类型）折叠为 Optional<T>
         // （顺序无关：None 在前/在后均折叠；全值联合如 int | None 不折叠，保持 std::variant）
-        if (u->types.size() == 2) {
-            auto* na = dynamic_cast<const NamedType*>(u->types[0].get());
-            auto* nb = dynamic_cast<const NamedType*>(u->types[1].get());
-            auto isNoneNamed = [](const NamedType* n) {
-                return n && n->name == "None" && n->typeArgs.empty() && n->namespacePrefix.empty();
-            };
-            bool aIsNone = isNoneNamed(na);
-            bool bIsNone = isNoneNamed(nb);
+        // None 判定：原用 AST NamedType `name=="None"`；此处用 SemType 形态（NoneSemType
+        //   —— resolveType("None") 即 NoneSemType），等价且兼容去重后的列表。
+        if (uniq.size() == 2) {
+            bool aIsNone = dynamic_cast<const NoneSemType*>(uniq[0].get()) != nullptr;
+            bool bIsNone = dynamic_cast<const NoneSemType*>(uniq[1].get()) != nullptr;
             if (aIsNone != bIsNone) {  // 恰一个为 None
-                const auto& other = aIsNone ? u->types[1] : u->types[0];
+                const size_t otherIdx = aIsNone ? 1 : 0;
+                auto& other = uniq[otherIdx];
                 if (other) {
-                    auto ot = resolveType(*other);
+                    auto* ot = other.get();
                     // 🔴 I-1：enum 不得与 None 组成联合 —— 会被折叠成 Optional（语义漂移：
                     //    形态 1 是整数 tag，Optional 是堆指针装箱），且现状**无任何诊断**。
                     //    拦截并报错，且不折叠（落到下方通用 UnionSemType 构造路径）。
-                    if (ot && dynamic_cast<const EnumSemType*>(ot.get())) {
+                    if (dynamic_cast<const EnumSemType*>(ot)) {
                         // 🔴 feature-20 批 3（C13 / D-B2-3 主 Agent 裁定）：**接同一去重表** ——
                         //    该类型标注在 Sema 里会被解析两次（占位符号 + 显式标注）⇒ 不接去重时
                         //    同一错误报两条（批 2 实测 `Compilation failed with 2 error(s)`，
                         //    两条消息完全相同）。去重机制 = P0 路径既有的 `p0ReportedVariants_`
                         //    （AST 节点集，见本文件下方 P0 分支）⇒ 保持既有「一错一条」纪律。
-                        if (p0ReportedVariants_.insert(other.get()).second)
-                            error(*other, "enum type '" + ot->toString() +
+                        if (p0ReportedVariants_.insert(uniqAst[otherIdx]).second)
+                            error(*uniqAst[otherIdx], "enum type '" + ot->toString() +
                                   "' cannot form a union with 'None' (it would be silently "
                                   "collapsed to Optional); use an explicit enum variant for "
                                   "the empty case instead");
-                    } else if (ot && unionVariantGcUnsafe(*ot)) {
-                        return OptionalSemType::make(std::move(ot));
+                    } else if (unionVariantGcUnsafe(*ot)) {
+                        return OptionalSemType::make(std::move(other));
                     }
                 }
             }
@@ -235,13 +254,14 @@ std::unique_ptr<SemType> SemAnalyzer::resolveType(const TypeExpr& astType) {
         // P0 防崩（P3b 后收窄）：仅拦截 Variant 存储不支持的类型（function/接口/嵌套联合）；
         // 其余含堆变体（string/record/list）已由 aura_rt::Variant<T...> GC 封装放行（P1/P3b）
         auto t = std::make_unique<UnionSemType>();
-        for (auto& v : u->types) {
-            auto vt = v ? resolveType(*v) : ErrorSemType::make();
+        for (size_t i = 0; i < uniq.size(); ++i) {
+            auto& vt = uniq[i];
+            const TypeExpr* astV = uniqAst[i];
             // P0 去重：同一变体 AST 节点被多次 resolve（如 checkLetDecl 占位 + 显式类型）
-            // 时只报一次错
-            if (vt && variantStorageUnsafe(*vt) && v &&
-                p0ReportedVariants_.insert(v.get()).second)
-                error(*v, "union variant '" + vt->toString() +
+            // 时只报一次错（C3 去重后同一语义变体只留首个，报错随之每语义一份）
+            if (vt && variantStorageUnsafe(*vt) && astV &&
+                p0ReportedVariants_.insert(astV).second)
+                error(*astV, "union variant '" + vt->toString() +
                     "' is not supported in a union; "
                     "function/interface/nested-union variants cannot be stored safely "
                     "(Variant<T...> supports single-pointer and POD variants)");

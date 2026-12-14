@@ -599,11 +599,20 @@ std::string CodeGenerator::genListExpr(const ListExpr& e, bool isCoroutine, Func
     }
 
     // feature-21 P8（A3）：`[Any]` 的元素位是联合（inner = int | string）⇒ 元素按变体装箱
+    // 批 C（C1，2026-12-14）：**目标元素类型本身就是 union**（`let xs: [int | string] = [...]`）
+    //   同款根因：列表字面量按元素自身类型特化、忽略声明标注的 union ⇒
+    //   `Array<aura_rt::Variant<int, GcString*>*>::append(int)` 坏 C++
+    //   （`invalid conversion from 'int' to 'Variant<...>*'`）。判据扩为：
+    //   List 元素 = `AnySemType(inner = Union)`（A3 原有）**或** `UnionSemType`。
+    //   ⚠️ 接口视图元素另走上方的 `elemIsIfaceView` 分支（BUG-2 属上游，不并入本判据）。
     const UnionSemType* anyElemUnion = nullptr;
     if (e.inferredType) {
-        if (auto* lt0 = dynamic_cast<const ListSemType*>(e.inferredType))
+        if (auto* lt0 = dynamic_cast<const ListSemType*>(e.inferredType)) {
             if (auto* ae = dynamic_cast<const AnySemType*>(lt0->elementType.get()))
                 anyElemUnion = dynamic_cast<const UnionSemType*>(ae->inner.get());
+            else if (auto* ue = dynamic_cast<const UnionSemType*>(lt0->elementType.get()))
+                anyElemUnion = ue;
+        }
     }
     // 元素**实际表达式**是否为堆值（Any 元素位：装箱成功才是指针，回退为裸值则不根化）
     std::vector<int> elemNeedsRoot;   // 0=原判定；1=强制根；-1=强制不根

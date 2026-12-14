@@ -203,7 +203,16 @@ bool SemAnalyzer::isAssignable(const SemType& target, const SemType& source) con
             if (sym && sym->kind == SymKind::TypeAlias && sym->type) {
                 return isAssignable(target, *sym->type);
             }
-            return false;
+            // 批 C（C2，2026-12-14）：未解析泛型形参 `T` 赋给**联合目标**（`T | string`）。
+            //   原实现此处 `return false` 早于下方 UnionSemType 分支 ⇒ 泛型函数返回位
+            //   `return x` 被误拒（`return type mismatch: expected '<T> | string', got '<T>'`）。
+            //   仅当 target 是 union 时**放行到下方 union 分支**：该分支逐变体
+            //   `isAssignable(variant, source)`，只有「某个变体 == 该 T」才为真
+            //   （`T` → `int` 之类非联合目标仍走上面 `return false`，不放行；
+            //   目标 union 的其它变体也不匹配 T）。#42/#53 的「T 目标 + 容器 source」
+            //   在更上方的 target 未解析泛型分支已拒，不受本改动影响。
+            if (!dynamic_cast<const UnionSemType*>(&target))
+                return false;
         }
     }
 

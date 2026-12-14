@@ -280,17 +280,34 @@ std::string CodeGenerator::mapType(const TypeExpr& type) {
         return "/* inline record */ aura_rt::GcObject*";
     }
     if (auto* u = dynamic_cast<const UnionType*>(&type)) {
+        // 批 C（C3，2026-12-14）：**先去重**（按 mapType 输出串，与声明真实 C++ 类型同口径）
+        //   —— Sema 的 resolveType 已归一化（TypeResolver.cpp 的 union 分支），但 mapType 是
+        //   AST 驱动、仍按 u->types 原样展开 ⇒ `let u: int | int = 1` 生成
+        //   `aura_rt::ValueVariant<int, int>`（g++ 坏 C++：`conversion from 'int' to
+        //   non-scalar type 'ValueVariant<int, int>' required`）。
+        //   去重后：单成员 ⇒ 直接返回该 C++ 类型（等价单类型，非 Variant/非 Optional）；
+        //   多成员 ⇒ 以去重后的列表继续既有流程（T|None 折叠 / 堆判定 / Variant 构造）。
+        //   `variantAst` 与 `variantCpp` 平行（保留 AST 节点供下面既有的堆/内置泛型判定）。
+        std::vector<std::string> variantCpp;
+        std::vector<const TypeExpr*> variantAst;
+        for (auto& v : u->types) {
+            std::string c = v ? mapType(*v) : "???";
+            bool dup = false;
+            for (auto& e : variantCpp) if (e == c) { dup = true; break; }
+            if (dup) continue;
+            variantCpp.push_back(std::move(c));
+            variantAst.push_back(v.get());
+        }
+        if (variantCpp.size() == 1) return variantCpp[0];
         // P3a：`T | None`（恰 2 变体、另一为堆类型）→ aura_rt::Optional<elem>*（与 Sema 折叠一致）
-        if (u->types.size() == 2) {
-            auto* na = dynamic_cast<const NamedType*>(u->types[0].get());
-            auto* nb = dynamic_cast<const NamedType*>(u->types[1].get());
-            auto isNoneNamed = [](const NamedType* n) {
-                return n && n->name == "None" && n->typeArgs.empty() && n->namespacePrefix.empty();
-            };
-            bool aIsNone = isNoneNamed(na);
-            bool bIsNone = isNoneNamed(nb);
+        // None 判定改用去重后的 C++ 串（`aura_rt::NoneType`）——与 Sema 去重后的
+        //   `NoneSemType` 判定等价，且 `string | string | None` 这类重复形态也能折叠。
+        if (variantCpp.size() == 2) {
+            bool aIsNone = variantCpp[0] == "aura_rt::NoneType";
+            bool bIsNone = variantCpp[1] == "aura_rt::NoneType";
             if (aIsNone != bIsNone) {
-                const auto& other = aIsNone ? u->types[1] : u->types[0];
+                const size_t otherIdx = aIsNone ? 1 : 0;
+                const TypeExpr* other = variantAst[otherIdx];
                 // 堆判定与 Sema unionVariantGcUnsafe 对齐：类型标注处无 SemType
                 // （如 [int] | None 的 [int] 是 ListType），按 C++ 名回退（指针 = 堆）
                 bool otherHeap = false;
@@ -308,14 +325,14 @@ std::string CodeGenerator::mapType(const TypeExpr& type) {
                 if (other && other->inferredType) {
                     otherHeap = !dynamic_cast<const GenericSemType*>(other->inferredType)
                              && isHeapSemType(other->inferredType);
-                } else if (other && isBuiltinGenericNamed(other.get())) {
+                } else if (other && isBuiltinGenericNamed(other)) {
                     otherHeap = false;   // 内置泛型变体不折叠
                 } else if (other) {
                     std::string cpp = mapType(*other);
                     otherHeap = !cpp.empty() && cpp.back() == '*';
                 }
                 if (otherHeap)
-                    return "aura_rt::Optional<" + mapType(*other) + ">*";
+                    return "aura_rt::Optional<" + variantCpp[otherIdx] + ">*";
             }
         }
         // P3b：含堆变体 → aura_rt::Variant<...>*（GC 堆封装）；全值 → aura_rt::ValueVariant<...>
@@ -337,7 +354,8 @@ std::string CodeGenerator::mapType(const TypeExpr& type) {
             return true;
         };
         bool hasHeap = false;
-        for (auto& v : u->types) {
+        // C3：堆判定遍历去重后的 AST 节点（variantAst，与 variantCpp 平行）
+        for (auto* v : variantAst) {
             if (!v) continue;
             bool heap = false;
             if (v->inferredType) {
@@ -355,11 +373,11 @@ std::string CodeGenerator::mapType(const TypeExpr& type) {
                 // GC 追踪。判据用 TypeExpr 的 Aura 名（NamedType.name / GenericTypeRef），
                 // 不用 mapType 的 C++ 产物——具体值类型变体（int→"int32_t"）Aura 名已
                 // 注册不判裸（bug-60：此前 C++ 名查 Aura 注册表落空误伤全值 Union）。
-                if (!heap && v) {
+                if (!heap) {
                     bool bareGeneric = false;
-                    if (dynamic_cast<const GenericTypeRef*>(v.get())) {
+                    if (dynamic_cast<const GenericTypeRef*>(v)) {
                         bareGeneric = true;   // <T> 泛型引用即未绑定形态
-                    } else if (auto* n = dynamic_cast<const NamedType*>(v.get())) {
+                    } else if (auto* n = dynamic_cast<const NamedType*>(v)) {
                         bareGeneric = n->typeArgs.empty()
                                      && n->namespacePrefix.empty()
                                      && isBareAuraName(n->name);
@@ -370,8 +388,8 @@ std::string CodeGenerator::mapType(const TypeExpr& type) {
                 // Variant 堆封装供 descForI 扫描（与 isUnionHeapVariant 对齐）。
                 // 含内置 Iterator：其值视图含 self，B+W 后由 descForI is_iface_view_v
                 // 子偏移 + ViewRoot 保护（2026-08-10 评估放开，见 plan）
-                if (!heap && v) {
-                    if (auto* n = dynamic_cast<const NamedType*>(v.get())) {
+                if (!heap) {
+                    if (auto* n = dynamic_cast<const NamedType*>(v)) {
                         if (n->namespacePrefix.empty()) {
                             // 用户接口（interfaceNames_）+ 内置接口（auraiInterfaces，
                             // 如 Stringer/Comparable，与 isIfaceViewTypeName 判定一致）
@@ -390,17 +408,18 @@ std::string CodeGenerator::mapType(const TypeExpr& type) {
                 // Sema unionVariantGcUnsafe（Any 落末尾 `return true` ⇒ 不进
                 // std::variant、保持 UnionSemType 不折叠）三重对齐 ⇒ 必须进 Variant
                 // 堆封装。否则声明侧 ValueVariant 与表达式侧 Variant* 形态分裂（坏 C++）。
-                if (!heap && v) {
-                    if (auto* n = dynamic_cast<const NamedType*>(v.get()))
+                if (!heap) {
+                    if (auto* n = dynamic_cast<const NamedType*>(v))
                         if (n->namespacePrefix.empty() && n->name == "Any") heap = true;
                 }
             }
             if (heap) { hasHeap = true; break; }
         }
         std::string result = hasHeap ? "aura_rt::Variant<" : "aura_rt::ValueVariant<";
-        for (size_t i = 0; i < u->types.size(); ++i) {
+        // C3：变体列表用去重后的 variantCpp（与上面 None 折叠判定同一列表）
+        for (size_t i = 0; i < variantCpp.size(); ++i) {
             if (i > 0) result += ", ";
-            result += u->types[i] ? mapType(*u->types[i]) : "???";
+            result += variantCpp[i];
         }
         result += hasHeap ? ">*" : ">";
         return result;
