@@ -966,6 +966,39 @@ private:
                                     const InterfaceSemType& iface,
                                     const std::vector<std::string>& ifaceTypeParams);
 
+    // ============================================================
+    // A2（bug 5.1，2026-12-14）：**适配器引用 trait**（AdapterRef）
+    // ------------------------------------------------------------
+    // 缺陷：泛型 `where { T impl I }` 体内 `x.method()` 的接收者静态类型是
+    //   `GenericSemType{T}`（不是 `RecordSemType`）⇒ `genMethodCall` 的 bug-171 适配器
+    //   直调判据不命中 ⇒ 退化为成员调用 `_a0_0->method()`；而单轨后 record 只有
+    //   **悬空声明**（方法体住在 `<Rec><I>Adapter::methodImpl`）⇒ 链接失败。
+    // 方案：适配器生成处同时发射一个「类型形参 → 适配器」的 trait，把适配器名**延迟到
+    //   C++ 实例化点**解析（`T` 实例化后就是 `Rec*`）：
+    //       template<class R> struct <I>AdapterRef;                    // 主模板，故意无定义
+    //       template<> struct <I>AdapterRef<Rec*> {
+    //           using type = <Rec><I>Adapter;
+    //           template<class... A> static auto methodImpl(Rec* __owner, A&&... __a)
+    //               -> decltype(<Rec><I>Adapter::methodImpl(__owner, ...)) { ... }
+    //       };
+    //   调用点生成 `<I>AdapterRef<T>::methodImpl(recv, args...)`。
+    //   ⚠️ 特化里**不写 `using type` 就完了**：`<I>AdapterRef<T>::type` 是 dependent
+    //      type-name，在表达式位置必须加 `typename` 且**不允许** `typename A::B::f(...)`
+    //      形态 ⇒ 直接以「同名静态转发成员」暴露调用面（完美转发，不需要重复签名）。
+    //   ⚠️ 回退面：默认方法 / CppBridge / 自由泛型方法没有 `Impl` ⇒ trait 里**不发**转发
+    //      成员，且 `ifaceMethodHasAdapterImpl` 返回 false ⇒ 调用点仍走成员调用。
+    void emitIfaceAdapterRefTrait(std::ostream& h, const std::string& ifaceName,
+                                  const std::string& recCpp, const std::string& adapterName,
+                                  const std::vector<std::string>& implMethods);
+    // A2：把声明 `where` 里的 Impl 界接口名记入 `adapterRefNeededIfaces_`（Pack 递归）。
+    //   由 `generate()` 在第三遍 A 之前对所有 FunDecl / MethodDecl 调用。
+    void collectAdapterRefNeeded(const Decl& decl);
+    // A2：接口方法是否**确实有**适配器 `methodImpl`（默认方法 / CppBridge / 自由泛型 ⇒ 无）。
+    //   本模块接口查 `allIfaces_`（AST）；导入接口查 `imports_[].exports->types` 的
+    //   `InterfaceSemType`（hasDefault / hasCppImpl 跳过，与 `genIfaceAdapterFromSemType` 同源）。
+    [[nodiscard]] bool ifaceMethodHasAdapterImpl(const std::string& ifaceName,
+                                                 const std::string& method) const;
+
     // --- 函数/方法声明 + 实现 ---
     // 清理函数级变量跟踪状态（6 处调用点统一；新增跟踪集合时必须同步此处）
     void clearVarTrackingState();
@@ -1518,6 +1551,42 @@ private:
     //   第三遍 B ⇒ 查询时本表已填好。
     //   单轨的**唯一最终门槛** = `recordMethodIface_` 命中 **且** 本表含键。
     std::set<std::string> adapterImplDeclared_;
+    // ============================================================
+    // A2（bug 5.1，2026-12-14）：适配器引用 trait 的两条状态
+    // ------------------------------------------------------------
+    // adapterRefIfaceEmitted_：本 TU **实际发射过** `<I>AdapterRef` 主模板的接口名。
+    //   调用点（`genMethodCall`）的**回退门槛**：不在表中 ⇒ 该接口在本 TU 没有 trait
+    //   声明（例如跨模块 impl 由别的模块生成）⇒ 仍按既有成员调用发射，绝不产出
+    //   未声明的标识符（宁可维持既有失败形态，也不能把链接错误提前成编译错误）。
+    // currentDeclWhere_：**正在生成 body** 的声明（FunDecl / MethodDecl）的 `where` 子句。
+    //   `Decl::where` 是声明节点的 AST 属性（`Stmt.h:415-417`），CodeGen 的表达式生成
+    //   期间拿不到当前 Decl ⇒ 由 `genFunDecl` / `genMethodDecl` 进出时 save/restore 缓存
+    //   （RAII，嵌套安全）。表达式闭包（lambda）体共享外层值 —— 与 `FunctionGenContext`
+    //   的 tParams 同语义。
+    std::set<std::string> adapterRefIfaceEmitted_;
+    // A2：**按需发射**的接口名集合 —— 程序里被「泛型 where 的 Impl 界」引用的接口。
+    //   为什么必须按需：trait 文本追加在**每个**适配器后面，若无条件发射则所有含适配器的
+    //   既有产物都会多出这几行 ⇒ 产物 md5 全漂移（违反本轮红线 6「pass=17/fail=5」）。
+    //   填充点 = `generate()` 第三遍 A 之前（早于适配器生成），来源 = 各 FunDecl/MethodDecl
+    //   的 `Decl::where`；`emitIfaceAdapterRefTrait` 与 `collectAdapterRefNeeded` 同源消费。
+    //   `Self impl I` 也收：方法 where 的 Self 界同样由该 record 的适配器承载。
+    std::set<std::string> adapterRefNeededIfaces_;
+    const WhereClause* currentDeclWhere_ = nullptr;
+
+    // A2：`currentDeclWhere_` 的 RAII 进出（`genFunDecl` / `genMethodDecl` 函数体入口）。
+    //   用 RAII 而**不是**手动 save/restore：两个入口都有多条早退路径（declarationsOnly /
+    //   构造器分支 / enum 硬失败），漏恢复会让下一个函数的 where 约束串味。
+    class DeclWhereScope {
+    public:
+        DeclWhereScope(CodeGenerator& cg, const WhereClause* w)
+            : cg_(cg), saved_(cg.currentDeclWhere_) { cg_.currentDeclWhere_ = w; }
+        ~DeclWhereScope() { cg_.currentDeclWhere_ = saved_; }
+        DeclWhereScope(const DeclWhereScope&) = delete;
+        DeclWhereScope& operator=(const DeclWhereScope&) = delete;
+    private:
+        CodeGenerator& cg_;
+        const WhereClause* saved_;
+    };
     // 泛型接口适配器上下文的"接口泛型形参名 → 具体 C++ 类型"映射（tmap，如 T → "Point*"）。
     // 仅 genIfaceAdapter 期间非空（构造后设置、退出前恢复）；非空时 mapType / mapGenericRef
     // 对泛型形参名做代换——含容器/复合类型内嵌 T（Optional<T> / [T] / Iterator<T> /

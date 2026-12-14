@@ -126,8 +126,12 @@ task<void> workerCoro() {
 // ============================================================
 TEST(CoroSnapshotWiring, ChannelRecvSuspendSnapshots_CloseResumesScoped) {
     g_lsDepth = 0; g_coroBaseDepth = 0;
-    Channel<int> ch;                            // cap 0（无缓冲）
-    g_ch = &ch;
+    // A3（2026-12-14）：`Channel` 现在是 GC 对象，元素区 `buf_` 由 `make_channel<T>(cap)`
+    //   分配（`bufCap_ = cap == 0 ? 1 : cap`）；**栈上默认构造**的实例 `buf_ == nullptr` /
+    //   `bufCap_ == 0` ⇒ `push_buffer` 的 `(head_+len_) % bufCap_` 除零 SIGFPE。
+    //   ⇒ 改用 `make_channel<int>(0)`（cap=0 的 rendezvous 语义不变）。
+    auto* ch = make_channel<int>(0);            // cap 0（无缓冲）
+    g_ch = ch;
     g_recvResumed = false; g_recvDepthBefore = -1; g_recvDepthAfter = -1;
 
     pushN(2);                                   // caller 活跃链 = 2 帧
@@ -144,7 +148,7 @@ TEST(CoroSnapshotWiring, ChannelRecvSuspendSnapshots_CloseResumesScoped) {
     // 模拟「真调度边界上别的协程把 TLS 整体覆盖」（残影被抹）
     g_lsDepth = 0; pushN(5, 4000u);
 
-    ch.close();                                 // → try_flush → ★ B5：同步唤醒路径（scoped）
+    ch->close();                                // → try_flush → ★ B5：同步唤醒路径（scoped）
 
     EXPECT_TRUE(g_recvResumed);
     EXPECT_EQ(g_recvDepthAfter, 3);             // ★ 唤醒后是**它自己的链**（3），不是 5
@@ -161,8 +165,10 @@ TEST(CoroSnapshotWiring, ChannelRecvSuspendSnapshots_CloseResumesScoped) {
 // ============================================================
 TEST(CoroSnapshotWiring, ChannelSendSuspendSnapshots_TryFlushResumesScoped) {
     g_lsDepth = 0; g_coroBaseDepth = 0;
-    Channel<int> ch;                            // cap 0 ⇒ send 必挂起
-    g_ch2 = &ch;
+    // 同 W1：`Channel` 现在是 GC 对象，必须经 `make_channel` 分配
+    //   （栈上默认构造的 `bufCap_ == 0` ⇒ `push_buffer` 除零 SIGFPE）。
+    auto* ch = make_channel<int>(0);            // cap 0 ⇒ send 必挂起
+    g_ch2 = ch;
     g_sendResumed = false; g_sendDepthAfter = -1;
 
     pushN(2);
@@ -179,11 +185,11 @@ TEST(CoroSnapshotWiring, ChannelSendSuspendSnapshots_TryFlushResumesScoped) {
     task<void> parked = parkedCoro();
     ASSERT_TRUE(static_cast<bool>(parked));
     resumeWithRestore(parked.handle());         // 挂在 std::suspend_always（非本批接线点）
-    ch.receivers_.push_back(parked.handle());
+    ch->receivers_.push_back(parked.handle());
 
     g_lsDepth = 0; pushN(5, 4000u);             // 调用方自己的活跃链
 
-    ch.try_flush();                             // 配对 ⇒ ★ B5：scoped 唤醒发送方
+    ch->try_flush();                            // 配对 ⇒ ★ B5：scoped 唤醒发送方
 
     EXPECT_TRUE(g_sendResumed);
     EXPECT_EQ(g_sendDepthAfter, 3);             // ★ 恢复的是发送方自己的链（3）

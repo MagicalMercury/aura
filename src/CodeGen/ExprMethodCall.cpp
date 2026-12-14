@@ -3,6 +3,7 @@
 #include "../Sema/BuiltinRegistry.h"
 #include "../Sema/SemType.h"
 #include <cctype>
+#include <functional>
 #include <ranges>
 #include <sstream>
 
@@ -1162,6 +1163,57 @@ std::string CodeGenerator::genMethodCall(const MethodCallExpr& e, bool isCorouti
             }
         }
     }
+    // ============================================================
+    // A2（bug 5.1，2026-12-14）：**泛型 `where { T impl I }` 体内**的接口方法调用
+    // ------------------------------------------------------------
+    // 缺陷形态：`fun biggest<T>(a: T, b: T) where { T impl Shape } { a.area() }` ——
+    //   `a` 的 `inferredType` 是 `GenericSemType{T}`（不是 `RecordSemType`）⇒ 上面
+    //   bug-171 的判据 recvKey 为空 ⇒ 退化为成员调用 `_a0_0->area()`；而单轨后
+    //   `struct Circ` 里只有悬空声明 ⇒ 链接失败（`undefined reference to Circ::area()`）。
+    // 方案：`T` 在 C++ 实例化点就是 `Circ*`，适配器名可延迟解析 ⇒ 生成
+    //   `<I>AdapterRef<T>::methodImpl(recv, args...)`（trait 在适配器生成处发射，
+    //   见 `DeclGen.cpp` 的 `emitIfaceAdapterRefTrait`）。
+    // 四条件（缺一不可；第二条与 `genFunDecl` / `genMethodDecl` 的模板参数表同源 = `c.tParams`）：
+    //   ① 接收者推断类型是 `GenericSemType`（未解析的泛型形参形态）；
+    //   ② 该名 ∈ 当前函数/方法的类型形参表；
+    //   ③ 当前声明 `where` 里有 `"<该名> impl <I>"`；
+    //   ④ `<I>` 中确有方法 `e.method`，且该接口**在本 TU 生成过 trait**（回退门槛）。
+    // ============================================================
+    std::string implAdapterRef;   // 形如 `ShapeAdapterRef<T>`；空 = 不命中（走既有路径）
+    if (implAdapterFull.empty() && !isNs && !isNsCtor && e.object
+        && e.object->inferredType && currentDeclWhere_) {
+        if (auto* g = dynamic_cast<const GenericSemType*>(e.object->inferredType)) {
+            const bool isTypeParam = std::ranges::find(c.tParams, g->name) != c.tParams.end();
+            if (isTypeParam && g->resolvedName.empty()) {
+                // `where` 的 Impl 界：支持 `T impl I` 与 Pack（`T impl (I & J)`）两种形态。
+                std::string boundIface;
+                std::function<bool(const Bound&)> findImpl = [&](const Bound& b) -> bool {
+                    if (b.kind == Bound::Kind::Impl) {
+                        if (adapterRefIfaceEmitted_.contains(b.name)
+                            && ifaceMethodHasAdapterImpl(b.name, e.method)) {
+                            boundIface = b.name;
+                            return true;
+                        }
+                        return false;
+                    }
+                    if (b.kind == Bound::Kind::Pack)
+                        for (const auto& sub : b.pack)
+                            if (findImpl(sub)) return true;
+                    return false;
+                };
+                for (const auto& item : currentDeclWhere_->items) {
+                    if (item.target != g->name || !item.hasBound) continue;
+                    if (findImpl(item.bound)) break;
+                }
+                if (!boundIface.empty())
+                    implAdapterRef = boundIface + "AdapterRef<" + g->name + ">";
+            }
+        }
+    }
+    // 两条替换面共用（`{0}` = 接收者槽）：
+    //   · implAdapterFull（具体 record）  → `<Rec><I>Adapter::methodImpl`
+    //   · implAdapterRef（泛型 where 体）→ `<I>AdapterRef<T>::methodImpl`
+    const std::string implAdapter = !implAdapterFull.empty() ? implAdapterFull : implAdapterRef;
     auto buildRawCall = [&]() {
         std::ostringstream raw;
         if (isNsCtor) {
@@ -1195,10 +1247,10 @@ std::string CodeGenerator::genMethodCall(const MethodCallExpr& e, bool isCorouti
             for (size_t i = 0; i < mArgExprs.size(); ++i)
                 raw << ", " << argPlaceholder(i, i);
             raw << ")";
-        } else if (!implAdapterFull.empty()) {
-            // bug-171：`Adapter::methodImpl(recv, args...)` —— recv 不参与实参根化，
+        } else if (!implAdapter.empty()) {
+            // bug-171 / A2：`Adapter::methodImpl(recv, args...)` —— recv 不参与实参根化，
             //   直接内联 obj 文本（`obj` 已含 `.get()` 等访问形态）。
-            raw << prefix << implAdapterFull << "::" << safeName(e.method) << "Impl(" << obj;
+            raw << prefix << implAdapter << "::" << safeName(e.method) << "Impl(" << obj;
             for (size_t i = 0; i < mArgExprs.size(); ++i)
                 raw << ", " << argPlaceholder(i, i);
             raw << ")";
@@ -1264,14 +1316,22 @@ std::string CodeGenerator::genMethodCall(const MethodCallExpr& e, bool isCorouti
             gcCall << ", {" << (i + 1) << "}";
         gcCall << ")";
     } else {
-        // bug-171：impl 方法 ⇒ `Adapter::methodImpl({0}, args...)`（{0} 是接收者槽）
-        if (!implAdapterFull.empty())
-            gcCall << prefix << implAdapterFull << "::" << safeName(e.method) << "Impl({0}";
-        else
+        // bug-171 / A2：impl 方法 ⇒ `Adapter::methodImpl({0}, args...)`（{0} 是接收者槽）
+        if (!implAdapter.empty()) {
+            gcCall << prefix << implAdapter << "::" << safeName(e.method) << "Impl({0}";
+            // 🔴 接收者已占**第一个实参位** ⇒ 每个实参前都必须补逗号。
+            //    bug-171 的既有缺口（A2 带参探针暴露）：原实现与下方通用分支共用
+            //    `if (i > 0) gcCall << ", "` ⇒ 单实参时产出 `Impl({0}{1})`，
+            //    实参名被粘在接收者后面（实测 `C1S1::scaleImpl(_a0_0_a0_1)` ⇒
+            //    `'_a0_0_a0_1' was not declared`）。`side()` 无参 ⇒ 171 未暴露。
+            for (size_t i = 0; i < mArgExprs.size(); ++i)
+                gcCall << ", " << argPlaceholder(i, i + 1);
+        } else {
             gcCall << prefix << "{0}" << access << safeName(e.method) << "(";
-        for (size_t i = 0; i < mArgExprs.size(); ++i) {
-            if (i > 0) gcCall << ", ";
-            gcCall << argPlaceholder(i, i + 1);
+            for (size_t i = 0; i < mArgExprs.size(); ++i) {
+                if (i > 0) gcCall << ", ";
+                gcCall << argPlaceholder(i, i + 1);
+            }
         }
         gcCall << ")";
     }

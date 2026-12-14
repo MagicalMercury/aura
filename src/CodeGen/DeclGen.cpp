@@ -1,6 +1,9 @@
 #include "CodeGen.h"
+#include "../Module/ModuleManager.h"   // A2：ifaceMethodHasAdapterImpl 需要 ModuleExports 完整类型
 #include "../Sema/BuiltinRegistry.h"
+#include "../Sema/SemType.h"
 #include <algorithm>
+#include <functional>
 #include <regex>
 #include <set>
 #include <sstream>
@@ -597,6 +600,94 @@ void CodeGenerator::emitIfaceRecordForwardDecls(std::ostream& h,
 }
 
 // ============================================================
+// A2（bug 5.1，2026-12-14）：**适配器引用 trait**（AdapterRef）发射 + 方法面判据
+// ------------------------------------------------------------
+// 设计见 `CodeGen.h` 的声明处注释（三段式：主模板 / 按 record 特化 / 同名静态转发成员）。
+// 这里只管**产物文本**，两个函数共用一套（AST 版适配器、SemType 版适配器、Iterator 特判）。
+// ============================================================
+void CodeGenerator::emitIfaceAdapterRefTrait(
+        std::ostream& h, const std::string& ifaceName, const std::string& recCpp,
+        const std::string& adapterName, const std::vector<std::string>& implMethods) {
+    // 🔴 按需发射（见 `CodeGen.h` 的 `adapterRefNeededIfaces_`）：程序里没有泛型 `where`
+    //    引用该接口 ⇒ 一行都不发 ⇒ 既有产物逐字不变（md5 红线）。
+    if (!adapterRefNeededIfaces_.contains(ifaceName)) return;
+    const std::string traitName = ifaceName + "AdapterRef";
+    // 🔴 主模板**每个接口只发一次**（同一接口可有多个 record 实现 ⇒ 多个特化、一个主模板）。
+    //    集合同时是调用点的回退门槛（未发过的接口 ⇒ 泛型体内仍按成员调用）。
+    if (adapterRefIfaceEmitted_.insert(ifaceName).second)
+        h << "template<class R> struct " << traitName << ";\n";
+    h << "template<> struct " << traitName << "<" << recCpp << "*> {\n";
+    h << "  using type = " << adapterName << ";\n";
+    for (const auto& m : implMethods) {
+        // 调用点（`genMethodCall`）与适配器 static 成员的 C++ 名：均为 `safeName(方法名) + "Impl"`。
+        // ⚠️ 适配器声明侧（下方两处循环）历史实现用的是**裸** `m.name + "Impl"`——对 C++ 关键字
+        //    方法名两者不同。转发表按「调用点名 = 转发成员名、被调名 = 适配器实际名」写，两边都命中。
+        const std::string callName = safeName(m) + "Impl";
+        const std::string implName = m + "Impl";
+        // 完美转发：不重复签名（接口方法签名可能来自 AST TypeExpr 或 SemType，两套映射的
+        //   结果都在适配器声明里，这里只需把实参照原样传下去）。
+        // ⚠️ 空参数包：`(__owner, ...)` 展开成 `(__owner, )` 是语法错 ⇒ 逗号必须写在
+        //    pack expansion **内部**（`", static_cast<__A&&>(__a)..."`）。
+        h << "  template<class... __A>\n";
+        h << "  static auto " << callName << "(" << recCpp << "* __owner, __A&&... __a)\n";
+        h << "      -> decltype(" << adapterName << "::" << implName << "(__owner";
+        h << ", static_cast<__A&&>(__a)...)) {\n";
+        h << "    return " << adapterName << "::" << implName << "(__owner";
+        h << ", static_cast<__A&&>(__a)...);\n";
+        h << "  }\n";
+    }
+    h << "};\n\n";
+}
+
+bool CodeGenerator::ifaceMethodHasAdapterImpl(const std::string& ifaceName,
+                                              const std::string& method) const {
+    // ① 本模块 AST 接口（含 BuiltinRegistry 的 auraiInterfaces）。
+    //    跳过判据与 `genIfaceAdapter` 的 `for (auto& m : iface.methods)` 循环**逐字同源**
+    //    （DeclGen.cpp 的 `m.defaultBody || CppBridge || ifaceMethodHasFreeGeneric`）。
+    for (const auto* i : allIfaces_) {
+        if (!i || i->name != ifaceName) continue;
+        for (const auto& m : i->methods) {
+            if (m.name != method) continue;
+            if (m.defaultBody || m.bodyKind == InterfaceMethodSig::BodyKind::CppBridge
+                || ifaceMethodHasFreeGeneric(*i, m))
+                return false;
+            return true;
+        }
+        return false;   // 接口命中但方法不在其方法表
+    }
+    // ② 导入接口（`genIfaceAdapterFromSemType` 的产物面）：跳过判据同源（hasDefault / hasCppImpl）。
+    for (const auto& imp : imports_) {
+        if (imp.isBuiltin || !imp.exports) continue;
+        const auto tIt = imp.exports->types.find(ifaceName);
+        if (tIt == imp.exports->types.end() || !tIt->second) continue;
+        const auto* iface = dynamic_cast<const InterfaceSemType*>(tIt->second.get());
+        if (!iface) continue;
+        for (const auto& m : iface->methods) {
+            if (m.name != method) continue;
+            return !m.hasDefault && !m.hasCppImpl;
+        }
+        return false;
+    }
+    return false;
+}
+
+void CodeGenerator::collectAdapterRefNeeded(const Decl& decl) {
+    if (!decl.where) return;
+    // target 不筛选：Sema 的 `checkWhereTargets` 已保证 `where` 的 target 是**本声明的
+    //   类型形参**（FunDecl/MethodDecl 的 `<T>`）。`Self impl I`（方法 where）也一并收集。
+    std::function<void(const Bound&)> walk = [&](const Bound& b) {
+        if (b.kind == Bound::Kind::Impl) {
+            adapterRefNeededIfaces_.insert(b.name);
+            return;
+        }
+        if (b.kind == Bound::Kind::Pack)
+            for (const auto& sub : b.pack) walk(sub);
+    };
+    for (const auto& item : decl.where->items)
+        if (item.hasBound) walk(item.bound);
+}
+
+// ============================================================
 // "类型 × 接口"适配器（方案 B：record 保持不动，适配器持值持有根）
 // ============================================================
 
@@ -694,6 +785,8 @@ void CodeGenerator::genIfaceAdapter(std::ostream& h,
         h << "    return d;\n";
         h << "  }\n";
         h << "};\n\n";
+        // A2（bug 5.1）：泛型 `where { T impl Iterator<...> }` 体内 `x.next()` 的延迟解析面。
+        emitIfaceAdapterRefTrait(h, iface.name, recCpp, adapterName, {"next"});
         ifaceTypeMap_ = std::move(savedTypeMap);
         return;
     }
@@ -704,11 +797,14 @@ void CodeGenerator::genIfaceAdapter(std::ostream& h,
     h << "struct " << adapterName << " final : aura_rt::GcObject {\n";
     h << "  " << recCpp << "* owner;\n";
     h << "  explicit " << adapterName << "(" << recCpp << "* o) : owner(o) {}\n";
+    // A2（bug 5.1）：本适配器**确实声明了 `Impl`** 的方法名（trait 转发面与 `adapterImplDeclared_` 同源）。
+    std::vector<std::string> refImplMethods;
     for (auto& m : iface.methods) {
         // bug-07：含自由裸泛型签名 → 适配器 static Fn 无法表达 std::function<U(U)>，
         // 跳过生成（接口视图 Fn 字段同样已跳过；record 直调不受影响）
         if (m.defaultBody || m.bodyKind == InterfaceMethodSig::BodyKind::CppBridge
             || ifaceMethodHasFreeGeneric(iface, m)) continue;
+        refImplMethods.push_back(m.name);
         std::string retType = m.returnType ? mapIfaceType(m.returnType.get()) : "void";
         // bug-171：**方法体住在 `methodImpl`**（cpp 定义，DeclFun.cpp 的 genMethodDecl 产出）；
         //   header 只出**声明**，`methodFn` 做接口视图的唯一转发。
@@ -747,6 +843,8 @@ void CodeGenerator::genIfaceAdapter(std::ostream& h,
     h << "    return d;\n";
     h << "  }\n";
     h << "};\n\n";
+    // A2（bug 5.1）：泛型 where 体内的适配器延迟解析面（方法面 = 上面实际发过 Impl 的那批）
+    emitIfaceAdapterRefTrait(h, iface.name, recCpp, adapterName, refImplMethods);
     ifaceTypeMap_ = std::move(savedTypeMap);
 }
 
@@ -853,6 +951,11 @@ void CodeGenerator::genIfaceAdapterFromSemType(
     h << "    return d;\n";
     h << "  }\n";
     h << "};\n\n";
+    // A2（bug 5.1）：导入接口版适配器的 trait 面（方法面 = 上面实际发过 Impl 的 `emit`）。
+    std::vector<std::string> refImplMethods;
+    refImplMethods.reserve(emit.size());
+    for (const auto* m : emit) refImplMethods.push_back(m->name);
+    emitIfaceAdapterRefTrait(h, iface.name, recCpp, adapterName, refImplMethods);
 }
 
 } // namespace Aura

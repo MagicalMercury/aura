@@ -1,29 +1,175 @@
 #pragma once
 // ============================================================
 // aura_rt/builtin/channel.h — 协程间通信 Channel<T>
+//
+// 批 A3（2026-12-14，缺陷 8.1）：**元素对 GC 可见**
+//
+// 修前：`Channel<T>` 是裸 `new` 的普通 struct，缓冲/挂起值都是 `std::deque<T>`
+//   ⇒ GC 既看不见 Channel 对象、也看不见元素 ⇒ `send` → `gc_force()` → `receive()`
+//   读到已被回收/搬运的悬垂指针 ⇒ 0xC0000005（`scripts/_tmp/a3/chan_gc.aura` 实测）。
+//
+// 修后（方案 A）：
+//   · `Channel<T>` 派生 `GcObject`，由 `make_channel<T>(cap)` 走 `gc_tryAlloc`；
+//   · 元素区搬进 GC 块 `ChannelBuf<T>`（数据区内联在对象体之后，desc 用
+//     `InlineArrayField` 描述 —— **逐字照抄** `ArrayChunk<T>::desc()`
+//     （`array.tcc:882-964`）的四形态，零新发明）；
+//   · 挂起发送值同样搬进 GC 块 `sendPool_`，`senders_` 只留**整数槽位号**
+//     （整数不是 GC 指针 ⇒ 容器无需被扫描）。
 // ============================================================
 
 #include <coroutine>
+#include <cstdint>
 #include <deque>
+#include <new>                  // 批 A3 回归修复：deque 成员需要 placement new（gc_tryAlloc 不调构造函数）
+#include <type_traits>
+#include <utility>
 
-#include "../coro_snapshot.h"   // feature-18 P4b-2（B4/B5）：挂起面快照 + 同步唤醒路径的 scoped 恢复
+#include "../types.h"            // GcObject / TypeDescriptor / InlineArrayField / is_iface_view_v
+#include "../gc/gc.h"            // gc_tryAlloc / gc_write_barrier
+#include "../gc/ptr_layout.h"    // GcPtrLayout<T>（元素形态判据，与 array.tcc 同源）
+#include "../coro_snapshot.h"    // feature-18 P4b-2（B4/B5）：挂起面快照 + 同步唤醒路径的 scoped 恢复
 
 namespace aura_rt {
 
+// ============================================================
+// ChannelBuf<T> —— GC 托管的元素块
+//
+// 布局与 `ArrayChunk<T>` 同款：数据区**内联在对象体之后**（`this + 1`），
+//   对象大小由 alloc 参数决定（`sizeof(ChannelBuf<T>) + cap * sizeof(T)`）。
+// `len` 是 GC 读的扫描范围（`InlineArrayField::lengthOffset`）——
+//   本类型恒按「整块容量」扫描（含空槽，空槽的值是默认构造的 nullptr/0 ⇒ 扫描安全），
+//   因此由分配方把 `len` 设为容量。
+// ============================================================
 template <typename T>
-struct Channel {
+struct ChannelBuf : GcObject {
+    int32_t len = 0;
+    T* data() { return reinterpret_cast<T*>(this + 1); }
+
+    static const TypeDescriptor& desc();
+};
+
+template <typename T>
+const TypeDescriptor& ChannelBuf<T>::desc() {
+    // 四形态判据与 `ArrayChunk<T>::desc()`（array.tcc:882-964）**逐条同源**：
+    //   ① 指针元素（GcString* / record `Rec*`）→ isPtrArray 快路径
+    //   ② 接口视图元素 → 元素内 self 子偏移
+    //   ③ `Any` 元素 → kind-aware 两字段
+    //   ④ 值类型内含 GC 指针 → 第 0 个子偏移
+    //   ⑤ 纯值（int/float/bool）→ 不发 inlineArrayField
+    if constexpr (std::is_pointer_v<T>) {
+#pragma GCC diagnostic push
+#pragma GCC diagnostic ignored "-Winvalid-offsetof"
+        static const InlineArrayField iaf[] = {
+            { sizeof(ChannelBuf), offsetof(ChannelBuf, len), true,
+              static_cast<uint32_t>(sizeof(void*)), -1 }
+        };
+        static const TypeDescriptor d = { sizeof(ChannelBuf), 0, nullptr, 0, nullptr, 1, iaf };
+        return d;
+#pragma GCC diagnostic pop
+    } else if constexpr (is_iface_view_v<T>) {
+#pragma GCC diagnostic push
+#pragma GCC diagnostic ignored "-Winvalid-offsetof"
+        static const InlineArrayField iaf[] = {
+            { sizeof(ChannelBuf), offsetof(ChannelBuf, len), false,
+              static_cast<uint32_t>(sizeof(T)),
+              static_cast<int32_t>(offsetof(T, self)) }
+        };
+        static const TypeDescriptor d = { sizeof(ChannelBuf), 0, nullptr, 0, nullptr, 1, iaf };
+        return d;
+#pragma GCC diagnostic pop
+    } else if constexpr (GcPtrLayout<T>::anyKindOffset >= 0) {
+#pragma GCC diagnostic push
+#pragma GCC diagnostic ignored "-Winvalid-offsetof"
+        static const InlineArrayField iaf[] = {
+            { sizeof(ChannelBuf), offsetof(ChannelBuf, len), false,
+              static_cast<uint32_t>(sizeof(T)),
+              static_cast<int32_t>(GcPtrLayout<T>::offsets()[0]),
+              static_cast<int32_t>(GcPtrLayout<T>::anyKindOffset),
+              static_cast<int32_t>(GcPtrLayout<T>::offsets()[0]) }
+        };
+        static const TypeDescriptor d = { sizeof(ChannelBuf), 0, nullptr, 0, nullptr, 1, iaf };
+        return d;
+#pragma GCC diagnostic pop
+    } else if constexpr (GcPtrLayout<T>::count > 0) {
+#pragma GCC diagnostic push
+#pragma GCC diagnostic ignored "-Winvalid-offsetof"
+        static const InlineArrayField iaf[] = {
+            { sizeof(ChannelBuf), offsetof(ChannelBuf, len), false,
+              static_cast<uint32_t>(sizeof(T)),
+              static_cast<int32_t>(GcPtrLayout<T>::offsets()[0]) }
+        };
+        static const TypeDescriptor d = { sizeof(ChannelBuf), 0, nullptr, 0, nullptr, 1, iaf };
+        return d;
+#pragma GCC diagnostic pop
+    } else {
+        static const TypeDescriptor d = { sizeof(ChannelBuf), 0, nullptr, 0, nullptr, 0, nullptr };
+        return d;
+    }
+}
+
+template <typename T>
+struct Channel : GcObject {
+    // 挂起发送者：只留句柄 + **整数槽位号**（值在 `sendPool_` 里，GC 可见）
     struct pending_send {
         std::coroutine_handle<> handle;
-        T value;
+        size_t slot;
     };
 
-    size_t cap_;
+    size_t cap_ = 0;                 // 用户容量（0 = rendezvous 语义，同修前）
+    size_t bufCap_ = 0;              // 元素块实际容量 = max(cap_, 1)
     bool closed_ = false;
-    std::deque<T> buffer_;
+    ChannelBuf<T>* buf_ = nullptr;   // 环形元素区（GC 扫全块）
+    size_t head_ = 0;                // 读位置
+    size_t len_ = 0;                 // 有效元素数
+    ChannelBuf<T>* sendPool_ = nullptr;  // 挂起发送值池（GC 扫全块）
+    size_t sendCap_ = 0;
+    size_t sendUsed_ = 0;            // 已占用槽数（含 sender 自己那个）
+    std::deque<size_t> freeSlots_;   // 已归还的空闲槽（整数，无 GC 指针）
     std::deque<pending_send> senders_;
     std::deque<std::coroutine_handle<>> receivers_;
 
-    explicit Channel(size_t cap = 0) : cap_(cap) {}
+    static const TypeDescriptor _desc;
+
+    // ---- 元素区读写（环形）----
+    void push_buffer(T v) {
+        buf_->data()[(head_ + len_) % bufCap_] = std::move(v);
+        ++len_;
+    }
+    T pop_buffer() {
+        T v = std::move(buf_->data()[head_]);
+        buf_->data()[head_] = T{};          // 清槽：不留会被 GC 扫到的旧指针
+        head_ = (head_ + 1) % bufCap_;
+        --len_;
+        return v;
+    }
+
+    // ---- 挂起值槽位 ----
+    // 槽位号是整数 ⇒ `senders_` 这个 std::deque 不需要被 GC 扫描；
+    // 值本体住在 `sendPool_`（Channel 的 ptrField）⇒ GC 顺着 Channel 就能扫到。
+    size_t acquire_slot() {
+        if (!freeSlots_.empty()) {
+            size_t s = freeSlots_.front();
+            freeSlots_.pop_front();
+            ++sendUsed_;
+            return s;
+        }
+        if (sendUsed_ == sendCap_) {
+            // 扩容 2×：新块 → 复制有效槽 → 换指针（write barrier）→ 旧块交给 GC
+            const size_t newCap = sendCap_ == 0 ? 4 : sendCap_ * 2;
+            auto* nb = gc_tryAlloc<ChannelBuf<T>>(&ChannelBuf<T>::desc(),
+                                                 sizeof(ChannelBuf<T>) + newCap * sizeof(T));
+            nb->len = static_cast<int32_t>(newCap);
+            for (size_t i = 0; i < sendCap_; ++i) nb->data()[i] = std::move(sendPool_->data()[i]);
+            gc_write_barrier(this, &sendPool_, nb);
+            sendPool_ = nb;
+            sendCap_ = newCap;
+        }
+        return sendUsed_++;
+    }
+    void release_slot(size_t s) {
+        freeSlots_.push_back(s);
+        --sendUsed_;
+    }
 
     void try_flush(std::coroutine_handle<> skip = {}) {
         // ⚠️ feature-18 P4b-2（B5 / change.md §3.3.1b）：本函数**不跑在调度边界上** ——
@@ -34,11 +180,13 @@ struct Channel {
         //   ⇒ 三处唤醒一律用 **`resumeWithRestoreScoped`**（存自己 → 换入对方 → resume → 换回自己）。
         // 配对等待的发送方和接收方
         while (!senders_.empty() && !receivers_.empty()) {
-            auto s = std::move(senders_.front()); senders_.pop_front();
+            auto s = senders_.front(); senders_.pop_front();
             auto r = receivers_.front(); receivers_.pop_front();
-            buffer_.push_back(std::move(s.value));
+            // 值从 sendPool_ 取出（sender 挂起时值的存放处）
+            push_buffer(std::move(sendPool_->data()[s.slot]));
+            release_slot(s.slot);
             if (s.handle && s.handle != skip && !s.handle.done()) resumeWithRestoreScoped(s.handle);   // P4b-2 B5：同步唤醒路径
-            if (r && r != skip && !r.done())               resumeWithRestoreScoped(r);          // P4b-2 B5：同步唤醒路径
+            if (r && r != skip && !r.done())              resumeWithRestoreScoped(r);          // P4b-2 B5：同步唤醒路径
         }
         // 🔴 bug-144 根治（2026-12-12 补）：**buffer 有数据但 receiver 已挂起 ⇒ 必须唤醒它**。
         //   原实现只在「senders_ 与 receivers_ 同时非空」时配对（上面那段）。但 `send` 在
@@ -47,12 +195,12 @@ struct Channel {
         //   阻塞 receive；producer 随后 send 全部塞进 buffer 直到满）。实测 = p144b 30s 挂死。
         //   唤醒一个即可：receiver 恢复后在 `await_resume` 取走数据，若仍有数据会继续同步消费。
         //   `skip`：不得 resume 自己（await_suspend 中 resume 自己 = UB）。
-        if (!buffer_.empty() && !receivers_.empty() && receivers_.front() != skip) {
+        if (len_ > 0 && !receivers_.empty() && receivers_.front() != skip) {
             auto r = receivers_.front(); receivers_.pop_front();
             if (r && !r.done()) resumeWithRestoreScoped(r);                    // P4b-2 B5：同步唤醒路径
         }
         // 关闭时唤醒所有接收方
-        if (closed_ && senders_.empty() && buffer_.empty()) {
+        if (closed_ && senders_.empty() && len_ == 0) {
             while (!receivers_.empty()) {
                 auto r = receivers_.front(); receivers_.pop_front();
                 if (r && r != skip && !r.done()) resumeWithRestoreScoped(r);                    // P4b-2 B5：同步唤醒路径
@@ -66,9 +214,9 @@ struct Channel {
         T value;
         bool await_ready() {
             if (ch->closed_) return true;
-            if (ch->buffer_.size() < ch->cap_) {
+            if (ch->len_ < ch->cap_) {
                 // 有空位 → 入队
-                ch->buffer_.push_back(std::move(value));
+                ch->push_buffer(std::move(value));
                 ch->try_flush();
                 return true;
             }
@@ -80,7 +228,10 @@ struct Channel {
             //   `resumeWithRestoreScoped(s.handle)` 唤醒 ⇒ 同键）。
             //   C-2/R4：`snapshotStack` noexcept。
             snapshotStack(h.address());
-            ch->senders_.push_back({h, std::move(value)});
+            // 值先进 GC 可见的槽位，再挂队（`senders_` 只留整数槽位号）
+            const size_t slot = ch->acquire_slot();
+            ch->sendPool_->data()[slot] = std::move(value);
+            ch->senders_.push_back({h, slot});
             // 🔴 bug-144 根治（2026-12-12）：**挂起前立即尝试配对**。
             //   原实现只在 send/receive/close 入口调 `try_flush()`；一旦双方都停在队列里
             //   （典型：consumer 先挂起、producer 随后挂起），**再没有任何一方会触发配对**
@@ -102,7 +253,7 @@ struct Channel {
         Channel* ch;
         T result{};
         bool await_ready() {
-            return !ch->buffer_.empty() || ch->closed_;
+            return ch->len_ > 0 || ch->closed_;
         }
         bool await_suspend(std::coroutine_handle<> h) {
             // 🔴 feature-18 P4b-2（B4 / §3.3.3 挂起面）：挂起 = 移出（快照）。
@@ -119,9 +270,8 @@ struct Channel {
             return false;                                                    // 已配对 ⇒ 不挂起
         }
         T await_resume() {
-            if (!ch->buffer_.empty()) {
-                result = std::move(ch->buffer_.front());
-                ch->buffer_.pop_front();
+            if (ch->len_ > 0) {
+                result = ch->pop_buffer();
                 ch->try_flush();
             }
             return std::move(result);
@@ -135,7 +285,68 @@ struct Channel {
         try_flush();
     }
 
-    bool is_done() const { return closed_ && buffer_.empty(); }
+    bool is_done() const { return closed_ && len_ == 0; }
 };
+
+// ============================================================
+// Channel<T>::_desc —— 两个 GC 指针字段（元素块 + 挂起值池）
+//
+// ⚠️ `size` 字段填 `sizeof(Channel<T>)`（**必须非零**）：GC 只在
+//   `mark_sweep.cpp:213` 用它做「有效对象」守卫，不做搬运/扫描边界
+//   （全仓唯一一处 `desc->size` 读取，Lead 已复核）。
+// ⚠️ 不加 finalizer（v1）：现状 `new` 出来的 Channel 本就永不释放，
+//   加 finalizer 反而引入新的回收时机风险；GC 自动回收已优于现状。
+// ============================================================
+template <typename T>
+const TypeDescriptor Channel<T>::_desc = [] {
+#pragma GCC diagnostic push
+#pragma GCC diagnostic ignored "-Winvalid-offsetof"
+    static const size_t ptrOffsets[] = {
+        offsetof(Channel, buf_),
+        offsetof(Channel, sendPool_)
+    };
+    return TypeDescriptor{ sizeof(Channel<T>), 2, ptrOffsets, 0, nullptr, 0, nullptr };
+#pragma GCC diagnostic pop
+}();
+
+// ============================================================
+// make_channel<T>(cap) —— GC 分配 Channel + 元素块 + 挂起值池
+// ============================================================
+template <typename T>
+inline Channel<T>* make_channel(size_t cap) {
+    auto* ch = gc_tryAlloc<Channel<T>>(&Channel<T>::_desc);
+    // ⚠️ 批 A3 回归修复（2026-12-14）：`gc_tryAlloc` 只 `memset 0` + 设 GC 头字段，
+    //   **不调用构造函数**（`alloc.cpp:86-93`）。而 `Channel<T>` 现在有 `std::deque` 成员
+    //   （非平凡类型）⇒ 未构造的 deque 一旦 `push_back` 即崩：
+    //   `cap=1` 挂起路径实测 0xC0000005（`channel<int>` + 2 send + 2 receive 最小用例，
+    //   旧版 HEAD 的 channel.h 同用例不崩 ⇒ 本批引入的回归）。
+    //   ⇒ 只对这三个 deque 成员做 placement new（**不是**整个 `Channel`：整体 placement new
+    //     会走 `GcObject()` 默认构造，把 desc/allocSize_/mark_flags_/flags_ 重置 ⇒ 更坏）。
+    new (&ch->senders_)   std::deque<typename Channel<T>::pending_send>();
+    new (&ch->receivers_) std::deque<std::coroutine_handle<>>();
+    new (&ch->freeSlots_) std::deque<size_t>();
+    ch->cap_ = cap;
+    // 元素区容量 = max(cap, 1)：cap=0（rendezvous）时配对仍需一个临时槽
+    //   （`try_flush` 配对把值 push 进空 buffer，receiver 立即在 await_resume 取走
+    //    ⇒ 瞬时最多 1 个；由 recv_awaiter::await_ready 的不变量「receivers_ 非空 ⇒ len_==0」保证不会溢出）
+    ch->bufCap_ = cap == 0 ? 1 : cap;
+    auto* buf = gc_tryAlloc<ChannelBuf<T>>(&ChannelBuf<T>::desc(),
+                                           sizeof(ChannelBuf<T>) + ch->bufCap_ * sizeof(T));
+    buf->len = static_cast<int32_t>(ch->bufCap_);     // 整块扫描（空槽是 nullptr/0 ⇒ 安全）
+    gc_write_barrier(ch, &ch->buf_, buf);
+    ch->buf_ = buf;
+    ch->head_ = 0;
+    ch->len_ = 0;
+
+    const size_t poolCap = cap == 0 ? 4 : (cap < 4 ? 4 : cap);
+    auto* pool = gc_tryAlloc<ChannelBuf<T>>(&ChannelBuf<T>::desc(),
+                                            sizeof(ChannelBuf<T>) + poolCap * sizeof(T));
+    pool->len = static_cast<int32_t>(poolCap);
+    gc_write_barrier(ch, &ch->sendPool_, pool);
+    ch->sendPool_ = pool;
+    ch->sendCap_ = poolCap;
+    ch->sendUsed_ = 0;
+    return ch;
+}
 
 } // namespace aura_rt

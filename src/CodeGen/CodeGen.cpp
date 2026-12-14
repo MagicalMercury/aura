@@ -907,6 +907,14 @@ CompileUnit CodeGenerator::generate(const Program& program,
         ? static_cast<size_t>(header.tellp()) : 0;
 
     // 第三遍 A：先生成所有声明（避免前向引用问题）
+    // A2（bug 5.1）：**按需发射**的 AdapterRef 接口集合 —— 必须在适配器生成（下面两圈）
+    //   **之前**填好：只有被泛型 `where { ... impl I }` 引用的接口才发 trait，
+    //   否则含适配器的既有产物会因多出 trait 文本而全量漂移（md5 红线）。
+    for (auto& d : program.decls) {
+        if (!d) continue;
+        if (auto* f = dynamic_cast<const FunDecl*>(d.get())) collectAdapterRefNeeded(*f);
+        else if (auto* m = dynamic_cast<const MethodDecl*>(d.get())) collectAdapterRefNeeded(*m);
+    }
     for (auto& d : program.decls) {
         if (!d) continue;
         if (diag_.errorCount() > 10) break;  // 错误过多，停止生成

@@ -73,6 +73,9 @@ void CodeGenerator::genFunDecl(std::ostream& h, std::ostream& cpp,
     //     体首层同名 `let` 才在 genBlock 的块层里拿到 `<名>_1`。
     CgNameScopeGuard cgFnScope(*this);
     for (const auto& cgp : decl.params) registerCgName(cgp.name);
+    // A2（bug 5.1）：缓存本声明的 `where` 子句 —— 泛型体里的 `T.method()` 需要据此判定
+    //   `T impl <I>`（适配器引用 trait 的调用形态）。RAII：所有早退路径自动恢复。
+    DeclWhereScope whereScope(*this, decl.where.get());
 
     std::vector<std::string> tparams = collectFunTParams(decl);
     // feature-15 S3a-6：ctx 声明**上移**（原在下方 funSignature 之前）——tParams 现是
@@ -491,6 +494,9 @@ void CodeGenerator::genMethodDecl(std::ostream& h, std::ostream& cpp,
     //   方法体首层的同名 `let` 由 genBlock 的块层拿到 `<名>_1`。
     CgNameScopeGuard cgMethScope(*this);
     for (const auto& cgp : decl.params) registerCgName(cgp.name);
+    // A2（bug 5.1）：方法体同样可能引用泛型 where（`fun (self Foo) f<U>(...) where { U impl I }`）；
+    //   与 genFunDecl 同一机制（RAII）。构造器没有 where 约束 ⇒ 一致地设为 nullptr。
+    DeclWhereScope whereScope(*this, decl.where.get());
 
     // C5.3: 收集方法默认参数表（调用点补实参用；键 = ReceiverType 或 ReceiverType.methodName）
     // 必须在 declarationsOnly（A 遍）收集：调用点函数可能先于方法定义生成（如 main 在前）

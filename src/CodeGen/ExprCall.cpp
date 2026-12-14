@@ -314,11 +314,16 @@ std::string CodeGenerator::genCallExpr(const CallExpr& e, bool isCoroutine,
         return genErasedInvoke(calleeExpr, a, e.inferredType, c, erasedSig);
     }
 
-    // channel 构造函数特殊处理：channel(cap) → new Channel<T>(cap)
+    // channel 构造函数特殊处理：channel(cap) → aura_rt::make_channel<T>(cap)
+    // 批 A3（2026-12-14，缺陷 8.1）：修前是 `(new aura_rt::Channel<T>(cap))` ——
+    //   `Channel` 是裸 `new` 的普通 struct ⇒ GC 看不见它、也看不见其元素
+    //   （`send` → `gc_force()` → `receive()` 读悬垂指针 ⇒ 0xC0000005）。
+    //   `make_channel` 走 `gc_tryAlloc`（Channel 派生 GcObject + 元素块 `ChannelBuf<T>`）。
+    //   模板实参串与逗号形态**逐字不变**，只有构造形态改变。
     if (calleeName == "channel") {
         std::string targ = expectedTemplateArgs_.empty() ? "int32_t" : expectedTemplateArgs_[0];
         std::string cap = e.args.empty() ? "0" : genExpr(*e.args[0], isCoroutine, c);
-        return "(new aura_rt::Channel<" + targ + ">(" + cap + "))";
+        return "aura_rt::make_channel<" + targ + ">(" + cap + ")";
     }
 
     // some(v)/none()：Optional 构造（C++ CTAD 推导 T）
