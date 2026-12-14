@@ -1027,3 +1027,21 @@ ld: undefined reference to `Circ::area()'
 | **F2 / F7 / F8 / bug-201/202/203** | 纯文案或已明确，零红 | 按原条目 |
 
 ---
+
+## 11. 批 B 实施记录（2026-12-14，commit `4a8b9c0`）
+
+> 六项全绿：`aura_tests` **2111/2111/0**、md5 `pass=17 fail=5`（既有已知漂移）、`used/1-6` **6/6**。
+
+| 项 | 实际落点 | 与 §10 修正点的偏差 |
+| :-- | :-- | :-- |
+| **B1** | `DeclTParams.cpp:29-31`（`inferredType` 认 Record/Interface）；`TypeResolver.cpp:127-172` 回填**仅导入符号**（`esym->isImported`）；interface 符号 `type` 恒空（bug-147 约定）⇒ `typeStore_` 保活 clone 回填 | ⚠️ **回填必须先收窄到导入**：初版推广到全部 Record/Interface ⇒ **本地** record 形参被回填 `inferredType` ⇒ metadata 物化判定被破坏（`CodeGen.cpp:1001-1005` 既有契约「Sema 不把形参 TypeExpr 写回 inferredType」）⇒ `CodeGenMeta.PruneDropsSymbolWithoutThunk` / `Meta.PruneKeepsFrameNumbering` 红；收窄后全绿（本地类型在 `DeclTParams.cpp:69` 本已由 `registeredTypes_/interfaceNames_` 排除） |
+| **B2** | `CallInfer.cpp:153-185`（`int/float` 实参只收 string；放行 Error/无类型/未绑定泛型；`base` 位不查） | 无 |
+| **B3** | `TypeResolution.cpp:302-325`（遇 `GenericTypeRef` 不再 break ⇒ `Box<T>` 落 canonicalName；`sealSelfRefs` 仍只全具体）；`SemAnalyzer.h:743-753/796-801`（`hasIface/implsOf` 拆基名兜底） | 未动 `DeclChecker.cpp:552`（声明期基名是 `typeMethods_/recordImplIfaces_` 的键）；`CallInfer.cpp:945` 拆基名兜底已有 |
+| **B4** | `ExprInferMisc.cpp:482-494`（`|>` ⇒ `'|>' is not supported yet` + ErrorSemType，两侧仍推断）；`Parser/ExprParser.cpp:77-84` 保留语法；`READMEs/02-lexical.md:79-86` 删表+注记；2 条旧预期（`SemaFunctions.PipeValid` / `SemaFunType.PipeChain`）改断言 | 无（CodeGen `genPipeExpr` 占位 `/* pipe_expr */` 已不可达，未动） |
+| **B5** | `StmtFlow.cpp:183-205`（throw 非 RecordExpr：`ErrorSemType` / 未绑定泛型 / 无类型放行，否则报错）；2 条旧预期（`ThrowInThrowing` / `ThrowInsideTry`）改断言 | 未用 `isAssignable`：Sema 里 Error 载体 = `ErrorSemType` 且 `isAssignable(ErrorSemType, x)` 恒 true（`Assignability.cpp:8`）⇒ 直接判 `ErrorSemType`；语义等价（不要求字面量、`throw e` 放行） |
+| **B6** | `StmtFlow.cpp:266-304`（for-in 可迭代校验；放行 Error/无类型/未绑定泛型/Iterator（Generic/Interface/record hasIface）/channel/sync.Channel/string/List） | ⚠️ **Optional 不放行**（初版放行）：Lead 实测 `for x in opt` ⇒ 生成 `for (auto x : *opt.get())` ⇒ g++ `'begin' was not declared`；READMEs 未承诺 Optional 可迭代、`genForStmt` 无 Optional 分支 ⇒ 收窄为 Sema 拒绝（`b6_opt.aura` rc=1） |
+
+**遗留（已登记，未修）**：
+- B1 暴露的既有缺陷：别名 import 的导入类型出现在函数/方法**签名** ⇒ `.h` 用 `lib::Rec`，而 `namespace lib = …` 只在 `.cpp`（且排在 include 之后）⇒ g++ `'lib' has not been declared` ⇒ 新登记 [bug-207](../../issues/bugs/bug-207-alias-import-namespace-alias-not-in-header.md)（探针 `scripts/_tmp/b21/b1_alias_main.aura`）。
+- B4：CodeGen `genPipeExpr` 占位不可达（Sema 已拒）。
+
