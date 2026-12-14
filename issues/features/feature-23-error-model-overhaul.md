@@ -94,7 +94,32 @@ Error : GcObject {
 
 ⚠️ 当前那段文档是**刻意保留**的（不假装能力不存在），改它之前要先确认新语义。
 
-## 4. 与既有工作的关系
+## 4. `DivideByZeroError`（业主 2026-12-14 裁定，**本轮不实现**）
+
+**裁定原文**：「抛 `DivideByZeroError`，记录 feature-23 里，暂不处理。」
+
+**现状**（来源 `plan/CT_BUGS_ROUND3.md` §8.2）：
+
+```aura
+try { io.println(str(7 / 0)) } catch (e) { io.println("caught") }
+// 退出码 136（128 + SIGFPE），catch 一行都不执行
+```
+
+- `7 / 0` ⇒ SIGFPE（136）；`let c = a / b` ⇒ SIGILL（132）
+- CodeGen 对 `/`、`%` 发的是裸 C++ 运算符 ⇒ 整数除零是 UB ⇒ 硬件异常直接打死进程
+- **绕过了整套 Error 机制**：这明明是唯一一套「能抛 ValueError / IndexError」的运行时
+
+**要做什么**（将来）：
+
+1. 定义 `DivideByZeroError`（或纳入统一的 `MathError` 族，与溢出 / NaN 一起设计）；
+2. CodeGen 对 `/`、`%` 发射前置零检查（`b == 0 ? throw ... : a / b`）；
+3. 保证发布版**不被优化成两次除法**（分支 + `[[unlikely]]`）；
+4. 文档写清「整数除零是可捕获错误」，与 `IndexError` / `ValueError` 一致。
+
+**为什么放本 feature**：它属于「`Error` 类型体系 + 运行时错误族」这一整块，
+单做会与 Error 大更新的设计打架。
+
+## 5. 与既有工作的关系
 
 - **bug-189（`path`）**：已修，是「加**静态**字段」的完整样板（四处同步清单见
   `issues/bugs/bug-189-error-path-builtin-field.md` 与技能 `aura-error-struct-field-sync`）。

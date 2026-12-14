@@ -113,7 +113,7 @@ Lead 已抽查核实，以下与报告一致：
 | A1 | **5.0** Linux 构建 | `io.cpp:15-18` 把 `#include "../event_loop.h"` 移出 `#ifdef _WIN32`（`win_iocp.h` 仍留条件内） | 无（一行） |
 | A2 | **5.1** where 回归 | 二选一，**倾向前者（更小）**：① `adapterTrack` 分支同时发射 `Rec::m() { return Adapter::mImpl(this, ...); }` 转发定义；② 让泛型体内 `T.method()` 在命中 `where { T impl I }` 时按 `Adapter::methodImpl` 发调用。另：`struct Rec` 里的 `int32_t area();` 悬空声明要一并去掉 | 无 |
 | A3 | **8.1** Channel GC | 给 `Channel<T>` 生成 `TypeDescriptor`（元素为指针时扫描 `buffer_` / `senders_` 的 value 槽）并在分配处登记。**先确认** `Channel` 是否走 `gc_alloc`（若不是，要连分配路径一起改） | 无 |
-| A4 | **8.2** 除零 | CodeGen 对 `/` `%` 发前置零检查，抛 `math_error`（运行时可捕获）；或至少编译期常量零告警。**先定路线**（见 §4 待裁定） | 无 |
+| ~~A4~~ | ~~**8.2** 除零~~ | **裁定移出本轮**：业主定「抛 `DivideByZeroError`，记入 feature-23，暂不处理」⇒ 见 feature-23 | — |
 
 **验收**：4 个探针各自复现→修复；`aura_tests` 全绿；`used 1..6`；md5 零新增漂移；`test.aura` md5 不变。
 
@@ -124,7 +124,7 @@ Lead 已抽查核实，以下与报告一致：
 | B1 | **BUG-1** 签名里的导入 record/interface | 上轮修 enum 的那条路径，推广到 record/interface（`mapType` 的跨模块限定） |
 | B2 | **8.3** `int()/float()` 实参不校验 | Sema 校验实参必须是 `string`；非 string 给「数值转换未提供」的明确诊断 |
 | B3 | **8.4** 泛型字面量丢实参 | `gc_alloc<Box>` → `gc_alloc<Box<T>>`；与 BUG-N（`none()` 丢 T）同族，找同一处「字面量类型代入只做半截」 |
-| B4 | **9.1** `\|>` 未实现 | 二选一（§4 待裁定）：① 实现 `x \|> f(y)` → `f(x, y)`；② Sema 明确拒绝 + 从文档运算符表移除 |
+| B4 | **9.1** `\|>` 未实现 | **裁定 (b)**：Sema 对 `PipeExpr` 直接报 `'\|>' is not supported yet`；从 `READMEs/02-lexical.md` §2.4 运算符表删掉；Parser 的 `parsePipe` 保留（注释说明「语法已解析、语义未实现」） |
 | B5 | **9.2** `throw` 非 record | Sema 校验：`throw` 操作数必须是 error record 字面量，否则 `throw operand must be an error record` |
 | B6 | **9.3** `for` 非可迭代 | Sema 在 for-in 处校验元素来源类型（Iterator / 列表 / channel / string） |
 
@@ -152,8 +152,8 @@ Lead 已抽查核实，以下与报告一致：
 | :-: | :-- | :-- |
 | E1 | **BUG-2** `[Interface]` 列表 | 接口视图入容器（与 C1 同族但目标类型是接口视图，走 bug-192/193 的装箱路径） |
 | E2 | **BUG-3** 跨模块 `str(impl Stringer)` | `str` 的 Stringer 解析要跨模块（与 8.7 同族） |
-| E3 | **5.3** 导入 record 扩展方法 | 二选一（§4 待裁定）：① 支持（发成本模块自由函数 + 调用点改写）；② Sema 明确拒绝 |
-| E4 | **5.4** 协程化 impl 方法 | 二选一：① Sema 拒绝「impl 方法体含挂起点」；② 适配器 `Impl` 也返回 `task<T>`（视图调用点 await） |
+| E3 | **5.3** 导入 record 扩展方法 | **裁定：先调研**——查「外部 impl」的既有类似缺陷怎么处理的，再定「类似处理」还是「C++ 预留坑位 + 编译期元数据表」 |
+| ~~E4~~ | ~~**5.4** 协程化 impl 方法~~ | **裁定挂起**：等 feature-22（连带 feature-19 fiber 执行模型）一起处理 |
 | E5 | **5.5** enum 的 impl | Sema 在「enum 实现非内置接口」处拒绝，或补 enum 视图适配器 |
 | E6 | **8.7** `str(path)` | `str` 对内置值类型（Path）走它的 Stringer impl |
 | E7 | **8.12** 用户接口自由泛型 | 接口方法「自由泛型」的推断，或允许显式 `<U>` 声明 |
@@ -166,9 +166,9 @@ Lead 已抽查核实，以下与报告一致：
 | F2 | **8.10** 注解器括号 | 该位置识别注解器名并提示 `did you mean '#Outer()'?` |
 | F3 | **9.6** `str(float)` 精度 | 可往返表示（`to_chars` 最短表示），或提供 `str(x, digits)` |
 | F4 | **9.7** 转义/未闭合字符串 | 词法报 `unknown escape sequence` / `unterminated string literal` |
-| F5 | **9.8** spawn throws | 支持 `spawn ... throws`（未捕获异常交给事件循环），或文档明确限制 |
+| F5 | **9.8** spawn throws | **裁定：应当支持**；先研究当前协程报错机制（未捕获异常怎么走），再设计「子协程抛异常交给谁」 |
 | F6 | **9.12** `str(enum)` | 无关联值时返回变体名（或 `类型.变体`） |
-| F7 | **9.13** 空白裁剪 | 两边都 trim（对齐 Python 3），或改文档为「仅忽略前导」 |
+| F7 | **9.13** 空白裁剪 | **裁定 (a)**：`string_to_int` / `string_to_float` 两边都 trim，对齐 Python 3 |
 | F8 | **BUG-C** metadata 文案 | `#reflect.metadata().config` 失败时的文案改为「metadata() 返回 List，需先取元素」 |
 
 ---
@@ -438,16 +438,16 @@ spawn (io: Io) { throw { kind = "boom", message = "x" } }
 
 ⚠️ **裁定前不开工对应项**。不依赖裁定的项（如 5.0 构建、8.1 Channel GC、5.1 回归）可以先做。
 
-**裁定记录**（填这里的格式）：
+**裁定记录**（业主 2026-12-14 已拍板）：
 
-| # | 裁定 | 日期 |
+| # | 裁定 | 影响 |
 | :-: | :-- | :-- |
-| ① | 待定 | — |
-| ② | 待定 | — |
-| ③ | 待定 | — |
-| ④ | 待定 | — |
-| ⑤ | 待定 | — |
-| ⑥ | 待定 | — |
+| ① | **抛 `DivideByZeroError`；本轮不实现**，记入 **feature-23**（Error 模型大更新） | 批 A 移出 8.2，剩 3 项 |
+| ② | **(b) Sema 明确拒绝 + 从 `02-lexical.md` 运算符表删掉** | 批 B 的 9.1 按「拒绝」做（工作量小） |
+| ③ | **待调研**：先找「外部 impl」的既有类似缺陷怎么处理的，再定是「类似处理」还是「C++ 预留坑位 + 编译期元数据表」 | 批 E 的 5.3 先调研后定 |
+| ④ | **挂起**：等 feature-22（连带 feature-19，fiber 执行模型）一起处理 | 批 E 移出 5.4 |
+| ⑤ | **应当支持**；但**先研究当前协程报错机制**（未捕获异常怎么走），再动手 | 批 F 的 9.8 先调研后做 |
+| ⑥ | **(a) 两边都 trim**（对齐 Python 3） | 批 F 的 9.13 按「改实现」做 |
 
 ---
 
@@ -472,3 +472,109 @@ spawn (io: Io) { throw { kind = "boom", message = "x" } }
 | **9.1 `\|>`** | 若选「实现」，要同时改 Sema 类型推断 + CodeGen 发射 + 文档，工作量超出「坏 C++ 修复」 |
 | **BUG-1** | 多模块类型限定是历史高发区（bug-147/166/167 同族），要防回归 |
 | **探针重建** | 报告里的路径全在外部 Linux 机器，本地必须重写；**重写后症状对不上报告的，先回报不硬修** |
+
+---
+
+## 7. 裁定后的两项调研结论（2026-12-14）
+
+### 7.1 调研 ③：5.3「导入 record 扩展方法」能否类比「外部 impl」处理？
+
+**业主提问**：「这个之前应该有类似的 bug 就是外部 impl。可以类似处理？或者要别的解决方法，
+就是 C++ 提前留好坑位？毕竟有编译期元数据表。」
+
+**① 既有的「外部 impl」类缺陷（都已修）**
+
+| bug | 场景 | 怎么解决的 |
+| :-- | :-- | :-- |
+| **bug-171** | **导入 record impl 本地接口**（`import "lib.aura"` 拿 `Pt`，再 `fun (self Pt impl LocalShape) side()`） | 方法裸名 + 适配器归错模块 ⇒ 走**适配器**（独立 struct，持 `owner` 指针），**不往 `Pt` 里塞成员** |
+| bug-170 | 本地 record impl 导入接口 ⇒ 适配器从未生成 | 补适配器生成 |
+| bug-148 | 跨模块接口身份未按别名限定 | 名字单源化 |
+| bug-145 | 跨模块 `str(对象 impl Stringer)` 退化成 bool | Stringer 解析跨模块 |
+
+**② 关键区别：bug-171 有「接口」这个载体，5.3 没有**
+
+```aura
+// bug-171 类（有载体）：接口视图 = { areaFn, self }
+fun (self Pt impl LocalShape) side() -> int { ... }
+// 调用点 s.side() → s.areaFn(s.self)，走的是视图，不需要 Pt 有 side 成员 ✅
+
+// 5.3（无载体）：没有任何接口，只是一个裸方法
+import "lib.aura"
+fun (self P) bump() -> P { ... }
+// 调用点 p.bump() → 必须生成 p->bump() 或 P::bump(p)，而 P 是 lib 的 struct ❌
+```
+
+⇒ **不能直接套用 bug-171 的做法**，因为 impl 方向有「接口视图」当中间层，裸方法没有。
+
+**③ 对「C++ 提前留好坑位」的评估：不可行**
+
+`P` 定义在 `lib.aura`，编译 lib 时**根本不知道** main 模块会给它加 `bump`。
+要「留坑」只能：
+- 给所有 struct 加一张虚函数表 / 扩展槽 ⇒ **改变所有 record 的布局与开销**（违反 Aura 的零成本取向）；
+- 或者用 CRTP / 模板特征，但 `P` 是具体类型，无法在定义时预知外部扩展。
+
+⇒ 这条路会把「一个 bug 修复」变成「record 布局的全局改造」，**不建议**。
+
+**④ 对「编译期元数据表」的评估：必要但不充分**
+
+`#type` 元数据表能记录「`P` 有一条扩展方法 `bump`」，**但调用点解析还得改**：
+`inferMethodCall` 现在查 `typeMethods_`（本模块声明）和 `importedMethods_`（导入的），
+要新增「扩展方法表」，并在**调用点**把它改写成自由函数调用。
+
+⇒ 表是前提，但真正的成本在**调用点改写 + 命名冲突规则**（与真方法重名怎么办？两个模块都扩展同一个 `P` 怎么办？）。
+
+**⑤ 结论**
+
+| 选项 | 可行性 | 工作量 |
+| :-- | :-: | :-- |
+| (a) Sema 明确拒绝「不能给导入类型定义方法」 | ✅ 推荐 | 一行判据 |
+| (b) 支持 = 发成本模块自由函数 + 改 `inferMethodCall` 查找链 + 定冲突规则 | ✅ 但属新特性 | 中～大（Sema 查找链 + CodeGen 发射 + 冲突规则 + 测试） |
+| (c) C++ 预留坑位 | ❌ 不可行 | 会改造所有 record 布局 |
+
+**本鲸鱼娘建议 (a)**，理由是扩展方法是语言特性、需要独立设计与裁定，
+不该混在「修坏 C++」批次里顺手做。**请业主复核此判断**。
+
+---
+
+### 7.2 调研 ⑤：协程当前的报错机制（9.8 的前置）
+
+**业主提问**：「你先研究我们协程当前的报错机制。这个是应该支持的。」
+
+**现状（已核到行）**：
+
+| 环节 | 位置 | 行为 |
+| :-- | :-- | :-- |
+| **异常捕获** | `task.h:129-155` `unhandled_exception()` | `catch (Error&)` ⇒ **值化**进 `error_` + `has_error_=true`；随后**根化 5 个 GC 指针字段**（`kindH_`/`msgH_`/`extraH_`/`fileH_`/`stackH_`） |
+| **显式等待** | `task.h:230-232` `await_resume()` | `if (p.has_error_) throw p.error_;` ⇒ **`co_await task` 会 rethrow** |
+| **sync 块等待** | `sync_context.h:226` | `if (p.has_error_) throw p.error_;` ⇒ **`sync` 的等待点会 rethrow** |
+| **主协程兜底** | `task.cpp:154` `EventLoop::run` | 只检查**主协程**的 `has_error_` ⇒ `formatError(stderr)` + `exit(1)` |
+| **detach 路径** | `task.h:390/:394/:418` | 真挂起无法完成时 `(void)new task<T>(...)` 保帧 + stderr 诊断 |
+
+**⇒ 机制其实已经完备了三格，缺的正是表里没写的那格：**
+
+| 场景 | 错误归宿 | 可观测？ |
+| :-- | :-- | :-: |
+| 主协程未捕获 | `EventLoop::run` 检查 ⇒ stderr + exit(1) | ✅ |
+| **`sync` 块内**子协程 | `sync` 等待点 rethrow ⇒ 冒泡到主协程 | ✅ |
+| **裸 `spawn`（无 `sync` 包裹）** | `error_` 写在 promise 里，**没有任何人 `co_await` 它** | ❌ **静默丢失** |
+
+**所以 9.8 的真问题分两层**：
+
+1. **表面**：`spawn (params) throws { ... }` 的 `throws` 语法位缺失 ⇒ Parser 拒；
+   不加 `throws` 时 Sema 又按「非 throwing 函数」拒绝体内 `throw`。
+2. **深层**：即使语法支持了，**裸 `spawn` 的未捕获异常仍然无人接** ——
+   需要定义「事件循环要不要汇总子协程错误」。
+
+**实现路径（建议）**：
+
+1. Parser：`spawn (params) throws { ... }` 接受与记录 `throws`；
+2. Sema：spawn 体的 throws 状态跟随该标记（与函数体同款阻塞检查）；
+3. 运行时：**给 `task_promise_base` 加一个「错误汇总到 EventLoop」的钩子**
+   —— 协程 final_suspend 时若 `has_error_` 且**无等待者**，则交给 `EventLoop` 统一上报；
+4. 定语义（需业主拍板）：事件循环收到裸 spawn 的错误后 ——
+   **打印后继续**（与 Go 的 goroutine panic 不同）？还是**诊断后 exit(1)**？
+
+⚠️ **第 4 步是用户可见行为，仍属「需要裁定」**。本鲸鱼娘倾向「打印 + 继续」
+（子任务失败不该直接杀死整个程序），但这一点**请业主确认后再动手**。
+
+---
