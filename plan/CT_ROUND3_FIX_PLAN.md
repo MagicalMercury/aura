@@ -38,6 +38,7 @@ Lead 已抽查核实，以下与报告一致：
 | **BUG-C**（`#reflect.metadata()` 返回 List） | 已按 List 语义更新 README（`79c4871`）；报告指的是**报错文案仍误导** | 降级为「文案改进」，并入批 F |
 | 5.3（给导入 record 定义扩展方法） | 与 **bug-194**（跨模块重名）相邻但不同 | 独立修（批 E） |
 | 8.3（`int()/float()` 实参不校验）+ 9.13（空白裁剪不对称） | 同族（`int/float` 内建） | 合并到同一批，但**分开改**（一个校验面、一个实现面） |
+| **BUG-3**（跨模块 `str(对象 impl Stringer)`） | **就是 bug-145**（`issues/bugs/bug-145-cross-module-str-object-yields-true.md`，`status: fixed`）—— 外部审查 P1-8 指出，本鲸鱼娘已复核属实（§8.1） | **降级为回归复核**，不再作为独立修法项（批 E 由 7 项 → 5 项） |
 
 ---
 
@@ -106,7 +107,7 @@ Lead 已抽查核实，以下与报告一致：
 > 每批：**先本地重建探针复现 → 再修 → 全量回归 → Lead 独立复验**。
 > 批次间有依赖的显式标注。
 
-### 批 A —— P0：崩溃与构建阻断（4 项）
+### 批 A —— P0：崩溃与构建阻断（**3 项**；A4 已删 → 裁定①移入 feature-23）
 
 | # | bug | 修法方向 | 依赖 |
 | :-: | :-- | :-- | :-- |
@@ -146,7 +147,7 @@ Lead 已抽查核实，以下与报告一致：
 | D3 | **9.11** send-after-close | `send_awaiter::await_ready` 的 `if (ch->closed_) return true;` 改为抛 `RuntimeError: send on closed channel` |
 | D4 | **8.11** 深递归 SIGSEGV | 运行期栈深度守卫 → `StackOverflowError`（或至少 stderr 诊断 + 非零退出） |
 
-### 批 E —— P3：跨模块与接口（7 项）
+### 批 E —— P3：跨模块与接口（**5 项**；E3 仅调研、E4 挂起不计入）
 
 | # | bug | 修法方向 |
 | :-: | :-- | :-- |
@@ -459,7 +460,7 @@ spawn (io: Io) { throw { kind = "boom", message = "x" } }
 ## 5. 执行顺序与建议
 
 ```
-批 A（P0，4 项）→ 批 B（P1，6 项）→ 批 C（P2，4 项）
+批 A（P0，**3 项**）→ 批 B（P1，6 项）→ 批 C（P2，4 项）
                 → 批 D（P2，4 项）→ 批 E（P3，7 项）→ 批 F（P3，8 项）
 ```
 
@@ -701,7 +702,248 @@ after sync
 | :-- | :-- | :-: | :-- |
 | **bug-201** | `try { spawn … } catch` 静默不触发，错误逃逸到进程顶层 | medium | 9.8 的**姊妹问题**（同一片「spawn 与错误边界」代码面） |
 | **bug-202** | sync 块内 `let r = coro(io)!` 生成把 `task<int>` 赋给 `int32_t` 的坏 C++ | medium | C 形态「调用点兜错」在 sync 块内不可用 |
+| **bug-203** | 隐式 future 在使用点被兑现后，块尾驱动仍再 `co_await` 一次 ⇒ 同一次失败抛两次 | medium-high | 决定「a 失败后能不能在使用点单独兜住」——目前**不能** |
 
-⇒ **并入批 F**（与 9.8 同批，同一片代码面：`StmtSpawn.cpp` / `StmtSync.cpp` / `StmtTry.cpp`）。
+⇒ **并入批 F**（与 9.8 同批，同一片代码面：`StmtSpawn.cpp` / `StmtSync.cpp` / `StmtTry.cpp` / `ExprGen.cpp`）。
+
+---
+
+## 8. 外部 plan 审查（out.md）核实与采纳（2026-12-14）
+
+> 裁决为 **Changes Requested**：2 项 P0 + 8 项 P1 + 5 项 P2。
+> 本节记录**本鲸鱼娘独立复核过的**条目与口径修正；未复核的按报告采信，但施工时逐条复跑
+> （AGENTS.md §九.4：接手他人诊断先复跑再采信）。
+
+### 8.1 本机独立复核的三条
+
+| 审查项 | 复核结论 | 证据 |
+| :-- | :-: | :-- |
+| **P0-2**（A3「给 Channel 加 desc 扫描槽」不成立） | ✅ **属实** | `Channel<T>` 是普通 struct（`runtime/builtin/channel.h:13-26`），**无 `GcObject` 基类、无 `_desc`**；构造点是 `new aura_rt::Channel<T>(cap)`（`src/CodeGen/ExprCall.cpp:321`），**不走 `gc_alloc`**；`buffer_`/`senders_`/`receivers_` 全是 `std::deque`（元素在另一块堆）。⇒ GC 根本不知道 Channel 存在，`TypeDescriptor` 无从扫描 |
+| **P1-8**（E2 / BUG-3 与 bug-145 重复） | ✅ **属实** | `issues/bugs/bug-145-cross-module-str-object-yields-true.md` `status: fixed`，标题即「跨模块 `str(对象)` 输出 `true`」，根因「`interfaceImplementations_` 只收本模块 impl ⇒ 退化 `string_of(指针)`」—— 与 BUG-3 同一件事 |
+| **A1**（5.0 一行可行） | ✅ **属实** | `runtime/event_loop.h` 全文 49 行，**零 Windows 符号**（唯一命中 `:41` 是注释文字）；`io.cpp:14-18` 把 `win_iocp.h` 与 `event_loop.h` 一起关在 `#ifdef _WIN32` 内，而 `EventLoop` 在非 Windows 分支被无条件使用 |
+
+### 8.2 口径修正
+
+| 项 | 原写法 | 改为 |
+| :-- | :-- | :-- |
+| 批 A 项数 | §2 标题（`:109`）与 §5（`:462`）写 **4 项** | **3 项** —— A4 已删（裁定①移到 feature-23），只剩 5.0 / 5.1 / 8.1 |
+| 批 E 项数 | 标 **7 项** | **5 项** —— E3 仅调研、E4 挂起（裁定④），不计入实施项 |
+| 基线 2111 | 当既定事实 | **「施工前实测」** —— `.\test\build\aura_tests.exe`；AGENTS.md 的 1383 已过期 |
+| E2 / BUG-3 | 独立缺陷 | **降级为 bug-145 回归复核**，§0.3 去重表补 BUG-3 |
+
+### 8.3 采纳的 12 条修订建议 → 本 plan 落点
+
+| # | 审查建议 | 落点 |
+| :-: | :-- | :-- |
+| 1 | A2 改方案为「AdapterRef trait」 | **§9.2**（本鲸鱼娘已按此重写） |
+| 2 | A3 改方案为「GC 托管环形缓冲」+ 登记 ThreadChannel | **§9.3** |
+| 3 | B1 根因改 `DeclTParams.cpp` 泛型形参收集 | §10 批 B 表 |
+| 4 | B5 判据改 `isAssignable(Error, argTy)` | §10 批 B 表 |
+| 5 | B6 加放行清单 | §10 批 B 表 |
+| 6 | B4 补两条单测预期同步 | §10 批 B 表 |
+| 7 | D2 补双形态（`OptionalSemType` + `GenericSemType{name==Optional}`） | §10 批 D 表 |
+| 8 | D3 补裁定行（引 `READMEs/11-concurrency.md:726`） | §10 批 D 表 |
+| 9 | D4 改独立 TLS 计数 | §10 批 D 表 |
+| 10 | E2 降级回归复核 | §8.2 + §10 批 E 表 |
+| 11 | 口径（批 A 3 / 批 E 5 / 基线实测） | **§8.2（已改）** |
+| 12 | F3/F5 标注需同步的预期文件 | §10 批 F 表 |
+
+---
+
+## 9. 批 A 重设计（可执行修复细节）
+
+### 9.1 A1 —— 5.0 Linux 构建阻断（1 行改动，**可立即开工**）
+
+**改点**：`runtime/builtin/io.cpp:14-18`
+
+```cpp
+// 旧
+#ifdef _WIN32
+#include "../win_iocp.h"
+#include "../event_loop.h"
+#endif
+// 新
+#ifdef _WIN32
+#include "../win_iocp.h"
+#endif
+#include "../event_loop.h"   // 非 Windows 分支的 readln FutureAwaiter 也用它
+```
+
+**为什么安全**：`event_loop.h` 只含 `<coroutine>` / `<mutex>` / `<condition_variable>` + `task.h`，
+IOCP 相关声明全部留在 `win_iocp.h`（仍受 `_WIN32` 保护）。
+
+**验证**：
+1. `cmake --build build` → 成功或 `no work to do`（Windows 侧不回归）；
+2. `aura_tests` 基线不降；
+3. `example/test.aura` 产物 md5 不变（`5f1760a5a360f4139d176434775abddd`）；
+4. ⚠️ **Linux 的真判据本机无法执行**（本机是 Windows）：需外部机
+   `cmake -S runtime -B runtime/build && cmake --build runtime/build` 通过。
+
+### 9.2 A2 —— 5.1 where 回归（**重设计**：AdapterRef trait）
+
+**原修法①②都不成立（复核报告 P0-1）**：
+
+| 原修法 | 为什么不成立 |
+| :-- | :-- |
+| ① `Rec::m() { return Adapter::mImpl(this,…); }` | `Rec` 定义在**被导入模块**的 header 里，本模块无法给它添加成员函数（C++ 类外定义必须在类内先声明）⇒ 对导入 record 不可行 |
+| ② 泛型体直接发 `Adapter::mImpl` | 泛型体是 C++ 模板，手里只有字面实参 `T`；适配器是**具体 struct 名**（如 `PtShape`），C++ 文本层无法从 `T` 推出适配器名 |
+
+**根因（行号级）**：`src/CodeGen/ExprMethodCall.cpp:1150-1164` 的适配器直调判据要求
+`e.object->inferredType` 是 `RecordSemType` 且 `canonicalName` 非空。泛型体里 `x: T` 的
+`inferredType` 是 `GenericSemType{resolvedName="T"}` ⇒ `recvKey` 为空 ⇒ 不走适配器
+⇒ 退化为成员调用 `x->area()`；而单轨（bug-171）后 `Rec` **没有** `area` 成员 ⇒ 链接失败。
+
+**新方案：适配器引用 trait（依赖名延迟到实例化点解析）**
+
+1. **发 trait**：在适配器生成处（`src/CodeGen/DeclGen.cpp:606` / `:774`，即
+   `ifaceAdapterCppName(recordName, iface.name)` 的两处）追加：
+   ```cpp
+   template<class R> struct <Iface>AdapterRef;                                   // 主模板，故意无定义
+   template<> struct <Iface>AdapterRef<Rec*> { using type = <Rec><Iface>Adapter; };
+   ```
+   （`Rec*` 是 record 在 C++ 侧的表示；施工首步用探针确认泛型形参实例化后的实际类型形态。）
+
+2. **泛型体判据**：在 `ExprMethodCall.cpp:1150` 现有分支**之前**插一条：
+   ```
+   若 inferredType 是 GenericSemType
+      且 该名 ∈ 当前函数的类型形参
+      且 当前函数 decl.where 中存在 "T impl I"（经类型别名解析后命中）
+      且 I 中确有方法 e.method
+   ⇒ 生成 "<I>AdapterRef<T_cpp>::type::<method>Impl(<recv>, …)"
+   ```
+
+3. **需要新增的编译期数据**：
+   - `currentDeclWhere_`：进入 `genFunDecl` 时缓存 `decl.where`（**`src/AST/Stmt.h:415-417`** 的 `Decl::where`）；
+   - 方法→接口解析：本模块走 `allIfaces_`，导入接口走 `imports_`（`CodeGenImport::exports`，
+     145/146/147/149/151/152/153/155/156 族已铺好的通道）。
+
+4. **回退面（必须保留）**：默认方法 / CppBridge / 含自由泛型的方法**没有 `Impl`**
+   （`src/CodeGen/DeclGen.cpp:710-711` 会跳过它们）⇒ 泛型体命中这些方法时**仍走成员调用**，
+   与现有 `adapterImplDeclared_` 的「确实声明过」门槛同义。
+
+5. **不动单轨**：方法体仍只有 `Adapter::Impl` 一份，record 不多任何成员 ⇒ bug-171 契约不受影响。
+
+**工作量与风险**：约 **150–250 行**，跨 `DeclGen.cpp` / `ExprMethodCall.cpp` / `CodeGen.h` / `CodeGen.cpp`；
+属 bug-171 邻域 ⇒ **先补回归探针再动手**。
+
+**验证探针（施工第一步就写）**：
+
+```aura
+// scripts/_tmp/a2/a.aura
+interface Shape { fun area() -> int }
+type Pt = { x: int }
+fun (self Pt impl Shape) area() -> int { return 1 }
+```
+```aura
+// scripts/_tmp/a2/main.aura
+import "a.aura"
+fun measure<T>(v: T) -> int where { T impl Shape } { return v.area() }
+fun main(io: Io) { io.println(str(measure({ x = 3 }))) }
+```
+
+判据：`aurac main.aura --cpp m.cpp -o m.exe` **rc=0 且实跑输出 `1`**（原状：链接失败）。
+⚠️ 必须先在**本机复现失败**，改完再绿 —— 否则等于没验证。
+
+### 9.3 A3 —— 8.1 Channel GC（**重设计**：GC 托管环形缓冲）
+
+**原修法为什么不成立**：见 §8.1 的 P0-2（Channel 不是 GC 对象、deque 不可扫描）。
+
+**新方案（报告方案 a）**：
+
+1. **`Channel<T>` 变 GC 对象**（`runtime/builtin/channel.h`）：
+   ```cpp
+   template <typename T>
+   struct Channel : GcObject {
+       static const TypeDescriptor _desc;
+       ...
+   };
+   template <typename T>
+   inline Channel<T>* make_channel(size_t cap) {       // ← 新工厂，走 gc_alloc
+       auto* ch = static_cast<Channel<T>*>(
+           GcHeap::instance().alloc(sizeof(Channel<T>), &Channel<T>::_desc));
+       ch->cap_ = cap;
+       return ch;
+   }
+   ```
+
+2. **`buffer_` 从 `std::deque<T>` 改为 GC 堆上的连续数组**：
+   `T* buf_` + `size_t head_ / len_ / cap_`，块同样走 `gc_alloc`，其 desc 用 `InlineArrayField`：
+   ```cpp
+   // 字段语义见 runtime/types.h:99-114
+   InlineArrayField f{ offsetof(Channel<T>, buf_), offsetof(Channel<T>, len_),
+                       is_ptr_v<T>, sizeof(T), elem_gc_offset_v<T> };
+   ```
+
+3. **`senders_` 的挂起值同样搬进 GC 块**（否则挂起中的 `T value` 仍悬垂）。
+   `receivers_` 只存 `coroutine_handle`，无 GC 指针，可不搬。
+
+4. **分配点改工厂**：`src/CodeGen/ExprCall.cpp:321` 的模板串
+   `"(new aura_rt::Channel<" + targ + ">(" + cap + "))"` → `"(aura_rt::make_channel<" + targ + ">(" + cap + "))"`。
+
+5. **`ThreadChannel<T>` 一并登记**：它的 `Inner` 是 `new` 出来的
+   （`runtime/builtin/thread_channel.h:105-123`），整个不在 GC 堆 ⇒ `sync.Channel<record>`
+   内部 buffer 同样不被扫描。§9.3 的同一套改法适用；若本轮不做，**必须登记独立缺陷**。
+
+**工作量**：约 **150–250 行**（runtime 为主 + 一处 CodeGen 模板串）。
+
+**验证**：
+1. 探针：`sync { spawn … channel<Record> … }`，push 后强制 `gc_collect()` 再读元素字段
+   —— 原状崩溃/读垃圾，修后正确；
+2. `aura_tests` 新增：`Channel<GcString*>` 跨 GC 后内容不变；
+3. `example/used/test_channel.aura` 必须仍通过。
+
+---
+
+## 10. 其余批次修正点（审查 P1/P2 → 施工判据）
+
+> 以下是**施工时必须遵守的判据**，不是建议。逐条对应 `out.md` 的 P1-1..P1-7 与 §三的 ⚠️ 项。
+
+### 批 B（6 项）
+
+| 项 | 修正 | 落点 |
+| :-- | :-- | :-- |
+| **B1**（BUG-1 伪模板） | **根因改判**：不在 `qualifyRecordTypes`，在 **`src/CodeGen/DeclTParams.cpp:17-24` / `:62-66`** 的泛型形参收集 —— `:62-66` 把不在 `registeredTypes_`/`interfaceNames_` 的名字一律当形参，而 `interfaceNames_` 只收本模块（`CodeGen.cpp:612-613`）、`inferredType` 只对 enum 回填（`TypeResolver.cpp:127-133`）。修法 = **把 `inferredType` 回填推广到 Record/Interface** + 两处排除 | `DeclTParams.cpp` / `TypeResolver.cpp`。⚠️ 不要改 `mapType`（`TypeMap.cpp:783` 已幂等，会二次限定） |
+| **B5**（9.2 throw 非 record） | **判据必须是 `isAssignable(Error, argTy)`，不能要求字面量** —— `throw e`（catch 变量）合法且有测试（`test_codegen_frames_p4a.cpp:497-514` C11 rethrow）；`test_sema_functions.cpp:121-134` 断言 `throw "err"` 无错 ⇒ 按字面量判会误杀并红 3 条 | `StmtFlow.cpp:171-187` |
+| **B6**（9.3 for 非可迭代） | **必须加放行清单**：`ErrorSemType` / 未绑定 `GenericSemType`（`GenericSemType{resolvedName=""}`）/ record(hasIface Iterator) / Optional —— 判据对齐 CodeGen 分支（`StmtControl.cpp:469-546`）。当前 for-in **零校验**（`StmtFlow.cpp:236-246`） | `StmtFlow.cpp` |
+| **B4**（9.1 `\|>`） | **必然红 2 条既有单测**，须同步改预期：`test/sema/test_sema_functions.cpp:233-240`、`test_sema_functype.cpp:332-340`（断言 `\|>` 无错）。`example/` 零命中；文档仅 `READMEs/02-lexical.md:82` | 单测 + 文档 |
+| **B2**（9.5 union 重复成员） | 校验加在 **`CallInfer.cpp:61` 的无符号分支**（`int/float` 只进 `BuiltinRegistry::functions_`，不入 `symtab_`）；须放行 `ErrorSemType` / 无 `inferredType` / 未绑定 Generic；`int(s, base)` 的 base 位不查 | `CallInfer.cpp` |
+| **B3**（8.3 泛型 canonicalName） | 落点 `TypeResolution.cpp:304-306`（遇 `GenericTypeRef` 即 `break`）+ `DeclChecker.cpp:552`。⚠️ **`canonicalName` 同时是 `typeMethods_` / `recordImplIfaces_` 的键**，写成 `Box<T>` 会让泛型方法查找 miss ⇒ 须核全 `CallInfer.cpp:581-584` 的拆基名兜底 | 三处 |
+
+### 批 C（4 项）
+
+| 项 | 修正 | 落点 |
+| :-- | :-- | :-- |
+| **C1**（8.5 List\<Union\> 装箱） | 复用 `genUnionBoxing`：`ExprGen.cpp:601-607` / `:639-643` 现只在 `AnySemType(inner=Union)` 时装箱 ⇒ 扩条件到「List 元素为 UnionSemType」。⚠️ 接口视图元素另走 `ExprGen.cpp:542-558`，BUG-2 属上游不能并入 | `ExprGen.cpp` |
+| **C2**（9.4 Optional match 穷尽） | 落点 `Assignability.cpp:196-208`（未解析 `T` 先 `return false`，union 分支在 `:211-244`）⇒ 把 union 目标处理**前置**。⚠️ `#42/#53` 容器拒绝不受影响 | `Assignability.cpp` |
+| **C3**（9.11 send-after-close） | `channel.h:68` 静默丢弃 vs `thread_channel.h:61-63` 已抛 `make_runtime_error`；**`READMEs/11-concurrency.md:726` 已承诺 RuntimeError** ⇒ 属「修 bug 对齐文档」。**须在 §4 补裁定行 + 首条单测** | `channel.h` |
+| **C4**（8.6 默认参数） | ⚠️ **不能只在调用点补参**：`importFuncSymbol` 只 qualify 类型、**不 qualify `defaultExpr`**（`SemAnalyzer.cpp:307`）⇒ 非字面量默认值会发裸名坏 C++。更稳：默认值写进导出函数声明的 C++ 头，**仅字面量型**走调用点补参 | `SemAnalyzer.cpp` |
+
+### 批 D（4 项）
+
+| 项 | 修正 | 落点 |
+| :-- | :-- | :-- |
+| **D2**（9.4 之上的 Optional 穷尽） | **双形态识别**：`OptionalSemType`（只在 `T\|None` 折叠出现）+ `GenericSemType{name==Optional}`（显式注解物化，`test_sema_optional.cpp:647-651`）+ 通配符覆盖（否则 `:761` 的 `int v / _` 误红）。既有 9 个 Optional match 全含 `None`/`_` ⇒ 0 条变红 | `MatchChecker` 族 |
+| **D3**（9.11 见上 C3） | 同 C3 | — |
+| **D4**（8.11 栈溢出） | ⚠️ **不能复用 `FrameGuard`**：无 guardPage / 无自有线程栈；`logical_stack.h:34/51-65` 容量 256 且溢出静默丢弃；`FrameGuard` 被 `CodeGen.cpp:1639` 的 `metaCollector_` 门控。**最小方案 = 独立 TLS 计数 + 函数入口无条件守卫 + env 可调阈值** | `logical_stack.h` + CodeGen 入口 |
+| **D1**（5.2）等 | 按原条目 | — |
+
+### 批 E（5 项）
+
+| 项 | 修正 | 落点 |
+| :-- | :-- | :-- |
+| **E2**（BUG-3） | **降级为 bug-145 回归复核**（§8.1 已证），不再作为独立修法项 | 回归探针 |
+| **E5**（8.12） | 拒绝不误伤，但**须排除内置 Stringer**（否则与 F6 冲突）；方法查找只在 `CallInfer.cpp:897-916` 的 `RecordSemType` 分支 | `CallInfer.cpp` |
+| **E6**（9.12 str(enum)） | 真缺口（现生成坏 C++）：`ExprCall.cpp:387-391` 只认 `RecordSemType`；`string_of` 5 重载无 Path（`string.h:244-248`）⇒ 须给内置值类型另开分支（值语义 `p->to_string()`）。⚠️ **无既定格式**：`READMEs/03-types.md:339-344` 只讲变体访问；`Red` 与 `Color.Red` 都不破坏文档 ⇒ 需同步 03-types.md 并与 match 裸名规则一致 | 两处 + 文档 |
+| **E7**（8.7） | ⚠️ **高风险，建议只做诊断/文档**：CodeGen 跳过自由泛型方法的视图函数指针（`DeclGen.cpp:230/307/321/711/737`）；显式 `<U>` 需 Parser+Sema+CodeGen，触及 171 单轨视图契约 | 降级 |
+
+### 批 F（8 项）
+
+| 项 | 修正 | 落点 |
+| :-- | :-- | :-- |
+| **F3**（9.6 `str(float)` 精度） | ✅ 不冲突：`%.6g`（`string.cpp:99`）；`test/` 无浮点输出断言；`baseline.json` 只比生成产物（运行时不入 md5）⇒ md5 / used 6/6 均不冲突。**须同步 `READMEs` 与 `used/6.aura` 的期望注释** | `string.cpp` + 文档 |
+| **F5**（9.8 诊断文案） | 只断 **1 条**：`test_sema_functions.cpp:118` 断言旧文案，须同步 | Sema 诊断 |
+| **F1**（8.9 注解器） | ⚠️ 风险中：`reflect.h:141` `call(owner, member, args)`，owner 空需裸名表 | `reflect.h` |
+| **F4**（9.7 转义诊断） | ⚠️ **首次变硬错**：`Lexer.cpp` 无 escape/unterminated 任何诊断（grep 0）⇒ 须先扫全仓 `\` 用法防误红 | `Lexer.cpp` |
+| **F2 / F7 / F8 / bug-201/202/203** | 纯文案或已明确，零红 | 按原条目 |
 
 ---
