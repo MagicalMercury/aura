@@ -853,23 +853,49 @@ IOCP 相关声明全部留在 `win_iocp.h`（仍受 `_WIN32` 保护）。
 **工作量与风险**：约 **150–250 行**，跨 `DeclGen.cpp` / `ExprMethodCall.cpp` / `CodeGen.h` / `CodeGen.cpp`；
 属 bug-171 邻域 ⇒ **先补回归探针再动手**。
 
-**验证探针（施工第一步就写）**：
+**验证探针（已在本机复现失败，2026-12-14）**：
+
+⚠️ 本鲸鱼娘最初误以为 5.1 是**跨模块**形态，写了个 `import "a.aura"` + `fun measure<T>(v: T)` 的探针 ——
+**错**。报告 §5.1 原文是**单文件 + `fun biggest<T>(a: T, b: T)`**，而且它是**本地 record**；
+改用原文形态后本机一次复现成功。以原文为准：
 
 ```aura
-// scripts/_tmp/a2/a.aura
-interface Shape { fun area() -> int }
-type Pt = { x: int }
-fun (self Pt impl Shape) area() -> int { return 1 }
-```
-```aura
-// scripts/_tmp/a2/main.aura
-import "a.aura"
-fun measure<T>(v: T) -> int where { T impl Shape } { return v.area() }
-fun main(io: Io) { io.println(str(measure({ x = 3 }))) }
+// scripts/_tmp/a2/single.aura
+interface Shape { area() -> int }
+type Circ = { r: int }
+fun (self Circ impl Shape) area() -> int { return self.r * self.r }
+
+fun biggest<T>(a: T, b: T) -> T where { T impl Shape } {
+    if a.area() > b.area() { return a }
+    return b
+}
+
+fun main(io: Io) {
+    let x: Circ = { r = 3 }
+    let y: Circ = { r = 5 }
+    io.println(str(biggest(x, y).r))
+}
 ```
 
-判据：`aurac main.aura --cpp m.cpp -o m.exe` **rc=0 且实跑输出 `1`**（原状：链接失败）。
-⚠️ 必须先在**本机复现失败**，改完再绿 —— 否则等于没验证。
+**修前实测（本机，`aurac single.aura --cpp single.cpp -o single.exe`）**：
+
+```
+ld: undefined reference to `Circ::area()'
+  in biggest<Circ*>(Circ*, Circ*)::{lambda()#1}::operator()() const
+  at single.cpp:68
+```
+
+**生成码证据**（`single.cpp`）：
+
+| 行 | 内容 | 含义 |
+| :-: | :-- | :-- |
+| `:33` | `int32_t area();` | `struct Circ` 内的**悬空声明**（无定义） |
+| `:45-50` | `areaImpl(Circ*)` + `areaFn` 转发 | 适配器单轨的正确入口 |
+| `:68/70/77/79` | `return _a0_0->area();` | **← 泛型体按成员调用 = 本 bug** |
+| `:155` | `int32_t CircShape::areaImpl(Circ* __owner)` | 方法体唯一定义 |
+| `:197` | `return CircShape::areaImpl(__c->cap_recv);` | **← 闭包捕获路径已正确走适配器，可作范本** |
+
+判据：`single.aura` **rc=0 且实跑输出 `25`**（`biggest(x,y).r` = 5，5×5=25）。
 
 ### 9.3 A3 —— 8.1 Channel GC（**重设计**：GC 托管环形缓冲）
 
