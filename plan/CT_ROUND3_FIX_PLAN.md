@@ -187,18 +187,267 @@ Lead 已抽查核实，以下与报告一致：
 
 ---
 
-## 4. 待业主裁定（**阻塞对应批次的项**）
+## 4. 待业主裁定（**6 项，各自阻塞对应批次**）
 
-| # | 问题 | 影响 | 选项 |
-| :-: | :-- | :-- | :-- |
-| ① | **8.2 除零**：语言层面怎么定？ | 批 A | (a) 运行时零检查抛 `math_error`（安全但有开销）(b) 文档明确 UB + 编译期常量零告警（零开销） |
-| ② | **9.1 `\|>`**：实现还是移除？ | 批 B | (a) 实现 `x \|> f(y)` → `f(x, y)` (b) Sema 拒绝 + 从 `02-lexical.md` 运算符表移除 |
-| ③ | **5.3 导入 record 扩展方法**：支持还是拒绝？ | 批 E | (a) 支持（自由函数 + 调用点改写）(b) Sema 明确拒绝 |
-| ④ | **5.4 协程化 impl 方法**：拒绝还是支持？ | 批 E | (a) Sema 拒绝含挂起点的 impl 方法 (b) 适配器返回 `task<T>` |
-| ⑤ | **9.8 `spawn ... throws`**：支持还是文档化限制？ | 批 F | (a) 支持 (b) 文档明确 |
-| ⑥ | **9.13 空白裁剪**：改实现还是改文档？ | 批 F | (a) 两边 trim 对齐 Python (b) 文档改为「仅前导」 |
+> 这 6 项不是「实现难不难」的问题，而是**语言语义怎么定**的问题 —— 定错了后面要返工，
+> 所以必须您拍板。每项都写了：现在什么行为 / 为什么会这样 / 两个选项各自意味着什么。
 
-⚠️ **没有裁定就不开工对应项**。其余不依赖裁定的项可以先做。
+---
+
+### 裁定 ①——**整数除零**（8.2，阻塞批 A）
+
+**现在什么行为**
+
+```aura
+fun main(io: Io) {
+    try {
+        let a = 7
+        let b = 0
+        io.println(str(a / b))     // ← 这里
+    } catch (e) {
+        io.println("caught=" + str(e.kind))
+    }
+    io.println("alive")
+}
+```
+
+实测：进程直接死，退出码 **136**（128 + SIGFPE）。`catch` 一行都没执行，`alive` 没打印。
+换成 `let c = a / b` 这种写法更糟，退出码 **132**（SIGILL）。
+
+对比：运行时**已经有** `Error` / `make_runtime_error` 设施，`int("abc")!` 能抛
+`ValueError`、`xs[5]` 能抛 `IndexError`。**只有除零绕过了整套错误机制。**
+
+**为什么会这样**
+
+CodeGen 对 `/` 和 `%` 就是发射裸的 C++ `a / b`。C++ 里整数除零是未定义行为，
+实际在 x86 上变成 `idiv` 指令 → 硬件异常 → 进程被信号打死，根本不经过 C++ 异常。
+
+**为什么需要您定**
+
+这是一个**语义选择**，不是 bug 修不修的问题：Aura 要不要把「除零」定义为**可捕获的错误**？
+定了 (a) 就永远有分支开销；定了 (b) 就永远有「崩了不知道为什么」的场景。
+
+| 选项 | 具体做什么 | 好处 | 代价 |
+| :-- | :-- | :-- | :-- |
+| **(a) 运行时零检查** | CodeGen 对 `/` `%` 发射前置检查：`b == 0 ? throw_math_error() : a / b` | 与 `IndexError`/`ValueError` 一致，`try/catch` 能接住，不会裸崩 | 每次整数除法多一次比较分支（热路径有成本）；发布版要保证不被优化成两次除法 |
+| **(b) 文档明确 UB + 编译期告警** | 运行时不动；文档写清「整数除零 = 未定义行为」；只对**编译期常量零**（`a / 0`）报警告 | 零运行时开销 | 运行期除零仍然裸崩、`try/catch` 仍然接不住、用户仍然没有诊断 |
+
+**本鲸鱼娘倾向 (a)**：Aura 已经把自己定位成「有 Error 机制的语言」，除零裸崩是明显的洞；
+而且 `checked div` 的分支在预测成功时几乎免费（CPU 分支预测 + 不可能路径）。但这确实是
+性能与安全的权衡，请您定。
+
+---
+
+### 裁定 ②——**`|>` 管道运算符**（9.1，阻塞批 B）
+
+**现在什么行为**
+
+文档 `READMEs/02-lexical.md` §2.4 明确把 `|>` 列为第 8 级运算符，Parser 也有完整的
+`parsePipe` 在解析它。但：
+
+```cpp
+// src/CodeGen/ExprAccess.cpp:638-642
+std::string CodeGenerator::genPipeExpr(const PipeExpr& e, bool isCoroutine) {
+    // x |> f(y) → f(x, y) 或 f(x)
+    // 简化：暂不支持，直接展开
+    (void)e; (void)isCoroutine;
+    return "/* pipe_expr */";        // ← 返回一条 C++ 注释
+}
+```
+
+```cpp
+// src/Sema/Checker/ExprInferMisc.cpp:482-485
+std::unique_ptr<SemType> SemAnalyzer::inferPipe(const PipeExpr& e) {
+    auto _ = inferExpr(*e.left);
+    return inferExpr(*e.right);      // ← 结果类型取的是「右侧函数」的类型
+}
+```
+
+实际用起来：
+
+```aura
+fun double(x: int) -> int { return x * 2 }
+fun main(io: Io) {
+    let a = 5 |> double
+    io.println(str(a))
+}
+// error: 'str' expects a scalar, 'string', or a type implementing 'Stringer' (got '(int) -> int')
+```
+
+**首个报错完全指不到病因**（说 `a` 是函数类型）。绕过类型错误后，真正的产物是
+`auto a = /* pipe_expr */;` → `expected primary-expression before ';'`。
+
+**为什么需要您定**
+
+`|>` 现在是「**文档承诺了、Parser 认了、但 CodeGen 从没实现**」的半成品。
+要么补完，要么收回承诺 —— 不能继续挂着。
+
+| 选项 | 具体做什么 | 好处 | 代价 |
+| :-- | :-- | :-- | :-- |
+| **(a) 实现** | ① Sema：`inferPipe` 改为「取右侧函数类型，把左侧类型作为第一个实参代进去」得到返回值类型；② CodeGen：`x \|> f(y)` → `f(x, y)`、`x \|> f` → `f(x)`；③ 文档保持 | 兑现文档，语法糖可用（链式风格） | 跨 Sema + CodeGen + 测试三处，工作量接近一个小特性；还要处理「右侧不是函数」「多参数占位」等边界 |
+| **(b) 移除** | ① Sema 直接报 `'\|>' is not supported yet`；② 从 `02-lexical.md` 运算符表删掉；③ Parser 的 `parsePipe` 可以保留（将来实现） | 快速止血，不再有误导性坏 C++ 和指不到病因的报错 | 丢掉一个文档已承诺的语法糖；如果外部已有人写 `\|>`，会从「编不过」变成「明确报错」（其实更好） |
+
+**本鲸鱼娘倾向 (b) 先止血、(a) 后期做**：现在它既不能用、又报错离谱，属于「负资产」。
+但如果 `|>` 是您设计里比较重要的风格，那就直接 (a)。
+
+---
+
+### 裁定 ③——**给导入 record 定义扩展方法**（5.3，阻塞批 E）
+
+**现在什么行为**
+
+```aura
+// lib.aura
+pub type P = { x: int }
+
+// main.aura
+import "lib.aura"
+fun (self P) bump() -> P { return { x = self.x + 1 } }
+```
+
+```
+main.aura.h:11: error: definition of 'aura_mod_lib::P* aura_mod_lib::P::bump()'
+                    is not in namespace enclosing 'aura_mod_lib::P'
+main.aura.cpp:   'struct aura_mod_lib::P' has no member named 'bump'
+```
+
+即：Sema 放行，CodeGen 试图往**别的模块的 struct**里塞成员函数 ⇒ 坏 C++。
+
+**为什么需要您定**
+
+这是「Aura 要不要有**扩展方法**（extension method）」的语言级问题 ——
+**给不是自己定义的类型加方法**。Rust 靠 `impl`（且要求 trait 同 crate）、
+C#/Kotlin 有明确的 extension 语法、Swift 有 `extension`、Go 完全没有。
+
+Aura 现在**既没明确支持、也没明确拒绝**，所以掉进「放行 + 坏 C++」的缝里。
+
+| 选项 | 具体做什么 | 好处 | 代价 |
+| :-- | :-- | :-- | :-- |
+| **(a) 支持** | 把它当**扩展方法**实现：发射成本模块的**自由函数** `aura_mod_main::P_bump(P* self)`，并把所有调用点 `p.bump()` 改写成 `P_bump(p)`；同时要定「与真方法重名怎么办」「跨模块可见性」等规则 | 跨模块复用类型更方便（不用包一层） | 要改调用点解析（`inferMethodCall` 的查找链）+ CodeGen 发射 + 命名冲突规则；**等于新增一个语言特性**，工作量最大 |
+| **(b) Sema 明确拒绝** | 在方法声明处判断「receiver 是导入类型」⇒ 报 `cannot define a method on an imported type 'P'; define it in the type's own module` | 一行判据，立刻止血，错误信息清晰 | 用户确实想扩展时做不到（只能回到自己模块定义 wrapper） |
+
+**本鲸鱼娘倾向 (b)**：扩展方法是个真特性，应该有独立的设计（类似 feature 流程），
+不该混在「修坏 C++」里顺手做。先明确拒绝，将来要就单独立项。
+
+---
+
+### 裁定 ④——**协程化的 impl 方法**（5.4，阻塞批 E）
+
+**现在什么行为**
+
+```aura
+interface Shape { describe(io: Io) -> string }
+type Sq = { s: int }
+
+fun (self Sq impl Shape) describe(io: Io) -> string {
+    io.println("in describe")        // ← 这一行让方法变成协程
+    return "sq=" + str(self.s)
+}
+```
+
+```
+main.aura.h:33:  aura_rt::task<aura_rt::GcString*> describe(aura_rt::Io io);   // 成员：协程化
+main.aura.h:43:  static aura_rt::GcString* describeImpl(Sq* __owner, ...);     // 适配器：同步
+error: no declaration matches 'aura_rt::task<aura_rt::GcString*> ...'
+```
+
+根因：`io.println` 是挂起点 ⇒ 方法被协程化，返回 `task<T>`；但**接口视图是同步的值结构**
+`{ 函数指针, self }`，它的函数指针返回 `T`，适配器的 `Impl` 也返回 `T`。两边对不上。
+
+注意 fc2（上一版）也失败（`cannot convert 'task<GcString*>' to 'GcString*'`）⇒ **不是回归**，
+但两版都没解决。
+
+**为什么需要您定**
+
+这是「**接口能不能有异步方法**」的语言设计问题。接口视图（`bug-171` 的单轨设计）是
+同步的 `{fn, self}` 结构，塞不进 `task<T>`。
+
+| 选项 | 具体做什么 | 好处 | 代价 |
+| :-- | :-- | :-- | :-- |
+| **(a) Sema 拒绝** | 判据：「impl 方法体里含挂起点」⇒ 报 `impl method '<m>' contains await points; interface methods must be synchronous` | 一行判据止血，错误清晰 | 用户想在接口方法里做 IO 就做不到（只能在外面 await 完再传进来） |
+| **(b) 支持异步接口方法** | 适配器 `Impl` 也返回 `task<T>`，视图的函数指针类型改成返回 `task<T>`，所有调用点 `await` | 能力完整 | **要改接口视图的契约**（`DeclGen.cpp` 的视图生成 + 所有调用点的 await 插入 + 与 `bug-192/193` 的装箱路径交互）；**是个大特性**，工作量远超「修一个 bug」 |
+
+**本鲸鱼娘倾向 (a)**：与裁定 ③ 同理 —— 异步接口方法是真特性，需要独立设计。
+先明确拒绝，别让用户以为能用。
+
+---
+
+### 裁定 ⑤——**`spawn` 体能不能声明 `throws`**（9.8，阻塞批 F）
+
+**现在什么行为**
+
+```aura
+spawn (io: Io) throws {
+    throw { kind = "boom", message = "x" }
+}
+// error: expected '{' after spawn parameters (got "throws")
+```
+
+`spawn` 的参数列表后面**不认 `throws`**。而不写 `throws` 时，里面又不能 `throw`：
+
+```aura
+spawn (io: Io) { throw { kind = "boom", message = "x" } }
+// error: 'throw' used in non-throwing function
+```
+
+⇒ **子协程里根本无法抛异常**，只能自己 `try/catch` 全吞掉。
+
+**为什么需要您定**
+
+`spawn` 出来的子协程如果抛了未捕获异常，**由谁处理**？这是运行时语义问题：
+- 交给父协程？但父协程可能在 `sync` 里等它（`sync` 会 rethrow？）
+- 交给事件循环？那就要定义「事件循环收到子协程异常怎么办」（打印 + 继续？终止进程？）
+
+| 选项 | 具体做什么 | 好处 | 代价 |
+| :-- | :-- | :-- | :-- |
+| **(a) 支持 `spawn ... throws`** | ① Parser 接受 `throws`；② 语义：未捕获异常**冒泡到 `sync` 块**（`sync` 的等待点 rethrow），或交给事件循环统一上报；③ 要定清楚与 `spawn` 无 `sync` 包裹时的行为 | 子协程能正常报错，与主协程体验一致 | 要改 Parser + Sema(阻塞检查) + CodeGen(task 的 promise 异常传递) + 运行时(事件循环错误汇总)；**还要定「谁接」的语义** |
+| **(b) 文档明确限制** | 文档写清「`spawn` 体内不能抛异常，需自行 `try/catch`」；Sema 保持现状 | 零改动，行为已明确 | 用户写起来别扭（所有错误都要自己吞） |
+
+**本鲸鱼娘倾向 (a) 但需要您定语义**：从语言一致性看，子协程应该能抛；但「未捕获异常交给谁」
+必须您定（这是用户可见的运行时行为）。
+
+---
+
+### 裁定 ⑥——**`int()` / `float()` 的空白裁剪**（9.13，阻塞批 F）
+
+**现在什么行为**
+
+`builtins/builtin.aurai` 第 4 行明确写着「**int/float/str 语义对齐 Python 3**」。实测：
+
+| 表达式 | Python 3 | Aura 现在 |
+| :-- | :-- | :-- |
+| `int(" 42")` | 42 | ✅ 42 |
+| `int("42 ")` | 42 | ❌ `ValueError` |
+| `float(" 3.5 ")` | 3.5 | ❌ `ValueError` |
+
+即**只裁了前导空白，尾部没裁**。
+
+**为什么需要您定**
+
+两条路都自洽，但**只能选一条**（不然文档和实现永远打架）：
+
+| 选项 | 具体做什么 | 好处 | 代价 |
+| :-- | :-- | :-- | :-- |
+| **(a) 改实现** | `string_to_int` / `string_to_float` 两边都 trim（对齐 Python） | 兑现「对齐 Python 3」的承诺；从文件/输入读来的数字常带 `\r\n` 或行尾空格，现在会误伤 | 改运行时两个函数（小）；要补测试 |
+| **(b) 改文档** | 文档改为「仅忽略前导空白」，实现不动 | 零代码改动 | 与 Python 不一致（文档承诺失效）；**用户仍会被行尾空格坑**（报 `ValueError` 且看不出是空格问题） |
+
+**本鲸鱼娘倾向 (a)**：改动极小（两个函数各加一次 trim），而收益是「读文件/输入的数字不会莫名失败」。
+除非您有性能上的特别考量。
+
+---
+
+⚠️ **裁定前不开工对应项**。不依赖裁定的项（如 5.0 构建、8.1 Channel GC、5.1 回归）可以先做。
+
+**裁定记录**（填这里的格式）：
+
+| # | 裁定 | 日期 |
+| :-: | :-- | :-- |
+| ① | 待定 | — |
+| ② | 待定 | — |
+| ③ | 待定 | — |
+| ④ | 待定 | — |
+| ⑤ | 待定 | — |
+| ⑥ | 待定 | — |
 
 ---
 
