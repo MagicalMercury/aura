@@ -986,16 +986,16 @@ ld: undefined reference to `Circ::area()'
 | **B5**（9.2 throw 非 record） | **判据必须是 `isAssignable(Error, argTy)`，不能要求字面量** —— `throw e`（catch 变量）合法且有测试（`test_codegen_frames_p4a.cpp:497-514` C11 rethrow）；`test_sema_functions.cpp:121-134` 断言 `throw "err"` 无错 ⇒ 按字面量判会误杀并红 3 条 | `StmtFlow.cpp:171-187` |
 | **B6**（9.3 for 非可迭代） | **必须加放行清单**：`ErrorSemType` / 未绑定 `GenericSemType`（`GenericSemType{resolvedName=""}`）/ record(hasIface Iterator) / Optional —— 判据对齐 CodeGen 分支（`StmtControl.cpp:469-546`）。当前 for-in **零校验**（`StmtFlow.cpp:236-246`） | `StmtFlow.cpp` |
 | **B4**（9.1 `\|>`） | **必然红 2 条既有单测**，须同步改预期：`test/sema/test_sema_functions.cpp:233-240`、`test_sema_functype.cpp:332-340`（断言 `\|>` 无错）。`example/` 零命中；文档仅 `READMEs/02-lexical.md:82` | 单测 + 文档 |
-| **B2**（9.5 union 重复成员） | 校验加在 **`CallInfer.cpp:61` 的无符号分支**（`int/float` 只进 `BuiltinRegistry::functions_`，不入 `symtab_`）；须放行 `ErrorSemType` / 无 `inferredType` / 未绑定 Generic；`int(s, base)` 的 base 位不查 | `CallInfer.cpp` |
-| **B3**（8.3 泛型 canonicalName） | 落点 `TypeResolution.cpp:304-306`（遇 `GenericTypeRef` 即 `break`）+ `DeclChecker.cpp:552`。⚠️ **`canonicalName` 同时是 `typeMethods_` / `recordImplIfaces_` 的键**，写成 `Box<T>` 会让泛型方法查找 miss ⇒ 须核全 `CallInfer.cpp:581-584` 的拆基名兜底 | 三处 |
+| **B2**（8.3 `int()/float()` 实参不校验） | 校验加在 **`CallInfer.cpp:61` 的无符号分支**（`int/float` 只进 `BuiltinRegistry::functions_`，不入 `symtab_`）；须放行 `ErrorSemType` / 无 `inferredType` / 未绑定 Generic；`int(s, base)` 的 base 位不查 | `CallInfer.cpp` |
+| **B3**（8.4 泛型字面量丢实参） | 落点 `TypeResolution.cpp:304-306`（遇 `GenericTypeRef` 即 `break`）+ `DeclChecker.cpp:552`。⚠️ **`canonicalName` 同时是 `typeMethods_` / `recordImplIfaces_` 的键**，写成 `Box<T>` 会让泛型方法查找 miss ⇒ 须核全 `CallInfer.cpp:581-584` 的拆基名兜底 | 三处 |
 
 ### 批 C（4 项）
 
 | 项 | 修正 | 落点 |
 | :-- | :-- | :-- |
 | **C1**（8.5 List\<Union\> 装箱） | 复用 `genUnionBoxing`：`ExprGen.cpp:601-607` / `:639-643` 现只在 `AnySemType(inner=Union)` 时装箱 ⇒ 扩条件到「List 元素为 UnionSemType」。⚠️ 接口视图元素另走 `ExprGen.cpp:542-558`，BUG-2 属上游不能并入 | `ExprGen.cpp` |
-| **C2**（9.4 Optional match 穷尽） | 落点 `Assignability.cpp:196-208`（未解析 `T` 先 `return false`，union 分支在 `:211-244`）⇒ 把 union 目标处理**前置**。⚠️ `#42/#53` 容器拒绝不受影响 | `Assignability.cpp` |
-| **C3**（9.11 send-after-close） | `channel.h:68` 静默丢弃 vs `thread_channel.h:61-63` 已抛 `make_runtime_error`；**`READMEs/11-concurrency.md:726` 已承诺 RuntimeError** ⇒ 属「修 bug 对齐文档」。**须在 §4 补裁定行 + 首条单测** | `channel.h` |
+| **C2**（8.8 泛型 union 返回） | 落点 `Assignability.cpp:196-208`（未解析 `T` 先 `return false`，union 分支在 `:211-244`）⇒ 把 union 目标处理**前置**。⚠️ `#42/#53` 容器拒绝不受影响 | `Assignability.cpp` |
+| **C3**（9.5 union 重复成员） | 折叠点 `TypeResolver.cpp:199-211`（表达式路径已去重+折叠：`ExprInfer.cpp:75-87`）；去重后 match 不新增误报；enum 折叠需单独验；无全局类型缓存 | `TypeResolver.cpp` |
 | **C4**（8.6 默认参数） | ⚠️ **不能只在调用点补参**：`importFuncSymbol` 只 qualify 类型、**不 qualify `defaultExpr`**（`SemAnalyzer.cpp:307`）⇒ 非字面量默认值会发裸名坏 C++。更稳：默认值写进导出函数声明的 C++ 头，**仅字面量型**走调用点补参 | `SemAnalyzer.cpp` |
 
 ### 批 D（4 项）
@@ -1003,7 +1003,7 @@ ld: undefined reference to `Circ::area()'
 | 项 | 修正 | 落点 |
 | :-- | :-- | :-- |
 | **D2**（9.4 之上的 Optional 穷尽） | **双形态识别**：`OptionalSemType`（只在 `T\|None` 折叠出现）+ `GenericSemType{name==Optional}`（显式注解物化，`test_sema_optional.cpp:647-651`）+ 通配符覆盖（否则 `:761` 的 `int v / _` 误红）。既有 9 个 Optional match 全含 `None`/`_` ⇒ 0 条变红 | `MatchChecker` 族 |
-| **D3**（9.11 见上 C3） | 同 C3 | — |
+| **D3**（9.11 send-after-close） | `channel.h:68` 静默丢弃 vs `thread_channel.h:61-63` 已抛 `make_runtime_error`；**`READMEs/11-concurrency.md:726` 已承诺 RuntimeError** ⇒ 属「修 bug 对齐文档」。**须在 §4 补裁定行 + 首条单测** | `channel.h` |
 | **D4**（8.11 栈溢出） | ⚠️ **不能复用 `FrameGuard`**：无 guardPage / 无自有线程栈；`logical_stack.h:34/51-65` 容量 256 且溢出静默丢弃；`FrameGuard` 被 `CodeGen.cpp:1639` 的 `metaCollector_` 门控。**最小方案 = 独立 TLS 计数 + 函数入口无条件守卫 + env 可调阈值** | `logical_stack.h` + CodeGen 入口 |
 | **D1**（5.2）等 | 按原条目 | — |
 
