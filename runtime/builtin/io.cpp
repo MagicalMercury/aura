@@ -14,8 +14,8 @@
 #include <string>
 #ifdef _WIN32
 #include "../win_iocp.h"
-#include "../event_loop.h"
 #endif
+#include "../event_loop.h"   // 5.0：非 Windows 分支的 readln FutureAwaiter 也用 EventLoop
 #include <future>
 
 namespace aura_rt {
