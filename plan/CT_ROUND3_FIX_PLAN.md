@@ -92,7 +92,7 @@ Lead 已抽查核实，以下与报告一致：
 | 9.5 | union 重复成员未归一化 → `ValueVariant<int, int>` | P2 |
 | 9.6 | `str(float)` 固定 6 位有效数字，信息静默丢失 | P3 |
 | 9.7 | 非法转义静默接受；未闭合字符串报无关错误 | P3 |
-| 9.8 | `spawn` 体不能声明 `throws` | P3 |
+| 9.8 | `spawn` 体不能声明 `throws`（**实测更正**：spawn 体内可直接 `throw`，"不能抛"不成立，见 §7.2） | P3 |
 | 9.11 | 向已关闭 channel `send` → 静默丢弃 | P2 |
 | 9.12 | 枚举值无法字符串化（`str(Color.Red)` 被拒） | P3 |
 | 9.13 | `int()`/`float()` 空白裁剪不对称（只裁前导） | P3 |
@@ -166,7 +166,7 @@ Lead 已抽查核实，以下与报告一致：
 | F2 | **8.10** 注解器括号 | 该位置识别注解器名并提示 `did you mean '#Outer()'?` |
 | F3 | **9.6** `str(float)` 精度 | 可往返表示（`to_chars` 最短表示），或提供 `str(x, digits)` |
 | F4 | **9.7** 转义/未闭合字符串 | 词法报 `unknown escape sequence` / `unterminated string literal` |
-| F5 | **9.8** spawn throws | **裁定：应当支持**；先研究当前协程报错机制（未捕获异常怎么走），再设计「子协程抛异常交给谁」 |
+| F5 | **9.8** spawn 体内抛异常 | **实测：本来就支持**（spawn 体内可直接 `throw`，`aurac rc=0`，见 §7.2 更正表）⇒ **不加 `spawn throws` 语法位**。残留 = 文档补充 + **bug-201**（`try { spawn }` 陷阱）/ **bug-202**（`!` 坏 C++） |
 | F6 | **9.12** `str(enum)` | 无关联值时返回变体名（或 `类型.变体`） |
 | F7 | **9.13** 空白裁剪 | **裁定 (a)**：`string_to_int` / `string_to_float` 两边都 trim，对齐 Python 3 |
 | F8 | **BUG-C** metadata 文案 | `#reflect.metadata().config` 失败时的文案改为「metadata() 返回 List，需先取元素」 |
@@ -374,6 +374,11 @@ error: no declaration matches 'aura_rt::task<aura_rt::GcString*> ...'
 
 ### 裁定 ⑤——**`spawn` 体能不能声明 `throws`**（9.8，阻塞批 F）
 
+> **⚠️ 2026-12-14 更正**：本段下方「不写 `throws` 时里面又不能 `throw`」的**结论已证伪**
+> —— 实测 `spawn (io: Io) { throw { … } }` **编译通过、运行期按预期抛出、并被外层
+> `try { sync { … } } catch` 捕获**（探针 `scripts/_tmp/probe_catch/p2.aura` 形态 A/B/D）。
+> 完整的更正表与 catch 落点矩阵见 **§7.2 / §7.3**。以下保留原始调研记录以备对照。
+
 **现在什么行为**
 
 ```aura
@@ -446,7 +451,7 @@ spawn (io: Io) { throw { kind = "boom", message = "x" } }
 | ② | **(b) Sema 明确拒绝 + 从 `02-lexical.md` 运算符表删掉** | 批 B 的 9.1 按「拒绝」做（工作量小） |
 | ③ | **待调研**：先找「外部 impl」的既有类似缺陷怎么处理的，再定是「类似处理」还是「C++ 预留坑位 + 编译期元数据表」 | 批 E 的 5.3 先调研后定 |
 | ④ | **挂起**：等 feature-22（连带 feature-19，fiber 执行模型）一起处理 | 批 E 移出 5.4 |
-| ⑤ | **应当支持**；但**先研究当前协程报错机制**（未捕获异常怎么走），再动手 | 批 F 的 9.8 先调研后做 |
+| ⑤ | ~~应当支持~~ ⇒ **实测：已经支持**（spawn 体内可直接 `throw`，错误由 sync 块尾兜住，见 §7.2 更正表）。残留真问题是形态 D 陷阱（**bug-201**）与 `!` 坏 C++（**bug-202**），**不是语法缺失** | 批 F 的 9.8 **缩减**为「文档补充 + 拒绝形态 D（待裁定）」 |
 | ⑥ | **(a) 两边都 trim**（对齐 Python 3） | 批 F 的 9.13 按「改实现」做 |
 
 ---
@@ -550,31 +555,69 @@ fun (self P) bump() -> P { ... }
 | **主协程兜底** | `task.cpp:154` `EventLoop::run` | 只检查**主协程**的 `has_error_` ⇒ `formatError(stderr)` + `exit(1)` |
 | **detach 路径** | `task.h:390/:394/:418` | 真挂起无法完成时 `(void)new task<T>(...)` 保帧 + stderr 诊断 |
 
-**⇒ 机制其实已经完备了三格，缺的正是表里没写的那格：**
+**⚠️ 2026-12-14 更正**：本节初版断言「裸 `spawn` 的错误无人 `co_await` ⇒ 静默丢失」，
+经落点矩阵探针（`scripts/_tmp/probe_catch/p*.aura`）**证伪**。更正后的完整表格：
 
 | 场景 | 错误归宿 | 可观测？ |
 | :-- | :-- | :-: |
 | 主协程未捕获 | `EventLoop::run` 检查 ⇒ stderr + exit(1) | ✅ |
-| **`sync` 块内**子协程 | `sync` 等待点 rethrow ⇒ 冒泡到主协程 | ✅ |
-| **裸 `spawn`（无 `sync` 包裹）** | `error_` 写在 promise 里，**没有任何人 `co_await` 它** | ❌ **静默丢失** |
+| **`sync { }` 块内**子协程（spawn） | 块尾 `co_await _ctx.wait_all()` ⇒ `sync_context.h:226` rethrow ⇒ 冒泡出块 | ✅ |
+| **隐式 future**（`let t = coro(io)`） | 块尾 `genFutureDrive`（`CodeGen.cpp:70-118`）收集**首个** + 其余 stderr + 重抛 | ✅ |
+| **`sync thread { }` 块内** | `std::terminate` + **零诊断** | ❌ **bug-103**（既有登记，本批不动） |
 
-**所以 9.8 的真问题分两层**：
+**为什么不存在「无 sync 包裹的裸 spawn」**：README §11.4 约束 1「**sync 可达**」（函数级数据流检查，
+`E018`）已经拒绝了「全程无 sync 可达」的 spawn。合法程序里 spawn 的任务**必定**登记进某个
+`SyncContext`，因而**必定**被 `wait_all` 等待 ⇒ **不存在无人接手的那格**。
 
-1. **表面**：`spawn (params) throws { ... }` 的 `throws` 语法位缺失 ⇒ Parser 拒；
-   不加 `throws` 时 Sema 又按「非 throwing 函数」拒绝体内 `throw`。
-2. **深层**：即使语法支持了，**裸 `spawn` 的未捕获异常仍然无人接** ——
-   需要定义「事件循环要不要汇总子协程错误」。
+### 9.8 外部报告的前提已被证伪（实测）
 
-**实现路径（建议）**：
+| 报告主张 | 实测（2026-12-14） |
+| :-- | :-- |
+| 「不加 `throws` 时 `throw` 又被拒（`'throw' used in non-throwing function`）」 | ❌ **现在可以直接 `throw`**。`p2.aura` 的 testA/testB/testD 三个形态都在 spawn 体内裸 `throw`，`aurac rc=0`，运行期按预期抛出 |
+| 「`spawn (io: Io) throws` 报 `expected '{' after spawn parameters`」 | ✅ 属实（Parser 无该语法位）—— 但它**不需要** |
+| 「未捕获异常交给事件循环统一上报」 | ✅ **已经做到**：块尾重抛 + `formatErrorStack` 打逻辑栈（`10-error-handling.md` §10.4） |
 
-1. Parser：`spawn (params) throws { ... }` 接受与记录 `throws`；
-2. Sema：spawn 体的 throws 状态跟随该标记（与函数体同款阻塞检查）；
-3. 运行时：**给 `task_promise_base` 加一个「错误汇总到 EventLoop」的钩子**
-   —— 协程 final_suspend 时若 `has_error_` 且**无等待者**，则交给 `EventLoop` 统一上报；
-4. 定语义（需业主拍板）：事件循环收到裸 spawn 的错误后 ——
-   **打印后继续**（与 Go 的 goroutine panic 不同）？还是**诊断后 exit(1)**？
+⇒ **不做 `spawn (…) throws` 语法位**：它不但多余，还会**误导**用户以为「不写 `throws` 就不能 `throw`」。
 
-⚠️ **第 4 步是用户可见行为，仍属「需要裁定」**。本鲸鱼娘倾向「打印 + 继续」
-（子任务失败不该直接杀死整个程序），但这一点**请业主确认后再动手**。
+### 报告指向的痛点是真的，但位置不同
+
+用户真正想干的是「**只处理某一个 spawn 的失败**」。唯一有效写法是把 `try` 写进**任务体**
+（形态 B）；而直觉写法 `try { spawn … } catch`（形态 D）是**语法通、语义空的陷阱** ——
+编译通过、catch 静默不触发、错误反而逃逸到进程顶层 ⇒ **已登记 bug-201**。
+
+### 批 F 的 9.8 工作量（缩减后）
+
+1. **文档**：`READMEs/11-concurrency.md` §11.4 补一栏「spawn 体内可直接 `throw`；
+   错误归宿 = 外层 `sync` 块尾」，并给出「单任务隔离要写进任务体」的正反例
+   （同时修掉 §11.1 第 23 行那个**坏引用**「见 §3.5 的 (乙1) 语义」—— 全仓无此文）；
+2. **Sema**：按 bug-201 §5 的建议拒绝形态 D（**待业主裁定**）；
+3. **不做** `spawn (…) throws` 语法位；
+
+### 7.3 协程错误的 catch 落点矩阵（2026-12-14 实测）
+
+回答业主提问「协程的错误应该在哪里 catch 住？是裹着 spawn 还是在哪里」。
+
+| # | 写法 | 粒度 | 编译 | 语义 | 判定 |
+| :-: | :-- | :-- | :-: | :-: | :-- |
+| **A** | `try { sync { spawn … } } catch (e) {}` | 整批 | ✅ | ✅ 捕获到首个错误 | ✅ **推荐：整批兜底** |
+| **B** | `sync { spawn … { try { … } catch (e) {} } }` | 单任务 | ✅ | ✅ | ✅ **推荐：单任务隔离** |
+| **C1a** | `try { sync { let r = coro(io) } } catch` | 调用点 | ✅ | ✅ | ✅（**不能带 `!`**，见 bug-202） |
+| **C2** | `try { let r = coro(io)! } catch`（sync 外） | 调用点 | ✅ | ✅ | ✅ |
+| **D** | `sync { try { spawn … } catch (e) {} }` | — | ✅ | ❌ **catch 静默不触发** | 🐛 **bug-201** |
+| **E** | `sync { let r = coro(io)! }` | — | ❌ **坏 C++** | — | 🐛 **bug-202** |
+
+**机制层解释（一句话）**：`spawn` 是**语句**（无值、无句柄），任务体是独立协程；
+`try` 只能包住「提交任务」这一步，而任务体的抛出点在 **sync 块尾的 `wait_all()`** ——
+早已脱离该 `try` 的词法范围。⇒ **「裹着 spawn」在语法上写不出来，正确的 catch 粒度只有
+「任务体内」和「sync 块外」两档。**
+
+### 7.4 本轮新增的两条缺陷（2026-12-14）
+
+| 编号 | 标题 | 严重度 | 与 9.8 的关系 |
+| :-- | :-- | :-: | :-- |
+| **bug-201** | `try { spawn … } catch` 静默不触发，错误逃逸到进程顶层 | medium | 9.8 的**真实痛点**（报告指错了地方） |
+| **bug-202** | sync 块内 `let r = coro(io)!` 生成把 `task<int>` 赋给 `int32_t` 的坏 C++ | medium | C 形态「调用点兜错」在 sync 块内不可用 |
+
+⇒ **并入批 F**（与 9.8 同批，同一片代码面：`StmtSpawn.cpp` / `StmtSync.cpp` / `StmtTry.cpp`）。
 
 ---
