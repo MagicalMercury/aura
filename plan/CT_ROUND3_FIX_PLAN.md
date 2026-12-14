@@ -1045,3 +1045,17 @@ ld: undefined reference to `Circ::area()'
 - B1 暴露的既有缺陷：别名 import 的导入类型出现在函数/方法**签名** ⇒ `.h` 用 `lib::Rec`，而 `namespace lib = …` 只在 `.cpp`（且排在 include 之后）⇒ g++ `'lib' has not been declared` ⇒ 新登记 [bug-207](../../issues/bugs/bug-207-alias-import-namespace-alias-not-in-header.md)（探针 `scripts/_tmp/b21/b1_alias_main.aura`）。
 - B4：CodeGen `genPipeExpr` 占位不可达（Sema 已拒）。
 
+---
+
+## 12. 批 C 实施记录（2026-12-14，commit `9483c80`）
+
+> 四项全绿：`aura_tests` **2111/2111/0**、md5 `pass=17 fail=5`（既有漂移）、`used/1-6` **6/6**。
+
+| 项 | 实际落点 | 与 §10 修正点的偏差 |
+| :-- | :-- | :-- |
+| **C1**（8.5） | `ExprGen.cpp:601-616`：`genListExpr` 的 `anyElemUnion` 判定加 `else if (UnionSemType)` ⇒ 目标元素本身是 union 时同样走 `genUnionBoxing` 逐元素 `make_variant` | 无（接口视图元素分支 `ExprGen.cpp:542-558` 未并入） |
+| **C2**（8.8） | `Assignability.cpp:196-217`（未解析泛型 source：target 为 `UnionSemType` 时放行落下方 union 分支逐变体匹配；非 union 目标仍 `return false`）+ `UnionBoxing.cpp:520-529`（**新增的 CodeGen 半**：未绑定泛型初值改用 `gsInit->name` 匹配 cppTypes 的 `T`，否则 `mapSemType` 返回 "auto" ⇒ 回退裸 `return x;` 坏 C++） | 多改一处 `UnionBoxing.cpp`（经 Lead 确认保留；不补则 Sema 过了仍坏 C++） |
+| **C3**（9.5） | `TypeResolver.cpp:201-275`（union 分支先解析 + `equals` 去重 + 单成员归一化为该类型本身；`T\|None` 折叠与 P0 校验改用去重后列表；None 判定改 `NoneSemType`）+ `TypeMap.cpp:283-420`（**新增的 AST 侧同步**：`mapType` union 分支同样去重 + 单成员直返，`T\|None` 折叠看去重后串） | 多改 `TypeMap.cpp`（只改 Sema 不够，CodeGen AST 驱动仍出 `ValueVariant<int,int>`） |
+| **C4**（8.6） | `ExprCall.cpp:758-776/811-822/1037-1048`：`genCallExpr` 补参链新增「导出表 `params[].defaultExpr`」分支（非别名裸名，归属经 `importedSymbolNs` 核对；字面量与非字面量 `= mk()` 均可，后者靠 `importedSymbolNs` 限定）；导入默认实参保守按堆根化（clone 的 AST 不复制 `inferredType`） | 简报建议「默认值写进导出函数 C++ 头 + 仅字面量补参」：实测导出表已带 clone defaultExpr ⇒ 统一调用点补参、**不改任何头文件签名**（md5 零风险）；别名 `lib.fn(...)` 走既有 `crossDefaults_` 未动 |
+
+
