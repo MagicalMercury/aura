@@ -31,7 +31,7 @@ const MetaTypeInfo* MetaRegistry::find(const std::string& name,
                                        const std::string& fromModule,
                                        bool* ambiguous) const {
     if (ambiguous) *ambiguous = false;
-    auto it = byName_.find(name);
+    const auto it = byName_.find(name);
     if (it == byName_.end()) return nullptr;
 
     for (const auto& info : it->second)

@@ -16,7 +16,9 @@
 #include "../AST/Stmt.h"
 #include "../Diag/DiagnosticEngine.h"
 
+#include <algorithm>   // std::ranges::any_of（clang-tidy modernize-use-ranges 改写后需显式包含）
 #include <memory>
+#include <ranges>      // std::views::keys
 #include <string>
 #include <utility>
 #include <vector>
@@ -177,7 +179,7 @@ void AnnotatePass::applyOne(Decl& d, const MetaCallExpr& mc) {
                         "annotator '" + name + "' must declare 'target' as its last parameter"); return;   // D6
         }
         diag_.error(mc.line, mc.col,
-                    "'#" + name + "' is not an annotator (missing a 'target: #reflect.Target' parameter)"); return;  // D22
+            "'#" + name + "' is not an annotator (missing a 'target: #reflect.Target' parameter)"); return;  // D22
     }
 
     // 4. 绑定实参（D4/D5/D13/D14/D23）
@@ -195,7 +197,7 @@ void AnnotatePass::applyOne(Decl& d, const MetaCallExpr& mc) {
 
     // 6. 调用 + 写回（M2：逐注解器捕获；C5：EvalFailure 只有 node）
     try {
-        Evaluator::CurrentMountGuard g(ev_, &rec);
+        [[maybe_unused]] Evaluator::CurrentMountGuard g(ev_, &rec);
         Value code = ev_.callAnnotator(ann, fi->typeParams, std::move(args), tParam, mc);   // C4 顺序
         if (!code.code) {
             diag_.error(mc.line, mc.col, "internal error: annotator returned an empty Code value"); return;   // M4
@@ -220,9 +222,9 @@ void AnnotatePass::injectSplice(Decl& d) {
 // C7：收集语句的**直接子块**（与 QuoteSubstitute::stmt 同清单；SpawnStmt 体不支持，见下）
 static void childBlocks(Stmt& s, std::vector<BlockStmt*>& out) {
     if (auto* b = dynamic_cast<BlockStmt*>(&s)) { out.push_back(b); return; }   // H4：裸块 `{ ... }`
-    if (auto* n = dynamic_cast<IfStmt*>(&s)) {
+    if (const auto* n = dynamic_cast<IfStmt*>(&s)) {
         if (n->thenBranch) out.push_back(n->thenBranch.get());
-        for (auto& ei : n->elseIfs) if (ei.body) out.push_back(ei.body.get());
+        for (const auto& [condition, body] : n->elseIfs) if (body) out.push_back(body.get());
         if (n->elseBranch) out.push_back(n->elseBranch.get());
         return;
     }
@@ -318,12 +320,12 @@ std::string targetParamName(const FunDecl& f) {
 
 // 任意位置是否有 `#reflect.Target` 形参（用于区分 D6）
 bool hasTargetParam(const FunDecl& f) {
-    for (const auto& p : f.params) {
+    return std::ranges::any_of(f.params, [](const auto& p) {
         const auto* nt = dynamic_cast<const NamedType*>(p.type.get());
-        if (nt && nt->name == "Target" && !nt->namespacePrefix.empty()
-            && nt->namespacePrefix.back() == "#reflect") return true;
-    }
-    return false;
+        return nt && nt->name == "Target"
+               && !nt->namespacePrefix.empty()
+               && nt->namespacePrefix.back() == "#reflect";
+    });
 }
 
 // H1 / R2：`makeClosure` 已提升为成员函数（见上方 applyOne 之前的定义；
@@ -355,7 +357,7 @@ void checkNestedAnnotator(const BlockStmt& body, DiagnosticEngine& diag) {
 }  // namespace   // R2: 与顶部 :769 的前置声明同属一个未命名命名空间
 
 // `resolveCodeProducer`（成员，H6）——语句位的「Code 生产者」识别：
-const FunDecl* AnnotatePass::resolveCodeProducer(const MetaCallExpr& mc) {
+const FunDecl* AnnotatePass::resolveCodeProducer(const MetaCallExpr& mc) const {
     const auto* ref = dynamic_cast<const MetaValueRefExpr*>(mc.callee.get());
     if (!ref) { diag_.error(mc.line, mc.col, "code producer must be a '#fun' identifier"); return nullptr; }
     bool amb = false;
@@ -396,7 +398,7 @@ std::vector<Value> AnnotatePass::bindArgs(const MetaCallExpr& mc, const FunDecl&
             diag_.error(as->line, as->col, "'target' is injected by the compiler; do not pass it");  // D5
             ok_ = false; return {};
         }
-        if (named.count(n)) {
+        if (named.contains(n)) {
             diag_.error(as->line, as->col, "duplicate annotator argument '" + n + "'");              // D13
             ok_ = false; return {};
         }
@@ -411,7 +413,7 @@ std::vector<Value> AnnotatePass::bindArgs(const MetaCallExpr& mc, const FunDecl&
         named.emplace(n, std::move(v));
     }
     // M1（D23）：未知实参名（形参表里没有这个名字）
-    for (const auto& [n, unused] : named) {
+    for (const auto& n : named | std::views::keys) {
         bool known = false;
         for (const auto* p : business) if (p->name == n) { known = true; break; }
         if (!known) {
@@ -432,19 +434,19 @@ std::vector<Value> AnnotatePass::bindArgs(const MetaCallExpr& mc, const FunDecl&
 }
 
 // D18：`#fun` / `#method` 体内出现 CodeSpliceStmt（injectSplice 已跳过它们）
-void AnnotatePass::scanComptimeBodies(Decl& d) {
+void AnnotatePass::scanComptimeBodies(Decl& d) const {
     if (!isComptimeDecl(d)) return;
     BlockStmt* body = nullptr;
-    if (auto* f = dynamic_cast<FunDecl*>(&d))        body = f->body.get();
-    else if (auto* m = dynamic_cast<MethodDecl*>(&d)) body = m->body.get();
+    if (const auto* f = dynamic_cast<FunDecl*>(&d))        body = f->body.get();
+    else if (const auto* m = dynamic_cast<MethodDecl*>(&d)) body = m->body.get();
     if (!body) return;
     std::vector<BlockStmt*> stack{body};
     while (!stack.empty()) {
-        BlockStmt* cur = stack.back();
+        const BlockStmt* cur = stack.back();
         stack.pop_back();
         for (auto& s : cur->stmts) {
             if (!s) continue;
-            if (auto* ph = dynamic_cast<CodeSpliceStmt*>(s.get())) {
+            if (const auto* ph = dynamic_cast<CodeSpliceStmt*>(s.get())) {
                 diag_.error(ph->line, ph->col,
                             "code injection is not allowed inside a '#fun' body");   // D18
                 continue;

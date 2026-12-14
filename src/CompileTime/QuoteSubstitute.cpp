@@ -30,7 +30,7 @@ bool QuoteSubstitute::run(BlockStmt& body) {
 
 bool QuoteSubstitute::shadowed(const std::string& name) const {
     for (const auto& s : scopes_)
-        if (s.count(name)) return true;
+        if (s.contains(name)) return true;
     return false;
 }
 
@@ -43,7 +43,7 @@ bool QuoteSubstitute::visible(const std::string& name, Value& out) const {
     return false;
 }
 
-bool QuoteSubstitute::isTarget(const Value& v) const {
+bool QuoteSubstitute::isTarget(const Value& v) {
     return v.kind == Value::Kind::Record && v.s == "\x1freflect.Target";
 }
 
@@ -66,7 +66,7 @@ bool QuoteSubstitute::block(BlockStmt& b) {
 
 bool QuoteSubstitute::stmt(Stmt& s) {
     // §三-8：引述体内的 CodeSpliceStmt（`Aura { #c }`）不支持——注入阶段在注解器之前，不会回头处理它
-    if (auto* ph = dynamic_cast<CodeSpliceStmt*>(&s)) {
+    if (const auto* ph = dynamic_cast<CodeSpliceStmt*>(&s)) {
         diag_.error(ph->line, ph->col, "code injection is not allowed inside 'Aura{...}'");
         ok_ = false; return false;
     }
@@ -98,11 +98,15 @@ bool QuoteSubstitute::stmt(Stmt& s) {
     if (auto* n = dynamic_cast<IfStmt*>(&s)) {
         if (!expr(n->condition)) return false;
         if (n->thenBranch) { scopes_.emplace_back(); const bool ok = block(*n->thenBranch); scopes_.pop_back(); if (!ok) return false; }
-        for (auto& ei : n->elseIfs) {
-            if (!expr(ei.condition)) return false;
-            if (ei.body) { scopes_.emplace_back(); const bool ok = block(*ei.body); scopes_.pop_back(); if (!ok) return false; }
+        for (auto& [condition, body] : n->elseIfs) {
+            if (!expr(condition)) return false;
+            if (body) {
+                scopes_.emplace_back(); const bool ok = block(*body); scopes_.pop_back(); if (!ok) return false;
+            }
         }
-        if (n->elseBranch) { scopes_.emplace_back(); const bool ok = block(*n->elseBranch); scopes_.pop_back(); if (!ok) return false; }
+        if (n->elseBranch) {
+            scopes_.emplace_back(); const bool ok = block(*n->elseBranch); scopes_.pop_back(); if (!ok) return false;
+        }
         return true;
     }
     if (auto* n = dynamic_cast<WhileStmt*>(&s)) {
@@ -119,13 +123,15 @@ bool QuoteSubstitute::stmt(Stmt& s) {
         scopes_.pop_back();
         return ok;
     }
-    if (auto* n = dynamic_cast<LoopStmt*>(&s)) {
+    if (const auto* n = dynamic_cast<LoopStmt*>(&s)) {
         if (!n->body) return true;
         scopes_.emplace_back(); const bool ok = block(*n->body); scopes_.pop_back();
         return ok;
     }
-    if (auto* n = dynamic_cast<TryCatchStmt*>(&s)) {
-        if (n->tryBody) { scopes_.emplace_back(); const bool ok = block(*n->tryBody); scopes_.pop_back(); if (!ok) return false; }
+    if (const auto* n = dynamic_cast<TryCatchStmt*>(&s)) {
+        if (n->tryBody) {
+            scopes_.emplace_back(); const bool ok = block(*n->tryBody); scopes_.pop_back(); if (!ok) return false;
+        }
         if (n->catchBody) {
             scopes_.emplace_back();
             if (!n->catchVar.empty()) scopes_.back().insert(n->catchVar);
@@ -161,11 +167,11 @@ bool QuoteSubstitute::stmt(Stmt& s) {
     }
     if (auto* n = dynamic_cast<MatchStmt*>(&s)) {
         if (!expr(n->expr)) return false;
-        for (auto& c : n->cases) {
+        for (auto& [pattern, body] : n->cases) {
             scopes_.emplace_back();
             bool ok = true;
-            if (auto* cb = dynamic_cast<BlockStmt*>(c.body.get())) ok = block(*cb);
-            else if (c.body) ok = expr(c.body);
+            if (auto* cb = dynamic_cast<BlockStmt*>(body.get())) ok = block(*cb);
+            else if (body) ok = expr(body);
             scopes_.pop_back();
             if (!ok) return false;
         }
@@ -199,7 +205,7 @@ bool QuoteSubstitute::expr(std::unique_ptr<ASTNode>& slot) {
     // target.func() → 闭包调用（§B.5）
     if (auto* mc = dynamic_cast<MethodCallExpr*>(slot.get())) {
         if (auto* obj = dynamic_cast<Identifier*>(mc->object.get());
-            obj && targetParam_.size() && obj->name == targetParam_
+            obj && !targetParam_.empty() && obj->name == targetParam_
             && mc->method == "func" && mc->args.empty()) {
             Value tv;
             if (visible(targetParam_, tv) && isTarget(tv) && !shadowed(targetParam_)) {

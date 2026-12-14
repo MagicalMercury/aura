@@ -44,12 +44,15 @@ void DiagnosticEngine::report(const Diagnostic& diag) {
 // ============================================================
 // 便捷方法（带错误码）
 // ============================================================
-void DiagnosticEngine::error(const int line, const int col, const DiagCode code, const std::string& msg, const std::string& hint) {
+void DiagnosticEngine::error(const int line, const int col, const DiagCode code,
+                                const std::string& msg, const std::string& hint) {
     report(Diagnostic{.severity = DiagSeverity::Error, .code = code,
-        .range = SourceRange{.line = line, .colStart = col, .colEnd = col}, .message = msg, .fixHint = hint, .notes = {}});
+        .range = SourceRange{.line = line, .colStart = col, .colEnd = col},
+        .message = msg, .fixHint = hint, .notes = {}});
 }
 
-void DiagnosticEngine::error(const ASTNode& node, DiagCode code, const std::string& msg, const std::string& hint) {
+void DiagnosticEngine::error(const ASTNode& node, const DiagCode code,
+                                const std::string& msg, const std::string& hint) {
     error(node.line, node.col, code, msg, hint);
 }
 
@@ -58,7 +61,8 @@ void DiagnosticEngine::error(const ASTNode& node, DiagCode code, const std::stri
 // ============================================================
 void DiagnosticEngine::error(const int line, const int col, const std::string& msg, const std::string& hint) {
     report(Diagnostic{.severity = DiagSeverity::Error, .code = DiagCode::None,
-        .range = SourceRange{.line = line, .colStart = col, .colEnd = col}, .message = msg, .fixHint = hint, .notes = {}});
+        .range = SourceRange{.line = line, .colStart = col, .colEnd = col},
+        .message = msg, .fixHint = hint, .notes = {}});
 }
 
 void DiagnosticEngine::error(const ASTNode& node, const std::string& msg, const std::string& hint) {
@@ -67,12 +71,14 @@ void DiagnosticEngine::error(const ASTNode& node, const std::string& msg, const 
 
 void DiagnosticEngine::warn(const int line, const int col, const std::string& msg) {
     report(Diagnostic{.severity = DiagSeverity::Warning, .code = DiagCode::None,
-        .range = SourceRange{.line = line, .colStart = col, .colEnd = col}, .message = msg, .fixHint = {}, .notes = {}});
+        .range = SourceRange{.line = line, .colStart = col, .colEnd = col},
+        .message = msg, .fixHint = {}, .notes = {}});
 }
 
 void DiagnosticEngine::note(const int line, const int col, const std::string& msg) {
     report(Diagnostic{.severity = DiagSeverity::Note, .code = DiagCode::None,
-        .range = SourceRange{.line = line, .colStart = col, .colEnd = col}, .message = msg, .fixHint = {}, .notes = {}});
+        .range = SourceRange{.line = line, .colStart = col, .colEnd = col},
+        .message = msg, .fixHint = {}, .notes = {}});
 }
 
 // ============================================================
@@ -95,7 +101,7 @@ void DiagnosticEngine::buildLineOffsets() const {
 // getSourceLine — 从 source_ 视图提取第 N 行
 // 利用行偏移缓存 O(1) 定位，避免每次线性扫描源码
 // ============================================================
-std::string DiagnosticEngine::getSourceLine(int line) const {
+std::string DiagnosticEngine::getSourceLine(const int line) const {
     if (source_.empty() || line < 1) return {};
     buildLineOffsets();
     if (line >= 1 && line <= static_cast<int>(lineOffsets_.size())) {

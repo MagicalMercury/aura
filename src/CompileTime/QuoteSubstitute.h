@@ -25,7 +25,7 @@ private:
     bool block(BlockStmt& b);                       // 已压入作用域
     bool visible(const std::string& name, Value& out) const;
     bool shadowed(const std::string& name) const;
-    bool isTarget(const Value& v) const;            // H1：不用 static（与 .cpp 定义一致）
+    static bool isTarget(const Value& v);            // H1：不用 static（与 .cpp 定义一致）
 
     const Env& env_;
     const Env* frame_;

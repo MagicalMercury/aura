@@ -344,16 +344,44 @@ public:
         }
         return false;
     }
-    static bool visit(const BlockStmt& n, AssignTargetCollector& self) { for (auto& ss : n.stmts) if (ss && self.collectStmt(*ss)) return true; return false; }
-    static bool visit(const IfStmt& n, AssignTargetCollector& self) { if (n.thenBranch && self.collectStmt(*n.thenBranch)) return true; if (n.elseBranch && self.collectStmt(*n.elseBranch)) return true; for (const auto& [condition, body] : n.elseIfs) if (body && self.collectStmt(*body)) return true; return false; }
+    static bool visit(const BlockStmt& n, AssignTargetCollector& self) {
+        for (auto& ss : n.stmts) if (ss && self.collectStmt(*ss)) return true;
+        return false;
+    }
+    static bool visit(const IfStmt& n, AssignTargetCollector& self) {
+        if (n.thenBranch && self.collectStmt(*n.thenBranch)) return true;
+        if (n.elseBranch && self.collectStmt(*n.elseBranch)) return true;
+        for (const auto& [condition, body] : n.elseIfs) {
+            if (body && self.collectStmt(*body)) return true;
+        }
+        return false;
+    }
     static bool visit(const WhileStmt& n, AssignTargetCollector& self) { return n.body && self.collectStmt(*n.body); }
     static bool visit(const ForStmt& n, AssignTargetCollector& self) { return n.body && self.collectStmt(*n.body); }
     static bool visit(const LoopStmt& n, AssignTargetCollector& self) { return n.body && self.collectStmt(*n.body); }
-    static bool visit(const TryCatchStmt& n, AssignTargetCollector& self) { if (n.tryBody && self.collectStmt(*n.tryBody)) return true; return n.catchBody && self.collectStmt(*n.catchBody); }
+    static bool visit(const TryCatchStmt& n, AssignTargetCollector& self) {
+        if (n.tryBody && self.collectStmt(*n.tryBody)) return true;
+        return n.catchBody && self.collectStmt(*n.catchBody);
+    }
     static bool visit(const SyncStmt& n, AssignTargetCollector& self) { return n.body && self.collectStmt(*n.body); }
-    static bool visit(const SpawnStmt& n, AssignTargetCollector& self) { if (n.callExpr) return false; for (auto& sb : n.body) if (sb && self.collectStmt(*sb)) return true; return false; }
-    static bool visit(const MatchStmt& n, AssignTargetCollector& self) { for (const auto& [pattern, body] : n.cases) if (body) { if (auto* cb = dynamic_cast<const BlockStmt*>(body.get())) { if (self.collectStmt(*cb)) return true; } else { if (auto* ae = dynamic_cast<const AssignExpr*>(body.get())) return self.visit(*ae, self); } } return false; }
-    static bool visit(const ExprStmt& n, AssignTargetCollector& self) { if (auto* ae = dynamic_cast<const AssignExpr*>(n.expr.get())) return self.visit(*ae, self); return false; }
+    static bool visit(const SpawnStmt& n, AssignTargetCollector& self) {
+        if (n.callExpr) return false;
+        for (auto& sb : n.body) if (sb && self.collectStmt(*sb)) return true;
+        return false;
+    }
+    static bool visit(const MatchStmt& n, AssignTargetCollector& self) {
+        for (const auto& [pattern, body] : n.cases) if (body) {
+            if (auto* cb = dynamic_cast<const BlockStmt*>(body.get())) {
+                if (self.collectStmt(*cb)) return true;
+            } else {
+                if (auto* ae = dynamic_cast<const AssignExpr*>(body.get())) return self.visit(*ae, self);
+            }
+        }
+        return false;
+    }
+    static bool visit(const ExprStmt& n, AssignTargetCollector& self) {
+        if (auto* ae = dynamic_cast<const AssignExpr*>(n.expr.get())) return self.visit(*ae, self); return false;
+    }
     static bool visit(const ReturnStmt&, AssignTargetCollector&) { return false; }
     static bool visit(const ThrowStmt&, AssignTargetCollector&) { return false; }
     static bool visit(const LetDecl&, AssignTargetCollector&) { return false; }
@@ -393,38 +421,94 @@ public:
             return a && scanExpr(*a);
         });
     }
-    static bool visit(const BlockStmt& n, CallTargetScanner& self) { for (auto& ss : n.stmts) if (ss && self.scanStmt(*ss)) return true; return false; }
-    static bool visit(const IfStmt& n, CallTargetScanner& self) { if (n.condition && self.scanExpr(*n.condition)) return true; if (n.thenBranch && self.scanStmt(*n.thenBranch)) return true; for (auto& ei : n.elseIfs) { if (ei.condition && self.scanExpr(*ei.condition)) return true; if (ei.body && self.scanStmt(*ei.body)) return true; } if (n.elseBranch && self.scanStmt(*n.elseBranch)) return true; return false; }
-    static bool visit(const WhileStmt& n, CallTargetScanner& self) { if (n.condition && self.scanExpr(*n.condition)) return true; return n.body && self.scanStmt(*n.body); }
-    static bool visit(const ForStmt& n, CallTargetScanner& self) { if (n.iterable && self.scanExpr(*n.iterable)) return true; return n.body && self.scanStmt(*n.body); }
+    static bool visit(const BlockStmt& n, CallTargetScanner& self) {
+        for (auto& ss : n.stmts) if (ss && self.scanStmt(*ss)) return true;
+        return false;
+    }
+    static bool visit(const IfStmt& n, CallTargetScanner& self) {
+        if (n.condition && self.scanExpr(*n.condition)) return true;
+        if (n.thenBranch && self.scanStmt(*n.thenBranch)) return true;
+        for (const auto& [condition, body] : n.elseIfs) {
+            if (condition && self.scanExpr(*condition)) return true; if (body && self.scanStmt(*body)) return true;
+        } if (n.elseBranch && self.scanStmt(*n.elseBranch)) return true; return false;
+    }
+    static bool visit(const WhileStmt& n, CallTargetScanner& self) {
+        if (n.condition && self.scanExpr(*n.condition)) return true;
+        return n.body && self.scanStmt(*n.body);
+    }
+    static bool visit(const ForStmt& n, CallTargetScanner& self) {
+        if (n.iterable && self.scanExpr(*n.iterable)) return true;
+        return n.body && self.scanStmt(*n.body);
+    }
     static bool visit(const LoopStmt& n, CallTargetScanner& self) { return n.body && self.scanStmt(*n.body); }
-    static bool visit(const TryCatchStmt& n, CallTargetScanner& self) { if (n.tryBody && self.scanStmt(*n.tryBody)) return true; return n.catchBody && self.scanStmt(*n.catchBody); }
+    static bool visit(const TryCatchStmt& n, CallTargetScanner& self) {
+        if (n.tryBody && self.scanStmt(*n.tryBody)) return true;
+        return n.catchBody && self.scanStmt(*n.catchBody);
+    }
     static bool visit(const SyncStmt& n, CallTargetScanner& self) { return n.body && self.scanStmt(*n.body); }
     static bool visit(const SyncForStmt& n, CallTargetScanner& self) { return n.body && self.scanStmt(*n.body); }
-    static bool visit(const SpawnStmt& n, CallTargetScanner& self) { if (n.callExpr) return self.scanExpr(*n.callExpr); for (auto& sb : n.body) if (sb && self.scanStmt(*sb)) return true; return false; }
-    static bool visit(const MatchStmt& n, CallTargetScanner& self) { if (n.expr && self.scanExpr(*n.expr)) return true; for (auto& c : n.cases) if (c.body) { if (auto* cb = dynamic_cast<const BlockStmt*>(c.body.get())) { if (self.scanStmt(*cb)) return true; } else if (self.scanExpr(*c.body)) return true; } return false; }
+    static bool visit(const SpawnStmt& n, CallTargetScanner& self) {
+        if (n.callExpr) return self.scanExpr(*n.callExpr);
+        for (auto& sb : n.body) if (sb && self.scanStmt(*sb)) return true;
+        return false;
+    }
+    static bool visit(const MatchStmt& n, CallTargetScanner& self) {
+        if (n.expr && self.scanExpr(*n.expr)) return true;
+        for (const auto& [pattern, body] : n.cases) if (body) {
+            if (auto* cb = dynamic_cast<const BlockStmt*>(body.get())) {
+                if (self.scanStmt(*cb)) return true;
+            } else if (self.scanExpr(*body)) return true;
+        }
+        return false;
+    }
     static bool visit(const ExprStmt& n, CallTargetScanner& self) { return n.expr && self.scanExpr(*n.expr); }
     static bool visit(const ReturnStmt& n, CallTargetScanner& self) { return n.expr && self.scanExpr(*n.expr); }
     static bool visit(const ThrowStmt& n, CallTargetScanner& self) { return n.expr && self.scanExpr(*n.expr); }
-    static bool visit(const LetDecl& n, CallTargetScanner& self) { return n.initializer && self.scanExpr(*n.initializer); }
-    static bool visit(const ConstDecl& n, CallTargetScanner& self) { return n.initializer && self.scanExpr(*n.initializer); }
+    static bool visit(const LetDecl& n, CallTargetScanner& self) {
+        return n.initializer && self.scanExpr(*n.initializer);
+    }
+    static bool visit(const ConstDecl& n, CallTargetScanner& self) {
+        return n.initializer && self.scanExpr(*n.initializer);
+    }
     static bool visit(const BreakStmt&, CallTargetScanner&) { return false; }
     static bool visit(const ContinueStmt&, CallTargetScanner&) { return false; }
-    static bool visit(const BinaryExpr& n, CallTargetScanner& self) { return (n.left && self.scanExpr(*n.left)) || (n.right && self.scanExpr(*n.right)); }
-    static bool visit(const MethodCallExpr& n, CallTargetScanner& self) { if (n.object && self.scanExpr(*n.object)) return true; for (auto& a : n.args) if (a && self.scanExpr(*a)) return true; return false; }
+    static bool visit(const BinaryExpr& n, CallTargetScanner& self) {
+        return (n.left && self.scanExpr(*n.left)) || (n.right && self.scanExpr(*n.right));
+    }
+    static bool visit(const MethodCallExpr& n, CallTargetScanner& self) {
+        if (n.object && self.scanExpr(*n.object)) return true;
+        for (auto& a : n.args) if (a && self.scanExpr(*a)) return true;
+        return false;
+    }
     static bool visit(const UnaryExpr& n, CallTargetScanner& self) { return n.operand && self.scanExpr(*n.operand); }
-    static bool visit(const MemberAccessExpr& n, CallTargetScanner& self) { return n.object && self.scanExpr(*n.object); }
-    static bool visit(const IndexExpr& n, CallTargetScanner& self) { return (n.object && self.scanExpr(*n.object)) || (n.index && self.scanExpr(*n.index)); }
-    static bool visit(const AssignExpr& n, CallTargetScanner& self) { return (n.target && self.scanExpr(*n.target)) || (n.value && self.scanExpr(*n.value)); }
-    static bool visit(const ErrorPropagationExpr& n, CallTargetScanner& self) { return n.expr && self.scanExpr(*n.expr); }
-    static bool visit(const PipeExpr& n, CallTargetScanner& self) { return (n.left && self.scanExpr(*n.left)) || (n.right && self.scanExpr(*n.right)); }
+    static bool visit(const MemberAccessExpr& n, CallTargetScanner& self) {
+        return n.object && self.scanExpr(*n.object);
+    }
+    static bool visit(const IndexExpr& n, CallTargetScanner& self) {
+        return (n.object && self.scanExpr(*n.object)) || (n.index && self.scanExpr(*n.index));
+    }
+    static bool visit(const AssignExpr& n, CallTargetScanner& self) {
+        return (n.target && self.scanExpr(*n.target)) || (n.value && self.scanExpr(*n.value));
+    }
+    static bool visit(const ErrorPropagationExpr& n, CallTargetScanner& self) {
+        return n.expr && self.scanExpr(*n.expr);
+    }
+    static bool visit(const PipeExpr& n, CallTargetScanner& self) {
+        return (n.left && self.scanExpr(*n.left)) || (n.right && self.scanExpr(*n.right));
+    }
     static bool visit(const ConditionalExpr& n, CallTargetScanner& self) {
         if (n.cond && self.scanExpr(*n.cond)) return true;
         if (n.thenBranch && self.scanExpr(*n.thenBranch)) return true;
         return n.elseBranch && self.scanExpr(*n.elseBranch);
     }
-    static bool visit(const RecordExpr& n, CallTargetScanner& self) { for (auto& f : n.fields) if (f.value && self.scanExpr(*f.value)) return true; return false; }
-    static bool visit(const ListExpr& n, CallTargetScanner& self) { for (auto& e : n.elements) if (e && self.scanExpr(*e)) return true; return false; }
+    static bool visit(const RecordExpr& n, CallTargetScanner& self) {
+        for (const auto& [name, value] : n.fields) if (value && self.scanExpr(*value)) return true;
+        return false;
+    }
+    static bool visit(const ListExpr& n, CallTargetScanner& self) {
+        for (auto& e : n.elements) if (e && self.scanExpr(*e)) return true;
+        return false;
+    }
     static bool visit(const FunExpr& n, CallTargetScanner& self) { return n.body && self.scanStmt(*n.body); }
     static bool visit(const IntLiteral&, CallTargetScanner&) { return false; }
     static bool visit(const FloatLiteral&, CallTargetScanner&) { return false; }
@@ -462,36 +546,96 @@ public:
         for (auto& a : n.args) if (a && self.scanExpr(*a)) return true;
         return false;
     }
-    bool visit(const Identifier& n, CaptureArgScanner&) { if (n.name == name) { foundArg = true; return true; } return false; }
-    static bool visit(const BlockStmt& n, CaptureArgScanner& self) { for (auto& ss : n.stmts) if (ss && self.scanStmt(*ss)) return true; return false; }
+    bool visit(const Identifier& n, CaptureArgScanner&) {
+        if (n.name == name) { foundArg = true; return true; }
+        return false;
+    }
+    static bool visit(const BlockStmt& n, CaptureArgScanner& self) {
+        for (auto& ss : n.stmts) if (ss && self.scanStmt(*ss)) return true;
+        return false;
+    }
     static bool visit(const ReturnStmt& n, CaptureArgScanner& self) { return n.expr && self.scanExpr(*n.expr); }
     static bool visit(const ExprStmt& n, CaptureArgScanner& self) { return n.expr && self.scanExpr(*n.expr); }
-    static bool visit(const IfStmt& n, CaptureArgScanner& self) { if (n.condition && self.scanExpr(*n.condition)) return true; if (n.thenBranch && self.scanStmt(*n.thenBranch)) return true; for (auto& ei : n.elseIfs) { if (ei.condition && self.scanExpr(*ei.condition)) return true; if (ei.body && self.scanStmt(*ei.body)) return true; } if (n.elseBranch && self.scanStmt(*n.elseBranch)) return true; return false; }
-    static bool visit(const WhileStmt& n, CaptureArgScanner& self) { if (n.condition && self.scanExpr(*n.condition)) return true; return n.body && self.scanStmt(*n.body); }
-    static bool visit(const ForStmt& n, CaptureArgScanner& self) { if (n.iterable && self.scanExpr(*n.iterable)) return true; return n.body && self.scanStmt(*n.body); }
+    static bool visit(const IfStmt& n, CaptureArgScanner& self) {
+        if (n.condition && self.scanExpr(*n.condition)) return true;
+        if (n.thenBranch && self.scanStmt(*n.thenBranch)) return true;
+        for (const auto& [condition, body] : n.elseIfs) {
+            if (condition && self.scanExpr(*condition)) return true;
+            if (body && self.scanStmt(*body)) return true;
+        }
+        if (n.elseBranch && self.scanStmt(*n.elseBranch)) return true; return false;
+    }
+    static bool visit(const WhileStmt& n, CaptureArgScanner& self) {
+        if (n.condition && self.scanExpr(*n.condition)) return true;
+        return n.body && self.scanStmt(*n.body);
+    }
+    static bool visit(const ForStmt& n, CaptureArgScanner& self) {
+        if (n.iterable && self.scanExpr(*n.iterable)) return true;
+        return n.body && self.scanStmt(*n.body);
+    }
     static bool visit(const LoopStmt& n, CaptureArgScanner& self) { return n.body && self.scanStmt(*n.body); }
-    static bool visit(const TryCatchStmt& n, CaptureArgScanner& self) { if (n.tryBody && self.scanStmt(*n.tryBody)) return true; return n.catchBody && self.scanStmt(*n.catchBody); }
+    static bool visit(const TryCatchStmt& n, CaptureArgScanner& self) {
+        if (n.tryBody && self.scanStmt(*n.tryBody)) return true;
+        return n.catchBody && self.scanStmt(*n.catchBody);
+    }
     static bool visit(const SyncStmt& n, CaptureArgScanner& self) { return n.body && self.scanStmt(*n.body); }
     static bool visit(const SyncForStmt& n, CaptureArgScanner& self) { return n.body && self.scanStmt(*n.body); }
-    static bool visit(const SpawnStmt& n, CaptureArgScanner& self) { if (n.callExpr) return self.scanExpr(*n.callExpr); for (auto& sb : n.body) if (sb && self.scanStmt(*sb)) return true; return false; }
-    static bool visit(const MatchStmt& n, CaptureArgScanner& self) { for (auto& c : n.cases) if (c.body) { if (auto* cb = dynamic_cast<const BlockStmt*>(c.body.get())) { if (self.scanStmt(*cb)) return true; } else if (self.scanExpr(*c.body)) return true; } return false; }
-    static bool visit(const LetDecl& n, CaptureArgScanner& self) { return n.initializer && self.scanExpr(*n.initializer); }
-    static bool visit(const ConstDecl& n, CaptureArgScanner& self) { return n.initializer && self.scanExpr(*n.initializer); }
-    static bool visit(const BinaryExpr& n, CaptureArgScanner& self) { return (n.left && self.scanExpr(*n.left)) || (n.right && self.scanExpr(*n.right)); }
+    static bool visit(const SpawnStmt& n, CaptureArgScanner& self) {
+        if (n.callExpr) return self.scanExpr(*n.callExpr);
+        for (auto& sb : n.body) if (sb && self.scanStmt(*sb)) return true;
+        return false;
+    }
+    static bool visit(const MatchStmt& n, CaptureArgScanner& self) {
+        for (const auto& [pattern, body] : n.cases) if (body) {
+            if (auto* cb = dynamic_cast<const BlockStmt*>(body.get())) {
+                if (self.scanStmt(*cb)) return true;
+            } else if (self.scanExpr(*body)) return true;
+        }
+        return false;
+    }
+    static bool visit(const LetDecl& n, CaptureArgScanner& self) {
+        return n.initializer && self.scanExpr(*n.initializer);
+    }
+    static bool visit(const ConstDecl& n, CaptureArgScanner& self) {
+        return n.initializer && self.scanExpr(*n.initializer);
+    }
+    static bool visit(const BinaryExpr& n, CaptureArgScanner& self) {
+        return (n.left && self.scanExpr(*n.left)) || (n.right && self.scanExpr(*n.right));
+    }
     static bool visit(const UnaryExpr& n, CaptureArgScanner& self) { return n.operand && self.scanExpr(*n.operand); }
-    static bool visit(const MethodCallExpr& n, CaptureArgScanner& self) { if (n.object && self.scanExpr(*n.object)) return true; for (auto& a : n.args) if (a && self.scanExpr(*a)) return true; return false; }
-    static bool visit(const MemberAccessExpr& n, CaptureArgScanner& self) { return n.object && self.scanExpr(*n.object); }
-    static bool visit(const IndexExpr& n, CaptureArgScanner& self) { return (n.object && self.scanExpr(*n.object)) || (n.index && self.scanExpr(*n.index)); }
-    static bool visit(const AssignExpr& n, CaptureArgScanner& self) { return (n.target && self.scanExpr(*n.target)) || (n.value && self.scanExpr(*n.value)); }
-    static bool visit(const ErrorPropagationExpr& n, CaptureArgScanner& self) { return n.expr && self.scanExpr(*n.expr); }
-    static bool visit(const PipeExpr& n, CaptureArgScanner& self) { return (n.left && self.scanExpr(*n.left)) || (n.right && self.scanExpr(*n.right)); }
+    static bool visit(const MethodCallExpr& n, CaptureArgScanner& self) {
+        if (n.object && self.scanExpr(*n.object)) return true;
+        for (auto& a : n.args) if (a && self.scanExpr(*a)) return true;
+        return false;
+    }
+    static bool visit(const MemberAccessExpr& n, CaptureArgScanner& self) {
+        return n.object && self.scanExpr(*n.object);
+    }
+    static bool visit(const IndexExpr& n, CaptureArgScanner& self) {
+        return (n.object && self.scanExpr(*n.object)) || (n.index && self.scanExpr(*n.index));
+    }
+    static bool visit(const AssignExpr& n, CaptureArgScanner& self) {
+        return (n.target && self.scanExpr(*n.target)) || (n.value && self.scanExpr(*n.value));
+    }
+    static bool visit(const ErrorPropagationExpr& n, CaptureArgScanner& self) {
+        return n.expr && self.scanExpr(*n.expr);
+    }
+    static bool visit(const PipeExpr& n, CaptureArgScanner& self) {
+        return (n.left && self.scanExpr(*n.left)) || (n.right && self.scanExpr(*n.right));
+    }
     static bool visit(const ConditionalExpr& n, CaptureArgScanner& self) {
         if (n.cond && self.scanExpr(*n.cond)) return true;
         if (n.thenBranch && self.scanExpr(*n.thenBranch)) return true;
         return n.elseBranch && self.scanExpr(*n.elseBranch);
     }
-    static bool visit(const RecordExpr& n, CaptureArgScanner& self) { for (auto& f : n.fields) if (f.value && self.scanExpr(*f.value)) return true; return false; }
-    static bool visit(const ListExpr& n, CaptureArgScanner& self) { for (auto& e : n.elements) if (e && self.scanExpr(*e)) return true; return false; }
+    static bool visit(const RecordExpr& n, CaptureArgScanner& self) {
+        for (const auto& [name, value] : n.fields) if (value && self.scanExpr(*value)) return true;
+        return false;
+    }
+    static bool visit(const ListExpr& n, CaptureArgScanner& self) {
+        for (auto& e : n.elements) if (e && self.scanExpr(*e)) return true;
+        return false;
+    }
     static bool visit(const FunExpr& n, CaptureArgScanner& self) { return n.body && self.scanStmt(*n.body); }
     static bool visit(const IntLiteral&, CaptureArgScanner&) { return false; }
     static bool visit(const FloatLiteral&, CaptureArgScanner&) { return false; }

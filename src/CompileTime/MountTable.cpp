@@ -19,11 +19,11 @@ std::vector<const MountRecord*> MountTable::byAnnotator(const std::string& typeN
     std::vector<const MountRecord*> out;
     for (const auto& r : records_)
         if (r.meta && r.meta->name == typeName) out.push_back(&r);
-    std::stable_sort(out.begin(), out.end(),
-                     [](const MountRecord* a, const MountRecord* b) {
-                         if (a->modulePath != b->modulePath) return a->modulePath < b->modulePath;
-                         return a->order < b->order;
-                     });
+    std::ranges::stable_sort(out,
+                             [](const MountRecord* a, const MountRecord* b) {
+                                 if (a->modulePath != b->modulePath) return a->modulePath < b->modulePath;
+                                 return a->order < b->order;
+                             });
     return out;
 }
 

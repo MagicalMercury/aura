@@ -103,14 +103,14 @@ struct task_promise_base {
             std::coroutine_handle<task_promise_base>::from_promise(*this).address());
     }
 
-    auto initial_suspend() noexcept { return std::suspend_always{}; }
+    static auto initial_suspend() noexcept { return std::suspend_always{}; }
 
     struct final_awaiter : std::suspend_always {
         std::coroutine_handle<> continuation;
-        final_awaiter(std::coroutine_handle<> h) : continuation(h) {}
+        explicit final_awaiter(std::coroutine_handle<> h) : continuation(h) {}
         // ⚠️ feature-18 C-2（探针 5b）：本函数**不得**抛（noexcept ⇒ 抛即 terminate）
         //    P4 若要在此插入 restoreStack(...)，其实现必须 nothrow
-        void await_suspend(std::coroutine_handle<>) noexcept {
+        void await_suspend(std::coroutine_handle<>) const noexcept {
             if (!continuation) return;
             if (++g_chainDepth >= kMaxChainDepth) {
                 // 🔴 P4b-2 红线：**超限分支不得触碰**——`g_chainDepth` 是既有防爆栈机制；
@@ -185,10 +185,11 @@ struct task<void> {
             aura_rt::snapshotStackAtCreation(h.address());
             return task<void>{h};
         }
-        auto final_suspend() noexcept {
+        [[nodiscard]] auto final_suspend() const noexcept {
             return detail::task_promise_base::final_awaiter{continuation_};
         }
-        void return_void() noexcept {}
+
+        static void return_void() noexcept {}
     };
 
     using handle_type = std::coroutine_handle<promise_type>;
@@ -202,17 +203,17 @@ struct task<void> {
     }
     ~task() { if (handle_) handle_.destroy(); }
 
-    handle_type handle() const { return handle_; }
+    [[nodiscard]] handle_type handle() const { return handle_; }
     explicit operator bool() const { return handle_ != nullptr; }
 
     // co_await 支持
-    auto operator co_await() noexcept {
+    auto operator co_await() const noexcept {
         struct awaiter {
             handle_type handle;
-            bool await_ready() noexcept { return !handle || handle.done(); }
+            [[nodiscard]] bool await_ready() const noexcept { return !handle || handle.done(); }
             // ⚠️ feature-18 C-2：本函数为 noexcept ⇒ **不得抛出**（抛 ⇒ std::terminate，探针 5b 实测）。
             //    若将来需要在此抛错，必须先去掉 noexcept 并满足 C-1（已排程后不得抛）。
-            auto await_suspend(std::coroutine_handle<> continuation) noexcept {
+            [[nodiscard]] auto await_suspend(std::coroutine_handle<> continuation) const noexcept {
                 handle.promise().continuation_ = continuation;
                 // 🔴 feature-18 P4b-2（B4 / change.md §3.3.1c）：**挂起 = 移出（快照）**。
                 //   · 本协程在此放弃线程 ⇒ TLS 链随后随时可能被别的协程**整体覆盖**
@@ -226,9 +227,8 @@ struct task<void> {
                                  // ⇒ 该路径**无需 restore 且恰好无害**（TLS 链天然连续）——
                                  // B6 豁免清单第 1 条，理由见 change.md §3.3.1c。
             }
-            void await_resume() {
-                auto& p = handle.promise();
-                if (p.has_error_) throw p.error_;       // 意见 2：抛 Error 值
+            void await_resume() const {
+                if (auto& p = handle.promise(); p.has_error_) throw p.error_;       // 意见 2：抛 Error 值
             }
         };
         return awaiter{handle_};
@@ -245,7 +245,7 @@ struct task {
         T value_;
 
         // 自定义 operator new：记录协程帧大小（同 task<void>）
-        static void* operator new(std::size_t n) {
+        static void* operator new(const std::size_t n) {
             void* p = ::operator new(n);
             noteCoroutineFrameImpl(p, n);
             return p;
@@ -262,7 +262,7 @@ struct task {
             aura_rt::snapshotStackAtCreation(h.address());
             return task<T>{h};
         }
-        auto final_suspend() noexcept {
+        auto final_suspend() const noexcept {
             return detail::task_promise_base::final_awaiter{continuation_};
         }
         void return_value(T val) noexcept { value_ = std::move(val); }
@@ -324,11 +324,12 @@ private:
 //   · GC 可停靠：事件循环每轮有 `gc.safepoint()`（task.cpp:79），让出点天然安全。
 // ============================================================
 struct yield_awaiter {
-    bool await_ready() const noexcept { return false; }
-    void await_suspend(std::coroutine_handle<> h) const noexcept {
+    [[nodiscard]] static bool await_ready() noexcept { return false; }
+    static void await_suspend(std::coroutine_handle<> h) noexcept {
         detail::scheduleOnEventLoop(h);   // 声明见 task.h:53，实现见 task.cpp:24
     }
-    void await_resume() const noexcept {}
+
+    static void await_resume() noexcept {}
 };
 inline yield_awaiter yield_now() noexcept { return {}; }
 
@@ -347,9 +348,8 @@ inline yield_awaiter yield_now() noexcept { return {}; }
 // 调用示例：co_await aura_rt::when_all(_tasks);   // 不再 std::move（旧注释同步更新）
 // ============================================================
 inline task<void> when_all(std::vector<task<void>>& tasks) {
-    for (size_t i = 0; i < tasks.size(); ++i) {
-        task<void> t = std::move(tasks[i]);   // 取出式：容器不残留 done handle
-        if (t) co_await t;
+    for (auto & i : tasks) {
+        if (task<void> t = std::move(i)) co_await t;
     }
     co_return;
 }

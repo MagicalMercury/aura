@@ -18,7 +18,7 @@ void TypeIndex::addModule(const std::string& modulePath, const Program& prog) {
 const TypeEntry* TypeIndex::find(const std::string& name, const std::string& fromModule,
                                  bool* ambiguous) const {
     if (ambiguous) *ambiguous = false;
-    auto it = byName_.find(name);
+    const auto it = byName_.find(name);
     if (it == byName_.end()) return nullptr;
     // D31：#type 优先（审查 🟡-5，防 id 取到运行期条目）
     for (const auto& e : it->second)

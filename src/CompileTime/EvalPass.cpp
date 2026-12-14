@@ -256,13 +256,13 @@ void EvalPass::evaluateMountPredicates() {
     }
 }
 
-void EvalPass::evalByForItem(ct::MountRecord& rec, std::size_t itemIndex,
+void EvalPass::evalByForItem(ct::MountRecord& rec, const std::size_t itemIndex,
                              const WhereItem& item, std::vector<std::size_t>& path) {
     if (!ct::mountTargetMatches(*rec.decl, item.target)) return;          // B3：不匹配 ⇒ 跳过
     evalByForBound(rec, itemIndex, item.bound, path);
 }
 
-void EvalPass::evalByForBound(ct::MountRecord& rec, std::size_t itemIndex,
+void EvalPass::evalByForBound(ct::MountRecord& rec, const std::size_t itemIndex,
                               const Bound& b, std::vector<std::size_t>& path) {
     if (b.kind == Bound::Kind::By) {
         evalOneBy(rec, itemIndex, path, b);
@@ -276,13 +276,14 @@ void EvalPass::evalByForBound(ct::MountRecord& rec, std::size_t itemIndex,
     // Throws/Impl：Sema 负责（5c-4），这里跳过
 }
 
-void EvalPass::evalOneBy(ct::MountRecord& rec, std::size_t itemIndex,
-                         const std::vector<std::size_t>& path, const Bound& b) {
+void EvalPass::evalOneBy(ct::MountRecord& rec, const std::size_t itemIndex,
+                         const std::vector<std::size_t>& path, const Bound& b) const {
     const std::string& name = b.name;
     bool amb = false;
     const FunInfo* fi = index_.fun(name, modulePath_, &amb);              // F8：bool* 出参
-    auto record = [&](bool passed, std::string err) {
-        rec.byResults.push_back(ByResult{itemIndex, path, name, passed, std::move(err)});
+    auto record = [&](const bool passed, std::string err) {
+        rec.byResults.push_back(ByResult{.itemIndex = itemIndex, .packPath = path, .funName = name,
+            .passed = passed, .error = std::move(err)});
     };
     if (amb)  { record(false, "ambiguous compile-time function '#" + name + "'"); return; }
     if (!fi)  { record(false, "undefined compile-time function '#" + name + "'"); return; }
@@ -291,8 +292,8 @@ void EvalPass::evalOneBy(ct::MountRecord& rec, std::size_t itemIndex,
         record(false, "'by #" + name + "' predicate must take exactly 1 parameter");
         return;
     }
-    Value target = evaluator_->makeTargetView(rec);                       // public（N7）
-    Evaluator::CurrentMountGuard g(*evaluator_, &rec);                    // B7
+    const Value target = evaluator_->makeTargetView(rec);                       // public（N7）
+    [[maybe_unused]] Evaluator::CurrentMountGuard g(*evaluator_, &rec);                    // B7
     try {
         const bool passed = evaluator_->callMountPredicate(
             *fi->decl, fi->typeParams, target, *rec.at);                  // N1/N2
@@ -306,15 +307,15 @@ void EvalPass::evalOneBy(ct::MountRecord& rec, std::size_t itemIndex,
 // feature-21 Phase 4a §3.6：回写守卫（`\x1f` 标记）
 // ============================================================
 
-bool EvalPass::containsComptimeOnly(const Value& v) const {
+bool EvalPass::containsComptimeOnly(const Value& v) {
     // 递归判定：容器内也可能藏编译期专值（审查 🔴-2 v3）
     if (!v.s.empty() && v.s[0] == '\x1f') return true;
-    for (const auto& e : v.elems)
-        if (containsComptimeOnly(e)) return true;
-    return false;
+    return std::ranges::any_of(v.elems, [](const Value& e) {
+        return containsComptimeOnly(e);
+    });
 }
 
-std::string EvalPass::displayNameOfComptimeValue(const Value& v) const {
+std::string EvalPass::displayNameOfComptimeValue(const Value& v) {
     // feature-21 Phase 5c（N13/F6）：前缀剥离的**第三份副本**收敛到 `Sentinel.h`。
     // 旧实现手写 `substr(6)`/`substr(1)`，与 MetaCollect/Evaluator 分叉；现统一为
     // `ct::reflectViewTypeName`（`\x1fmeta.<T>`→`<T>`、`\x1freflect`→`reflect`、
@@ -410,24 +411,30 @@ void EvalPass::collectRuntimeNames(const BlockStmt& block, std::set<std::string>
 //   因此本函数当前遍历的表达式位为空；保留递归结构以承接 sized-array / `#fixed` 语法。
 void EvalPass::walkTypeExpr(TypeExpr* t) {
     if (!t) return;
-    if (auto* l = dynamic_cast<ListType*>(t)) {
+    if (const auto* l = dynamic_cast<ListType*>(t)) {
         walkTypeExpr(l->elementType.get());
         return;
     }
     // `#fixed(int, #n)`：Sema 侧落成 NamedType 的 typeArgs（若语法存在）
-    if (auto* n = dynamic_cast<NamedType*>(t)) {
+    if (const auto* n = dynamic_cast<NamedType*>(t)) {
         for (auto& a : n->typeArgs) walkTypeExpr(a.get());
         return;
     }
-    if (auto* u = dynamic_cast<UnionType*>(t)) { for (auto& x : u->types) walkTypeExpr(x.get()); return; }
-    if (auto* r = dynamic_cast<RecordType*>(t)) { for (auto& f : r->fields) walkTypeExpr(f.type.get()); return; }
-    if (auto* tp = dynamic_cast<TupleTypeExpr*>(t)) { for (auto& e : tp->elementTypes) walkTypeExpr(e.get()); return; }
-    if (auto* fn = dynamic_cast<FunctionType*>(t)) {
+    if (const auto* u = dynamic_cast<UnionType*>(t)) { for (auto& x : u->types) walkTypeExpr(x.get()); return; }
+    if (const auto* r = dynamic_cast<RecordType*>(t)) {
+        for (const auto& [name, type] : r->fields) walkTypeExpr(type.get()); return;
+    }
+    if (const auto* tp = dynamic_cast<TupleTypeExpr*>(t)) {
+        for (auto& e : tp->elementTypes) walkTypeExpr(e.get()); return;
+    }
+    if (const auto* fn = dynamic_cast<FunctionType*>(t)) {
         for (auto& p : fn->paramTypes) walkTypeExpr(p.get());
         walkTypeExpr(fn->returnType.get());
         return;
     }
-    if (auto* en = dynamic_cast<EnumTypeExpr*>(t)) { for (auto& b : en->bindingTypes) walkTypeExpr(b.get()); return; }
+    if (const auto* en = dynamic_cast<EnumTypeExpr*>(t)) {
+        for (auto& b : en->bindingTypes) walkTypeExpr(b.get()); return;
+    }
 }
 
 void EvalPass::walkDecl(Decl& d) {
@@ -437,20 +444,20 @@ void EvalPass::walkDecl(Decl& d) {
     //   注：当前 Parser 只产出 `[T]`（无 sized-array）/ 无 `#fixed` 语法 ⇒ 本递归是
     //   类型槽求值的**统一入口**；一旦语法落地即自动覆盖，无需再改求值侧。
     if (phase_ == Phase::Meta) {
-        if (auto* td = dynamic_cast<TypeDecl*>(&d)) walkTypeExpr(td->type.get());
-        if (auto* mt = dynamic_cast<MetaTypeDecl*>(&d)) {
+        if (const auto* td = dynamic_cast<TypeDecl*>(&d)) walkTypeExpr(td->type.get());
+        if (const auto* mt = dynamic_cast<MetaTypeDecl*>(&d)) {
             for (auto& f : mt->fields) walkTypeExpr(f.type.get());
         }
-        if (auto* fd = dynamic_cast<FunDecl*>(&d)) {
+        if (const auto* fd = dynamic_cast<FunDecl*>(&d)) {
             if (fd->returnType) walkTypeExpr(fd->returnType.get());
             for (auto& p : fd->params) walkTypeExpr(p.type.get());
         }
-        if (auto* md = dynamic_cast<MethodDecl*>(&d)) {
+        if (const auto* md = dynamic_cast<MethodDecl*>(&d)) {
             if (md->returnType) walkTypeExpr(md->returnType.get());
             for (auto& p : md->params) walkTypeExpr(p.type.get());
             for (auto& ta : md->implTypeArgs) walkTypeExpr(ta.get());
         }
-        if (auto* id = dynamic_cast<InterfaceDecl*>(&d)) {
+        if (const auto* id = dynamic_cast<InterfaceDecl*>(&d)) {
             for (auto& sig : id->methods) {
                 if (sig.returnType) walkTypeExpr(sig.returnType.get());
                 for (auto& p : sig.params) walkTypeExpr(p.type.get());
@@ -506,7 +513,7 @@ void EvalPass::walkDecl(Decl& d) {
 
 void EvalPass::walkStmt(Stmt& s, const std::set<std::string>& runtimeNames) {
     if (dynamic_cast<CodeSpliceStmt*>(&s)) return;      // feature-21 Phase 6：交 AnnotatePass
-    if (auto* b = dynamic_cast<BlockStmt*>(&s)) { walkBlock(*b, runtimeNames); return; }
+    if (const auto* b = dynamic_cast<BlockStmt*>(&s)) { walkBlock(*b, runtimeNames); return; }
     if (auto* e = dynamic_cast<ExprStmt*>(&s)) {
         const bool wasValue = dynamic_cast<EvalExpr*>(e->expr.get()) ||
                         dynamic_cast<EvalBlockExpr*>(e->expr.get()) ||
@@ -588,7 +595,7 @@ void EvalPass::walkStmt(Stmt& s, const std::set<std::string>& runtimeNames) {
             std::set<std::string> names = runtimeNames;
             if (const auto* tp = dynamic_cast<TypePattern*>(pattern.get()))
                 names.insert(tp->varName);
-            if (auto* cb = dynamic_cast<BlockStmt*>(body.get())) walkBlock(*cb, names);
+            if (const auto* cb = dynamic_cast<BlockStmt*>(body.get())) walkBlock(*cb, names);
             else if (auto* st = dynamic_cast<Stmt*>(body.get())) walkStmt(*st, names);
             else if (body) walkExpr(body, names);
         }
@@ -624,8 +631,8 @@ void EvalPass::walkExpr(std::unique_ptr<ASTNode>& slot,
     if (auto* mc = dynamic_cast<MetaConstructExpr*>(slot.get())) {
         if (phase_ == Phase::Meta) {
             // A 阶段：只遍历字段值（嵌套构造/求值），不替换构造本身
-            for (auto& f : mc->fields)
-                if (f.value) walkExpr(f.value, runtimeNames);
+            for (auto& [name, value] : mc->fields)
+                if (value) walkExpr(value, runtimeNames);
             return;
         }
         // C 阶段：出现在运行期表达式槽 ⇒ 编译期类型不能进运行期（统一文案）

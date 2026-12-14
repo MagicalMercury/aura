@@ -65,6 +65,8 @@
 * **待修清单提取**：`issues/extract_pending_fix.ps1`（UTF-8 BOM，用法 `powershell -ExecutionPolicy Bypass -File .\issues\extract_pending_fix.ps1`）。
 * **复现目录**：`example/used/leakcheck/_repro/<缺陷名>/`（保留 pending_fix 复现件与 fixed 缺陷的负例；PASS 文件已清理、有意义的已补入单测）。
 
+> 现今计划逐渐将feature和bug登记迁移至GitHub Issue
+
 ## 五、缺陷修复工作流（批次模式）
 
 * **每批一次派发一个修复子 Agent**（不要同时开多个——编辑可能冲突或运行占着进程），按依赖顺序串行。

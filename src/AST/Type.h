@@ -11,7 +11,7 @@ namespace Aura {
 // ============================================================
 struct TypeExpr : ASTNode { };
 
-struct NamedType : TypeExpr {
+struct NamedType final : TypeExpr {
     std::string name;                                      // 最终类型名（如 "Pair"）
     std::vector<std::string> namespacePrefix;              // 命名空间前缀（如 ["math"] → math::Pair）
     std::vector<std::unique_ptr<TypeExpr>> typeArgs;       // 泛型实例化参数，如 Stack<T>
@@ -21,13 +21,14 @@ struct NamedType : TypeExpr {
         n->name = name;
         n->namespacePrefix = namespacePrefix;
         for (auto& a : typeArgs)
-            n->typeArgs.emplace_back(a ? std::unique_ptr<TypeExpr>(dynamic_cast<TypeExpr*>(a->clone().release())) : nullptr);
+            n->typeArgs.emplace_back(a ? std::unique_ptr<TypeExpr>(
+                dynamic_cast<TypeExpr*>(a->clone().release())) : nullptr);
         n->line = line; n->col = col;
         return n;
     }
 };
 
-struct ListType : TypeExpr {
+struct ListType final : TypeExpr {
     std::unique_ptr<TypeExpr> elementType;
     void print(std::ostream& os, int indent) const override;
     [[nodiscard]] std::unique_ptr<ASTNode> clone() const override {
@@ -43,7 +44,7 @@ struct RecordFieldType {
     std::unique_ptr<TypeExpr> type;
 };
 
-struct RecordType : TypeExpr {
+struct RecordType final : TypeExpr {
     std::vector<RecordFieldType> fields;
     void print(std::ostream& os, int indent) const override;
     [[nodiscard]] std::unique_ptr<ASTNode> clone() const override {
@@ -60,7 +61,7 @@ struct RecordType : TypeExpr {
 };
 
 // 元组类型 (T1, T2, ...)：匿名 record 语法糖（位置字段 _0/_1/...）
-struct TupleTypeExpr : TypeExpr {
+struct TupleTypeExpr final : TypeExpr {
     std::vector<std::unique_ptr<TypeExpr>> elementTypes;
     void print(std::ostream& os, int indent) const override;
     [[nodiscard]] std::unique_ptr<ASTNode> clone() const override {
@@ -74,7 +75,7 @@ struct TupleTypeExpr : TypeExpr {
     }
 };
 
-struct UnionType : TypeExpr {
+struct UnionType final : TypeExpr {
     std::vector<std::unique_ptr<TypeExpr>> types;
     void print(std::ostream& os, int indent) const override;
     [[nodiscard]] std::unique_ptr<ASTNode> clone() const override {
@@ -88,7 +89,7 @@ struct UnionType : TypeExpr {
     }
 };
 
-struct FunctionType : TypeExpr {
+struct FunctionType final : TypeExpr {
     std::vector<std::unique_ptr<TypeExpr>> paramTypes;
     std::unique_ptr<TypeExpr> returnType;
     bool throws = false;
@@ -107,7 +108,7 @@ struct FunctionType : TypeExpr {
 };
 
 // 泛型类型引用，如 <T>、<A>
-struct GenericTypeRef : TypeExpr {
+struct GenericTypeRef final : TypeExpr {
     std::string name;
     void print(std::ostream& os, int indent) const override;
     [[nodiscard]] std::unique_ptr<ASTNode> clone() const override {
@@ -134,7 +135,7 @@ struct EnumVariantDecl {
 };
 
 // enum type Name [<绑定类型>] = { Variant, ... }（feature-20 形态 1/2；形态 3 仅留语法占位，Sema 报错）
-struct EnumTypeExpr : TypeExpr {
+struct EnumTypeExpr final : TypeExpr {
     std::vector<EnumVariantDecl> variants;
     // 绑定类型：0 = 形态 1（int 支撑）；1 = 形态 2（绑定具体类型）；≥2 ⇒ Sema 报错
     // 注意：`<string>` 与 `<T>` 语法同形（S2 §8-R4），故此处统一存 parseType() 产物，

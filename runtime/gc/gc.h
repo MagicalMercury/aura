@@ -404,15 +404,15 @@ public:
     // freeMediumPages 高水位归还阈值
     static constexpr size_t kFreeMediumHighWatermarkRatio = 4;  // free > used/4 时归还
 
-    Page* allocPage();
+    static Page* allocPage();
     void* bumpAlloc(size_t size);
     void  freeAllPages();
 
     // === 阶段 2 新增：中页/大页分配 ===
-    MediumPage* allocMediumPage();
-    LargePage*  allocLargePage();
-    void        freeMediumPage(MediumPage* p);
-    void        freeLargePage(LargePage* p);
+    static MediumPage* allocMediumPage();
+    static LargePage*  allocLargePage();
+    static void        freeMediumPage(MediumPage* p);
+    static void        freeLargePage(LargePage* p);
     void        freeAllMediumPages();
     void        freeAllLargePages();
 

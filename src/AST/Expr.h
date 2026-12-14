@@ -14,7 +14,7 @@ namespace Aura {
 // Expr ─ 表达式节点
 // ============================================================
 
-struct IntLiteral : ASTNode {
+struct IntLiteral final : ASTNode {
     int64_t value = 0;
     void print(std::ostream& os, int indent) const override;
     [[nodiscard]] std::unique_ptr<ASTNode> clone() const override {
@@ -24,7 +24,7 @@ struct IntLiteral : ASTNode {
     }
 };
 
-struct FloatLiteral : ASTNode {
+struct FloatLiteral final : ASTNode {
     double value = 0.0;
     void print(std::ostream& os, int indent) const override;
     [[nodiscard]] std::unique_ptr<ASTNode> clone() const override {
@@ -34,7 +34,7 @@ struct FloatLiteral : ASTNode {
     }
 };
 
-struct StringLiteral : ASTNode {
+struct StringLiteral final : ASTNode {
     std::string value;
     void print(std::ostream& os, int indent) const override;
     [[nodiscard]] std::unique_ptr<ASTNode> clone() const override {
@@ -44,7 +44,7 @@ struct StringLiteral : ASTNode {
     }
 };
 
-struct BoolLiteral : ASTNode {
+struct BoolLiteral final : ASTNode {
     bool value = false;
     void print(std::ostream& os, int indent) const override;
     [[nodiscard]] std::unique_ptr<ASTNode> clone() const override {
@@ -54,7 +54,7 @@ struct BoolLiteral : ASTNode {
     }
 };
 
-struct NoneLiteral : ASTNode {
+struct NoneLiteral final : ASTNode {
     void print(std::ostream& os, int indent) const override;
     [[nodiscard]] std::unique_ptr<ASTNode> clone() const override {
         auto n = std::make_unique<NoneLiteral>();
@@ -63,7 +63,7 @@ struct NoneLiteral : ASTNode {
     }
 };
 
-struct Identifier : ASTNode {
+struct Identifier final : ASTNode {
     std::string name;
     void print(std::ostream& os, int indent) const override;
     [[nodiscard]] std::unique_ptr<ASTNode> clone() const override {
@@ -73,7 +73,7 @@ struct Identifier : ASTNode {
     }
 };
 
-struct ListExpr : ASTNode {
+struct ListExpr final : ASTNode {
     std::vector<std::unique_ptr<ASTNode>> elements;
     void print(std::ostream& os, int indent) const override;
     [[nodiscard]] std::unique_ptr<ASTNode> clone() const override {
@@ -90,7 +90,7 @@ struct RecordField {
     std::unique_ptr<ASTNode> value;
 };
 
-struct RecordExpr : ASTNode {
+struct RecordExpr final : ASTNode {
     // #5：具名 record 字面量 `Point { x = 1, y = 2 }` 的类型名；空 = 匿名
     // （`{ x = 1 }`）。类型身份由 typeName 显式给出，Sema 据此查符号表构造带
     // canonicalName 的 RecordSemType（CodeGen 走 gc_alloc 而非 designated init）。
@@ -103,10 +103,10 @@ struct RecordExpr : ASTNode {
     [[nodiscard]] std::unique_ptr<ASTNode> clone() const override {
         auto n = std::make_unique<RecordExpr>();
         n->typeName = typeName;
-        for (auto& f : fields) {
+        for (const auto& [name, value] : fields) {
             RecordField rf;
-            rf.name = f.name;
-            rf.value = f.value ? f.value->clone() : nullptr;
+            rf.name = name;
+            rf.value = value ? value->clone() : nullptr;
             n->fields.push_back(std::move(rf));
         }
         for (auto& t : typeArgs)
@@ -119,7 +119,7 @@ struct RecordExpr : ASTNode {
 // ============================================================
 // feature-21：编译期元数据表达式（Phase 1 只解析）
 // ============================================================
-struct MetaConstructExpr : ASTNode {
+struct MetaConstructExpr final : ASTNode {
     std::string typeName;
     // bug-185（外审 B，批 7）：`#Container<int>{ ... }` 的显式类型实参（可省略）。
     // 旧式 `#Container{ ... }` 恒为空 ⇒ 既有行为逐字不变（与 MetaCallExpr::typeArgs 同形态）。
@@ -143,7 +143,7 @@ struct MetaConstructExpr : ASTNode {
     }
 };
 
-struct EvalExpr : ASTNode {                 // #(expr)
+struct EvalExpr final : ASTNode {                 // #(expr)
     std::unique_ptr<ASTNode> expr;
     void print(std::ostream& os, int indent) const override;
     [[nodiscard]] std::unique_ptr<ASTNode> clone() const override {
@@ -154,7 +154,7 @@ struct EvalExpr : ASTNode {                 // #(expr)
     }
 };
 
-struct MetaValueRefExpr : ASTNode {         // #c
+struct MetaValueRefExpr final : ASTNode {         // #c
     std::string name;
     void print(std::ostream& os, int indent) const override;
     [[nodiscard]] std::unique_ptr<ASTNode> clone() const override {
@@ -164,7 +164,7 @@ struct MetaValueRefExpr : ASTNode {         // #c
     }
 };
 
-struct MetaCallExpr : ASTNode {             // #f(...) / #X{...}.m(...)
+struct MetaCallExpr final : ASTNode {             // #f(...) / #X{...}.m(...)
     std::unique_ptr<ASTNode> callee;
     // feature-21 Phase 3（L1）：`#f<int>(...)` 的显式类型实参（可省略）。
     // 旧式 `#f(...)` 恒为空 ⇒ 既有行为逐字不变。
@@ -182,7 +182,7 @@ struct MetaCallExpr : ASTNode {             // #f(...) / #X{...}.m(...)
     }
 };
 
-struct MetaMemberExpr : ASTNode {           // #CFG.priority / #reflect.target
+struct MetaMemberExpr final : ASTNode {           // #CFG.priority / #reflect.target
     std::unique_ptr<ASTNode> base;
     std::string member;
     void print(std::ostream& os, int indent) const override;
@@ -194,7 +194,7 @@ struct MetaMemberExpr : ASTNode {           // #CFG.priority / #reflect.target
     }
 };
 
-struct BinaryExpr : ASTNode {
+struct BinaryExpr final : ASTNode {
     std::string op;
     std::unique_ptr<ASTNode> left;
     std::unique_ptr<ASTNode> right;
@@ -209,7 +209,7 @@ struct BinaryExpr : ASTNode {
     }
 };
 
-struct ConditionalExpr : ASTNode {
+struct ConditionalExpr final : ASTNode {
     std::unique_ptr<ASTNode> cond;
     std::unique_ptr<ASTNode> thenBranch;
     std::unique_ptr<ASTNode> elseBranch;
@@ -224,7 +224,7 @@ struct ConditionalExpr : ASTNode {
     }
 };
 
-struct UnaryExpr : ASTNode {
+struct UnaryExpr final : ASTNode {
     std::string op;
     std::unique_ptr<ASTNode> operand;
     void print(std::ostream& os, int indent) const override;
@@ -237,7 +237,7 @@ struct UnaryExpr : ASTNode {
     }
 };
 
-struct CallExpr : ASTNode {
+struct CallExpr final : ASTNode {
     std::unique_ptr<ASTNode> callee;
     std::vector<std::unique_ptr<ASTNode>> args;
     // 调用点显式类型实参（N2）：B<int>(...) / M<int, string>(...) — 显式给泛型实参，
@@ -255,7 +255,7 @@ struct CallExpr : ASTNode {
     }
 };
 
-struct MethodCallExpr : ASTNode {
+struct MethodCallExpr final : ASTNode {
     std::unique_ptr<ASTNode> object;
     std::string method;
     std::vector<std::unique_ptr<ASTNode>> args;
@@ -270,7 +270,7 @@ struct MethodCallExpr : ASTNode {
     }
 };
 
-struct MemberAccessExpr : ASTNode {
+struct MemberAccessExpr final : ASTNode {
     std::unique_ptr<ASTNode> object;
     std::string member;
     // enum 变体访问标记（change.md §4.4-④ 改动 8）：**由 Sema 置位**——当且仅当
@@ -291,7 +291,7 @@ struct MemberAccessExpr : ASTNode {
     }
 };
 
-struct IndexExpr : ASTNode {
+struct IndexExpr final : ASTNode {
     std::unique_ptr<ASTNode> object;
     std::unique_ptr<ASTNode> index;
     void print(std::ostream& os, int indent) const override;
@@ -304,7 +304,7 @@ struct IndexExpr : ASTNode {
     }
 };
 
-struct AssignExpr : ASTNode {
+struct AssignExpr final : ASTNode {
     std::unique_ptr<ASTNode> target;
     std::unique_ptr<ASTNode> value;
     void print(std::ostream& os, int indent) const override;
@@ -317,7 +317,7 @@ struct AssignExpr : ASTNode {
     }
 };
 
-struct ErrorPropagationExpr : ASTNode {
+struct ErrorPropagationExpr final : ASTNode {
     std::unique_ptr<ASTNode> expr;
     void print(std::ostream& os, int indent) const override;
     [[nodiscard]] std::unique_ptr<ASTNode> clone() const override {
@@ -328,7 +328,7 @@ struct ErrorPropagationExpr : ASTNode {
     }
 };
 
-struct PipeExpr : ASTNode {
+struct PipeExpr final : ASTNode {
     std::unique_ptr<ASTNode> left;
     std::unique_ptr<ASTNode> right;
     void print(std::ostream& os, int indent) const override;

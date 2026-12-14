@@ -47,9 +47,9 @@ struct MountRecord {
     std::vector<MountField> fields;
     std::vector<ByResult> byResults;   // P5-5c：B 阶段末尾求值的结果
     int order = 0;            // 同一声明内：0 = 最近
-    const Value* field(const std::string& n) const {
-        for (const auto& f : fields)
-            if (f.name == n) return &f.value;
+    [[nodiscard]] const Value* field(const std::string& n) const {
+        for (const auto& [name, value] : fields)
+            if (name == n) return &value;
         return nullptr;
     }
 };
@@ -57,11 +57,11 @@ struct MountRecord {
 class MountTable {
 public:
     void add(MountRecord r) { records_.push_back(std::move(r)); }
-    const std::vector<MountRecord>& records() const { return records_; }
+    [[nodiscard]] const std::vector<MountRecord>& records() const { return records_; }
     // feature-21 Phase 5c（§4/N4）：两段式求值——B 阶段末尾把 `byResults`
     // 写回**已收集**的记录，故需要可变视图。
     std::vector<MountRecord>& recordsMutable() { return records_; }
-    std::vector<const MountRecord*> byAnnotator(const std::string& typeName) const;
+    [[nodiscard]] std::vector<const MountRecord*> byAnnotator(const std::string& typeName) const;
 
 private:
     std::vector<MountRecord> records_;

@@ -19,7 +19,7 @@ public:
     // 主循环：驱动主协程 + IOCP 轮询
     void run(task<void>& mainTask);
 
-    bool running() const { return running_; }
+    [[nodiscard]] bool running() const { return running_; }
 
     // pending 计数（异步 I/O 在途数量）
     void incPending() { ++pending_count_; }

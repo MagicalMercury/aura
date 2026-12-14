@@ -47,12 +47,12 @@ private:
     void injectSplice(Decl& d);
     bool spliceInBlock(BlockStmt& b);
     // H6：语句位 `#c` 的「Code 生产者」识别（D1/D2/D21）
-    const FunDecl* resolveCodeProducer(const MetaCallExpr& mc);
+    const FunDecl* resolveCodeProducer(const MetaCallExpr& mc) const;
     // 注解器应用（B 部分）：P8 阶段 5 起 fun / method 两目标共用 `applyOne(Decl&, ...)`。
     void applyAnnotators(Decl& d);
     void applyOne(Decl& d, const MetaCallExpr& mc);
     // D18：`#fun`/method 体内的 CodeSpliceStmt
-    void scanComptimeBodies(Decl& d);
+    void scanComptimeBodies(Decl& d) const;
     // 实参绑定（D4/D5/D13/D14/D21）；返回不含 target 的业务实参
     std::vector<Value> bindArgs(const MetaCallExpr& mc, const FunDecl& ann,
                                 const std::string& targetParam);

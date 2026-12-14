@@ -77,7 +77,7 @@ Value makeTypeView(const std::string& name, const std::string& kind, uint32_t id
 // ============================================================
 
 Evaluator::Evaluator(DiagnosticEngine& diag, const DeclIndex& index,
-                     std::string modulePath, EvalLimits limits)
+                     std::string modulePath, const EvalLimits& limits)
     : diag_(diag), index_(index), modulePath_(std::move(modulePath)), limits_(limits) {
     // feature-21 Phase 5 §5.2（建模甲）：内置绑定初始化——`#reflect` 单例。
     // 标记值必须与 4b 完全一致（`Kind::Record` + `"\x1freflect"`），
@@ -97,7 +97,7 @@ void Evaluator::step(const ASTNode& node) {
         fail(node, "compile-time step limit exceeded");
 }
 
-void Evaluator::pushFrame(const std::string& fn, int line, int col) {
+void Evaluator::pushFrame(const std::string& fn, const int line, const int col) {
     stack_.push_back(fn + " @ " + std::to_string(line) + ":" + std::to_string(col));
 }
 
@@ -139,7 +139,7 @@ void Evaluator::chargeMemory(std::size_t bytes, const ASTNode& node) {
 // 内建方法白名单（§4.6.1：`len` / `slice` / `append`）。
 // 用途：先判名字、再求值实参，避免用户方法走到 `callBuiltinMethod` 里
 // 被求值一遍后返回 nullopt、由 `evalMethod` 再求值一遍（S3 四-2-3）。
-bool Evaluator::isBuiltinMethod(const std::string& name) const {
+bool Evaluator::isBuiltinMethod(const std::string& name) {
     return name == "len" || name == "slice" || name == "append";
 }
 
@@ -177,7 +177,8 @@ std::shared_ptr<TypeInfo> Evaluator::typeOf(const Value& v) {
         }
         case Value::Kind::Optional:
             t->kind = TypeInfo::Kind::Optional;
-            t->params.push_back(v.hasValue && !v.elems.empty() ? typeOf(v.elems.front()) : std::make_shared<TypeInfo>());
+            t->params.push_back(
+                v.hasValue && !v.elems.empty() ? typeOf(v.elems.front()) : std::make_shared<TypeInfo>());
             break;
         case Value::Kind::Union:
             t->kind = TypeInfo::Kind::Union;
@@ -192,71 +193,70 @@ std::shared_ptr<TypeInfo> Evaluator::typeOf(const Value& v) {
 // 表达式分派（§4.6）
 // ============================================================
 
-Task<Value> Evaluator::evalExpr(const ASTNode& node, Env& env) {
-    step(node);
-    if (auto* e = dynamic_cast<const IntLiteral*>(&node))    co_return Value::makeInt(e->value);
-    if (auto* e = dynamic_cast<const FloatLiteral*>(&node))  co_return Value::makeFloat(e->value);
-    if (auto* e = dynamic_cast<const BoolLiteral*>(&node))   co_return Value::makeBool(e->value);
-    if (auto* e = dynamic_cast<const StringLiteral*>(&node)) co_return Value::makeString(e->value);
-    if (dynamic_cast<const NoneLiteral*>(&node))             co_return Value::makeNone();
+Task<Value> Evaluator::evalExpr(const ASTNode& expr, Env& env) {
+    step(expr);
+    if (auto* e = dynamic_cast<const IntLiteral*>(&expr))    co_return Value::makeInt(e->value);
+    if (auto* e = dynamic_cast<const FloatLiteral*>(&expr))  co_return Value::makeFloat(e->value);
+    if (auto* e = dynamic_cast<const BoolLiteral*>(&expr))   co_return Value::makeBool(e->value);
+    if (auto* e = dynamic_cast<const StringLiteral*>(&expr)) co_return Value::makeString(e->value);
+    if (dynamic_cast<const NoneLiteral*>(&expr))             co_return Value::makeNone();
 
-    if (auto* e = dynamic_cast<const Identifier*>(&node)) {
+    if (auto* e = dynamic_cast<const Identifier*>(&expr)) {
         Value v;
         if (env.lookup(e->name, v)) co_return v;
-        if (runtimeNames_.count(e->name))
-            fail(node, "cannot access runtime variable '" + e->name + "' in compile-time block");
-        fail(node, "undefined name '" + e->name + "'");
+        if (runtimeNames_.contains(e->name))
+            fail(expr, "cannot access runtime variable '" + e->name + "' in compile-time block");
+        fail(expr, "undefined name '" + e->name + "'");
     }
-    if (auto* e = dynamic_cast<const BinaryExpr*>(&node))       co_return co_await evalBinary(*e, env);
-    if (auto* e = dynamic_cast<const UnaryExpr*>(&node))        co_return co_await evalUnary(*e, env);
-    if (auto* e = dynamic_cast<const ConditionalExpr*>(&node)) {
+    if (auto* e = dynamic_cast<const BinaryExpr*>(&expr))       co_return co_await evalBinary(*e, env);
+    if (auto* e = dynamic_cast<const UnaryExpr*>(&expr))        co_return co_await evalUnary(*e, env);
+    if (auto* e = dynamic_cast<const ConditionalExpr*>(&expr)) {
         Value c = co_await evalExpr(*e->cond, env);
-        if (c.kind != Value::Kind::Bool) fail(node, "condition must be bool");
+        if (c.kind != Value::Kind::Bool) fail(expr, "condition must be bool");
         co_return co_await evalExpr(*(c.b ? e->thenBranch : e->elseBranch), env);
     }
-    if (auto* e = dynamic_cast<const ListExpr*>(&node))         co_return co_await evalList(*e, env);
-    if (auto* e = dynamic_cast<const RecordExpr*>(&node))       co_return co_await evalRecord(*e, env);
-    if (auto* e = dynamic_cast<const MemberAccessExpr*>(&node)) co_return co_await evalMember(*e, env);
-    if (auto* e = dynamic_cast<const MetaMemberExpr*>(&node))   co_return co_await evalMetaMember(*e, env);
-    if (auto* e = dynamic_cast<const IndexExpr*>(&node))        co_return co_await evalIndex(*e, env);
+    if (auto* e = dynamic_cast<const ListExpr*>(&expr))         co_return co_await evalList(*e, env);
+    if (auto* e = dynamic_cast<const RecordExpr*>(&expr))       co_return co_await evalRecord(*e, env);
+    if (auto* e = dynamic_cast<const MemberAccessExpr*>(&expr)) co_return co_await evalMember(*e, env);
+    if (auto* e = dynamic_cast<const MetaMemberExpr*>(&expr))   co_return co_await evalMetaMember(*e, env);
+    if (auto* e = dynamic_cast<const IndexExpr*>(&expr))        co_return co_await evalIndex(*e, env);
     // S5（S4 报红 §5-1）：`change.md` §4.6 的分派链缺 AssignExpr，
     // 编译期块因此无法做 `x = x + 1` 累加。此处补分派。
-    if (auto* e = dynamic_cast<const AssignExpr*>(&node))       co_return co_await evalAssign(*e, env);
-    if (auto* e = dynamic_cast<const CallExpr*>(&node))         co_return co_await evalCall(*e, env, false);
-    if (auto* e = dynamic_cast<const MethodCallExpr*>(&node))   co_return co_await evalMethod(*e, env);
-    if (auto* e = dynamic_cast<const MetaCallExpr*>(&node))     co_return co_await evalMetaCall(*e, env);
+    if (auto* e = dynamic_cast<const AssignExpr*>(&expr))       co_return co_await evalAssign(*e, env);
+    if (auto* e = dynamic_cast<const CallExpr*>(&expr))         co_return co_await evalCall(*e, env, false);
+    if (auto* e = dynamic_cast<const MethodCallExpr*>(&expr))   co_return co_await evalMethod(*e, env);
+    if (auto* e = dynamic_cast<const MetaCallExpr*>(&expr))     co_return co_await evalMetaCall(*e, env);
 
     // feature-21 Phase 4a §4.2：编译期构造（`#X{...}`）——必须插在下面的「不支持」
     // 失败清单之前（清单里也含 MetaConstructExpr）。
-    if (auto* mc = dynamic_cast<const MetaConstructExpr*>(&node))
+    if (auto* mc = dynamic_cast<const MetaConstructExpr*>(&expr))
         co_return co_await evalMetaConstruct(*mc, env);
 
     // feature-21 Phase 4b §4.2 / Phase 5 §5.2：预定义单例 `#reflect` ——查内置绑定表
     // （构造时注入）。同样必须在「不支持」失败清单（含 MetaValueRefExpr）之前；
     // 非内建裸名落到下方清单照旧报错。
-    if (auto* r = dynamic_cast<const MetaValueRefExpr*>(&node)) {
-        auto it = builtinBindings_.find(r->name);
-        if (it != builtinBindings_.end()) co_return it->second;
+    if (auto* r = dynamic_cast<const MetaValueRefExpr*>(&expr)) {
+        if (auto it = builtinBindings_.find(r->name); it != builtinBindings_.end()) co_return it->second;
     }
 
-    if (auto* e = dynamic_cast<const EvalExpr*>(&node))         co_return co_await evalExpr(*e->expr, env);
-    if (auto* e = dynamic_cast<const EvalBlockExpr*>(&node)) {
-        EvalResult r = co_await evalBlock(*e->block, env);
-        if (r.flow == Flow::Break || r.flow == Flow::Continue)
-            fail(node, "break/continue outside loop in compile-time block");
-        if (r.flow != Flow::Return)
-            fail(node, "compile-time block must return a value");
-        co_return r.value;
+    if (auto* e = dynamic_cast<const EvalExpr*>(&expr))         co_return co_await evalExpr(*e->expr, env);
+    if (auto* e = dynamic_cast<const EvalBlockExpr*>(&expr)) {
+        auto [flow, value] = co_await evalBlock(*e->block, env);
+        if (flow == Flow::Break || flow == Flow::Continue)
+            fail(expr, "break/continue outside loop in compile-time block");
+        if (flow != Flow::Return)
+            fail(expr, "compile-time block must return a value");
+        co_return value;
     }
     // feature-21 Phase 6（S-A）：`Aura{...}` 引述真正求值成 Code 值。
     // target 名取自**当前帧**（M2）：普通 #fun 为空串，注解器帧为其 target 形参名。
-    if (auto* q = dynamic_cast<const QuoteExpr*>(&node))
+    if (auto* q = dynamic_cast<const QuoteExpr*>(&expr))
         co_return co_await evalQuote(*q, env, frameTargetParam_);
-    if (dynamic_cast<const MetaConstructExpr*>(&node) ||
-        dynamic_cast<const MetaValueRefExpr*>(&node) ||
-        dynamic_cast<const FunExpr*>(&node))
-        fail(node, "expression is not supported in Phase 3 compile-time evaluation");
-    fail(node, "unsupported compile-time expression");
+    if (dynamic_cast<const MetaConstructExpr*>(&expr) ||
+        dynamic_cast<const MetaValueRefExpr*>(&expr) ||
+        dynamic_cast<const FunExpr*>(&expr))
+        fail(expr, "expression is not supported in Phase 3 compile-time evaluation");
+    fail(expr, "unsupported compile-time expression");
 }
 
 // ============================================================
@@ -275,24 +275,24 @@ Task<Value> Evaluator::evalMetaConstruct(const MetaConstructExpr& e, Env& env) {
     v.kind = Value::Kind::Record;
     v.s = "\x1fmeta." + info->decl->name;          // 标记（回写守卫识别）
     std::set<std::string> seen;
-    for (const auto& f : e.fields) {
-        if (!f.value) continue;
-        if (!seen.insert(f.name).second)
-            fail(e, "duplicate field '" + f.name + "'");   // 审查 🟡-7 v3
-        v.names.push_back(f.name);
-        v.elems.push_back(co_await evalExpr(*f.value, env));
+    for (const auto& [name, value] : e.fields) {
+        if (!value) continue;
+        if (!seen.insert(name).second)
+            fail(e, "duplicate field '" + name + "'");   // 审查 🟡-7 v3
+        v.names.push_back(name);
+        v.elems.push_back(co_await evalExpr(*value, env));
     }
     for (const auto& fld : info->decl->fields) {
-        if (std::find(v.names.begin(), v.names.end(), fld.name) != v.names.end()) continue;
+        if (std::ranges::find(v.names, fld.name) != v.names.end()) continue;
         if (!fld.defaultExpr) fail(e, "missing field '" + fld.name + "'");
         v.names.push_back(fld.name);
         v.elems.push_back(co_await evalExpr(*fld.defaultExpr, env));
     }
-    for (const auto& f : e.fields) {
+    for (const auto& [name, value] : e.fields) {
         bool known = false;
         for (const auto& fld : info->decl->fields)
-            if (fld.name == f.name) { known = true; break; }
-        if (!known) fail(e, "unknown field '" + f.name + "'");
+            if (fld.name == name) { known = true; break; }
+        if (!known) fail(e, "unknown field '" + name + "'");
     }
     // 值层类型粗校验（精确校验在 Sema；独立值也覆盖——审查 🟡-4）
     for (size_t i = 0; i < v.names.size() && i < v.elems.size(); ++i) {
@@ -307,7 +307,7 @@ Task<Value> Evaluator::evalMetaConstruct(const MetaConstructExpr& e, Env& env) {
 
 // 值层粗匹配（TypeExpr → 名字；复杂类型放行，交给 Sema）
 bool Evaluator::valueMatchesTypeExpr(const Value& v, const TypeExpr& t) const {
-    std::string name = typeNameOf(t);
+    const std::string name = typeNameOf(t);
     auto is = [&](const char* n) { return name == n; };
     if (is("int"))    return v.kind == Value::Kind::Int;                       // 严格（审查 🟡-1 v2）
     if (is("float"))  return v.kind == Value::Kind::Float || v.kind == Value::Kind::Int;  // R-14 提升
@@ -405,7 +405,7 @@ Value Evaluator::makeTargetView(const ct::MountRecord& rec) {
 // feature-21 Phase 7：Sema 侧 `by #f` 的 `#reflect.Type` 视图构造（转发匿名 namespace 的
 // `makeTypeView`，字段名/kind/id 语义与 `#reflect.type(#T)` 完全一致）。
 Value Evaluator::makeReflectTypeView(const std::string& name, const std::string& kind,
-                                     std::uint32_t id) {
+                                     const std::uint32_t id) {
     return makeTypeView(name, kind, id);
 }
 
@@ -442,9 +442,9 @@ Value Evaluator::makeConfig(const ct::MountRecord& rec) {
     Value cfg;
     cfg.kind = Value::Kind::Record;
     cfg.s = "\x1freflect.Config";
-    for (const auto& f : rec.fields) {
-        cfg.names.push_back(f.name);                           // 字段名
-        cfg.elems.push_back(Value::makeString(ct::literalText(f.value)));   // 原值文本
+    for (const auto& [str, value] : rec.fields) {
+        cfg.names.push_back(str);                           // 字段名
+        cfg.elems.push_back(Value::makeString(ct::literalText(value)));   // 原值文本
     }
     cfg.type = typeOf(cfg);                                    // F12
     return cfg;
@@ -478,16 +478,15 @@ Task<Value> Evaluator::typeViewMembers(const Value& obj, const std::string& name
     if (!te || amb) co_return list;
     if (name == "fields") {
         auto* td = dynamic_cast<const TypeDecl*>(te->decl);
-        auto* rt = td ? dynamic_cast<const RecordType*>(td->type.get()) : nullptr;
-        if (rt) {
-            for (const auto& f : rt->fields) {
+        if (auto* rt = td ? dynamic_cast<const RecordType*>(td->type.get()) : nullptr) {
+            for (const auto& [str, type] : rt->fields) {
                 Value fv;
                 fv.kind = Value::Kind::Record;
                 fv.s = "\x1freflect.Field";
                 fv.names = {"name", "type"};
-                const std::string tyn = f.type ? typeNameOf(*f.type) : std::string("?");
+                const std::string tyn = type ? typeNameOf(*type) : std::string("?");
                 auto info = parseTypeInfo(tyn);
-                fv.elems.push_back(Value::makeString(f.name));
+                fv.elems.push_back(Value::makeString(str));
                 fv.elems.push_back(makeTypeView(tyn, kindNameOfInfo(*info),
                                                 typeIndexIdOf(tyn, modulePath_)));
                 list.elems.push_back(std::move(fv));
@@ -548,8 +547,8 @@ bool Evaluator::evalReflectTypeEqual(const Value& a, const Value& b, const ASTNo
             if (v.names[i] == "id" && i < v.elems.size()) return v.elems[i].i;
         return 0;
     };
-    const int64_t ia = idOf(a), ib = idOf(b);
-    if (ia > 0 && ib > 0) return ia == ib;          // 条目 id（第 13 条 B）
+    const int64_t ib = idOf(b);
+    if (const int64_t ia = idOf(a); ia > 0 && ib > 0) return ia == ib;          // 条目 id（第 13 条 B）
     auto nameOf = [](const Value& v) -> std::string {
         for (size_t i = 0; i < v.names.size() && i < v.elems.size(); ++i)
             if (v.names[i] == "name") return v.elems[i].s;
@@ -577,10 +576,10 @@ Task<Value> Evaluator::evalRecord(const RecordExpr& e, Env& env) {
     v.kind = Value::Kind::Record;
     v.s = e.typeName;
     if (const auto* ti = env.lookupType(v.s)) v.s = typeNameOfInfo(**ti);
-    for (const auto& f : e.fields) {
-        if (!f.value) continue;
-        v.names.push_back(f.name);
-        v.elems.push_back(co_await evalExpr(*f.value, env));
+    for (const auto& [str, value] : e.fields) {
+        if (!value) continue;
+        v.names.push_back(str);
+        v.elems.push_back(co_await evalExpr(*value, env));
     }
     v.type = typeOf(v);
     chargeMemory(valueBytes(v), e);
@@ -596,11 +595,10 @@ Task<Value> Evaluator::evalRecord(const RecordExpr& e, Env& env) {
 Task<Value> Evaluator::evalMember(const MemberAccessExpr& e, Env& env) {
     // enum 变体：`Color.Red`（对象不是 env 里的值）
     if (auto* id = dynamic_cast<const Identifier*>(e.object.get())) {
-        Value dummy;
-        if (!env.lookup(id->name, dummy)) {
+        if (Value dummy; !env.lookup(id->name, dummy)) {
             // S4（S3 四-2-4）：裸标识符落 enum 判据前先看运行期变量表，
             // 否则模块级 `let`/参数名会被静默当成 `Enum` 值返回。
-            if (runtimeNames_.count(id->name))
+            if (runtimeNames_.contains(id->name))
                 fail(e, "cannot access runtime variable '" + id->name +
                             "' in compile-time block");
             Value v;
@@ -636,7 +634,7 @@ Task<Value> Evaluator::evalIndex(const IndexExpr& e, Env& env) {
     Value idx = co_await evalExpr(*e.index, env);
     if (idx.kind != Value::Kind::Int) fail(e, "index must be int");
     if (idx.i < 0) fail(e, "index must be non-negative");
-    size_t i = static_cast<size_t>(idx.i);
+    auto i = static_cast<size_t>(idx.i);
     if (obj.kind == Value::Kind::List) {
         if (i >= obj.elems.size()) fail(e, "list index out of range");
         co_return obj.elems[i];
@@ -663,7 +661,7 @@ Task<Value> Evaluator::evalAssign(const AssignExpr& e, Env& env) {
 
     auto bindOf = [&](const std::string& name) -> Value* {
         if (Value* slot = env.lookupMutable(name)) return slot;
-        if (runtimeNames_.count(name))
+        if (runtimeNames_.contains(name))
             fail(e, "cannot assign to runtime variable '" + name + "' in compile-time block");
         fail(e, "assignment to undefined variable '" + name + "'");
     };
@@ -681,7 +679,7 @@ Task<Value> Evaluator::evalAssign(const AssignExpr& e, Env& env) {
         Value idx = co_await evalExpr(*ix->index, env);
         if (idx.kind != Value::Kind::Int) fail(e, "index must be int");
         if (idx.i < 0) fail(e, "index must be non-negative");
-        std::size_t i = static_cast<std::size_t>(idx.i);
+        auto i = static_cast<std::size_t>(idx.i);
         if (i >= slot->elems.size()) fail(e, "list index out of range");
         slot->elems[i] = std::move(rhs);
         slot->type = typeOf(*slot);
@@ -705,7 +703,7 @@ Task<Value> Evaluator::evalAssign(const AssignExpr& e, Env& env) {
 }
 
 Task<Value> Evaluator::evalUnary(const UnaryExpr& e, Env& env) {
-    Value v = co_await evalExpr(*e.operand, env);
+    const Value v = co_await evalExpr(*e.operand, env);
     if (e.op == "-") {
         if (v.kind == Value::Kind::Int) co_return Value::makeInt(-v.i);
         if (v.kind == Value::Kind::Float) co_return Value::makeFloat(-v.f);
@@ -799,8 +797,7 @@ Task<EvalResult> Evaluator::evalBlock(const BlockStmt& block, Env& env) {
             continue;
         }
         if (auto* b = dynamic_cast<const BlockStmt*>(s.get())) {
-            EvalResult r = co_await evalBlock(*b, local);
-            if (r.flow != Flow::Normal) co_return r;
+            if (EvalResult r = co_await evalBlock(*b, local); r.flow != Flow::Normal) co_return r;
             continue;
         }
         if (auto* d = dynamic_cast<const LetDecl*>(s.get())) {
@@ -823,12 +820,12 @@ Task<EvalResult> Evaluator::evalBlock(const BlockStmt& block, Env& env) {
                 if (i->thenBranch) r = co_await evalBlock(*i->thenBranch, local);
             } else {
                 bool taken = false;
-                for (const auto& ei : i->elseIfs) {
-                    if (!ei.condition) continue;
-                    Value ec = co_await evalExpr(*ei.condition, local);
+                for (const auto& [condition, body] : i->elseIfs) {
+                    if (!condition) continue;
+                    Value ec = co_await evalExpr(*condition, local);
                     if (ec.kind != Value::Kind::Bool) fail(*s, "condition must be bool");
                     if (ec.b) {
-                        if (ei.body) r = co_await evalBlock(*ei.body, local);
+                        if (body) r = co_await evalBlock(*body, local);
                         taken = true;
                         break;
                     }
@@ -954,29 +951,29 @@ Task<Value> Evaluator::callFun(const FunDecl& f, const std::vector<std::string>&
         typeEnv[typeParams[k]] = parseTypeInfo(explicitTypes[k]);
 
     for (size_t k = 0; k < f.params.size(); ++k) {
-        const Param& p = f.params[k];
+        const auto& [name, type, defaultExpr] = f.params[k];
         Value v;
         if (k < args.size()) {
             v = std::move(args[k]);
-        } else if (p.defaultExpr) {
-            v = co_await evalExpr(*p.defaultExpr, local);
+        } else if (defaultExpr) {
+            v = co_await evalExpr(*defaultExpr, local);
         } else {
-            fail(f, "missing argument '" + p.name + "' in compile-time call");
+            fail(f, "missing argument '" + name + "' in compile-time call");
         }
-        if (p.type) unify(*p.type, typeOf(v), typeEnv, *p.type);
-        local.define(p.name, std::move(v));
+        if (type) unify(*type, typeOf(v), typeEnv, *type);
+        local.define(name, std::move(v));
     }
     for (const auto& tp : typeParams)
-        if (!typeEnv.count(tp))
+        if (!typeEnv.contains(tp))
             fail(f, "cannot infer type parameter '" + tp + "' at compile time");
     local.typeEnv = typeEnv;
 
-    CallGuard guard(*this, f.name, f.line, f.col);
+    [[maybe_unused]] CallGuard guard(*this, f.name, f.line, f.col);
     if (depth_ > limits_.maxCallDepth) fail(f, "compile-time call depth exceeded");
-    FunctionFrameGuard frameGuard(*this, &local, targetParam);   // F1 + M2：帧 + 本帧 target 名
-    EvalResult r = co_await evalBlock(*f.body, local);
-    if (r.flow == Flow::Return) co_return r.value;
-    if (r.flow == Flow::Break || r.flow == Flow::Continue)
+    [[maybe_unused]] FunctionFrameGuard frameGuard(*this, &local, targetParam);   // F1 + M2：帧 + 本帧 target 名
+    auto [flow, value] = co_await evalBlock(*f.body, local);
+    if (flow == Flow::Return) co_return value;
+    if (flow == Flow::Break || flow == Flow::Continue)
         fail(f, "break/continue outside loop in compile-time function");
     fail(f, "compile-time function '" + f.name + "' must return a value");
 }
@@ -1022,28 +1019,28 @@ Task<Value> Evaluator::callMethod(const MethodDecl& m,
         typeEnv[typeParams[k]] = parseTypeInfo(explicitTypes[k]);
 
     for (size_t k = 0; k < m.params.size(); ++k) {
-        const Param& p = m.params[k];
+        const auto& [name, type, defaultExpr] = m.params[k];
         Value v;
         if (k < args.size()) {
             v = std::move(args[k]);
-        } else if (p.defaultExpr) {
-            v = co_await evalExpr(*p.defaultExpr, local);
+        } else if (defaultExpr) {
+            v = co_await evalExpr(*defaultExpr, local);
         } else {
-            fail(m, "missing argument '" + p.name + "' in method call");
+            fail(m, "missing argument '" + name + "' in method call");
         }
-        if (p.type) unify(*p.type, typeOf(v), typeEnv, *p.type);
-        local.define(p.name, std::move(v));
+        if (type) unify(*type, typeOf(v), typeEnv, *type);
+        local.define(name, std::move(v));
     }
     for (const auto& tp : typeParams)
-        if (!typeEnv.count(tp))
+        if (!typeEnv.contains(tp))
             fail(m, "cannot infer type parameter '" + tp + "' at compile time");
     local.typeEnv = typeEnv;
 
-    CallGuard guard(*this, m.name, m.line, m.col);
+    [[maybe_unused]] CallGuard guard(*this, m.name, m.line, m.col);
     if (depth_ > limits_.maxCallDepth) fail(m, "compile-time call depth exceeded");
-    EvalResult r = co_await evalBlock(*m.body, local);
-    if (r.flow == Flow::Return) co_return r.value;
-    if (r.flow == Flow::Break || r.flow == Flow::Continue)
+    auto [flow, value] = co_await evalBlock(*m.body, local);
+    if (flow == Flow::Return) co_return value;
+    if (flow == Flow::Break || flow == Flow::Continue)
         fail(m, "break/continue outside loop in method");
     fail(m, "method '" + m.name + "' must return a value");
 }
@@ -1204,7 +1201,7 @@ void Evaluator::unify(const TypeExpr& pattern, const std::shared_ptr<TypeInfo>& 
                       const ASTNode& at) {
     if (!actual) return;
     if (auto* g = dynamic_cast<const GenericTypeRef*>(&pattern)) {
-        auto it = typeEnv.find(g->name);
+        const auto it = typeEnv.find(g->name);
         if (it == typeEnv.end()) { typeEnv[g->name] = actual; return; }
         // S4（S3 四-2-5）：change.md :525 要求「统一结果取非 Unknown 的一侧」，
         // 但 S3 的 sameType 对 Unknown 恒真 ⇒ 已绑定的 Unknown 永不升级。
@@ -1264,15 +1261,14 @@ Task<Value> Evaluator::evalCompileError(const MetaCallExpr& call, Env& env) {
 
 bool Env::lookup(const std::string& name, Value& out) const {
     // bug-120：改迭代遍历 parent 链（原递归在深递归 #fun 下会吃 C++ 栈）。
-    for (const Env* e = this; e; e = e->parent) {
-        auto it = e->locals.find(name);
-        if (it != e->locals.end()) { out = it->second; return true; }
+    for (auto e = this; e; e = e->parent) {
+        if (auto it = e->locals.find(name); it != e->locals.end()) { out = it->second; return true; }
     }
     return false;
 }
 
 const std::shared_ptr<TypeInfo>* Env::lookupType(const std::string& name) const {
-    for (const Env* e = this; e; e = e->parent) {
+    for (auto e = this; e; e = e->parent) {
         auto it = e->typeEnv.find(name);
         if (it != e->typeEnv.end()) return &it->second;
     }
@@ -1292,7 +1288,7 @@ Value* Env::lookupMutable(const std::string& name) {
     return nullptr;
 }
 
-std::string Evaluator::typeNameOf(const TypeExpr& t) const {
+std::string Evaluator::typeNameOf(const TypeExpr& t) {
     // S5（S1 二-2）：`NamedType` 递归拼出 `Foo<A, B>`，不再丢弃 typeArgs，
     // 否则 `Box<Box<int>>` 经 `evalRecord` 会被压平成裸 `Box`。
     if (auto* n = dynamic_cast<const NamedType*>(&t)) {
@@ -1358,12 +1354,12 @@ std::shared_ptr<TypeInfo> Evaluator::parseTypeInfo(const std::string& name) {
     else if (!name.empty() && name.front() == '[' && name.back() == ']') {
         t->kind = TypeInfo::Kind::List;
         t->params.push_back(parseTypeInfo(name.substr(1, name.size() - 2)));
-    } else if (std::size_t lp = name.find('<'); lp != std::string::npos && name.back() == '>') {
+    } else if (const std::size_t lp = name.find('<'); lp != std::string::npos && name.back() == '>') {
         // S5：`typeNameOf(NamedType)` 现已产 `Foo<A, B>`，此处同步解析，
         // 保证 `Box<Box<int>>` 这类显式类型实参的 round-trip 不再落成 Record 名。
         t->kind = TypeInfo::Kind::Record;
         t->name = name.substr(0, lp);
-        std::string inner = name.substr(lp + 1, name.size() - lp - 2);
+        const std::string inner = name.substr(lp + 1, name.size() - lp - 2);
         std::size_t begin = 0;
         int depth = 0;
         for (std::size_t k = 0; k <= inner.size(); ++k) {
@@ -1410,7 +1406,7 @@ bool Evaluator::sameType(const std::shared_ptr<TypeInfo>& a,
 // S4：泛型绑定是否仍未定型——`TypeInfo::Kind::Unknown`，以及
 // `typeOf` 为「元素不一致 / 空 Optional」产出的空 params 容器。
 // 这类绑定在遇到已定型的 actual 时应被升级（change.md :525）。
-bool Evaluator::isUnresolvedType(const std::shared_ptr<TypeInfo>& t) const {
+bool Evaluator::isUnresolvedType(const std::shared_ptr<TypeInfo>& t) {
     if (!t) return true;
     if (t->kind == TypeInfo::Kind::Unknown) return true;
     if ((t->kind == TypeInfo::Kind::List || t->kind == TypeInfo::Kind::Optional) &&
@@ -1420,7 +1416,7 @@ bool Evaluator::isUnresolvedType(const std::shared_ptr<TypeInfo>& t) const {
     return false;
 }
 
-bool Evaluator::isForbiddenRoot(const std::string& name) const {
+bool Evaluator::isForbiddenRoot(const std::string& name) {
     return name == "io" || name == "sync" || name == "time" ||
            name == "random" || name == "env" || name == "thread" ||
            name == "channel";

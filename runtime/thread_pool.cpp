@@ -168,8 +168,7 @@ void ThreadPool::workerLoop(size_t /*idx*/) {
             // feature-18：值化收集 + **根化槽**（原 std::current_exception()；G-2 修法）
             if (task.first != 0) {
                 std::lock_guard<std::mutex> lk(groupM_);
-                auto it = groups_.find(task.first);
-                if (it != groups_.end()) {
+                if (auto it = groups_.find(task.first); it != groups_.end()) {
                     std::lock_guard<std::mutex> elk(it->second->excsM);
                     it->second->excs.push_back(std::make_unique<GroupErrorSlot>(e));
                 }
@@ -177,8 +176,7 @@ void ThreadPool::workerLoop(size_t /*idx*/) {
         } catch (...) {
             if (task.first != 0) {
                 std::lock_guard<std::mutex> lk(groupM_);
-                auto it = groups_.find(task.first);
-                if (it != groups_.end()) {
+                if (auto it = groups_.find(task.first); it != groups_.end()) {
                     std::lock_guard<std::mutex> elk(it->second->excsM);
                     // G-8：同 §3.4 —— 用 kThrowSiteNoStack 显式构造（make_runtime_error 会采栈 ⇒ 双分配窗口）
                     it->second->excs.push_back(std::make_unique<GroupErrorSlot>(

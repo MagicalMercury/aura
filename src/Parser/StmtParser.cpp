@@ -9,7 +9,7 @@ namespace Aura {
 std::unique_ptr<Stmt> Parser::parseStmt() {
     // 词法错误 Token 检测
     if (check(TokType::Error)) {
-        Token& errTok = advance();
+        const Token& errTok = advance();
         error("lexical error: " + errTok.lexeme);
         return nullptr;
     }

@@ -99,11 +99,11 @@ inline constexpr bool is_iface_view_v = is_iface_view<T>::value;
 // 元素内 self 子偏移经 elemGCOffset 注册，GC 按 base+offset+j*elemStride+elemGCOffset
 // 扫描/重写 self（与 Optional/Variant 的 value_+self 复合子偏移同模式）。
 struct InlineArrayField {
-    uint32_t offset;        // 数据区起始偏移（相对于对象基址）
-    uint32_t lengthOffset;  // 长度字段偏移（GC 读取它知道数组有多少有效元素）
-    bool   isPtrArray;      // 元素是否是指针（int 不用扫，GcString* 要扫）
-    uint32_t elemStride;    // 元素步长（字节）：指针数组=sizeof(void*)，视图=sizeof(T)
-    int32_t  elemGCOffset;  // 元素内 GC 子偏移；-1=元素本身就是指针（isPtrArray 快路径），
+    uint32_t offset{};        // 数据区起始偏移（相对于对象基址）
+    uint32_t lengthOffset{};  // 长度字段偏移（GC 读取它知道数组有多少有效元素）
+    bool   isPtrArray{};      // 元素是否是指针（int 不用扫，GcString* 要扫）
+    uint32_t elemStride{};    // 元素步长（字节）：指针数组=sizeof(void*)，视图=sizeof(T)
+    int32_t  elemGCOffset{};  // 元素内 GC 子偏移；-1=元素本身就是指针（isPtrArray 快路径），
                             //   >=0=元素内 self 子偏移（接口视图，如 offsetof(T, self)）
     // feature-21 P8（D13）：元素是 `reflect::Any` 时的 kind-aware 扫描参数。
     //   >=0 ⇒ 该数组按 Any 元素处理：kind 字段在 elemAnyKindOffset、v.p 在
@@ -114,9 +114,9 @@ struct InlineArrayField {
 };                          // 28B（原 20B + 两个 Any 布局字段）
 
 struct TypeDescriptor {
-    uint32_t        size;               // 对象总大小（字节），含内联数据（对象 ≤4GB）
-    uint32_t        ptrFieldCount;      // 普通指针字段数量
-    const size_t* ptrFieldOffsets;      // 普通指针字段偏移数组
+    uint32_t        size{};               // 对象总大小（字节），含内联数据（对象 ≤4GB）
+    uint32_t        ptrFieldCount{};      // 普通指针字段数量
+    const size_t* ptrFieldOffsets{};      // 普通指针字段偏移数组
 
     // feature-21 P8（D13）：Any 槽表 —— 指向 `reflect::Any` 对象**起始**的偏移数组。
     // 扫描/重写时按 `((Any*)(base+off))->kind` 判断：kind==Ptr ⇒ 处理 v.p；其余跳过
@@ -176,10 +176,10 @@ struct GcObject {
     GcObject() = default;
 
     // ---- marked (bit 0, 原子字节) ----
-    bool marked() const {
+    [[nodiscard]] bool marked() const {
         return (mark_flags_.load(std::memory_order_acquire) & kMarkedBit) != 0;
     }
-    void setMarked(bool v) {
+    void setMarked(const bool v) {
         mark_flags_.store(v ? kMarkedBit : 0, std::memory_order_release);
     }
     // 并行标记：未标记→标记，返回是否由本线程完成置位（false=已被其他线程标记）
@@ -190,31 +190,31 @@ struct GcObject {
     }
 
     // ---- generation (bit 1) ----
-    uint8_t generation() const  { return (flags_ & kGenMask) >> kGenShift; }
-    void setGeneration(uint8_t g) { flags_ = (flags_ & ~kGenMask) | ((g << kGenShift) & kGenMask); }
+    [[nodiscard]] uint8_t generation() const  { return (flags_ & kGenMask) >> kGenShift; }
+    void setGeneration(const uint8_t g) { flags_ = (flags_ & ~kGenMask) | ((g << kGenShift) & kGenMask); }
 
     // ---- finalized (bit 2) ----
-    bool finalized() const      { return flags_ & kFinalizedBit; }
-    void setFinalized(bool v)   { flags_ = (flags_ & ~kFinalizedBit) | (v ? kFinalizedBit : 0); }
+    [[nodiscard]] bool finalized() const      { return flags_ & kFinalizedBit; }
+    void setFinalized(const bool v)   { flags_ = (flags_ & ~kFinalizedBit) | (v ? kFinalizedBit : 0); }
 
     // ---- age (bit 3-6, max 15) ----
-    uint8_t age() const         { return (flags_ & kAgeMask) >> kAgeShift; }
+    [[nodiscard]] uint8_t age() const         { return (flags_ & kAgeMask) >> kAgeShift; }
     void incAge()              { flags_ += (1 << kAgeShift); }
 
     // ---- forwarded (bit 7) ----
-    bool forwarded() const          { return flags_ & kForwardedBit; }
-    void setForwarded(bool v)       { flags_ = (flags_ & ~kForwardedBit) | (v ? kForwardedBit : 0); }
-    GcObject* forwardingPtr() const {
+    [[nodiscard]] bool forwarded() const          { return flags_ & kForwardedBit; }
+    void setForwarded(const bool v)       { flags_ = (flags_ & ~kForwardedBit) | (v ? kForwardedBit : 0); }
+    [[nodiscard]] GcObject* forwardingPtr() const {
         return reinterpret_cast<GcObject*>(const_cast<TypeDescriptor*>(desc));
     }
-    void setForwardingPtr(GcObject* newAddr) {
+    void setForwardingPtr(const GcObject* newAddr) {
         desc = reinterpret_cast<const TypeDescriptor*>(newAddr);
         setForwarded(true);
     }
 
     // ---- allocSize ----
-    size_t allocSize() const   { return allocSize_; }
-    void  setAllocSize(size_t s) { allocSize_ = static_cast<uint32_t>(s); }
+    [[nodiscard]] size_t allocSize() const   { return allocSize_; }
+    void  setAllocSize(const size_t s) { allocSize_ = static_cast<uint32_t>(s); }
 
 private:
     static constexpr uint8_t kMarkedBit    = 0x01;  // mark_flags_ bit 0

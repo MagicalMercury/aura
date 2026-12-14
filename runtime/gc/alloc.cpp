@@ -22,7 +22,7 @@ namespace aura_rt {
 // 分配
 // ============================================================
 
-GcObject* GcHeap::alloc(size_t size, const TypeDescriptor* desc) {
+GcObject* GcHeap::alloc(const size_t size, const TypeDescriptor* desc) {
     return tryAlloc(size, desc);  // tryAlloc 最终失败会 throw
 }
 
@@ -43,7 +43,7 @@ GcObject* GcHeap::tryAlloc(size_t size, const TypeDescriptor* desc) {
     ensureOomError();
 
     // 对齐到 8 字节
-    size = (size + 7) & ~size_t(7);
+    size = (size + 7) & ~static_cast<size_t>(7);
 
     // 大对象路由：四级页体系
     //   size > kPageSize/2 (2KB)
@@ -53,11 +53,11 @@ GcObject* GcHeap::tryAlloc(size_t size, const TypeDescriptor* desc) {
     if (size > kPageSize / 2) {
         if (size <= kMediumPageMaxSize) {
             return tryAllocMedium(size, desc);
-        } else if (size <= kLargePageMaxSize) {
-            return tryAllocLarge(size, desc);
-        } else {
-            return tryAllocLOS(size, desc);
         }
+        if (size <= kLargePageMaxSize) {
+            return tryAllocLarge(size, desc);
+        }
+        return tryAllocLOS(size, desc);
     }
 
     // TLAB 快路径（无锁）
@@ -70,8 +70,8 @@ GcObject* GcHeap::tryAlloc(size_t size, const TypeDescriptor* desc) {
         //    执行任务的 worker 在 TLAB 快路径无 safepoint → 不响应 Finalize/Handshake 停靠（等任务结束才停）。
         //    补充 phase 检查：Finalize/Handshake 时走慢路径（safepoint 停靠）；
         //    Idle/Marking 期保持快路径（无额外开销）。
-        GcPhase ph = phase_.load(std::memory_order_acquire);
-        if (gcPending_.load() || ph == GcPhase::Finalize) {  // 阶段3 加 || ph == GcPhase::Handshake
+        if (const GcPhase ph = phase_.load(std::memory_order_acquire); gcPending_.load() || ph == GcPhase::Finalize) {
+            // 阶段3 加 || ph == GcPhase::Handshake
             return tryAllocSlow(size, desc);
         }
 
@@ -328,7 +328,7 @@ void GcHeap::freeAllLargePages() {
 }
 
 // 中页 bump 分配（调用方必须持有 allocM_）
-void* GcHeap::bumpAllocMedium(size_t size) {
+void* GcHeap::bumpAllocMedium(const size_t size) {
     if (!currentMediumPage_ || !currentMediumPage_->canFit(size)) {
         // 当前页满，从 freeMediumPages_ 取或申请新中页
         MediumPage* newPage = nullptr;
@@ -352,7 +352,7 @@ void* GcHeap::bumpAllocMedium(size_t size) {
 }
 
 // 大页 bump 分配（调用方必须持有 allocM_）
-void* GcHeap::bumpAllocLarge(size_t size) {
+void* GcHeap::bumpAllocLarge(const size_t size) {
     ++largePageAllocAttempts_;
     if (!currentLargePage_ || !currentLargePage_->canFit(size)) {
         // 大页分配失败率统计
@@ -422,7 +422,7 @@ GcObject* GcHeap::tryAllocMedium(size_t size, const TypeDescriptor* desc) {
     return obj;
 }
 
-GcObject* GcHeap::tryAllocLarge(size_t size, const TypeDescriptor* desc) {
+GcObject* GcHeap::tryAllocLarge(const size_t size, const TypeDescriptor* desc) {
     if (gcPending_.load() || youngBytes_ >= kYoungThreshold) {
         gcPending_.store(true);
         safepoint();
@@ -460,7 +460,7 @@ GcObject* GcHeap::tryAllocLarge(size_t size, const TypeDescriptor* desc) {
     return obj;
 }
 
-GcObject* GcHeap::tryAllocLOS(size_t size, const TypeDescriptor* desc) {
+GcObject* GcHeap::tryAllocLOS(const size_t size, const TypeDescriptor* desc) {
     // L1 safepoint
     if (gcPending_.load() || youngBytes_ >= kYoungThreshold) {
         gcPending_.store(true);

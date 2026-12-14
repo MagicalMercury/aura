@@ -76,7 +76,7 @@ struct Task {
     T wait() {
         if (!h_) throw std::runtime_error("empty task");
         auto& pending = detail::pendingHandle();
-        struct Restore {
+        [[maybe_unused]] struct Restore {
             std::coroutine_handle<> saved;
             Restore() : saved(detail::pendingHandle()) {}
             ~Restore() { detail::pendingHandle() = saved; }

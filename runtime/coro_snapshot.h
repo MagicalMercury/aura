@@ -38,7 +38,7 @@ namespace aura_rt {
 // 快照（512B + 8B；容量 = `kMaxSnapshotFrames` 64 —— 与解构上限 `kMaxStackFrames` 32 无关）
 // ------------------------------------------------------------
 struct Snapshot {
-    Frame    frames[kMaxSnapshotFrames];
+    Frame    frames[kMaxSnapshotFrames]{};
     uint32_t depth     = 0;
     uint32_t baseDepth = 0;
 };

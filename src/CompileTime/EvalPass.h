@@ -64,16 +64,16 @@ private:
     void evalByForBound(ct::MountRecord& rec, std::size_t itemIndex,
                         const Bound& b, std::vector<std::size_t>& path);   // F2：递归传 Bound
     void evalOneBy(ct::MountRecord& rec, std::size_t itemIndex,
-                   const std::vector<std::size_t>& path, const Bound& b);
+                   const std::vector<std::size_t>& path, const Bound& b) const;
     void handleFailure(const EvalFailure& f);  // 复用 run() 的拼栈逻辑
     bool ensureEvaluator();                    // 延迟创建 + 注入
-    bool containsComptimeOnly(const Value& v) const;   // 递归（审查 🔴-2 v3）
-    std::string displayNameOfComptimeValue(const Value& v) const;   // 去 \x1f 前缀（§3.6）
+    static bool containsComptimeOnly(const Value& v);   // 递归（审查 🔴-2 v3）
+    static std::string displayNameOfComptimeValue(const Value& v);   // 去 \x1f 前缀（§3.6）
 
     void walkDecls(const Program& program);
     void walkDecl(Decl& decl);
     // feature-21 P8（B7/F23）：递归下钻类型槽里的表达式位（数组长度 / 泛型实参里的 `#const`）。
-    void walkTypeExpr(TypeExpr* t);
+    static void walkTypeExpr(TypeExpr* t);
     void walkStmt(Stmt& stmt, const std::set<std::string>& runtimeNames);
     void walkBlock(const BlockStmt& block, const std::set<std::string>& runtimeNames);
     void walkExpr(std::unique_ptr<ASTNode>& slot, const std::set<std::string>& runtimeNames);

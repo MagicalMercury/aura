@@ -78,7 +78,7 @@ struct Env {
 class Evaluator {
 public:
     Evaluator(DiagnosticEngine& diag, const DeclIndex& index,
-              std::string modulePath, EvalLimits limits);
+              std::string modulePath, const EvalLimits& limits);
     Task<Value> evalExpr(const ASTNode& expr, Env& env);
     Task<EvalResult> evalBlock(const BlockStmt& block, Env& env);
     Task<Value> evalMetaCall(const MetaCallExpr& call, Env& env);
@@ -96,7 +96,7 @@ public:
     Value makeTargetView(const ct::MountRecord& rec);
     // feature-21 Phase 7：构造 `#reflect.Type` 视图（Sema 侧 `by #f` 用）
     // 审查 1.14：id 用 **uint32_t**（与匿名 namespace 的 makeTypeView(name, kind, uint32_t id) 一致）
-    Value makeReflectTypeView(const std::string& name, const std::string& kind, std::uint32_t id);
+    static Value makeReflectTypeView(const std::string& name, const std::string& kind, std::uint32_t id);
     // feature-21 Phase 5c（§3.1/N1）：bool 返回的挂载谓词调用包装——`EvalPass::evalOneBy`
     // 直接调用，故必须 public。唯一的 bool 返回值校验点（M2/F5）。
     bool callMountPredicate(const FunDecl& f, const std::vector<std::string>& typeParams,
@@ -208,25 +208,25 @@ private:
                const ASTNode& at);
     std::shared_ptr<TypeInfo> typeOf(const Value& v);
     std::shared_ptr<TypeInfo> parseTypeInfo(const std::string& name);
-    std::string typeNameOf(const TypeExpr& t) const;
-    std::string typeNameOfInfo(const TypeInfo& t);
+    static std::string typeNameOf(const TypeExpr& t);
+    static std::string typeNameOfInfo(const TypeInfo& t);
     // feature-21 Phase 5c（§3.1）：`#reflect.Target` / `#reflect.ParamSpec` 视图的组成部分。
     // 三者只服务 `makeTargetView`，保持在 private。
-    std::string targetNameOf(const Decl& d);                  // B5/N11
-    std::string kindNameOfInfo(const TypeInfo& t);            // Y4/N14
+    static std::string targetNameOf(const Decl& d);                  // B5/N11
+    static std::string kindNameOfInfo(const TypeInfo& t);            // Y4/N14
     Value makeParamSpec(const Param& p);                      // 每参数视图
     // feature-21 Phase 5 §7.4（R8/R7）：必须成员化——前者读私有 `typeIndex_`，
     // 后者调成员 `typeNameOfInfo`（`ct::TypeInfo` 没有 toString）。
     uint32_t typeIndexIdOf(const std::string& name, const std::string& modulePath) const;
-    std::string elemTypeName(const Value& v);
-    bool sameType(const std::shared_ptr<TypeInfo>& a,
-                  const std::shared_ptr<TypeInfo>& b);
-    [[nodiscard]] bool isForbiddenRoot(const std::string& name) const;
+    static std::string elemTypeName(const Value& v);
+    static bool sameType(const std::shared_ptr<TypeInfo>& a,
+                         const std::shared_ptr<TypeInfo>& b);
+    [[nodiscard]] static bool isForbiddenRoot(const std::string& name);
 
     void step(const ASTNode& node);
-    [[noreturn]] void fail(const ASTNode& node, const std::string& msg) {
+    [[noreturn]] void fail(const ASTNode& node, const std::string& msg) const {
         // S5：抛出时快照求值栈（`EvalFailure` 已有 stack 字段）。
-        throw EvalFailure{&node, msg, stack_};
+        throw EvalFailure{.node = &node, .message = msg, .stack = stack_};
     }
     void pushFrame(const std::string& fn, int line, int col);
     void popFrame();
@@ -252,8 +252,8 @@ private:
     // `memory_` 单调递增、不回收，作为「累计分配量」上界的近似。
     void chargeMemory(std::size_t bytes, const ASTNode& node);
     static std::size_t valueBytes(const Value& v);
-    [[nodiscard]] bool isBuiltinMethod(const std::string& name) const;
-    [[nodiscard]] bool isUnresolvedType(const std::shared_ptr<TypeInfo>& t) const;
+    [[nodiscard]] static bool isBuiltinMethod(const std::string& name);
+    [[nodiscard]] static bool isUnresolvedType(const std::shared_ptr<TypeInfo>& t);
 
     // ==== bug-121：编译期容器身份 ====
     // 每次**新建** list / Optional 值分配一个单调递增的非 0 身份；`==` / `!=` 对

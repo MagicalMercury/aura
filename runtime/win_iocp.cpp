@@ -25,18 +25,18 @@ void IoCompletionPort::start() {
     }
 }
 
-bool IoCompletionPort::associate(HANDLE hFile, ULONG_PTR key) {
+bool IoCompletionPort::associate(const HANDLE hFile, const ULONG_PTR key) const {
     HANDLE h = CreateIoCompletionPort(hFile, iocp_, key, 0);
     return h != nullptr;
 }
 
-IoCompletionPort::Completion IoCompletionPort::getCompletion(DWORD timeoutMs) {
-    Completion r = {0, 0, nullptr, false};
+IoCompletionPort::Completion IoCompletionPort::getCompletion(const DWORD timeoutMs) const {
+    Completion r = {.key = 0, .bytes = 0, .ov = nullptr, .valid = false};
     DWORD bytes = 0;
     ULONG_PTR key = 0;
     OVERLAPPED* ov = nullptr;
-    BOOL ok = GetQueuedCompletionStatus(iocp_, &bytes, &key, &ov, timeoutMs);
-    if (!ok && !ov) return r;  // timeout or error with no OVERLAPPED
+    if (const BOOL ok = GetQueuedCompletionStatus(iocp_, &bytes, &key, &ov, timeoutMs); !ok && !ov) return r;
+                                                            // timeout or error with no OVERLAPPED
     r.key   = key;
     r.bytes = bytes;
     r.ov    = ov;
@@ -44,7 +44,7 @@ IoCompletionPort::Completion IoCompletionPort::getCompletion(DWORD timeoutMs) {
     return r;
 }
 
-void IoCompletionPort::postWakeup() {
+void IoCompletionPort::postWakeup() const {
     // IOCP 未启动（无异步 I/O 场景）→ 无需唤醒
     if (!iocp_) return;
     // 伪完成包：bytes=0, key=kGcWakeupKey, ov=nullptr
@@ -58,11 +58,11 @@ void IoCompletionPort::registerCallback(OVERLAPPED* ov, Callback cb) {
     callbacks_[ov] = std::move(cb);
 }
 
-void IoCompletionPort::invokeCallback(DWORD bytes, OVERLAPPED* ov) {
+void IoCompletionPort::invokeCallback(const DWORD bytes, OVERLAPPED* ov) {
     Callback cb;
     {
         std::lock_guard<std::mutex> lk(mtx_);
-        auto it = callbacks_.find(ov);
+        const auto it = callbacks_.find(ov);
         if (it == callbacks_.end()) return;
         cb = std::move(it->second);
         callbacks_.erase(it);
@@ -81,8 +81,7 @@ void IoAwaitable::await_suspend(std::coroutine_handle<> cont) {
     // feature-18 C-1（探针 5b）：**先**发起 I/O 并判定失败，**再**注册恢复回调。
     // 原形态「先 registerCallback 再 ReadFile，失败即抛」⇒ 排程已存在却又抛异常
     // ⇒ 陈旧 resume（错位恢复 / callback 常驻泄漏）。
-    BOOL ok = ReadFile(hFile, buffer, bytesToRead, nullptr, &ov);
-    if (!ok && GetLastError() != ERROR_IO_PENDING) {
+    if (const BOOL ok = ReadFile(hFile, buffer, bytesToRead, nullptr, &ov); !ok && GetLastError() != ERROR_IO_PENDING) {
         // 真正的 I/O 错误（如无效 handle）：**此时尚未排程** ⇒ 抛异常安全
         throw Error(make_string("io_error"), make_string("ReadFile failed"),
                     nullptr, nullptr, 0, kSiteIoError);

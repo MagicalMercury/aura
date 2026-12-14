@@ -38,7 +38,7 @@ void scheduleOnEventLoop(std::coroutine_handle<> h) {
 }
 } // namespace detail
 
-void EventLoop::schedule(std::coroutine_handle<> cont) {
+void EventLoop::schedule(const std::coroutine_handle<> cont) {
     {
         std::lock_guard<std::mutex> lk(ready_m_);
         ready_.push(cont);

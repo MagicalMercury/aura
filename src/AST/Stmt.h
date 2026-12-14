@@ -36,7 +36,7 @@ struct Pattern {
     [[nodiscard]] virtual std::unique_ptr<Pattern> clone() const = 0;
 };
 
-struct TypePattern : Pattern {
+struct TypePattern final : Pattern {
     std::string typeName;
     std::string varName;
     void print(std::ostream& os, int indent) const override;
@@ -47,7 +47,7 @@ struct TypePattern : Pattern {
     }
 };
 
-struct ConstantPattern : Pattern {
+struct ConstantPattern final : Pattern {
     std::unique_ptr<ASTNode> value;
     void print(std::ostream& os, int indent) const override;
     [[nodiscard]] std::unique_ptr<Pattern> clone() const override {
@@ -57,7 +57,7 @@ struct ConstantPattern : Pattern {
     }
 };
 
-struct WildcardPattern : Pattern {
+struct WildcardPattern final : Pattern {
     void print(std::ostream& os, int indent) const override;
     [[nodiscard]] std::unique_ptr<Pattern> clone() const override {
         return std::make_unique<WildcardPattern>();
@@ -66,7 +66,7 @@ struct WildcardPattern : Pattern {
 
 // P5：`|` 分组模式（Rust 风格，C++ switch 多 case 合并语义）
 // 仅常量模式允许分组（Parser 拦截类型模式分组），语义 = 任一 alt 匹配即命中
-struct GroupPattern : Pattern {
+struct GroupPattern final : Pattern {
     std::vector<std::unique_ptr<Pattern>> alts;
     void print(std::ostream& os, int indent) const override;
     [[nodiscard]] std::unique_ptr<Pattern> clone() const override {
@@ -82,7 +82,7 @@ struct GroupPattern : Pattern {
 
 struct Stmt : ASTNode { };
 
-struct ExprStmt : Stmt {
+struct ExprStmt final : Stmt {
     std::unique_ptr<ASTNode> expr;
     void print(std::ostream& os, int indent) const override;
     [[nodiscard]] std::unique_ptr<ASTNode> clone() const override {
@@ -93,7 +93,7 @@ struct ExprStmt : Stmt {
     }
 };
 
-struct BlockStmt : Stmt {
+struct BlockStmt final : Stmt {
     std::vector<std::unique_ptr<Stmt>> stmts;
     void print(std::ostream& os, int indent) const override;
     [[nodiscard]] std::unique_ptr<ASTNode> clone() const override {
@@ -108,7 +108,7 @@ struct BlockStmt : Stmt {
 };
 
 // feature-21：`#{ ... }` 编译期求值块（表达式位置）
-struct EvalBlockExpr : ASTNode {
+struct EvalBlockExpr final : ASTNode {
     std::unique_ptr<BlockStmt> block;
     void print(std::ostream& os, int indent) const override;
     [[nodiscard]] std::unique_ptr<ASTNode> clone() const override {
@@ -120,7 +120,7 @@ struct EvalBlockExpr : ASTNode {
 };
 
 // feature-21：`Aura { ... }` 引述（注解器用；Phase 1 只解析）
-struct QuoteExpr : ASTNode {
+struct QuoteExpr final : ASTNode {
     std::unique_ptr<BlockStmt> block;
     void print(std::ostream& os, int indent) const override;
     [[nodiscard]] std::unique_ptr<ASTNode> clone() const override {
@@ -133,7 +133,7 @@ struct QuoteExpr : ASTNode {
 
 // feature-21 Phase 6（R4/戊）：语句位 `#c`（c = #make()）的占位。
 // ExpandConst 产出、AnnotatePass 求值后原地铺开语句。
-struct CodeSpliceStmt : Stmt {
+struct CodeSpliceStmt final : Stmt {
     std::unique_ptr<ASTNode> value;   // 待求值的 `#make()` 表达式（克隆）
 
     void print(std::ostream& os, int indent) const override;   // 实现在 ASTPrinter.cpp
@@ -145,7 +145,7 @@ struct CodeSpliceStmt : Stmt {
     }
 };
 
-struct ReturnStmt : Stmt {
+struct ReturnStmt final : Stmt {
     std::unique_ptr<ASTNode> expr;
     void print(std::ostream& os, int indent) const override;
     [[nodiscard]] std::unique_ptr<ASTNode> clone() const override {
@@ -156,7 +156,7 @@ struct ReturnStmt : Stmt {
     }
 };
 
-struct ThrowStmt : Stmt {
+struct ThrowStmt final : Stmt {
     std::unique_ptr<ASTNode> expr;
     void print(std::ostream& os, int indent) const override;
     [[nodiscard]] std::unique_ptr<ASTNode> clone() const override {
@@ -173,7 +173,7 @@ struct ElseIfBranch {
     void print(std::ostream& os, int indent) const;
 };
 
-struct IfStmt : Stmt {
+struct IfStmt final : Stmt {
     std::unique_ptr<ASTNode> condition;
     std::unique_ptr<BlockStmt> thenBranch;
     std::vector<ElseIfBranch> elseIfs;
@@ -195,7 +195,7 @@ struct IfStmt : Stmt {
     }
 };
 
-struct WhileStmt : Stmt {
+struct WhileStmt final : Stmt {
     std::unique_ptr<ASTNode> condition;
     std::unique_ptr<BlockStmt> body;
     void print(std::ostream& os, int indent) const override;
@@ -208,7 +208,7 @@ struct WhileStmt : Stmt {
     }
 };
 
-struct LoopStmt : Stmt {
+struct LoopStmt final : Stmt {
     std::unique_ptr<BlockStmt> body;
     void print(std::ostream& os, int indent) const override;
     [[nodiscard]] std::unique_ptr<ASTNode> clone() const override {
@@ -219,7 +219,7 @@ struct LoopStmt : Stmt {
     }
 };
 
-struct ForStmt : Stmt {
+struct ForStmt final : Stmt {
     std::string itemName;
     std::unique_ptr<ASTNode> iterable;
     std::unique_ptr<BlockStmt> body;
@@ -234,7 +234,7 @@ struct ForStmt : Stmt {
     }
 };
 
-struct BreakStmt : Stmt {
+struct BreakStmt final : Stmt {
     void print(std::ostream& os, int indent) const override;
     [[nodiscard]] std::unique_ptr<ASTNode> clone() const override {
         auto n = std::make_unique<BreakStmt>();
@@ -243,7 +243,7 @@ struct BreakStmt : Stmt {
     }
 };
 
-struct ContinueStmt : Stmt {
+struct ContinueStmt final : Stmt {
     void print(std::ostream& os, int indent) const override;
     [[nodiscard]] std::unique_ptr<ASTNode> clone() const override {
         auto n = std::make_unique<ContinueStmt>();
@@ -252,7 +252,7 @@ struct ContinueStmt : Stmt {
     }
 };
 
-struct TryCatchStmt : Stmt {
+struct TryCatchStmt final : Stmt {
     std::unique_ptr<BlockStmt> tryBody;
     std::string catchVar;
     std::unique_ptr<BlockStmt> catchBody;
@@ -267,7 +267,7 @@ struct TryCatchStmt : Stmt {
     }
 };
 
-struct SyncStmt : Stmt {
+struct SyncStmt final : Stmt {
     std::unique_ptr<BlockStmt> body;
     std::unique_ptr<ASTNode> maxExpr;  // 可选：sync(max=N) 中的 N 表达式
     bool isThread = false;             // true 表示 sync thread（多线程），false 表示 sync（协程）
@@ -285,7 +285,7 @@ struct SyncStmt : Stmt {
 // lock (e1, e2, ...) { body } — 锁块语句
 // v1.0: 单锁 Mutex；v1.1: RWMutex/Once；v1.2: 多锁列表
 // lockExprs 至少 1 个；多锁时由 CodeGen 运行时排序后加锁，避免锁序反转死锁
-struct LockStmt : Stmt {
+struct LockStmt final : Stmt {
     std::vector<std::unique_ptr<ASTNode>> lockExprs;  // v1.2：单锁→多锁列表
     std::unique_ptr<BlockStmt> body;
     void print(std::ostream& os, int indent) const override;
@@ -298,7 +298,7 @@ struct LockStmt : Stmt {
     }
 };
 
-struct SpawnStmt : Stmt {
+struct SpawnStmt final : Stmt {
     std::vector<Param> params;                     // 闭包形态：spawn 参数列表（显式传参）
     std::vector<std::unique_ptr<ASTNode>> args;    // 闭包形态：可选的显式实参（异名时使用）
     std::vector<std::unique_ptr<Stmt>> body;       // 闭包形态：语句体
@@ -325,7 +325,7 @@ struct SpawnStmt : Stmt {
 };
 
 // sync for — 并行迭代器语法糖
-struct SyncForStmt : Stmt {
+struct SyncForStmt final : Stmt {
     std::unique_ptr<ASTNode> maxExpr;  // 可选：sync for(max=N) 中的 N
     std::string itemName;
     std::unique_ptr<ASTNode> iterable;
@@ -361,7 +361,7 @@ struct MatchCase {
     void print(std::ostream& os, int indent) const;
 };
 
-struct MatchStmt : Stmt {
+struct MatchStmt final : Stmt {
     std::unique_ptr<ASTNode> expr;
     std::vector<MatchCase> cases;
     void print(std::ostream& os, int indent) const override;
@@ -423,7 +423,7 @@ struct Decl : Stmt {
     }
 };
 
-struct FunDecl : Decl {
+struct FunDecl final : Decl {
     std::string name;
     // feature-21 Phase 3（L1）：`fun f<T, U>` 的显式泛型名（可省略）。
     // 省略时由签名中的旧式 `<T>` 占位符收集（见 DeclChecker 的 FunDecl 分支）；
@@ -464,7 +464,7 @@ struct FunDecl : Decl {
 };
 
 // #type Name<T>? where? #where? = { field: T = default, ... }
-struct MetaTypeDecl : Decl {
+struct MetaTypeDecl final : Decl {
     std::string name;
     std::vector<std::string> typeParams;
     std::unique_ptr<WhereClause> mountWhere;   // #where（OR）；`where`（AND）继承自 Decl
@@ -485,7 +485,7 @@ struct MetaTypeDecl : Decl {
 };
 
 // #const Name = expr（宏名；无类型）
-struct HashConstDecl : Decl {
+struct HashConstDecl final : Decl {
     std::string name;
     std::unique_ptr<ASTNode> value;
     std::string originFile;   // feature-21 Phase 2 新增：定义处源文件（绝对路径，D7）
@@ -510,7 +510,7 @@ struct HashConstDecl : Decl {
 // ============================================================
 
 // 声明位/语句位的单个裸 `#name`。
-struct UnquoteItem : Decl {
+struct UnquoteItem final : Decl {
     std::string name;
     void print(std::ostream& os, int indent) const override;
     [[nodiscard]] std::unique_ptr<ASTNode> clone() const override {
@@ -525,7 +525,7 @@ struct UnquoteItem : Decl {
 
 // 声明位的独立 unquote 组（parseDecl 在「只有裸名前缀、后面没有声明」时返回）。
 // 展开期把它替换成各 QuoteExpr 的声明列表（change.md §3.4.5）。
-struct UnquoteGroup : Decl {
+struct UnquoteGroup final : Decl {
     std::vector<std::unique_ptr<UnquoteItem>> items;
     void print(std::ostream& os, int indent) const override;
     [[nodiscard]] std::unique_ptr<ASTNode> clone() const override {
@@ -539,7 +539,7 @@ struct UnquoteGroup : Decl {
     }
 };
 
-struct LetDecl : Decl {
+struct LetDecl final : Decl {
     std::string name;
     std::vector<std::string> names;   // 解构多名字（names.size()>1 时有效；单名保持 name 字段）
     std::unique_ptr<TypeExpr> type;
@@ -558,7 +558,7 @@ struct LetDecl : Decl {
     }
 };
 
-struct ConstDecl : Decl {
+struct ConstDecl final : Decl {
     std::string name;
     std::vector<std::string> names;   // 解构多名字（names.size()>1 时有效；单名保持 name 字段）
     std::unique_ptr<TypeExpr> type;
@@ -577,7 +577,7 @@ struct ConstDecl : Decl {
     }
 };
 
-struct TypeDecl : Decl {
+struct TypeDecl final : Decl {
     std::string name;
     std::vector<std::string> typeParams; // 泛型参数名（如 <T> 或 <A, B>）
     std::unique_ptr<TypeExpr> type;
@@ -607,7 +607,7 @@ struct InterfaceMethodSig {
     BodyKind bodyKind = BodyKind::Pure;       // CppBridge 时 defaultBody 为空
 };
 
-struct InterfaceDecl : Decl {
+struct InterfaceDecl final : Decl {
     std::string name;
     std::vector<std::string> typeParams;          // 泛型参数（如 Iterator<T> 的 T）
     std::vector<InterfaceMethodSig> methods;
@@ -633,7 +633,7 @@ struct InterfaceDecl : Decl {
     }
 };
 
-struct ImportDecl : Decl {
+struct ImportDecl final : Decl {
     std::string path;       // 导入路径（用户模块用文件路径，内置模块用标识符名）
     std::string alias;      // import ... as 别名（空 = 无别名）
     bool        isBuiltin = false; // true = 内置模块/外部包（无引号），false = 用户模块
@@ -654,7 +654,7 @@ struct ImportDecl : Decl {
 // 位置：文件首行、首个 import 之前（迟到 = 报错）；缺失时回落文件 stem（向后兼容）。
 // 语义（D12）：显式同 module 名 = 只共享产物 namespace（不合并调度、不互见）；
 //             隐式回落 stem 同名 = 冲突（报错/哈希防撞）。
-struct ModuleDecl : Decl {
+struct ModuleDecl final : Decl {
     std::string name;       // 模块逻辑名（符号前缀 + 产物 namespace 来源）
     void print(std::ostream& os, int indent) const override;
     [[nodiscard]] std::unique_ptr<ASTNode> clone() const override {
@@ -667,7 +667,7 @@ struct ModuleDecl : Decl {
     }
 };
 
-struct MethodDecl : Decl {
+struct MethodDecl final : Decl {
     std::string receiverName;
     std::string receiverType;
     std::vector<std::string> receiverTypeArgs; // 接收者泛型参数（如 Stack<T> 中的 T）
@@ -727,7 +727,7 @@ inline bool isComptimeDecl(const Decl& d) {
     return false;
 }
 
-struct Program : ASTNode {
+struct Program final : ASTNode {
     std::vector<std::unique_ptr<Decl>> decls;
     void print(std::ostream& os, int indent) const override;
     [[nodiscard]] std::unique_ptr<ASTNode> clone() const override {
@@ -748,7 +748,7 @@ struct Program : ASTNode {
 // 定义于 Stmt.h（而非 Expr.h）以使用 Param / BlockStmt 的完整定义。
 // 继承 ASTNode（非 Stmt/Decl），因为它是表达式，可出现在任何表达式位置。
 // ============================================================
-struct FunExpr : ASTNode {
+struct FunExpr final : ASTNode {
     std::vector<Param> params;               // 参数列表（可为空；Phase 1 要求显式类型标注）
     bool throws = false;                      // 是否可能抛出
     std::unique_ptr<TypeExpr> returnType;     // 返回类型（可为空，由推断决定）
