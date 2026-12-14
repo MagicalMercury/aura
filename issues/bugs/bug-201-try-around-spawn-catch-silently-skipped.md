@@ -59,6 +59,12 @@ Unhandled error: [boom] D-spawn failed
 `D: inner try caught` **没打印**、`D: sync finished normally` **没打印**、`=== all done ===` **没打印**
 ⇒ 用户写的 catch 是**死代码**，且整个进程被这个「已经被处理」的错误杀死。
 
+> **为什么这个形态能通过编译**：`throw` 写在 `try { }` **字面块内**，Sema 对「非 throws 上下文」
+> 的判定会因 `try` 会捕获它而放行。若把 `throw` 挪到 `try` 外（即
+> `sync { spawn (io: Io) { throw {…} } }` 而外层函数不标 `throws`），编译期直接报
+> `'throw' used in non-throwing function` —— 那时错误**在编译期就被拦住**，反而踩不到本条的坑。
+> 两者的完整矩阵见 `plan/CT_ROUND3_FIX_PLAN.md` §7.2（t1–t7 变体）。
+
 ## 2. 根因（行号级）
 
 | 环节 | 落点 | 说明 |
