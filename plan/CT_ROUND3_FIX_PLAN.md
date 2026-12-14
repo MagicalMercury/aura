@@ -945,6 +945,33 @@ ld: undefined reference to `Circ::area()'
 2. `aura_tests` 新增：`Channel<GcString*>` 跨 GC 后内容不变；
 3. `example/used/test_channel.aura` 必须仍通过。
 
+#### 9.3.1 A2/A3 实施记录（2026-12-14，commit `47a727c`）
+
+**A2（5.1）** ✅
+
+- 方案落地：**AdapterRef trait**（`DeclGen.cpp` 发 `template<class R> struct <Iface>AdapterRef;` + 按 record 特化；
+  `ExprMethodCall.cpp` 在泛型 `where` 命中时发 `<I>AdapterRef<T>::type::mImpl(...)`）。
+- 采用**按需发射**：`adapterRefNeededIfaces_` 只收本模块 AST 的 `where` Impl 界
+  （`collectAdapterRefNeeded`，`DeclGen.cpp:678-682`）⇒ 既有产物零漂移。
+- 顺手修了 bug-171 邻域一个既有缺口：带参 impl 直调在 GC 根化路径丢逗号（`Impl({0}{1})`）。
+- 验证：`scripts/_tmp/a2/single.aura` **rc=0，实跑输出 `5`**（修前 `undefined reference to Circ::area()`）。
+- ⚠️ **已知限制**：按需发射只扫本模块同候 ⇒ **跨模块会漏发**（record 在 A、泛型在 B 时 A 不知道要发 trait）。
+  md5 实测「含 Adapter 的产物 = 0 个」，故可改无条件发射（更稳）；记为待办。
+
+**A3（8.1）** ✅
+
+- `Channel<T> : GcObject` + `ChannelBuf<T>`（GC 块，四形态 `desc()` 照 `array.tcc:882-964`）
+  + `make_channel<T>(cap)`（`gc_tryAlloc`）；`buffer_` 改环形数组；`senders_` 存 `(handle, slot)`，
+  挂起值进 `sendPool_`（值是 Channel 的 ptrField）。
+- **关键坑**：`gc_tryAlloc` **不调构造函数** ⇒ 三个 `std::deque` 成员必须 placement new
+  （`send` 挂起路径 `cap=1` 曾因此 SIGFPE，已修）。
+- **测试适配**：`test/rt/test_coro_snapshot_wiring_p4b2.cpp` 的两个栈上 `Channel<int> ch`
+  改 `auto* ch = make_channel<int>(0)`（`Channel` 已是 GC 对象，栈上裸构造不再合法）。
+- 验证（Lead 复核）：`chan_gc` 等 8 条探针全绿；**`aura_tests` 2111/2111/0**；
+  **md5 pass=17 / fail=5**（已知项）；**used 1..6 = 6/6**；`test_channel.aura` 通过。
+- 新登记同类面：**bug-204**（ThreadChannel::Inner 不在 GC 堆）、**bug-205**（IOCP read_file 结果无根）、
+  **bug-206**（spawn 协程参数无 GC 根——`chan_cap_full` 带 `gc_force()` 仍崩，属 CodeGen 根化面，本轮未修）。
+
 ---
 
 ## 10. 其余批次修正点（审查 P1/P2 → 施工判据）
