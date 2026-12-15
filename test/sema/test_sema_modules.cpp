@@ -309,3 +309,21 @@ TEST(SemaModules, CrossModuleSameMethodNameDifferentReceiverOk) {
     EXPECT_TRUE(ok);
     std::filesystem::remove_all(dir);
 }
+
+// ============================================================
+// bug-213（批 G）：内置模块函数实参校验
+//   修前该分支只 `inferExpr(*arg)`：不传期望形参类型、不做类型比对 ⇒ 实参类型
+//   不符也零诊断（如 `reflect.call(..., "not-a-list")` 到 CodeGen/g++ 才炸）。
+//   修后按 BuiltinRegistry 形参 typeName 解析期望类型并做重载感知的 isAssignable
+//   校验（`path.join` 的 (Path,string)/(Path,Path) 两个重载仍各自可通过）。
+// ============================================================
+TEST(SemaModules, BuiltinModuleFnArgTypeMismatchRejected) {
+    Aura::DiagnosticEngine diag;
+    analyzeSource(
+        "import reflect\n"
+        "fun main(io: Io) {\n"
+        "    let r = reflect.call(\"\", \"missing\", \"not-a-list\")\n"
+        "}\n", diag);
+    EXPECT_TRUE(diag.hasErrors());
+    EXPECT_TRUE(hasErrorContaining(diag, "argument type mismatch: expected '[Any]', got 'string'"));
+}

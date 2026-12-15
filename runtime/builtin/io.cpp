@@ -160,16 +160,26 @@ task<GcString*> Io::read_file(Path path) {
     }
 
     // 分配 GC 字符串（未初始化容量，ReadFile 填充）
-    GcString* result = GcString::make_with_capacity(totalSize, totalSize);
+    // bug-205（批 G）：挂起窗口的 GC 安全（修前并发 gc_force 实测 0xC0000005）：
+    //   ① `result` 是手写协程帧成员（C++ 堆），不在 RootFrame 根表 ⇒ 挂起期间 major GC
+    //      可回收/搬运它 ⇒ 回来写 result->length / 读数据即 UAF。改 `GcRootHandle`
+    //      （Global：跨线程/跨挂起均安全）根住，后续一律经 `.get()` 取最新地址。
+    //   ② `IoAwaitable` 不再存 `result->data()`（GC 对象内部指针）；它只持有 GcString*，
+    //      发起 ReadFile 时现取 data()。
+    //   ③ 另加 `GcCompactSuspendGuard` 跨整个挂起窗口：禁 compact ⇒ 内核拿到的 buffer
+    //      地址在 ReadFile 完成前不变（mark-sweep 照常运行，result 有根不会被回收）。
+    GcString* resultRaw = GcString::make_with_capacity(totalSize, totalSize);
+    GcRootHandle<GcString*> result(resultRaw, GcRootScope::Global);
+    GcCompactSuspendGuard keepIoBufferStable;
 
     EventLoop::instance().incPending();
-    DWORD bytesRead = co_await IoAwaitable{hFile, result->data(),
+    DWORD bytesRead = co_await IoAwaitable{hFile, result.get(),
                                             static_cast<DWORD>(totalSize)};
 
-    result->length = static_cast<int32_t>(bytesRead);
-    result->data()[bytesRead] = '\0';
+    result.get()->length = static_cast<int32_t>(bytesRead);
+    result.get()->data()[bytesRead] = '\0';
     CloseHandle(hFile);
-    co_return result;
+    co_return result.get();
 #else
     // ── 非 Windows 阻塞回退 ──
     std::ifstream file(path.native(), std::ios::binary);

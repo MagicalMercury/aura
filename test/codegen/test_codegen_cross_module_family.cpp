@@ -1126,3 +1126,167 @@ TEST(CodeGenCrossModule, PathJoinStringArgWrapped) {
     }
     std::filesystem::remove_all(dir);
 }
+
+// ============================================================
+// bug-207：别名 import 的导入类型出现在**签名**时，header 里的 `a::Pt`
+//   依赖 `namespace a = aura_mod_modA;` 在头文件内可见。
+//   修复前别名只发到 impl（且排在 `#include "...h"` 之后）⇒ header 的
+//   `int32_t use(a::Pt* p_raw);` 在 g++ 报 `'a' has not been declared`。
+//   同时锁红线：非别名 import 的 header 不得冒出别名行（既有产物零漂移）。
+// ============================================================
+TEST(CodeGenCrossModule, AliasedImportSignatureAliasInHeader) {
+    auto dir = cmfTempDir();
+    writeCmFile(dir, "modA.aura", kLibIface);
+    std::string entry = writeCmFile(dir, "modB.aura",
+        "import \"modA.aura\" as a\n"
+        "fun use(p: a.Pt) -> int { return p.x }\n"
+        "fun main(io: Io) {\n"
+        "    let p: a.Pt = { x = 3 }\n"
+        "    io.println(str(use(p)))\n"
+        "}\n");
+    Aura::DiagnosticEngine diag;
+    auto units = compileModuleGraph(entry, diag);
+    EXPECT_FALSE(diag.hasErrors());
+    const Aura::CompileUnit* b = unitOf(units, "modB");
+    EXPECT_TRUE(b != nullptr);
+    if (b) {
+        // 别名行在 header、在签名之前（header 里的 `a::Pt` 才能编译）
+        const auto aliasPos = b->header.find("namespace a = aura_mod_modA;");
+        const auto sigPos = b->header.find("a::Pt* p_raw");
+        EXPECT_TRUE(aliasPos != std::string::npos);
+        EXPECT_TRUE(sigPos != std::string::npos);
+        if (aliasPos != std::string::npos && sigPos != std::string::npos)
+            EXPECT_TRUE(aliasPos < sigPos);
+        // 别名行在 include 块 + `#pragma once` 之后（不破坏头前缀断言）
+        const auto pragmaPos = b->header.find("#pragma once");
+        EXPECT_TRUE(pragmaPos != std::string::npos);
+        if (pragmaPos != std::string::npos && aliasPos != std::string::npos)
+            EXPECT_TRUE(pragmaPos < aliasPos);
+    }
+    std::filesystem::remove_all(dir);
+}
+
+TEST(CodeGenCrossModule, NonAliasedImportHeaderHasNoAliasLine) {
+    auto dir = cmfTempDir();
+    writeCmFile(dir, "modA.aura", kLibIface);
+    std::string entry = writeCmFile(dir, "modB.aura",
+        "import \"modA.aura\"\n"
+        "fun use(p: Pt) -> int { return p.x }\n"
+        "fun main(io: Io) {\n"
+        "    let p: Pt = { x = 3 }\n"
+        "    io.println(str(use(p)))\n"
+        "}\n");
+    Aura::DiagnosticEngine diag;
+    auto units = compileModuleGraph(entry, diag);
+    EXPECT_FALSE(diag.hasErrors());
+    const Aura::CompileUnit* b = unitOf(units, "modB");
+    EXPECT_TRUE(b != nullptr);
+    if (b) {
+        EXPECT_TRUE(has(b->header, "aura_mod_modA::Pt* p_raw"));
+        EXPECT_FALSE(has(b->header, "namespace modA = "));
+        EXPECT_FALSE(has(b->header, "namespace a = "));
+    }
+    std::filesystem::remove_all(dir);
+}
+
+// ============================================================
+// bug-213：内置模块函数实参传空列表字面量 `[]`
+//   修前：内置模块函数分支只 `inferExpr(*arg)`（不传期望形参类型、不做实参校验）
+//   ⇒ `reflect.call("", "missing", [])` 把 `[]` 推成 List<Error>，Sema 零诊断 →
+//   CodeGen 报 `unresolved 'error_type' reached code generation`。
+//   修后按注册形参 typeName（`[Any]`）解析期望类型传入 + 重载感知 isAssignable 校验
+//   ⇒ 空列表从期望定型为 [Any]，编译通过（运行时才报 symbol not found，与 f1g 一致）。
+// ============================================================
+TEST(CodeGenCrossModule, BuiltinModuleFnEmptyListArgTyped) {
+    Aura::DiagnosticEngine diag;
+    auto unit = compileSource(
+        "import reflect\n"
+        "fun main(io: Io) {\n"
+        "    let r = reflect.call(\"\", \"missing\", [])\n"
+        "}\n", diag);
+    EXPECT_FALSE(diag.hasErrors());
+    // 实参空列表已定型为 [Any]，不再有 error_type 占位泄漏进产物
+    EXPECT_FALSE(has(unit.header + unit.impl, "error_type"));
+    EXPECT_TRUE(has(unit.impl, "call("));
+}
+
+// ============================================================
+// bug-209（批 G）：本地 record 实现**别名 import** 的接口 `impl lib.Shape`。
+//   Parser 接受限定接口名 → Sema hasIface 按模块段对齐（只认显式 `impl lib.Shape`，
+//   不把 `lib.Shape` 误当本模块同名 `Shape`）→ CodeGen 为导入接口生成本模块适配器
+//   `LSqShape`（view 返回 `lib::Shape`），直调走 `LSqShape::areaImpl`。
+// ============================================================
+TEST(CodeGenCrossModule, AliasedImplInterfaceLocalRecord) {
+    auto dir = cmfTempDir();
+    writeCmFile(dir, "modA.aura", kLibIface);
+    std::string entry = writeCmFile(dir, "modB.aura",
+        "import \"modA.aura\" as lib\n"
+        "type LSq = { s: int }\n"
+        "fun (self LSq impl lib.Shape) area() -> int { return self.s * self.s }\n"
+        "fun main(io: Io) {\n"
+        "    let sq: LSq = { s = 2 }\n"
+        "    let xs: [lib.Shape] = [sq]\n"
+        "    io.println(str(xs.len()))\n"
+        "}\n");
+    Aura::DiagnosticEngine diag;
+    auto units = compileModuleGraph(entry, diag);
+    EXPECT_FALSE(diag.hasErrors());
+    const Aura::CompileUnit* b = unitOf(units, "modB");
+    EXPECT_TRUE(b != nullptr);
+    if (b) {
+        EXPECT_TRUE(has(b->header, "struct LSqShape"));
+        EXPECT_TRUE(has(b->header, "lib::Shape view("));
+        EXPECT_TRUE(has(b->impl, "LSqShape::areaImpl("));
+        EXPECT_FALSE(has(b->header, "aura_mod_modA::LSqShape"));
+    }
+    std::filesystem::remove_all(dir);
+}
+
+// ============================================================
+// bug-210（批 G）：跨模块 impl 方法**直调**必须发依赖模块适配器的 `methodImpl`
+//   bug-171 单轨后方法体从 `struct Rec::method` 搬进模块 A 的 `Adapter::methodImpl`；
+//   模块 B 的 `p.to_string()` 此前只查本模块 `recordMethodIface_` ⇒ 退化为
+//   `p->to_string()`（成员只有声明）⇒ 链接 undefined。
+//   修后：B 发 `aura_mod_modA::PtStringer::to_stringImpl(recv)`（适配器归 record 的模块）。
+// ============================================================
+TEST(CodeGenCrossModule, ImportedImplMethodDirectCallUsesModuleAdapter) {
+    auto dir = cmfTempDir();
+    writeCmFile(dir, "modA.aura", kLibStringer);
+    std::string entry = writeCmFile(dir, "modB.aura",
+        "import \"modA.aura\" as a\n"
+        "fun main(io: Io) {\n"
+        "    let p: a.Pt = { x = 7 }\n"
+        "    io.println(p.to_string())\n"
+        "}\n");
+    Aura::DiagnosticEngine diag;
+    auto units = compileModuleGraph(entry, diag);
+    EXPECT_FALSE(diag.hasErrors());
+    const Aura::CompileUnit* b = unitOf(units, "modB");
+    EXPECT_TRUE(b != nullptr);
+    if (b) {
+        EXPECT_TRUE(has(b->impl, "aura_mod_modA::PtStringer::to_stringImpl("));
+        EXPECT_FALSE(has(b->impl, "->to_string()"));
+    }
+    std::filesystem::remove_all(dir);
+}
+
+TEST(CodeGenCrossModule, NonAliasedImportedImplMethodDirectCallUsesModuleAdapter) {
+    auto dir = cmfTempDir();
+    writeCmFile(dir, "modA.aura", kLibStringer);
+    std::string entry = writeCmFile(dir, "modB.aura",
+        "import \"modA.aura\"\n"
+        "fun main(io: Io) {\n"
+        "    let p: Pt = { x = 7 }\n"
+        "    io.println(p.to_string())\n"
+        "}\n");
+    Aura::DiagnosticEngine diag;
+    auto units = compileModuleGraph(entry, diag);
+    EXPECT_FALSE(diag.hasErrors());
+    const Aura::CompileUnit* b = unitOf(units, "modB");
+    EXPECT_TRUE(b != nullptr);
+    if (b) {
+        EXPECT_TRUE(has(b->impl, "aura_mod_modA::PtStringer::to_stringImpl("));
+        EXPECT_FALSE(has(b->impl, "->to_string()"));
+    }
+    std::filesystem::remove_all(dir);
+}

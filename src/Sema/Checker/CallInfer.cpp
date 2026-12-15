@@ -676,14 +676,69 @@ std::unique_ptr<SemType> SemAnalyzer::inferMethodCall(const MethodCallExpr& e) {
             isAliasedBuiltin = true;
         }
         std::string fqName = moduleName + "." + e.method;
-        if (auto* fn = BuiltinRegistry::get().findFunction(fqName, (int)e.args.size())) {
-            checkThrowsContext(e, e.method, fn->throws);
-            // 对参数进行类型推断，设置 args 的 inferredType
-            // （CodeGen 依赖此信息判断是否需要 GcRootHandle 包装）
-            for (auto& arg : e.args) {
-                if (arg) (void)inferExpr(*arg);
+        // bug-213：内置模块函数实参必须带**期望形参类型**推断并做实参类型校验
+        //（与跨模块导入函数/用户函数的 checkCallArgs 同口径）。此前只
+        // `inferExpr(*arg)` ⇒ `reflect.call("", "missing", [])` 的空列表推成
+        // List<Error>、Sema 零诊断 ⇒ CodeGen 报 unresolved 'error_type'。
+        //   重载感知（bug-162 方法面同型）：`path.join` 有 (Path,string)/(Path,Path)
+        //   两个同实参数重载，findFunction 只返回注册序第一个 ⇒ 收集全部按实参数
+        //   适配的候选、判「存在某候选全部实参可赋值」；期望类型取首个候选。
+        std::vector<const BuiltinGlobalFn*> fnCands;
+        for (auto* cand : BuiltinRegistry::get().listFunctions(fqName)) {
+            if (!cand) continue;
+            const int total = (int)cand->params.size();
+            if ((int)e.args.size() >= total - cand->defaultCount
+                && (int)e.args.size() <= total)
+                fnCands.push_back(cand);
+        }
+        if (!fnCands.empty()) {
+            checkThrowsContext(e, e.method, fnCands.front()->throws);
+            // 形参 SemType 由注册的 typeName 解析（"string"/"[Any]"/"Path"…；
+            // 解析不出的位为 nullptr ⇒ 该位跳过期望/校验，保持旧语义）
+            std::vector<std::unique_ptr<SemType>> firstFormals;
+            for (auto& p : fnCands.front()->params)
+                firstFormals.push_back(semTypeFromBuiltinParam(p.typeName, nullptr));
+            for (size_t ai = 0; ai < e.args.size(); ++ai) {
+                if (!e.args[ai]) continue;
+                const SemType* formal =
+                    ai < firstFormals.size() ? firstFormals[ai].get() : nullptr;
+                (void)inferExpr(*e.args[ai], formal);
             }
-            return semTypeFromBuiltinReturn(fn->returns);
+            // 校验：存在某候选使全部实参可赋值（predicate/文案与 checkCallArgs 同源）
+            bool anyOk = false;
+            bool haveBad = false;
+            size_t badIdx = 0;
+            std::string badExpected, badActual;
+            for (auto* cand : fnCands) {
+                bool allOk = true;
+                size_t badHereIdx = 0;
+                std::string badHereExpected, badHereActual;
+                for (size_t ai = 0; ai < e.args.size() && allOk; ++ai) {
+                    const ASTNode* argNode = e.args[ai].get();
+                    if (!argNode || !argNode->inferredType) continue;   // 推断失败 ⇒ 已有诊断
+                    if (ai >= cand->params.size()) continue;
+                    auto formal = semTypeFromBuiltinParam(cand->params[ai].typeName, nullptr);
+                    if (!formal) continue;                              // 形参不可解析 ⇒ 跳过
+                    if (!isAssignable(*formal, *argNode->inferredType)) {
+                        allOk = false;
+                        badHereIdx = ai;
+                        badHereExpected = formal->toString();
+                        badHereActual = argNode->inferredType->toString();
+                    }
+                }
+                if (allOk) { anyOk = true; break; }
+                if (!haveBad && !badHereExpected.empty()) {
+                    haveBad = true;
+                    badIdx = badHereIdx;
+                    badExpected = badHereExpected;
+                    badActual = badHereActual;
+                }
+            }
+            if (!anyOk && haveBad) {
+                error(*e.args[badIdx], "argument type mismatch: expected '" +
+                      badExpected + "', got '" + badActual + "'");
+            }
+            return semTypeFromBuiltinReturn(fnCands.front()->returns);
         }
         // feature-13 C0-5 (2026-09-17): the receiver was a recognised builtin
         // import alias but the module exposes no such symbol. Report it against

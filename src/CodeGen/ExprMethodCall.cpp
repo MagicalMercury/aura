@@ -1183,6 +1183,19 @@ std::string CodeGenerator::genMethodCall(const MethodCallExpr& e, bool isCorouti
                         implAdapterFull = ifaceAdapterCppName(recvKey, mIt->second).full();
                 }
             }
+            // bug-210（批 G）：跨模块 impl 方法（impl 声明在 record 的模块里、方法体在
+            //   依赖模块的适配器 `Adapter::methodImpl`）——本模块 `recordMethodIface_`
+            //   只收本模块 AST，查不到 ⇒ 修前退化为 `p->method()`（成员只有声明）⇒ 链接
+            //   undefined。补查 `importedImplMethodIface_`；适配器归依赖模块的命名空间
+            //   （`importedImplAdapterCppName` = importedRecordNs + `<Rec><Iface>`）。
+            if (implAdapterFull.empty()) {
+                if (auto it = importedImplMethodIface_.find(recvKey);
+                    it != importedImplMethodIface_.end()) {
+                    if (auto mIt = it->second.find(e.method); mIt != it->second.end()
+                        && importedImplAdapters_.contains(recvKey + "." + e.method))
+                        implAdapterFull = importedImplAdapterCppName(recvKey, mIt->second);
+                }
+            }
         }
     }
     // ============================================================

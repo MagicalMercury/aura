@@ -37,6 +37,41 @@ void CodeGenerator::genSpawnStmt(std::ostream& cpp, const SpawnStmt& stmt,
         if (!c.receiverName.empty() && p.name == c.receiverName)
             needsThisCapture = true;
 
+    // ============================================================
+    // bug-206（批 G）：显式形参的**协程帧 GC 根化**（就地根）。
+    //   block-form spawn 的 lambda 是 `-> task<void>` 协程：形参是协程帧（C++ 堆）成员，
+    //   GC 不扫描 C++ 堆；挂起期间无根的 GC 对象会被回收/搬运（chan_cap_full + gc_force
+    //   实测 0xC0000005）。此前只有 `_rf.add(&IIFE 局部)`（挂起时已摘除）不是形参的根。
+    //   修法：lambda 体首段把**形参自身存储的地址**登记进本协程帧的 RootFrame ——
+    //     `_rf_N.add((GcObject**)&<形参>)`。形参（协程帧成员）的地址在协程存活期间稳定，
+    //     GC mark 沿该槽读对象、compact 把转发地址回写进该成员 ⇒ 挂起前后体内所有原始
+    //     用法（`ch->send` / `p.x` / `co_await ch->receive`）都读到最新指针，
+    //     **不改形参名、不改 body 写法**（既有 spawn 产物断言不受影响）。
+    //     · GC 指针形参：`&<名>`；
+    //     · 接口视图形参：视图 = { Fn…, GcObject* self }，根在 `&<名>.self`；
+    //     · Any 形参：`&<名>.v.p`（与 genFunDecl 的 Any 形参根同槽位）。
+    //   槽加在任何 `RootFrame::Scope` 之前 ⇒ 块内 Scope 截断不会摘掉它，直到协程结束。
+    // ============================================================
+    struct SpawnParamRoot {
+        std::string name;      // safeName(参数名)
+        std::string addrExpr;  // 形参内 GC 指针的成员地址表达式（转成 GcObject** 前）
+        enum Kind { Gc, View, Any } kind;
+    };
+    std::vector<SpawnParamRoot> spawnParamRoots;
+    for (const auto& param : stmt.params) {
+        if (!c.receiverName.empty() && param.name == c.receiverName) continue;
+        if (!param.type) continue;
+        const std::string ptype = mapParamType(*param.type);
+        const std::string pname = safeName(param.name);
+        SpawnParamRoot r;
+        r.name = pname;
+        if (isGcPointerType(ptype)) { r.kind = SpawnParamRoot::Gc; r.addrExpr = pname; }
+        else if (isIfaceViewTypeName(ptype)) { r.kind = SpawnParamRoot::View; r.addrExpr = pname + ".self"; }
+        else if (ptype == "aura_rt::reflect::Any") { r.kind = SpawnParamRoot::Any; r.addrExpr = pname + ".v.p"; }
+        else continue;
+        spawnParamRoots.push_back(std::move(r));
+    }
+
     // 整条 requireSync()->addTask(...) 先写入缓冲 out：显式实参需经
     // genGcRootedArgs 包装（bug-42）保护，须在实参求值前备好完整调用串
     // （占位符 {i}）；同名自动绑定路径无堆临时值风险，直接透出缓冲。
@@ -98,6 +133,11 @@ void CodeGenerator::genSpawnStmt(std::ostream& cpp, const SpawnStmt& stmt,
     //   `'_rf_N' is not captured`（S6-B1 漏项，S7-B0 扫描补）。
     //   无帧上下文时 emitRootFrame 不分配 id ⇒ 不生成裸 `_rf_` 引用。
     FrameIdGuard _fg(*this, out);
+    // bug-206（批 G）：协程帧内首段就地根化显式形参（先于任何挂起点；见上方注释）。
+    for (const auto& r : spawnParamRoots) {
+        out << indentStr() << "_rf_" << currentFrameId_ << ".add((aura_rt::GcObject**)&"
+            << r.addrExpr << ");\n";
+    }
     // ============================================================
     // 🔴 bug-98（A″，2026-10-02）：块形态 spawn lambda 体**同样不继承**外层 sync
     //    块的「延迟协程调用」语义（与调用形态同一条契约，CodeGen.h:1205）。

@@ -1038,7 +1038,16 @@ std::unique_ptr<MethodDecl> Parser::parseMethodDecl() {
     // fun (self Point impl Comparable<Point>) cmp(other: Point) -> int
     if (match(TokType::Impl)) {
         auto& implTok = consume(TokType::Identifier, "expected interface name after 'impl'");
-        decl->implInterface = implTok.lexeme;
+        std::string ifaceName = implTok.lexeme;
+        // bug-209：接口名接受源码限定名 `alias.Interface`（同类型位置的点号链，
+        //   TypeParser.cpp:132-136）。规范形态 = 源码限定名（`lib.Shape`），与 Sema
+        //   importExports 的符号名 / InterfaceSemType::name 逐字同构；Sema/CodeGen 侧
+        //   的模块段对齐与适配器名皆按该形态处理。
+        while (match(TokType::Dot)) {
+            auto& seg = consume(TokType::Identifier, "expected interface name after '.'");
+            ifaceName += "." + seg.lexeme;
+        }
+        decl->implInterface = std::move(ifaceName);
         if (match(TokType::Less)) {
             do {
                 decl->implTypeArgs.push_back(parseType());

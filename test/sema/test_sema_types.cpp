@@ -70,6 +70,29 @@ TEST(SemaTypes, NestedScopeShadow) {
 }
 
 // ============================================================
+// bug-208（批 G）：嵌套块内 `let x = x + 1` —— 初始化器的 `x` 解析到**外层**同名绑定
+//   修前 checkLetDecl 无条件先 define 占位符 ⇒ 右值 x 命中本层占位符（ErrorSemType /
+//   未初始化标注类型）⇒ 报「无法推断」或语义错。占位符只服务「初始化器是闭包字面量」
+//   的递归自引用（见下方 SemaFunctions.RecursiveClosure）。
+// ============================================================
+TEST(SemaTypes, NestedShadowInitializerUsesOuterBinding) {
+    Aura::DiagnosticEngine diag;
+    analyzeSource(
+        "fun main(io: Io) { let x = 1; if x == 1 { let x = x + 1; io.println(str(x)) } }",
+        diag);
+    EXPECT_FALSE(diag.hasErrors());
+}
+
+// 有标注版本：标注类型不改变初始化器右值的名字解析（仍是外层 x）
+TEST(SemaTypes, NestedShadowAnnotatedInitializerUsesOuterBinding) {
+    Aura::DiagnosticEngine diag;
+    analyzeSource(
+        "fun main(io: Io) { let x = 1; if x == 1 { let x: int = x + 1; io.println(str(x)) } }",
+        diag);
+    EXPECT_FALSE(diag.hasErrors());
+}
+
+// ============================================================
 // None 独立类型（E017）
 // ============================================================
 TEST(SemaTypes, NoneStandaloneLet) {

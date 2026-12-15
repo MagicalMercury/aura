@@ -780,8 +780,11 @@ private:
         }
         if (it == recordImplIfaces_.end()) return false;
         // bug-147 遗留（接口类型名·L2）/ bug-148：接口身份的**模块段必须对齐**。
-        //   `ImplRec::iface` 恒为**声明侧裸名**（ImplRec.h:15 契约：「裸名，如 Iterator」，
-        //   DeclChecker.cpp 收集 impl 时直接取 `m->implInterface` 原文），而别名 import 的
+        //   ⚠️ bug-209（批 G）起：Parser 接受限定接口名（`impl lib.Shape`）⇒ 本地 record 的
+        //      `ImplRec.iface` 可为**源码限定名**（`lib.Shape`）；导入 record 的 impl 记录来自
+        //      声明模块，ImplRec.iface 仍是裸名（见下方匹配段）。旧描述「恒裸名」已不成立。
+        //   `ImplRec::iface` 在 bug-209 前恒为声明侧裸名（ImplRec.h:15 契约 + DeclChecker 取原文），
+        //   而别名 import 的
         //   接口在 Sema 里以 `alias.Name` 形式存在（importExports 注册的 sym.name；
         //   resolveNamedType 的 Interface 分支把它原样写进 `InterfaceSemType::name`）。
         //   ⇒ `let s: lib.Shape = p` 走 Assignability.cpp:327 时用 `iface->name`（`lib.Shape`）
@@ -816,10 +819,34 @@ private:
             const Symbol* s = builtinIface ? nullptr : symtab_.lookupGlobal(std::string(iface));
             moduleScoped = s && s->kind == SymKind::Interface && !s->isImported;
         }
-        if (moduleScoped && recMod != ifaceMod) return false;
         const std::string_view bare =
             ifaceMod.empty() ? iface : iface.substr(ifaceMod.size() + 1);
-        for (const ImplRec& r : it->second) if (r.iface == bare) return true;
+        for (const ImplRec& r : it->second) {
+            if (!ifaceMod.empty()) {
+                // bug-209（批 G）：限定接口名（别名 import 的 `lib.Shape`）。
+                //   · 本地 record + `impl lib.Shape`：ImplRec.iface 原文即限定名（Parser 保留
+                //     点号链后）⇒ 精确同名；
+                //   · 导入 record（`lib::Pt`）：impl 记录来自声明模块，ImplRec.iface 恒为裸名
+                //     `Shape`（ImplRec.h 契约）⇒ 只有模块段（recMod == ifaceMod）才允许比裸名；
+                //   · 本地 record 只 impl 了裸 `Shape` 时，`r.iface == "Shape"` ≠ `lib.Shape`
+                //     ⇒ 不会把 `lib.Shape` 误当本地 `Shape`（bug-148 红线保持）。
+                if (recMod.empty()) {
+                    if (r.iface == iface) return true;
+                } else if (recMod == ifaceMod && (r.iface == bare || r.iface == iface)) {
+                    return true;
+                }
+                continue;
+            }
+            if (moduleScoped) {
+                // 本模块接口：只认本模块 record 的裸名 impl。
+                //   导入 record（recMod 非空）不得隐式匹配本模块同名接口（bug-148 ⑬）；
+                //   本地 record 的 `impl lib.Shape`（ImplRec.iface 为限定名）也不匹配裸 `Shape`（⑫）。
+                if (recMod.empty() && r.iface == iface) return true;
+            } else {
+                // 内置接口 / 非别名导入接口：裸名比较（导入 record 的 impl 记录也存裸名）。
+                if (r.iface == iface || r.iface == bare) return true;
+            }
+        }
         return false;
     }
     const std::vector<ImplRec>* implsOf(const std::string& recKey) const {

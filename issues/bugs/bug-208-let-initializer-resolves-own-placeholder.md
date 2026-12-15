@@ -3,7 +3,7 @@ type: bug_report
 module: src/Sema/Checker/StmtChecker.cpp（checkLetDecl 的占位符号先定义）
 sub_module: 嵌套块内 `let x = x + 1`（初始化器引用外层同名变量）→ 初始化的 `x` 解析到**自身占位符**（ErrorSemType）而非外层变量
 status:
-  - pending_fix
+  - fixed
 severity:
   - medium
 discover_date: 2026-12-14
@@ -17,7 +17,7 @@ tags:
   - scope
 ---
 
-# [ ] bug-208 —— 嵌套块内 `let x = x + 1`：初始化器的 `x` 解析到自身占位符，报「无法推断」
+# [x] bug-208 —— 嵌套块内 `let x = x + 1`：初始化器的 `x` 解析到自身占位符，报「无法推断」
 
 > **一句话摘要**：`let x = 1; if x == 1 { let x = x + 1 }` 本应合法（内层 `x` 初始化器
 > 引用外层 `x`；跨作用域遮蔽在 `Scope::define` 层面本来就允许），实际 Sema 把初始化器里的
@@ -69,7 +69,50 @@ fun main(io: Io) {
 
 ## 5. 回归验证清单
 
-- [ ] `scripts/_tmp/b24/d1a.aura`（`let x = x + 1` 内层）⇒ 编译通过且内层 `x == 2`
-- [ ] `let fact: fun(int)->int = fun(n) { return n * fact(n-1) }` 递归闭包仍正常
-- [ ] 同层 `let y = 1; let y = 2` 仍报 duplicate declaration
-- [ ] `test/sema/test_sema_types.cpp` 的 `SemaTypes.ShadowingAllowed` 仍绿
+- [x] `scripts/_tmp/b24/d1a.aura`（`let x = x + 1` 内层）⇒ 编译通过（实跑输出 `d1a` rc=0）；`scripts/_tmp/b27/f208/b208a.aura` 实跑 `inner=2` / `outer=1`
+- [x] 有标注嵌套 `let x: int = x + 5`（b208b）⇒ 编译通过，实跑 `inner=15` / `outer=10`
+- [x] `let fact: fun(int)->int = fun(n) { return n * fact(n-1) }` 递归闭包仍正常（b208c 实跑 `fact5=120`；`SemaFunctions.RecursiveClosure` 绿）
+- [x] 同层 `let y = 1; let y = 2` 仍报 duplicate declaration（b208d 报 `duplicate declaration of 'y' in the same scope`；`SemaTypes.SameScopeRedeclRejected` 绿）
+- [x] `test/sema/test_sema_types.cpp` 的 `SemaTypes.NestedScopeShadow`（原 `ShadowingAllowed`，bug-182 后更名/改断言）仍绿；整类 `aura_tests_sema.exe` 881/0
+
+## 6. 附加资源 / 产物
+
+- 探针：`scripts/_tmp/b24/d1a.aura`（原始）；批 G 新增 `scripts/_tmp/b27/f208/b208a.aura`（无标注嵌套打印内外值）、`b208b.aura`（有标注）、`b208c.aura`（递归闭包）、`b208d.aura`（同层重声明）。
+
+## 8. 修复记录（批 G，2026-12-15）
+
+### 8.1 改动（`src/Sema/Checker/StmtChecker.cpp`，`checkLetDecl`）
+
+| 位置 | 改动 |
+| :-- | :-- |
+| 占位符号段（原 `:180-199` → 现 `:180-202`） | 加判据 `selfRefClosure = decl.initializer && dynamic_cast<const FunExpr*>(decl.initializer.get()) != nullptr`；**只有**初始化器是闭包字面量（FunExpr）时才在推断前 `symtab_.define(placeholder)`（保留递归闭包自引用、同层重声明的占位符报错）。普通表达式不再提前 define。 |
+| 函数尾（原 `:291-302` → 现 `:296-324`） | 分两支：闭包字面量 → 沿用「lookup 占位符 + 回填推断类型」；其余 → 推断完成后用最终类型新建 `Symbol` 并 `symtab_.define`（返回 false 仍报 `duplicate declaration of 'x' in the same scope`，bug-177/182 文案不变）；`propagateCanonicalName` / `readOnly` 传播对两支共用。 |
+| 单测 `test/sema/test_sema_types.cpp`（suite `SemaTypes`） | 新增 `NestedShadowInitializerUsesOuterBinding`（无标注 `let x = x + 1` 嵌套）、`NestedShadowAnnotatedInitializerUsesOuterBinding`（有标注 `let x: int = x + 1` 嵌套）。 |
+
+### 8.2 判据与边界
+
+- 占位符的合法用途只有「初始化器为闭包字面量时的递归自引用」；非 FunExpr 的初始化器不可能在求值中合法引用自身（循环值不可构造）⇒ 延迟 define 无副作用。
+- 推断初始化器时当前层**尚未**绑定该名 ⇒ `x` 走正常作用域查找命中**外层**同名绑定（有标注/无标注一致）。
+- 同层 `let y = 1; let y = 2`：推断完 define 返回 false 仍报 duplicate（诊断顺序从「先 duplicate 再推断」变为「先推断再 duplicate」，错误仍 1 条，文案不变）。
+- 闭包字面量初始化器形态与改动前**逐字一致**（递归闭包/闭包遮蔽完全不变）。
+
+### 8.3 验收（探针实跑，`scripts/_tmp/b27/`）
+
+| 探针 | 场景 | 修前 | 修后 |
+| :-- | :-- | :-- | :-- |
+| `b24/d1a.aura` | 嵌套 `let x = x + 1`（不打印内层） | 报 `cannot infer expression type; add an explicit type annotation for the binding ...`（D1 后文案；错误路径 = elementTypeHint 的顶层 Error 分支，D1 注释明记此形态走这里） | 编译通过，输出 `d1a`（rc=0） |
+| `b27/f208/b208a.aura` | 同上并打印内/外层 | 编译失败（同上诊断） | 编译通过：`inner=2` / `outer=1`（rc=0）；生成 C++ 为 `int32_t x_1 = (x + 1);`（内层改名 `x_1`、右值仍外层 `x`） |
+| `b27/f208/b208b.aura` | 有标注 `let x: int = x + 5`（外层 `x=10`） | 占位符为 int ⇒ 不报错但右值为本层占位符（未初始化自身，语义错） | 编译通过：`inner=15` / `outer=10`（rc=0） |
+| `b27/f208/b208c.aura` | 递归闭包 `fact(5)` | `fact5=120` | `fact5=120`（不变） |
+| `b27/f208/b208d.aura` | 同层 `let y=1; let y=2` | 报 duplicate | 报 `duplicate declaration of 'y' in the same scope; rename one of them`（rc=1，不变） |
+
+### 8.4 filter
+
+`SemaTypes` 39/0（+2）、`SemaFunctions` 55/0、`SemaRecord` 68/0、`SemaGenerics` 73/0；整类 `aura_tests_sema.exe` **881/0**（含 SemaModules 22/0）。测试总数 2162 → **2164**（+2 本项单测）。未跑全量 `aura_tests` / md5 / `used`（Lead 跑）。
+
+### 8.5 与简报的偏差
+
+无。brief 方向 A（「占位符只在初始化器是 `fun(...)` 表达式时先定义；普通表达式先推断再定义」）原样落地。
+
+---
+**当前状态**：`2026-12-15` 已修（批 G，待 Lead 复核/提交）

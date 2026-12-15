@@ -315,7 +315,13 @@ std::string CodeGenerator::enumCppShellName(const EnumSemType& en) const {
 CodeGenerator::AdapterName CodeGenerator::ifaceAdapterCppName(
         const std::string& recordKey, const std::string& ifaceName) const {
     AdapterName out;
-    out.bare = safeName(recordKey) + ifaceName;
+    // bug-209（批 G）：接口名可能是别名限定形态 `lib.Shape`（Parser 保留点号链的 implInterface
+    //   原文 / recordMethodIface_ 的值）。适配器 C++ 名的接口后缀恒为**裸接口名**
+    //   （与 genRecordToViewIIFE 从视图 C++ 类型剥到最后一段的口径一致）⇒ 取最后一个 '.' 之后。
+    std::string ifaceBare = ifaceName;
+    if (const auto dot = ifaceBare.rfind('.'); dot != std::string::npos)
+        ifaceBare = ifaceBare.substr(dot + 1);
+    out.bare = safeName(recordKey) + ifaceBare;
     if (!recordMethodIface_.contains(recordKey))
         out.ns = importedRecordNs(recordKey);
     return out;
@@ -426,6 +432,52 @@ void CodeGenerator::collectImportedImpls() {
             }
         }
     }
+}
+
+// bug-210（批 G）：跨模块 impl 方法**直调分派**数据源。
+//   背景：bug-171 单轨后方法体从 `struct Rec::method` 搬进依赖模块的 `Adapter::methodImpl`
+//   （模块 A 生成），但调用点改写表 `recordMethodIface_` 只从本模块 AST 收集 ⇒ 模块 B 的
+//   `p.to_string()` 查不到 ⇒ 退化成员调用 `p->to_string()` ⇒ 链接 undefined（方法体在适配器）。
+//   修法：从 `exports->impls` 的 `ImplRec.implDecl` 补一张**独立**表（不并进 recordMethodIface_，
+//   因为后者还被用来判「适配器在不在本模块」；并进去会让 bug-171 的归属判据把依赖模块的
+//   适配器误当本模块的）。调用点命中后发 `<record 模块 ns>::<Rec><Iface>::methodImpl(recv, …)`。
+//   ⚠️ 时序：判断某方法在依赖模块适配器里是否真的声明过 `Impl` 要走 `ifaceMethodHasAdapterImpl`
+//      （读 allIfaces_）⇒ 本函数必须在 allIfaces_ 装填之后调用（generate() 第一遍末尾）。
+void CodeGenerator::collectImportedImplAdapters() {
+    for (const auto& imp : imports_) {
+        if (imp.isBuiltin || !imp.exports) continue;
+        const std::string prefix = imp.alias.empty() ? std::string() : (imp.alias + "::");
+        for (const auto& [key, recs] : imp.exports->impls) {
+            const std::string recKey = prefix + key;   // 与 record canonicalName / interfaceImplementations_ 同键
+            for (const auto& rec : recs) {
+                if (rec.iface.empty() || !rec.implDecl) continue;
+                const std::string& method = rec.implDecl->name;
+                // 与依赖模块生成适配器**同一判据**（genIfaceAdapter* 跳过默认方法 / CppBridge /
+                // 自由泛型方法 ⇒ 它们没有 `Impl` 声明，不能走单轨；否则 g++ no declaration matches）。
+                if (!ifaceMethodHasAdapterImpl(rec.iface, method)) continue;
+                importedImplMethodIface_[recKey][method] = rec.iface;
+                importedImplAdapters_.insert(recKey + "." + method);
+            }
+        }
+    }
+}
+
+// bug-210：跨模块 impl 方法适配器的 C++ 全名。
+//   适配器归属 = impl 声明所在模块 = record 的声明模块（跨模块 impl 的 impl 在记录自己的模块里写）
+//   ⇒ 命名空间前缀必须用 `importedRecordNs(recKey)`，适配器名 = `safeName(裸 record 名) + 裸接口名`
+//   （与依赖模块里 `genIfaceAdapter` 生成的 `<Rec><Iface>` 同源；别名 import 的 recKey 是
+//   `lib::Pt`，不能直接拿它拼名，否则会出 `lib::PtStringer`）。
+std::string CodeGenerator::importedImplAdapterCppName(
+        const std::string& recordKey, const std::string& ifaceName) const {
+    const std::string recNs = importedRecordNs(recordKey);
+    std::string recBare = recordKey;
+    if (const auto sc = recBare.rfind("::"); sc != std::string::npos)
+        recBare = recBare.substr(sc + 2);
+    std::string ifaceBare = ifaceName;
+    if (const auto dot = ifaceBare.rfind('.'); dot != std::string::npos)
+        ifaceBare = ifaceBare.substr(dot + 1);
+    const std::string bare = safeName(recBare) + ifaceBare;
+    return recNs.empty() ? bare : (recNs + "::" + bare);
 }
 
 // bug-159：把导入模块导出的「函数接口形参表」并入 `fnInterfaceParams_`。
@@ -584,6 +636,16 @@ CompileUnit CodeGenerator::generate(const Program& program,
              // 有别名：生成别名（别名 ≠ 原名时）
              impl << "namespace " << imp.alias
                   << " = " << (imp.isBuiltin ? std::string("aura_rt::") + imp.path : imp.nsName) << ";\n";
+             // bug-207：别名同样要写进 header。
+             //   头文件里的函数/方法签名对「别名 import 的导入类型」生成的是 `alias::X`
+             //   （mapType 的 namespacePrefix 分支，:240-259；含别名 == 模块名 = `import as mod`），
+             //   而此前别名只在 impl 发射、且 impl 的别名行排在 `#include "...h"` 之后 ⇒
+             //   头文件被用户 TU 或 aura.meta.cpp include 时 `alias` 尚未声明（g++ 'lib' has
+             //   not been declared）。位置：本循环在 include 块 + `#pragma once` 之后、打开模块
+             //   命名空间之前 ⇒ test_codegen_meta.cpp:483-485 的「首行 = aura.meta.h」前缀不动。
+             //   非别名 import 不发（header 侧一律用真实 nsName；保持既有 header 逐字节不变）。
+             header << "namespace " << imp.alias
+                    << " = " << (imp.isBuiltin ? std::string("aura_rt::") + imp.path : imp.nsName) << ";\n";
              importNsNames_.insert(imp.alias);
          }
      }
@@ -720,6 +782,10 @@ CompileUnit CodeGenerator::generate(const Program& program,
     }
     for (auto& i : BuiltinRegistry::get().auraiInterfaces())
         allIfaces_.push_back(i.get());
+
+    // bug-210（批 G）：跨模块 impl 方法直调分派表（判据 ifaceMethodHasAdapterImpl 要读
+    //   allIfaces_，故必须在本处之后收集；见函数注释）。
+    collectImportedImplAdapters();
 
     // 第二遍：协程判定（固定点迭代，bug-02）
     // decideCoro 单调：直接挂起点（io.xxx 异步 / channel send-receive）或调用已标协程者
@@ -972,19 +1038,40 @@ CompileUnit CodeGenerator::generate(const Program& program,
     for (auto& [rec, ifaces] : interfaceImplementations_) {
         if (!registeredTypes_.contains(rec)) continue;      // 导入 record：归它自己的模块
         for (auto& [ifaceName, ifaceArgs] : ifaces) {
-            if (ifaceAdapterCache_.contains(rec + ifaceName)) continue;
+            // bug-209（批 G）：别名 import 的接口在本表里是源码限定名 `lib.Shape`
+            //   （Parser 保留点号链 / recordMethodIface_ 同值），而导出表的键是裸名 `Shape`。
+            //   拆出模块段与裸名再查表；非别名（无点）逐字回到原形态。
+            std::string ifaceMod, ifaceBare = ifaceName;
+            if (const auto dot = ifaceName.rfind('.'); dot != std::string::npos) {
+                ifaceMod = ifaceName.substr(0, dot);
+                ifaceBare = ifaceName.substr(dot + 1);
+            }
+            if (ifaceAdapterCache_.contains(rec + ifaceBare)) continue;
             for (const auto& imp : imports_) {
                 if (imp.isBuiltin || !imp.exports) continue;
-                auto tIt = imp.exports->types.find(ifaceName);
+                if (!ifaceMod.empty() && imp.alias != ifaceMod) continue;
+                auto tIt = imp.exports->types.find(ifaceBare);
                 if (tIt == imp.exports->types.end() || !tIt->second) continue;
                 auto* ifaceSem = dynamic_cast<const InterfaceSemType*>(tIt->second.get());
                 if (!ifaceSem) continue;
-                ifaceAdapterCache_.insert(rec + ifaceName);
+                ifaceAdapterCache_.insert(rec + ifaceBare);
                 std::vector<std::string> tparams;
-                if (auto pIt = imp.exports->typeParams.find(ifaceName);
+                if (auto pIt = imp.exports->typeParams.find(ifaceBare);
                     pIt != imp.exports->typeParams.end())
                     tparams = pIt->second;
-                genIfaceAdapterFromSemType(header, rec, *ifaceSem, tparams);
+                if (!ifaceMod.empty()) {
+                    // 别名形态：导出侧接口名是裸名 ⇒ mapSemType 走 importedTypeCppName 时
+                    //   不认别名 import（那里只认非别名）。克隆并限定成 `lib.Shape`（与 Sema
+                    //   qualifyRecordTypes 的 InterfaceSemType::name 同形）⇒ mapSemType 产
+                    //   `lib::Shape`，与 genRecordToViewIIFE 的视图类型一致。
+                    auto qualified = ifaceSem->clone();
+                    if (auto* qi = dynamic_cast<InterfaceSemType*>(qualified.get())) {
+                        qi->name = ifaceName;
+                        genIfaceAdapterFromSemType(header, rec, *qi, tparams);
+                    }
+                } else {
+                    genIfaceAdapterFromSemType(header, rec, *ifaceSem, tparams);
+                }
                 break;
             }
         }

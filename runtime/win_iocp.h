@@ -12,6 +12,7 @@ namespace aura_rt {
 
 // 前向声明（避免循环依赖：win_iocp.h ← event_loop.h）
 class EventLoop;
+struct GcString;
 
 class IoCompletionPort {
 public:
@@ -49,9 +50,15 @@ private:
 // ── IoAwaitable ──
 // 把一次 ReadFile 变成 co_await 表达式。
 // await_suspend 中发起异步读 + 注册 IOCP 回调，回调中 schedule 协程。
+//
+// bug-205（批 G）：不再存 `result->data()` 裸指针。GcString 的数据内联在可被 GC compact
+//   搬运的对象体之后（string.h: raw_data() = this+1）；IOCP 在途期间若发生 compact，
+//   内核仍往旧地址写 ⇒ 脏数据/UAF。改存 `GcString* target`，await_suspend 时现取
+//   `target->data()`；调用方（Io::read_file）负责在挂起窗口内根化 target 并禁 compact
+//   （GcCompactSuspendGuard），保证 ReadFile 拿到的地址在完成前不变。
 struct IoAwaitable {
     HANDLE hFile{};
-    void*  buffer{};
+    GcString* target{};          // 目标字符串（GC 对象，挂起期间由调用方根化）
     DWORD  bytesToRead{};
     OVERLAPPED ov = {};
 

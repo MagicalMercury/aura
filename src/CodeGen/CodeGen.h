@@ -2231,6 +2231,22 @@ private:
     //   （= Sema `importExports` 的 `alias + "::" + key`，SemAnalyzer.cpp:308-312）——
     //   否则合入了也查不到（`str(p)` 仍退化）。
     void collectImportedImpls();
+    // bug-210（批 G）：跨模块 impl 方法直调的分派数据（依赖模块声明 impl 时适用）。
+    //   与 `recordMethodIface_` **分开存**（后者语义 =「本模块声明了 impl 方法体」，
+    //   ifaceAdapterCppName / genRecordToViewIIFE / 适配器生成守卫都靠它判「适配器在本模块」）。
+    //   键归一与 interfaceImplementations_ 同构：`alias::recordKey` / 裸 `recordKey`。
+    //   值 = 方法名 → 接口名（依赖模块 implInterface 原文；依赖模块自己的接口是裸名）。
+    std::map<std::string, std::map<std::string, std::string>> importedImplMethodIface_;
+    // bug-210：跨模块 impl 方法在**依赖模块适配器**里确实声明过 `Impl` 的键（`recKey + "." + method`）。
+    //   判据与模块 A 的适配器生成同源（ifaceMethodHasAdapterImpl）；不并进 adapterImplDeclared_
+    //   以免污染本模块的「适配器声明」查询面。
+    std::set<std::string> importedImplAdapters_;
+    // bug-210：收集导入模块 impl 方法的直调分派数据（须在 allIfaces_ 装填之后调用：
+    //   判据 ifaceMethodHasAdapterImpl 要读 allIfaces_）。
+    void collectImportedImplAdapters();
+    // bug-210：跨模块 impl 方法适配器的 C++ 全名（`<record 的模块 ns>::<Rec><Iface>`）。
+    [[nodiscard]] std::string importedImplAdapterCppName(const std::string& recordKey,
+                                                         const std::string& ifaceName) const;
     // bug-159：把导入模块导出表里的「函数接口形参表」（`ModuleExports::funcIfaceParams`）
     // 并入 `fnInterfaceParams_` —— 跨模块调用点据此把 record 实参装箱成接口视图。
     // 必须走导出表（跨模块信息只能经 ModuleExports）；本模块同名函数优先，不同步其它表。

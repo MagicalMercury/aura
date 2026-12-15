@@ -100,6 +100,34 @@ TEST(CodeGen, SpawnMultiParamSyncMaxNoGet) {
 }
 
 // ============================================================
+// bug-206（批 G）：block-form spawn 协程的 GC 形参必须**在协程帧内根化**。
+//   形参是协程帧（C++ 堆）成员，挂起期间 GC 不扫描 C++ 堆；修前只有 `_rf.add(&IIFE 局部)`
+//   （挂起时已摘除）不是形参的根 ⇒ `chan_cap_full` + `gc_force()` 0xC0000005。
+//   修法：lambda 体首段 `_rf_N.add((GcObject**)&<形参>)` 就地根（地址 = 协程帧成员，
+//   GC 搬运回写该成员）——形参名/body 写法不变（既有 spawn 断言保持）。
+// ============================================================
+TEST(CodeGen, SpawnCoroutineParamsRootedInPlace) {
+    Aura::DiagnosticEngine diag;
+    auto unit = compileSource(
+        "fun main(io: Io) {"
+        " let ch: channel<int> = channel(1)"
+        " sync {"
+        "   spawn (ch: channel<int>, n: int) {"
+        "     ch.send(n); ch.close()"
+        "   }(ch, 3)"
+        " } }",
+        diag);
+    EXPECT_FALSE(diag.hasErrors());
+    // GC 形参 ch：形参自身地址登记进 spawn 协程帧 RootFrame（就地根）
+    EXPECT_CONTAINS(unit.impl, ".add((aura_rt::GcObject**)&ch);");
+    // 非 GC 形参 n 不得被当 GC 根登记
+    EXPECT_NOT_CONTAINS(unit.impl, "(aura_rt::GcObject**)&n)");
+    // 形参仍是裸指针用法（不改名、不 .get()）
+    EXPECT_CONTAINS(unit.impl, "->send(");
+    EXPECT_NOT_CONTAINS(unit.impl, "ch.get()->send(");
+}
+
+// ============================================================
 // bug-10（2026-08-31）：sync thread 内 spawn 显式实参被静默忽略
 // 根因：genSpawnAsThread 捕获列表只按参数名生成（不读 stmt.args）→ 实参被丢弃 / 坏 C++ /
 //       外层同名静默绑错。修复：显式实参按位置 init-capture——

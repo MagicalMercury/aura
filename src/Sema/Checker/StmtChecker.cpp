@@ -177,9 +177,14 @@ void SemAnalyzer::checkLetDecl(const LetDecl& decl) {
     // None 不能作为独立变量类型
     if (rejectStandaloneNone(decl, decl.type.get())) return;
 
-    // 先注册占位符号（若有类型标注则用标注类型，否则暂设 error），
-    // 使递归闭包能引用自身（如 let fact: fun(int)->int = fun(n) { return n * fact(n-1) }）
-    {
+    // bug-208：占位符号**只在初始化器是闭包字面量（FunExpr）时**提前注册。
+    //   占位符的唯一用途是「递归闭包自引用」（`let fact: fun(int)->int = fun(n) { ... fact(n-1) }`）。
+    //   普通表达式若也提前 define，嵌套块里 `let x = x + 1`（初始化器引用**外层**同名绑定）
+    //   的 x 会命中刚定义的本层占位符（ErrorSemType / 未初始化标注类型）而不是外层 x ⇒
+    //   报「无法推断」或读到未初始化自身。非闭包初始化器改为推断完再 define（见函数尾）。
+    const bool selfRefClosure = decl.initializer
+        && dynamic_cast<const FunExpr*>(decl.initializer.get()) != nullptr;
+    if (selfRefClosure) {
         Symbol placeholder;
         placeholder.kind = SymKind::Variable;
         placeholder.name = decl.name;
@@ -288,17 +293,32 @@ void SemAnalyzer::checkLetDecl(const LetDecl& decl) {
     typeStore_.push_back(inferredType->clone());
     const_cast<LetDecl&>(decl).inferredType = typeStore_.back().get();
     // 更新符号类型为推断后的精确类型
-    auto* sym = symtab_.lookup(decl.name);
-    if (sym) {
-        sym->type = inferredType->clone();
-        // 标注初始值表达式类型，传播 canonicalName 到嵌套记录
-        if (decl.initializer) {
-            propagateCanonicalName(*decl.initializer, sym->type.get());
-            // enum 深只读传播（§4.4-⑥）：初始值来源是 enum 变体值（含 `p.inventory` 这类
-            // 从 enum 值出发的取字段）⇒ 该绑定标记 readOnly。别名逃逸（let q = p.inventory）
-            // 通过在【根 Identifier】上判定而自动覆盖
-            if (enumValueRootOf(decl.initializer.get())) sym->readOnly = true;
+    Symbol* sym = nullptr;
+    if (selfRefClosure) {
+        // 闭包字面量：占位符已在推断前注册（递归自引用），类型补成推断后的精确类型
+        sym = symtab_.lookup(decl.name);
+        if (sym) sym->type = inferredType->clone();
+    } else {
+        // bug-208：普通初始化器**推断完再定义**本层绑定（推断时同名 `x` 已解析到外层绑定，
+        // 不再命中自己）；同作用域重声明仍由 define 返回 false 报 bug-177/182 文案。
+        Symbol s;
+        s.kind = SymKind::Variable;
+        s.name = decl.name;
+        s.type = inferredType->clone();
+        if (symtab_.define(std::move(s))) {
+            sym = symtab_.lookup(decl.name);
+        } else {
+            error(decl, "duplicate declaration of '" + decl.name
+                  + "' in the same scope; rename one of them");
         }
+    }
+    if (sym && decl.initializer) {
+        // 标注初始值表达式类型，传播 canonicalName 到嵌套记录
+        propagateCanonicalName(*decl.initializer, sym->type.get());
+        // enum 深只读传播（§4.4-⑥）：初始值来源是 enum 变体值（含 `p.inventory` 这类
+        // 从 enum 值出发的取字段）⇒ 该绑定标记 readOnly。别名逃逸（let q = p.inventory）
+        // 通过在【根 Identifier】上判定而自动覆盖
+        if (enumValueRootOf(decl.initializer.get())) sym->readOnly = true;
     }
 }    
 

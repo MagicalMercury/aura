@@ -78,6 +78,8 @@ void IoCompletionPort::stop() {
 // ──────────── IoAwaitable ────────────
 
 void IoAwaitable::await_suspend(std::coroutine_handle<> cont) {
+    // bug-205：缓冲指针在发起 I/O 时从 target 现取（不存裸 data()，避免跨挂起悬垂）。
+    void* buffer = target ? target->data() : nullptr;
     // feature-18 C-1（探针 5b）：**先**发起 I/O 并判定失败，**再**注册恢复回调。
     // 原形态「先 registerCallback 再 ReadFile，失败即抛」⇒ 排程已存在却又抛异常
     // ⇒ 陈旧 resume（错位恢复 / callback 常驻泄漏）。

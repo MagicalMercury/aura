@@ -43,6 +43,16 @@ std::unique_ptr<SemType> SemAnalyzer::semTypeFromBuiltinParam(
         if (dynamic_cast<const ErrorSemType*>(elem.get())) return nullptr;
         return elem;
     }
+    // bug-213：BuiltinRegistry 的列表形参 typeName 形如 "[Any]"（typeExprToName 的
+    // ListType 拼法）——必须递归解析成 ListSemType，否则 `[Any]` 解析失败为 nullptr
+    // ⇒ 实参拿不到期望类型、空列表 `[]` 退化成 List<Error> 泄漏到 CodeGen。
+    if (typeName.size() >= 2 && typeName.front() == '[' && typeName.back() == ']') {
+        auto elem = semTypeFromBuiltinParam(typeName.substr(1, typeName.size() - 2), objType);
+        if (!elem) return nullptr;
+        auto lt = std::make_unique<ListSemType>();
+        lt->elementType = std::move(elem);
+        return lt;
+    }
     auto named = semTypeFromAuraName(typeName);
     if (dynamic_cast<const ErrorSemType*>(named.get())) return nullptr;
     return named;

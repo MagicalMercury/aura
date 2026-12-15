@@ -3,7 +3,7 @@ type: bug_report
 module: runtime/builtin/io.cpp + runtime/win_iocp.h
 sub_module: `Io::read_file` 的 IOCP 挂起期间 `GcString* result` 无根 + `IoAwaitable::buffer` 指向 GC 对象内部
 status:
-  - pending_fix
+  - fixed
 severity:
   - medium
 discover_date: 2026-12-14
@@ -18,7 +18,7 @@ tags:
   - root
 ---
 
-# [ ] bug-205 —— IOCP 读文件挂起期间 `GcString* result` 无根 + `buffer` 指向 GC 对象内部
+# [x] bug-205 —— IOCP 读文件挂起期间 `GcString* result` 无根 + `buffer` 指向 GC 对象内部
 
 > **一句话摘要**：`Io::read_file` 里 `GcString* result = GcString::make_with_capacity(...)`
 > 是普通局部（runtime 手写协程，**不是 CodeGen 生成的**，没有 `_rf_N` 帧根表），
@@ -81,3 +81,59 @@ result->length = static_cast<int32_t>(bytesRead);                        // :150
 - `runtime/win_iocp.cpp:58` `callbacks_`（`std::function`）：回调对象自身无 GC 指针问题，
   但**其绑定的 `IoAwaitable*` 指向的 `buffer` 就是本条**。
 - `runtime/coro_snapshot.h:40` `Snapshot`：**安全**（`Frame` 是逻辑栈元信息，无 GC 指针）。
+
+## 8. 修复记录（批 G，2026-12-15）
+
+### 8.1 复现（runtime 级实测；Aura 级并发 GC 被 bug-218 挡住）
+
+- 尝试 Aura 级探针：`sync { spawn (io: Io) { let r = io.read_file(p) ... } }` ⇒ 30s
+  `sync: deadlock detected`（**独立既有缺陷 bug-218**：sync wait_all 的 yield 循环让 `ready_` 恒非空，
+  `EventLoop::run` 的 `if (ready_.empty()) processIocp()` 永不执行，spawn 任务里的异步 IO 不完成）。
+  main 直接 `io.read_file(p)` 正常（无并发方）。
+- 改用 C++ runtime 级探针（`scripts/_tmp/b27/b205/probe_io.cpp`，直接链接 `build/runtime/libaura_rt.a`）：
+  `Io::read_file` 协程由 `run_event_loop` 驱动，另起一个已 `registerThread` 的 OS 线程循环
+  `GcString::make(...)` 制造垃圾 + `gc_force_major()`（每 1ms 一轮）；主协程反复 `co_await io.read_file`
+  大文件（2MB）并每次校验 `length` 与内容。
+  - **修前实测**：第 0 次打印 `len=2097152 head=01234567` 后进程崩溃 **rc=-1073741819（0xC0000005）**，
+    无 `probe done`（挂起窗口内 result 无根被 major GC 回收/撞写）。
+  - 小文件探针 `probe_io_small.cpp`（80B，非 LOS、可被 compact 搬运）同样用于修后回归。
+
+### 8.2 改动
+
+| 文件:行 | 改动 |
+| :-- | :-- |
+| `runtime/builtin/io.cpp:162-182`（`Io::read_file` `_WIN32` 分支） | ① `result` 改 `GcRootHandle<GcString*> result(resultRaw, GcRootScope::Global)`（Global：协程挂起/恢复可跨线程）；后续 `result.get()->length` / `data()` / `co_return result.get()` 全部经句柄取最新地址。② 新增 `GcCompactSuspendGuard keepIoBufferStable;` 跨整个 `co_await` 挂起窗口：禁 compact（mark-sweep 照常；result 有根不会被回收），保证内核在 `ReadFile` 完成前拿到的地址不被搬移。③ `IoAwaitable{hFile, result.get(), totalSize}`（不再传 `result->data()`）。 |
+| `runtime/win_iocp.h:49-67` | `IoAwaitable` 成员 `void* buffer` → `GcString* target`（前向声明 `struct GcString;`）；注释说明数据内联在可搬移对象里，不能跨挂起存 `data()`。 |
+| `runtime/win_iocp.cpp:80-84` | `await_suspend` 首行现取 `void* buffer = target ? target->data() : nullptr;` 再 `ReadFile(hFile, buffer, ...)`；其余（C-1 错误先抛、snapshot、回调注册）不动。 |
+
+### 8.3 为什么还要 `GcCompactSuspendGuard`
+
+- 笔记原方向（根化 + `IoAwaitable` 持 `GcString*` 现取 data()）解决「result 被回收」与「awaitable 存内部裸指针」；
+  但 `ReadFile` 一经发起，内核写入的地址就固定了。`GcString::data()` 是 `this+1`（内联于 GC 对象），
+  若挂起期间发生 compact（小对象；大文件进 LOS 不搬），内核会写到旧地址 ⇒ 脏数据/UAF。
+  故在挂起窗口加 `GcCompactSuspendGuard`（现有 runtime 先例：array 扩容/iterator 窗口），
+  把 compact 延迟到读完成后（alloc.cpp 会补执行）。**不降级**：根 + 缓冲稳定双保险。
+
+### 8.4 验收（探针实跑，`scripts/_tmp/b27/b205/`）
+
+| 探针 | 场景 | 修前 | 修后 |
+| :-- | :-- | :-- | :-- |
+| `probe_io.exe`（`probe_io.cpp`，2MB × 305 次读 + GC 线程 5 轮 major GC/alloc 垃圾） | read_file 在途并发 GC | 第 0 次后 **0xC0000005**（rc=-1073741819） | `len=2097152 head=01234567` / `gcRounds reached at i=305` / `probe done` / `gc rounds=5` / `probe exit`，**rc=0**，305 次读的长度与内容校验全过 |
+| `probe_io_small.exe`（`probe_io_small.cpp`，80B × 656 次读 + 5 轮 GC） | 小文件（可 compact 页）在途并发 GC | （同类面；未单测修前） | `reads=656` / `probe done` / `gc rounds=5`，**rc=0**，长度/内容校验全过 |
+| `b27/b205/b205d.aura`（Aura main 直接 `io.read_file`） | 正常路径 | `read len=80` / `head=Aura-IOC` / `done` rc=0 | 不变 rc=0（重编后复跑） |
+| `b27/b205/b205c.aura` / `b205a.aura` | sync 内 spawn 异步 read_file | 死锁 30s（bug-218） | 仍死锁（bug-218 另案，见 §8.6） |
+
+### 8.5 filter
+
+`RtIo` 5/0；整类 `aura_tests_rt.exe` **159/0**。未跑全量 `aura_tests` / md5 / `used`（Lead 跑）。
+（本次未新增单测：bug-205 是跨线程事件循环的时序竞态，runtime 单测框架无「驱动 EventLoop + 并发 GC 线程」
+的确定性载体；证据以 `probe_io*.cpp` 探针 A/B 留存，可按 Lead 裁定后续补测试基建。）
+
+### 8.6 遗留
+
+- **bug-218**（新登记）：`sync` 内 `spawn` 任务做异步 IO 时 `wait_all` yield 循环饿死 `processIocp` ⇒ 30s 死锁
+  （`scripts/_tmp/b27/b205/b205c.aura` 可复现）；正是本条 Aura 级探针被挡的原因，未在本条顺手改事件循环（独立面、涉及 bug-144 契约）。
+- 非 `_WIN32` 阻塞回退分支未改（无挂起窗口）。`IoAwaitable` 现仅 io.cpp 一处使用（grep 证据：win_iocp.h/.cpp + io.cpp）。
+
+---
+**当前状态**：`2026-12-15` 已修（批 G，待 Lead 复核/提交）

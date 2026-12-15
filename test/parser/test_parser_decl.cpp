@@ -420,6 +420,22 @@ TEST(ParserDecl, MethodImplInterfaceGeneric) {
     EXPECT_EQ(md->implTypeArgs.size(), (size_t)1);
 }
 
+// bug-209（批 G）：别名 import 的接口名用于 impl 声明 —— `impl lib.Shape`
+//   修前 impl 后只 consume 一个 Identifier ⇒ `expected ')' after receiver (got ".")`；
+//   修后按类型位置同款点号链解析，规范形态 = 源码限定名 `lib.Shape`（与 Sema
+//   InterfaceSemType::name / importExports 的 alias + "." + name 同构）。
+TEST(ParserDecl, MethodImplInterfaceQualified) {
+    DiagnosticEngine diag;
+    auto prog = parseSource(
+        "fun (self LSq impl lib.Shape) area() -> int { return 0 }", diag);
+    ASSERT_TRUE(prog != nullptr);
+    EXPECT_FALSE(diag.hasErrors());
+    auto* md = as<MethodDecl>(declAt(*prog, 0));
+    ASSERT_TRUE(md != nullptr);
+    EXPECT_EQ(md->implInterface, "lib.Shape");
+    EXPECT_EQ(md->implTypeArgs.size(), (size_t)0);
+}
+
 TEST(ParserDecl, MethodGenericReceiver) {
     DiagnosticEngine diag;
     auto prog = parseSource("fun (self Stack<T>) push(x: T) { }", diag);

@@ -3,7 +3,7 @@ type: bug_report
 module: src/Sema（内置模块函数实参推断未传期望形参类型）
 sub_module: 内置模块函数（如 reflect.call/invoke）实参传空列表字面量 `[]` ⇒ Sema 放行 ErrorSemType 泄漏到 CodeGen（`unresolved 'error_type'`）
 status:
-  - pending_fix
+  - fixed
 severity:
   - medium
 discover_date: 2026-12-15
@@ -19,7 +19,7 @@ tags:
   - error-type-leak
 ---
 
-# [ ] bug-213 —— 内置模块函数实参传空列表字面量 `[]`：Sema 放行 ErrorSemType 泄漏到 CodeGen
+# [x] bug-213 —— 内置模块函数实参传空列表字面量 `[]`：Sema 放行 ErrorSemType 泄漏到 CodeGen
 
 > **一句话摘要**：`reflect.call("", "target", [])`（空列表字面量直接作 `[Any]` 形参实参）
 > ⇒ Sema 零诊断，CodeGen 报 `unresolved 'error_type' reached code generation (missing Sema
@@ -95,10 +95,10 @@ tags:
 
 ## 6. 回归验证清单（Regression Checklist）
 
-- [ ] `scripts/_tmp/b26/f1f.aura` 报干净 Sema 诊断、不到 CodeGen
-- [ ] `scripts/_tmp/b26/f1e.aura` 仍输出 `0`；`f1g.aura` 编译通过
-- [ ] `ReflectRuntime` / `CompileTimeReflect` / `CodeGen` / `CodeGenCrossModule` 全绿
-- [ ] `reflect.call` 自由函数（F1，f1a）与 `path.*` 等内置模块调用不回归
+- [x] `scripts/_tmp/b26/f1f.aura` 不再泄漏 ErrorSemType：空列表从形参 `[Any]` 定型 ⇒ **编译通过**（修前 CodeGen `unresolved 'error_type'`；⚠️ 与简报「报干净 Sema 诊断」的偏差见 §8.5）
+- [x] `scripts/_tmp/b26/f1e.aura` 仍输出 `0`；`f1g.aura` 编译通过（运行期 `symbol not found: .missing`，与 f1f 现行为一致）
+- [x] `ReflectRuntime` 6/0 / `CompileTimeReflect` 8/0 / `CodeGen` 377/0 / `CodeGenCrossModule` 34/0 / 整类 `aura_tests_codegen.exe` 544/0 / `SemaModules` 22/0
+- [x] `reflect.call` 自由函数（F1，f1a 输出 `call_free_empty=7/call_free_main=7/call_method=25`）；f1b/f1d 仍运行期 `symbol not found`（F1 预期）与 `path.*` 等内置模块调用不回归
 
 ## 7. 附加资源与产物
 
@@ -106,5 +106,48 @@ tags:
   - `f1f.aura`（空列表直接作 `[Any]` 实参）/ `f1g.aura`（带标注变量绕过）/ `f1e.aura`（用户函数对照）
 - **来源**：批 F1 探针补测
 
+## 8. 修复记录（批 G，2026-12-15）
+
+### 8.1 改动
+
+| 文件:行 | 改动 |
+| :-- | :-- |
+| `src/Sema/Checker/CallInfer.cpp:679-744`（内置模块函数分支） | 用 `listFunctions(fqName)` 收集按实参数适配的**全部重载候选**（`path.join` 有 `(Path,string)`/`(Path,Path)` 两个同元数重载 ⇒ 不能只按 `findFunction` 的第一个候选；照 bug-162 方法面「存在某候选全部可赋值」）。实参推断改传首候选形参 SemType 作 expected；随后逐候选用 `isAssignable` 校验，全不通过时报 `argument type mismatch: expected 'X', got 'Y'`（与 `checkCallArgs`/bug-162 同文案同判据）。 |
+| `src/Sema/CanonicalPropagation.cpp:34-58`（`semTypeFromBuiltinParam`） | 增加 `[X]` 列表形参 typeName 的递归解析（BuiltinRegistry 的 `typeExprToName` 把 `ListType` 拼成 `[Any]`）：解析成 `ListSemType{elem}`，解析失败仍返回 nullptr（该位跳过期望/校验）。 |
+| 单测 `test/codegen/test_codegen_cross_module_family.cpp`（`CodeGenCrossModule`） | 新增 `BuiltinModuleFnEmptyListArgTyped`：`reflect.call("", "missing", [])` 经 `compileSource` 无诊断、产物无 `error_type`（修前 CodeGen 硬报）。 |
+| 单测 `test/sema/test_sema_modules.cpp`（`SemaModules`） | 新增 `BuiltinModuleFnArgTypeMismatchRejected`：`reflect.call(..., "not-a-list")` 报 `argument type mismatch: expected '[Any]', got 'string'`。 |
+
+### 8.2 行为/语义说明
+
+- **空列表不再泄漏 Error**：`[]` 的期望类型来自形参 `[Any]`（经 `semTypeFromAuraName`/递归解析成 `ListSemType{AnySemType}`），
+  与用户函数 `g(xs: [Any])` + `g([])`（f1e）及带标注变量 `let xs: [Any] = []`（f1g）**同口径**。
+- **重载感知**：`path.join(a, b)`（两个 Path）与 `path.join("x","y")`（两个 string）、`path.join(p, "docs")` 都通过；
+  `path.new(123)` 这类内置具体类型（`Path` 等 `GenericSemType` 空 resolvedName）本就宽松放行，不在本修复的收紧范围（避免误伤历史宽松语义）。
+- **throw 检查**沿用原 `checkThrowsContext`（首候选 throws，`reflect.collect/...` 的 throws 一致）。
+
+### 8.3 验收（探针实跑，`scripts/_tmp/b27/f213/`）
+
+| 探针 | 场景 | 修前 | 修后 |
+| :-- | :-- | :-- | :-- |
+| `b26/f1f.aura` | `reflect.call("", "missing", [])` | CodeGen `unresolved 'error_type' reached code generation`（编译失败） | **编译通过**（产物 `reflect::call(_a0_0,_a0_1,_a0_2)`，无 `error_type`）；运行期 `[TypeError] reflect.call: symbol not found: .missing`（与 f1g 一致） |
+| `b26/f1e.aura` | 用户函数 `g([])` | 输出 `0` rc=0 | 输出 `0` rc=0 |
+| `b26/f1g.aura` | `let xs: [Any] = []` 再传 | 编译通过；运行期 symbol not found | 不变 |
+| `f213/b213_mismatch.aura` | `reflect.call(..., "not-a-list")` | 无诊断（漏到 CodeGen/g++） | `error: argument type mismatch: expected '[Any]', got 'string'`（rc=1） |
+| `f213/b213_mismatch2.aura` | `reflect.call(..., 5)` | 无诊断 | `argument type mismatch: expected '[Any]', got 'int'`（rc=1） |
+| `f213/b213_pathjoin.aura` | `path.join(a,b)` / `(a,"docs")` / `("x","y")` | `/b \| /a\docs \| x\y` rc=0 | 不变（`/b \| /a\docs \| x\y` rc=0） |
+
+### 8.4 filter
+
+`SemaModules` 22/0、`CodeGenCrossModule` 34/0、`CodeGen` 377/0、`aura_tests_codegen.exe` 544/0、
+`ReflectRuntime` 6/0、`CompileTimeReflect` 8/0；F1 探针 f1a 输出 `call_free_empty=7/call_free_main=7/call_method=25`，
+f1b/f1d 仍运行期 `symbol not found`（F1 预期）。测试总数 2160 → **2162**（+2 本项单测）。未跑全量/md5/used（Lead 跑）。
+
+### 8.5 与简报判据的偏差（⚠️ 请 Lead 知悉/裁定）
+
+- 简报判据写「`f1f.aura` 报干净 Sema 诊断（不到 CodeGen）」；按笔记 §5 的修法方向（给实参推断**传期望形参类型**）后，
+  `[]` 在 `[Any]` 期望下可正常定型为 `[Any]`（与用户函数 `g([])`、f1g 同语义）⇒ **不再报错而是编译通过**，
+  运行期才报 `reflect.call: symbol not found: .missing`（f1f 本来就调用不存在的符号，f1g 同样如此）。
+- 若 Lead 希望 `[]` 直接作内置模块 `[Any]` 实参仍报 Sema 错，需要另行裁定（会与用户函数 `g([])` 语义不一致）；本鲸鱼娘未擅自造第二套判据。
+
 ---
-**当前状态**：`2026-12-15` 登记（pending_fix；待 Lead 裁定是否另立项/并入后续批）
+**当前状态**：`2026-12-15` 已修（批 G，待 Lead 复核/提交）
