@@ -1116,6 +1116,27 @@ ld: undefined reference to `Circ::area()'
 **md5 备注**：与批 E 一致（12 项漂移 + p7_s4_w16 6 项 MISSING）；F3 的 float 字面量发射变更未引入新漂移。
 **遗留（未排批）**：bug-204/205/206/207/208/209/210/213（pending）—— 见 GitHub #23-#27/#26/#27 等；批 E 的 bug-209/210 亦待排。本轮 plan 的 A–F 六批已全部完成。
 
+---
+
+## 16. 批 G 实施记录（2026-12-15，commit `0f2e4d3`）
+
+> 收尾剩余 8 个 pending bug 全绿：`aura_tests` **2173/2173/0**（2158→2173，+15 单测）、`used/1-6` **6/6**、md5 `pass=4 fail=18`（12 已知漂移 + p7_s4_w16 6 MISSING，同批 F）。
+
+| bug | 实际落点 | 偏差 / 说明 |
+| :-- | :-- | :-- |
+| 207（high） | `CodeGen.cpp:587-595`：别名 import 的 `namespace <alias> = …` 同时写入 `header`（include 块 + `#pragma once` 后、模块命名空间前）；非别名 header 零变化。+2 单测（`CodeGenCrossModule`） | 别名探针输出实测 `6`（笔记旧写 4 已改）；`test_codegen_meta` 头前缀断言未动 |
+| 213（medium） | `CallInfer.cpp:679-744`（内置模块函数分支：`listFunctions` 全候选 + 实参推断传首候选形参 expected + 逐候选 `isAssignable` 校验）+ `CanonicalPropagation.cpp:34-58`（`semTypeFromBuiltinParam` 补 `[X]` 递归解析）；+2 单测 | 简报原判据「f1f 报 Sema 错」写窄了：按笔记方向 `[]` 在 `[Any]` 期望下正常定型（与 `g([])` 同语义）⇒ f1f 编译通过、运行期 symbol not found；Lead 裁定以 worker 为准 |
+| 208（medium） | `StmtChecker.cpp:180-202/:296-324`：仅初始化器是 `FunExpr` 时提前 define 占位符；普通表达式推断后再 define。+2 单测 | 探针：d1a 通过、b208a `2/1`、b208b 标注 `15/10`、b208c 递归闭包 `fact5=120`、b208d 同层重声明仍 duplicate |
+| 209（medium） | `DeclParser.cpp:1042-1052`（`impl` 接口名 `Identifier ('.' Identifier)*`）；`SemAnalyzer.h:823-851`（`hasIface` 限定名三路对齐，保住本地 `Shape` ≠ `lib.Shape`）；`CodeGen.cpp:315-329`（`ifaceAdapterCppName` 剥模块段）+ `:985-1025`（导入接口适配器按 alias 匹配导出表 + 克隆限定 `name`）；+2 单测 | `e1y_alias` 实跑 `1/2/13`；本地/非别名产物逐字节零漂移；两处边界登记 **bug-215** |
+| 210（high） | `CodeGen.h:2234-2249`（新增 `importedImplMethodIface_`/`importedImplAdapters_`/`collectImportedImplAdapters`/`importedImplAdapterCppName`）；`CodeGen.cpp:437-483/:786-788`（按 `ifaceMethodHasAdapterImpl` 登记导入 impl 适配器）；`ExprMethodCall.cpp:1186-1198`（本模块未命中补查导入表 → `Adapter::methodImpl`）；+2 单测 | 确认是 bug-171 单轨回归面（数据源缺口）；不并进 `recordMethodIface_`（保住本模块语义）；e2a/e2b `direct=Pt(7)`、e2c/d/e 不变；方法值形态仍失败 → **bug-216** pending |
+| 206（medium） | `StmtSpawn.cpp:40-73/:136-141`：block-form spawn 形参分类（GC 指针/接口视图/Any）+ 在 lambda 体 `RootFrame _rf_N` 后 `_rf_N.add((GcObject**)&param)` 就地根；+1 单测 | 先试 `FrameSlot+_raw` 使 3 条旧断言（锁「形参是裸指针不 .get()」）转红 → 改就地根、**既有断言零改动**；`chan_cap_full` 修后 rc=0；新登记 **bug-217**（spawn 接口视图形参 + `Any` 方法集）pending |
+| 205（medium） | `runtime/builtin/io.cpp:162-182`（`read_file` result `GcRootHandle` Global + `GcCompactSuspendGuard` 跨 `co_await` + `IoAwaitable{hFile, result.get(), totalSize}`）；`win_iocp.h:49-67`（`void* buffer` → `GcString* target`）；`win_iocp.cpp:80-84`（`await_suspend` 现取 `data()`） | 无新单测（跨线程事件循环竞态无确定性载体；C++ A/B 探针 2MB×305 次+5 轮 major GC / 80B×656 次可 compact 全过作为证据，Lead 已接受）；新登记 **bug-218**（`sync` 内 spawn 异步 IO 死锁）pending |
+| 204（medium） | `thread_channel.h` 单文件 route 2：`Inner` 只留 mutex/cv + head/len/cap/closed 整数；元素区上提 `ThreadChannel<T>::buf_`（`_desc` ptrField=1）复用 `channel.h` 的 `ChannelBuf<T>`（环形，`max(cap,1)`，写屏障）；`make_thread_channel` 根化 ch + 分配 buf；send 等待期根化形参、receive 解锁后才 alloc + 根化出槽值；`is_done = closed && len==0`；新 `test/rt/test_thread_channel_gc.cpp` +4 单测 | 复用而非抄写 `ChannelBuf<T>`（`channel.h` 零改动）；额外加固（等待期根化/解锁后 alloc）属「元素经 GC 仍安全」同族、API 语义不变；C++ A/B 探针 `alive=3/3` PASS；Aura 端到端 `sync.Channel` 与 `sync thread` 均过。**观察（未立条目）**：`optional.h` 的 `make_optional(T v)` 按值形参在 alloc 期间不随 compact 更新（全仓通用型态，本条 receive 已绕开） |
+
+**新登记（pending）**：bug-215（限定接口名边界：适配器名撞车 / where 约束未归一）、bug-216（跨模块 impl 方法值链接失败）、bug-217（spawn 接口视图形参 + Any 方法集）、bug-218（sync wait_all 饿死 IOCP）。
+**测试总数**：2158 → **2173**（+15）。**md5**：与批 F 一致（12 漂移 + 6 MISSING）。
+
+
 
 
 
