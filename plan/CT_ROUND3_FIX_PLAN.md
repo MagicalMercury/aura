@@ -1094,6 +1094,29 @@ ld: undefined reference to `Circ::area()'
 **md5 备注**：p7_s4_w16 的 6 个产物本轮 **MISSING**（源 `scripts/f21_p7_s4_w16_main.aura` 不在盘上、auc rc=0）—— 与 E 批无关，属验证源缺失，需要时需重建该探针或从基线移除。
 **遗留**：① bug-209/bug-210 待排批；② 跨模块 enum 适配器（若将来要支持 `impl`）需 feature 级设计；③ 接口自由泛型真支持属 feature 级（方案 ①/②）。
 
+---
+
+## 15. 批 F 实施记录（2026-12-15，commit `aa4b89c`）
+
+> 全绿：`aura_tests` **2158/2158/0**（2125→2158，+33 新单测）、`used/1-6` **6/6**、md5 `pass=4 fail=18`（12 项已知漂移 + p7_s4_w16 的 6 个产物源缺失 MISSING；F3 改 float 字面量发射未新增漂移）。
+
+| 项 | 实际落点 | 偏差 / 裁定 |
+| :-- | :-- | :-- |
+| **F1**（8.9） | `runtime/builtin/reflect.cpp:294-325`：保留 `owner+"."+member` 精确匹配；未命中且 owner 为空/`"main"` ⇒ 回退 `kind==Fn && owner==nullptr` 裸名自由函数；其它 owner 不裸回退。`test/rt/test_reflect.cpp` +2 单测 | 走裸名回退（不存模块名别名）；连带登记 **bug-213**（内置模块函数 `[]` 实参 → error_type，pending 另案） |
+| **F2**（8.10） | `src/Module/ExpandConst.cpp:640-651/:766-791/:806-819`：walk 前快照注解器名（本文件 + 直接依赖）；`expandDeclPrefixes` 的 `!ce` 分支命中注解器 ⇒ 原文案追加 `; did you mean '#Noop()'? (annotators must be written with parentheses, even with no arguments)`；`test/compile_time/test_annotator.cpp` +1 | 保留旧文案前缀兼容既有断言；跨模块只扫直接依赖 |
+| **F3**（9.6） | `runtime/builtin/string.cpp`（`formatDoubleShortest`：to_chars 最短往返 + `%.17g` 回退；`from(double)`/`append(double)` 共用）+ `src/CodeGen/ExprGen.cpp:19-42/:412-415`（同源 `formatDoubleShortest`；`genFloatLiteral` 改用它，`DeclEnum.cpp:251` 经 `genFloatLiteral` 自动覆盖）；**bug-214 并入**（float 字面量不再被 `to_string` 截断；isfinite 且无 `.`/`e`/`E` 补 `.0` 防 `1.0/3.0` 变整数除）；`test/rt/test_string_float_format.cpp` +4；`READMEs/03-types.md` §3.1、`builtins/builtin.aurai` 注释 | 断言 `test_codegen_optional_union.cpp:1033/1048` 按批准改为 `c = 7.0;`（落地比原批 `7;` 更对：浮点字面量必须合法）；bug-214 笔记 `fixed`；探针 f3a 12/12 往返。**md5 未新增漂移** |
+| **F4**（9.7） | `src/Lexer.cpp` `scanString`：未知转义 ⇒ Error `unknown escape sequence '\q'`（扫到闭合再返回，防级联）；EOF 前未闭合 / `\` 后 EOF ⇒ `unterminated string literal`；`src/Parser/{Parser.cpp,Parser.h,ExprParser.cpp,StmtParser.cpp}` 关联修复（`synchronize()` Eof 越界崩溃、Error token 用自身位置、EOF 级联抑制 `suppressFollowupErrors_`）；lexer 2 处旧断言按批准改 + 新增 3 用例；`READMEs/02-lexical.md` §2.3 补 `\r` 与报错说明 | 关联 Parser 改动保留（新 Error token 暴露的既有不变量缺口）；全仓扫描无既有源码依赖非法转义 |
+| **F5**（9.8）+ bug-201/202 | `src/Sema/{SemAnalyzer.h, StmtFlow.cpp, ExprInferMisc.cpp, BodyChecker.cpp, StmtSync.cpp}`（spawn 体内 `throw`/`!` 补三条出路 help；`tryEntrySyncDepth_` + `spawnInsideDeadTry` 拒「try 包 spawn」）；`src/Diag/DiagnosticEngine.cpp`（多行 help 缩进）；`src/CodeGen/{CodeGen.h, ExprAccess.cpp, ExprCall.cpp, ExprMethodCall.cpp}`（`forceCoroAwaitOnErrorProp_`：sync 内 `coro()!` 立即 co_await）；`test/sema/test_sema_spawn.cpp` +8、`test_codegen_coro.cpp` +1；`READMEs/11-concurrency.md` 刷真实 help 示例 + bug-201 说明 | 裁定：文案保留 `'throw' used in non-throwing function`（只加 help，兼容 `test_sema_functions.cpp:118/:140`）；bug-201 判据取「无 sync/spawn 任务边界」（`try{if c{spawn}}` 也拒）；bug-201/202 笔记 `fixed` |
+| **F6**（9.12） | `src/Sema/Checker/CallInfer.cpp`（`stringifiable` 放行 `EnumSemType`）；`src/CodeGen/ExprCall.cpp`（`str` 的 enum 分支：无捕获 lambda 按 `_tag` `switch` ⇒ `intern_string(原变体名)`；`enumCppShellName` 单源跨模块；实参含 `co_await` 先 hoist 到语句级 `_estrnN`）；`test/sema/test_sema_enum.cpp` +2、`test_codegen_enum.cpp` +3（含 co_await hoist 回归）；`READMEs/03-types.md` §3.2 | 裸变体名（`str(Color.Red)`⇒`"Red"`，与 match 裸名一致）；不依赖用户 `impl Stringer`；关键字变体 `_Tag::class_`+`"class"`；调用点内联 lambda（不给 enum 发头文件 helper，md5 少漂） |
+| **F7**（9.13） | `runtime/builtin/string.cpp`（`string_to_int`/`string_to_float` 两侧 trim；错误文案用原输入；inf/nan 在 trim 后判）；`builtins/builtin.aurai` 注释；`test/rt/test_string_parse.cpp` +4 | 对齐 Python 3；空白-only 仍 ValueError 且文案保留原输入 |
+| **F8**（BUG-C） | `src/CompileTime/Evaluator.cpp`（`evalMetaMember`：`#reflect.metadata()` 定向文案「returns a list [Metadata]; take an element first (...)」+ 其它 List 值的 list-aware 文案；`evalMember` List ⇒ list-aware）；`test/compile_time/test_by_predicate.cpp` +3；`READMEs/17-compile-time.md` §17.6.6 | 只改文案、不动语义/返回类型；无既有断言锁旧文案 |
+| **bug-203** | `src/CodeGen/{CodeGen.h, CodeGen.cpp, ExprGen.cpp}`（新增 `unregisterFutureForDrive`：消费点按源头名从 `futureBlockStack_` 所有帧移除；不擦 `futureVars`/别名边）；`test/codegen/test_codegen_try.cpp` +2；笔记 `fixed` | 静态编译期注销（与既有「消费即静态兑现」框架一致）；t11b 修后只抛一次 |
+
+**新登记**：bug-213（pending）、bug-214（fixed）。**笔记更新**：bug-201/202/203 → `fixed`。
+**md5 备注**：与批 E 一致（12 项漂移 + p7_s4_w16 6 项 MISSING）；F3 的 float 字面量发射变更未引入新漂移。
+**遗留（未排批）**：bug-204/205/206/207/208/209/210/213（pending）—— 见 GitHub #23-#27/#26/#27 等；批 E 的 bug-209/210 亦待排。本轮 plan 的 A–F 六批已全部完成。
+
+
 
 
 
