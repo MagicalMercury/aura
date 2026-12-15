@@ -1075,5 +1075,25 @@ ld: undefined reference to `Circ::area()'
 **md5 漂移说明**：D4 在每个函数/方法/构造器/匿名帧入口注入 `aura_rt::CallDepthGuard _cdg<N>/_cdga<N>;` 一行 ⇒ 含函数体的生成 `.impl` 全部漂移；`baseline.json` 未改（是否重设基线由业主定）。**本次 22 项中 15 项漂移**（含 D4 前既有的 5 项已知漂移：H1–H10 等 hazard 样本）。头文件 / meta 表 / `aura.meta.*` 不变。
 **遗留**：① Linux（8MB 默认栈）下默认阈值 100000 的余量未实测（可能未到阈值即栈溢出）；② `-G1`/`-s` 优化档的崩溃深度余量未实测；③ 计数点不含接口默认方法生成的 thunk/适配器（有调用必经过被调函数自身守卫）。
 
+---
+
+## 14. 批 E 实施记录（2026-12-15，commit `43c8a0f`）
+
+> 全绿：`aura_tests` **2125/2125/0**（+6 新单测：E1 2 / E6 2 / E7 2）、`used/1-6` **6/6**、md5 `pass=4 fail=18`（D4 预期漂移 15 项 + **p7_s4_w16 的 6 个产物 MISSING** —— 源探针 `scripts/f21_p7_s4_w16_main.aura` 已不在盘上、auc rc=0；非 E 批产物变化）。
+
+| 项 | 实际落点 | 偏差 / 裁定 |
+| :-- | :-- | :-- |
+| **E1**（BUG-2） | `ExprMethodCall.cpp:795-816`（`[T]` 元素形参：List 元素是 iface view 且实参为 RecordSemType ⇒ `genRecordToViewIIFE` 物化 + view marker）；`StmtControl.cpp:745-800`（for-in 视图元素：`ViewRoot<view>` + value/forElem/viewRoot 名表，同名外层 view 恢复）；`test_codegen_iface_view.cpp` +2 单测 | 真缺口是写入侧 append/insert + 读取侧 for-in（列表字面量本来对）；跨模块 `[Interface]` 列表（别名/非别名 import）补测全过；`[Shape] = [{…}]` Sema mismatch 保持既有口径。连带发现别名 `impl lib.I` Parser 缺口 → **bug-209**（pending） |
+| **E2**（BUG-3） | `ExprCall.cpp:409-438`（str/Stringer 分支适配器归属按 `genRecordToViewIIFE` 的 localImpl 口径；`recNs` 剥后段 `recBare`） | BUG-3 复核 = 已有 bug-145 场景修复通过（e2a/e2b 实跑 `str=Pt(7)`）；**新修 e2d_str**（imported record + 本地 Stringer impl 生成错模块适配器）实跑 `str=Pt2(9)`；跨模块 impl 直调 `p.to_string()` 链接失败 → **bug-210**（pending，疑似 bug-171 回归） |
+| **E3**（5.3） | `SemAnalyzer.h:734-740`（`localTypeDeclNames_` + `importedReceiverDefName` 唯一判据）；`SemAnalyzer.cpp:36-44`；`DeclChecker.cpp:187-202/:225-320/:783-793`（buildTypeMethods 拒绝给导入类型定义裸方法/构造函数；declareDecl 不把被拒构造器并入导入符号） | **裁定 (a) Sema 拒绝**（§7.1 `impl lib.I` 调研推荐）；`SemaModules.CrossModuleDuplicateMethodRejected` 断言按裁定改为 E3 文案（bug-194 文案被取代，笔记补 §7.5）；**bug-211**（导入类型构造函数）并入 E3 并 fixed；e3j 本地遮蔽形态不误伤（不用 `isImported` 判据） |
+| **E5**（5.5） | `BodyChecker.cpp:298-345`（impl 一致性校验块：enum receiver 且 `implInterface != "Stringer"` ⇒ 报 `enum type 'Color' cannot implement interface 'X'; ...`；去重表 `enumImplIfaceRejected_`）；`SemAnalyzer.h/.cpp` 去重表与清空；`DeclChecker.cpp:276-305` + `BodyChecker.cpp:328-334`（**bug-212 并入**：导入 enum 的 impl 一律按 E3 判据拒绝，E5 对导入 enum 跳过防重） | **裁定方案 B**：除内置 Stringer 外一律拒绝（含 Comparable/Iterator）；只报诊断不移方法表（无 E013 级联）；**bug-212**（导入 enum + 本地 `impl Stringer` 坏 C++）fixed |
+| **E6**（8.7） | `ExprCall.cpp:439-459`（str 分支：`GenericSemType` + `isBuiltinConcreteTypeName` + `!isHeapType` + `findMethod(name,"to_string",0)` ⇒ `genGcRootedArgs(stArgs, "{0}.to_string()", ...)`）；`test_codegen_string.cpp` +2 单测（正/反面控制）；`READMEs/14-path-module.md` 补 `str(p)` 等价说明 | 数据驱动判据（不写死 Path）；`str(p)` 实跑 `/tmp/a/b.txt`；标量/record Stringer 不误伤 |
+| **E7**（8.12） | `CallInfer.cpp:788-836`（接口值调用含自由泛型方法 ⇒ 清晰诊断；判据 `collectGenericNames` − 接口 `typeParams` 与 `ifaceMethodHasFreeGeneric` 同源）；`TypeParser.cpp:341-363`（接口方法显式 `<U>` ⇒ 1 条 Parser 文案并吞 `<...>`）；`READMEs/07-methods-interfaces.md:139-159` 已知限制；`test_sema_functype.cpp` +2 单测 | **裁定方案 ③**（清晰诊断 + 文档）：①/②（真支持）瓶颈在接口值视图对象模型（`{Fn,self}` 无法承载任意 U 分派，object-safety），属 feature 级改造 → 不混缺陷批；record 直调自由泛型保持可用（e7d 输出 `1`）；3 条既有锁定测试不动 |
+
+**新登记**：bug-209（别名 `impl lib.I` 点号接口名 Parser 缺口，pending）、bug-210（跨模块 impl 直调 `p.to_string()` undefined，pending，疑似 bug-171 回归，待 Lead 复核）、bug-211（fixed）、bug-212（fixed）。
+**md5 备注**：p7_s4_w16 的 6 个产物本轮 **MISSING**（源 `scripts/f21_p7_s4_w16_main.aura` 不在盘上、auc rc=0）—— 与 E 批无关，属验证源缺失，需要时需重建该探针或从基线移除。
+**遗留**：① bug-209/bug-210 待排批；② 跨模块 enum 适配器（若将来要支持 `impl`）需 feature 级设计；③ 接口自由泛型真支持属 feature 级（方案 ①/②）。
+
+
 
 
