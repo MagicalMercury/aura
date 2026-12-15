@@ -234,10 +234,17 @@ TEST(Lexer, StringEscapes) {
               std::string("a\nb\tc\\d\"e\rf"));
 }
 
-TEST(Lexer, UnknownEscapeKept) {
-    // 未知转义 \q → 保留为 \q
+TEST(Lexer, UnknownEscapeError) {
+    // 批 F（F4 / CT_R3 §9.7）：未知转义 \q 报词法错。
+    // 旧断言 UnknownEscapeKept 锁的是「静默保留为 \q」的假接受行为，9.7 改为硬错。
     auto toks = tokenize("\"a\\qb\"");
-    EXPECT_EQ(std::get<std::string>(toks[0].literal), "a\\qb");
+    EXPECT_EQ(toks[0].type, TokType::Error);
+    EXPECT_CONTAINS(toks[0].lexeme, "unknown escape sequence '\\q'");
+
+    // 其它未知转义同理（\x 不是 Aura 转义）
+    auto toks2 = tokenize("\"\\x41\"");
+    EXPECT_EQ(toks2[0].type, TokType::Error);
+    EXPECT_CONTAINS(toks2[0].lexeme, "unknown escape sequence '\\x'");
 }
 
 TEST(Lexer, EmptyString) {
@@ -247,11 +254,19 @@ TEST(Lexer, EmptyString) {
 }
 
 TEST(Lexer, UnterminatedString) {
-    // 未闭合字符串：扫描到文件末尾，不产生错误 token（当前实现行为）
+    // 批 F（F4 / CT_R3 §9.7）：EOF 前未闭合字符串报专门词法错。
+    // 旧断言锁的是「静默产出截断 StringLiteral」的假接受行为（Parser 随后报无关的
+    // expected ')'），9.7 改为硬错。
     auto toks = tokenize("\"abc");
-    EXPECT_EQ(toks[0].type, TokType::StringLiteral);
-    EXPECT_EQ(std::get<std::string>(toks[0].literal), "abc");
-    EXPECT_TRUE(endsWithEof(toks));
+    EXPECT_EQ(toks[0].type, TokType::Error);
+    EXPECT_CONTAINS(toks[0].lexeme, "unterminated string literal");
+}
+
+TEST(Lexer, UnterminatedStringBackslashAtEof) {
+    // 批 F（F4）：反斜杠后直接 EOF 同样属于未闭合字符串（不得越界/吞掉 EOF 静默成功）
+    auto toks = tokenize("\"a\\");
+    EXPECT_EQ(toks[0].type, TokType::Error);
+    EXPECT_CONTAINS(toks[0].lexeme, "unterminated string literal");
 }
 
 TEST(Lexer, StringWithNewline) {

@@ -59,6 +59,7 @@ bool Parser::atEnd() const {
 }
 
 void Parser::error(const std::string& msg) {
+    if (suppressFollowupErrors_) return;   // 批 F（F4）：词法错已到 EOF，抑制级联
     auto& tok = peek();
     std::ostringstream oss;
     oss << msg;
@@ -67,6 +68,7 @@ void Parser::error(const std::string& msg) {
 }
 
 void Parser::errorAt(const Token& tok, const std::string& msg) const {
+    if (suppressFollowupErrors_) return;   // 批 F（F4）：同上
     std::ostringstream oss;
     oss << msg;
     if (!tok.lexeme.empty()) oss << " (got \"" << tok.lexeme << "\")";
@@ -83,6 +85,10 @@ void Parser::setNodePos(ASTNode* node, const Token& tok) {
 // ============================================================
 
 void Parser::synchronize() {
+    // 批 F（F4）：已在 Eof 时不得再 advance —— 旧实现会让 currentIdx_ 越到 tokens_.size()，
+    //   随后 parseBlock 收尾的 consume(RBrace) → error() → peek() 越界崩溃
+    //   （实测：`io.println("bad\qescape")` 最后一条 Error token 触发）。
+    if (atEnd()) return;
     advance();  // 先跳过当前有问题的 token
 
     while (!atEnd()) {
@@ -118,6 +124,7 @@ void Parser::synchronizeTo(const TokType type) {
 // ============================================================
 
 std::unique_ptr<Program> Parser::parse() {
+    suppressFollowupErrors_ = false;
     auto prog = std::make_unique<Program>();
     while (!atEnd()) {
         if (auto decl = parseDecl()) {
@@ -139,6 +146,7 @@ std::unique_ptr<Program> Parser::parse() {
 }
 
 std::unique_ptr<Program> Parser::parseAurai() {
+    suppressFollowupErrors_ = false;
     noBody_ = true;
     auto prog = std::make_unique<Program>();
     while (!atEnd()) {
@@ -175,6 +183,7 @@ void Parser::skipBlockTokens() {
 // 遇到 body 改为「跳配对」（skipBlockTokens），而不建 BlockStmt。
 // 既有路径（parse / parseAurai）不读本标志 → 行为逐字不变（C2 零回归前提）。
 std::unique_ptr<Program> Parser::parseDeclarationsOnly() {
+    suppressFollowupErrors_ = false;
     scanOnly_ = true;
     auto prog = std::make_unique<Program>();
     while (!atEnd()) {

@@ -4,11 +4,44 @@
 #include "../Sema/BuiltinRegistry.h"
 #include "../Sema/SemType.h"
 #include <cctype>
+#include <charconv>
+#include <cmath>
+#include <cstdio>
 #include <filesystem>
 #include <functional>
 #include <sstream>
+#include <system_error>
 
 namespace Aura {
+
+namespace {
+
+// 批 F（F3 / bug-214）：double 的最短可往返文本。
+// ⚠️ 与 runtime/builtin/string.cpp 的 formatDoubleShortest **判据/回退逐字同源**
+//   （`std::to_chars` 无格式参数 = 最短表示 + 保证 `float(str(x)) == x`；失败回退 `%.17g`）。
+//   旧实现 `std::to_string(double)` 是固定 6 位小数：`1.23456789012345` 截成 `1.234568`、
+//   `1e-7` 直接变成 `0.000000`（值变 0）。
+// ⚠️ CodeGen 额外要求：生成的 token 必须是 C++ **浮点**字面量 —— 裸 `1` 会在
+//   `1.0 / 3.0` 里退化成整数除法（实测 ⇒ 0）。故最短文本不含 `.`/`e`/`E` 时补 `.0`
+//   （`1` ⇒ `1.0`；`12345678901234567168` ⇒ `… .0`）；`1e-07` / `0.3000…` 已含 `.`/e 不动。
+//   `str(float)` 仍输出纯最短文本（`1`），不补 `.0`。
+std::string formatDoubleShortest(double val) {
+    char buf[64];
+    std::string s;
+    auto res = std::to_chars(buf, buf + sizeof(buf), val);
+    if (res.ec == std::errc()) {
+        s.assign(buf, static_cast<size_t>(res.ptr - buf));
+    } else {
+        int len = std::snprintf(buf, sizeof(buf), "%.17g", val);
+        s.assign(buf, static_cast<size_t>(len > 0 ? len : 0));
+    }
+    if (std::isfinite(val) && s.find_first_of(".eE") == std::string::npos) {
+        s += ".0";
+    }
+    return s;
+}
+
+} // namespace
 
 // ============================================================
 // escapeStringLiteral — 转义字符串字面量内容，使其可安全嵌入生成的 C++ 源码
@@ -308,6 +341,9 @@ std::string CodeGenerator::genExpr(const ASTNode& expr, bool isCoroutine,
                 //    `let t2 = t` 里 t2 只是拷贝名，承载 task 的是 t。
                 // ⚠️ task<T> 是**值**（非 GC 指针）→ 不加 .get()。
                 clearFutureVar(safeName(id->name), c);
+                // 批 F（bug-203）：消费即注销块尾驱动（源头名）——否则「使用点 catch 住、
+                //   块尾再 co_await」会把同一次失败再抛一次，且第二次绕过使用点 try。
+                unregisterFutureForDrive(src);
                 std::string avName = "_aw" + std::to_string(awaitHoistCounter_++) + "_"
                                    + safeName(src);
                 hoistPrefixPending_ += "auto " + avName + " = (co_await "
@@ -377,7 +413,8 @@ std::string CodeGenerator::genIntLiteral(const IntLiteral& e) {
 }
 
 std::string CodeGenerator::genFloatLiteral(const FloatLiteral& e) {
-    return std::to_string(e.value);
+    // 批 F（F3 / bug-214）：最短可往返表示（见 formatDoubleShortest）
+    return formatDoubleShortest(e.value);
 }
 
 std::string CodeGenerator::genStringLiteral(const StringLiteral& e) {

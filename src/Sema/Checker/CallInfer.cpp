@@ -113,10 +113,13 @@ std::unique_ptr<SemType> SemAnalyzer::inferCall(const CallExpr& e,
             //     隐式转换命中 `string_of(bool)` ⇒ **静默得到 "true"**。
             // 判据：可字符串化 = 标量（int/float/bool）/ `string` / **实现 `Stringer` 的
             //   record**（CodeGen 已有 to_string 分派；实测 `str(P impl Stringer)` 输出
-            //   正确，不走 string_of）。ErrorSemType 放行（已有诊断不叠加）。
-            // 注意：不放行 enum / 接口视图 / Optional / 容器 / 函数值 / `Any` —— 它们
+            //   正确，不走 string_of）/**enum 值**。ErrorSemType 放行（已有诊断不叠加）。
+            // 注意：不放行 接口视图 / Optional / 容器 / 函数值 / `Any` —— 它们
             //   同样会落到 `string_of(bool)`。匿名 record（canonicalName 空）无法查 impl
             //   ⇒ 拒绝（用户可先绑定到有 impl 的具体 record 变量）。
+            // 批 F（F6 / CT_R3 §9.12）：enum 放行 —— CodeGen 走内建分支生成裸变体名
+            //   （`str(Color.Red)` ⇒ `"Red"`，与 match 裸名规则一致；形态 1/2 同款），
+            //   不依赖用户 `impl Stringer`（E5 已把 enum impl 限制为仅内置 Stringer 可声明）。
             // ============================================================
             if (fn->name == "str" && e.args.size() == 1 && e.args[0]
                 && e.args[0]->inferredType) {
@@ -139,6 +142,8 @@ std::unique_ptr<SemType> SemAnalyzer::inferCall(const CallExpr& e,
                     // 已物化泛型（resolvedName 非空，如 `Optional<int>`）不放行。
                     if (auto* g = dynamic_cast<const GenericSemType*>(t))
                         return g->resolvedName.empty();
+                    // 批 F（F6）：enum（形态 1/2）⇒ CodeGen 内建裸变体名分支
+                    if (dynamic_cast<const EnumSemType*>(t)) return true;
                     if (auto* r = dynamic_cast<const RecordSemType*>(t))
                         return !r->canonicalName.empty()
                             && hasIface(r->canonicalName, "Stringer");

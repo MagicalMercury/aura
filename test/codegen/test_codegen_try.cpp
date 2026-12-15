@@ -367,3 +367,61 @@ TEST(CodeGenTry, ThrowRecordExprWithEmptySourceFileKeepsFileNull) {
         EXPECT_CONTAINS(unitLegacy.impl, ".add((aura_rt::GcObject**)&_k);");
     }
 }
+
+// ============================================================
+// 批 F（bug-203）：隐式 future 消费后，块尾驱动不得再 co_await 一次
+// ============================================================
+TEST(CodeGenTry, ConsumedFutureNotDrivenAgainAtBlockTail) {
+    // 病因：ExprGen 消费点只 `clearFutureVar`（活跃表/别名边），`futureBlockStack_`
+    //   的「块尾驱动」登记没注销 ⇒ `genFutureDrive` 块尾再 `co_await a`；失败的 task
+    //   二次 await_resume 再 throw ⇒ 同一次失败报两次、第二次绕过使用点 try（t11b）。
+    //   修法：消费点按源头名从所有 futureBlockStack_ 帧移除。
+    Aura::DiagnosticEngine diag;
+    auto unit = compileSource(
+        "fun compute(io: Io) throws -> int {"
+        "   io.println(\"  [compute] start\")"
+        "   throw { kind = \"b\", message = \"compute failed\" }"
+        " }"
+        " fun t11b(io: Io) throws {"
+        "   sync {"
+        "     let a = compute(io)"
+        "     try { io.println(\"a = \" + str(a)) } catch (e) { io.println(\"caught\") }"
+        "   }"
+        " }",
+        diag);
+    EXPECT_FALSE(diag.hasErrors());
+    const std::string& impl = unit.impl;
+    // 消费点 hoist 的 co_await（唯一一次等待）
+    EXPECT_CONTAINS(impl, "auto _aw0_a = (co_await a);");
+    // 块尾驱动登记已注销：不得再出现 `co_await a;`（旧块尾 try-drive 形态）
+    EXPECT_EQ(countOccurrences(impl, "co_await a;"), 0);
+    // 该块没有未消费的 future ⇒ 不生成 U5 收集器（`_u5has0` 等）
+    EXPECT_NOT_CONTAINS(impl, "_u5has0");
+}
+
+TEST(CodeGenTry, ConsumedFutureRemovedUnusedStillDriven) {
+    // 反控：同块里已消费的 a 不再驱动，未消费的 b 仍在块尾驱动（登记只删 a）
+    Aura::DiagnosticEngine diag;
+    auto unit = compileSource(
+        "fun compute(io: Io) throws -> int {"
+        "   io.println(\"  [compute] start\")"
+        "   throw { kind = \"b\", message = \"compute failed\" }"
+        " }"
+        " fun other(io: Io) -> int {"
+        "   io.println(\"other\")"
+        "   return 2"
+        " }"
+        " fun mixed(io: Io) throws {"
+        "   sync {"
+        "     let a = compute(io)"
+        "     let b = other(io)"
+        "     try { io.println(\"a = \" + str(a)) } catch (e) { io.println(\"caught\") }"
+        "   }"
+        " }",
+        diag);
+    EXPECT_FALSE(diag.hasErrors());
+    const std::string& impl = unit.impl;
+    EXPECT_CONTAINS(impl, "auto _aw0_a = (co_await a);");
+    EXPECT_EQ(countOccurrences(impl, "co_await a;"), 0);   // a 已消费 ⇒ 不再驱动
+    EXPECT_CONTAINS(impl, "co_await b;");                  // b 未消费 ⇒ 块尾仍驱动
+}

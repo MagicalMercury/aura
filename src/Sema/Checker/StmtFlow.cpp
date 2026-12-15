@@ -182,9 +182,41 @@ void SemAnalyzer::applyAnyReturnInner(const TypeExpr* returnType, const std::str
     }
 }
 
+// ============================================================
+// 批 F（F5 / CT_R3 §9.8 + bug-201）辅助
+// ============================================================
+bool SemAnalyzer::insideSpawnBody() const {
+    for (const auto& b : syncBoundaryStack_) {
+        if (b.kind == "spawn") return true;
+    }
+    return false;
+}
+
+std::string SemAnalyzer::spawnTaskBodyThrowsHint() {
+    return
+        "the spawn task body inherits the throwing context of the enclosing function; "
+        "the error is re-thrown at the end of the enclosing 'sync' block, i.e. it escapes that function.\n"
+        "1) wrap the spawn body in try/catch        (handle this task only)\n"
+        "2) wrap the whole 'sync' block in try/catch (handle the batch)\n"
+        "3) mark the enclosing function 'throws'     (let it escape to the caller)\n"
+        "a spawn task body cannot declare 'throws' of its own";
+}
+
+bool SemAnalyzer::spawnInsideDeadTry() const {
+    if (insideTry_ == 0 || tryEntrySyncDepth_.empty()) return false;
+    return tryEntrySyncDepth_.back() == syncBoundaryStack_.size();
+}
+
 void SemAnalyzer::checkThrowStmt(const ThrowStmt& stmt) {
     if (!currentFunctionThrows_ && insideTry_ == 0) {
-        error(stmt, "'throw' used in non-throwing function");
+        // 批 F（F5）：保留原错误文案（旧断言兼容），补 help：spawn 体内走三条出路；
+        //   其它位置给与 E016 同口径的通用出路（加 throws / 包 try-catch）。
+        if (insideSpawnBody()) {
+            error(stmt, "'throw' used in non-throwing function", spawnTaskBodyThrowsHint());
+        } else {
+            error(stmt, "'throw' used in non-throwing function",
+                  "add 'throws' to the function signature or wrap the throw in 'try { ... } catch (e) { ... }'");
+        }
     }
     if (stmt.expr) {
         // throw { kind=..., message=... }：结构化异常 record——CodeGen 直接提取
@@ -496,7 +528,9 @@ void SemAnalyzer::checkMatchStmt(const MatchStmt& stmt) {
 
 void SemAnalyzer::checkTryCatchStmt(const TryCatchStmt& stmt) {
     insideTry_++;
+    tryEntrySyncDepth_.push_back(syncBoundaryStack_.size());   // bug-201：try 入口的 sync 边界栈深
     if (stmt.tryBody) checkBlock(*stmt.tryBody);
+    tryEntrySyncDepth_.pop_back();
     insideTry_--;
     symtab_.enterScope();
     Symbol sym;

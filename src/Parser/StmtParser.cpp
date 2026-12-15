@@ -10,7 +10,9 @@ std::unique_ptr<Stmt> Parser::parseStmt() {
     // 词法错误 Token 检测
     if (check(TokType::Error)) {
         const Token& errTok = advance();
-        error("lexical error: " + errTok.lexeme);
+        // 批 F（F4）：直接 diag_.error(errTok 的位置, 消息)；见 ExprParser 同款修复说明
+        diag_.error(errTok.line, errTok.col, "lexical error: " + errTok.lexeme);
+        if (atEnd()) suppressFollowupErrors_ = true;   // 批 F（F4）：词法错到 EOF，抑制级联
         return nullptr;
     }
 

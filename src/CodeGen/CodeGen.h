@@ -1852,6 +1852,8 @@ private:
     //（两表本身在 FunctionGenContext：ctx().futureVars / ctx().futureAliasOf）
     void registerFutureVar(const std::string& name, FunctionGenContext& c);
     void clearFutureVar(const std::string& name, FunctionGenContext& c);
+    // 批 F（bug-203）：消费点注销「块尾驱动」登记（按源头名，所有 futureBlockStack_ 帧）。
+    void unregisterFutureForDrive(const std::string& name);
     // 沿别名链解析到「真正承载 task 的那个变量名」；不在 future 集内返回空串。
     std::string resolveFutureVar(const std::string& name, FunctionGenContext& c) const;
     // ============================================================
@@ -2004,6 +2006,15 @@ private:
     //（`_awN_<var>`）——与 argHandleCounter_ 等既有计数器分离，避免扰动既有
     // 生成编号（既有单测断言的 _hN_/_aN_ 序号保持稳定）。
     int awaitHoistCounter_ = 0;
+    // 批 F（F6 / CT_R3 §9.12）：`str(enum)` 实参含 co_await 时，枚举值先提到语句级临时
+    //   （`_estrnN`）——否则 lambda-switch 调用表达式会被外层 genGcRootedArgs 的
+    //   「推导返回类型 IIFE」包住，co_await 出现在 deduced-return lambda 里 ⇒ 坏 C++。
+    int enumStrHoistCounter_ = 0;
+    // 批 F（F5 / bug-202）：genErrorPropagation 处理 `!` 的直接调用操作数时置位 ——
+    //   sync 块内协程调用默认「延迟成隐式 future」，但 `coro(io)!` 表示在调用点立即
+    //   等待并传播错误 ⇒ 覆盖延迟、生成 co_await（否则 expr 生成 task<T> 赋给 T 坏 C++）。
+    //   只在 genErrorPropagation 内 save/restore，范围 = 该 `!` 操作数的生成窗口。
+    bool forceCoroAwaitOnErrorProp_ = false;
     // 将缓冲中的 outer 前缀语句写入输出流并清空
     void flushHoistPrefix(std::ostream& os);
 

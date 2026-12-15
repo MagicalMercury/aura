@@ -1,6 +1,7 @@
 #include "DiagnosticEngine.h"
 #include "../AST/ASTNode.h"
 #include <sstream>
+#include <string_view>
 
 namespace Aura {
 
@@ -154,7 +155,25 @@ void DiagnosticEngine::print(std::ostream& os) const {
 
         // --- fix-hint ---
         if (!diag.fixHint.empty()) {
-            os << "   = help: " << diag.fixHint << "\n";
+            // 批 F（F5）：支持多行 help —— 首行带 "   = help: "，续行缩进对齐到正文列
+            //   （否则续行贴左边界）。单行 hint 输出与旧实现逐字一致。
+            static constexpr std::string_view kHelpPrefix = "   = help: ";
+            const std::string& hint = diag.fixHint;
+            size_t start = 0;
+            bool first = true;
+            while (true) {
+                const size_t nl = hint.find('\n', start);
+                const std::string line = hint.substr(
+                    start, nl == std::string::npos ? std::string::npos : nl - start);
+                if (first) {
+                    os << kHelpPrefix << line << "\n";
+                    first = false;
+                } else {
+                    os << std::string(kHelpPrefix.size(), ' ') << line << "\n";
+                }
+                if (nl == std::string::npos) break;
+                start = nl + 1;
+            }
         }
 
         os << "\n";

@@ -637,6 +637,18 @@ public:
         file_ = file;
         blocks_.clear();
         errors_ = false;
+        // 批 F（F2）：先**快照**注解器名 —— declVector 投递时会把已处理的声明 move 走，
+        //   遍历中 Program::decls 里前面的槽位已空；快照必须在 walk 之前做。
+        //   扫描面 = 本文件 program + 当前模块的直接依赖（注解器可 pub 跨模块）。
+        annotatorNames_.clear();
+        collectAnnotatorNames(prog, annotatorNames_);
+        if (auto modIt = mgr_.modules().find(file); modIt != mgr_.modules().end()) {
+            for (const auto& dep : modIt->second.deps) {
+                auto depIt = mgr_.modules().find(dep);
+                if (depIt != mgr_.modules().end() && depIt->second.ast)
+                    collectAnnotatorNames(*depIt->second.ast, annotatorNames_);
+            }
+        }
         program(prog);
         return !errors_;
     }
@@ -750,6 +762,34 @@ private:
         errors_ = true;
     }
 
+    // ============================================================
+    // 批 F（F2 / CT_R3 §8.10）：声明前缀位裸名 `#Noop` 的注解器识别。
+    //   裸 `#Noop` 在声明前缀位会被解析成 `#const` 引用（MetaValueRefExpr），而注解器
+    //   是 `#fun ... -> Code` 且末位形参为 `#reflect.Target`（AnnotatePass.cpp 的
+    //   targetParamName 判据）—— 用它拼实参调用 `#Noop(...)` 才能到注解器织入。
+    //   零参注解器同样必须写 `#Noop()`（Phase 6 使用限制，README §17.6.7）；裸写时
+    //   原先只报 `'#const' reference '#Noop' is not defined`，用户难联想到「漏了括号」。
+    //   此处（仅**声明前缀位** expandDeclPrefixes 的未定义分支）识别出注解器名后追加
+    //   `did you mean '#Noop()'?` 提示；`#const` 引用本身（名字不是注解器）文案不变。
+    //   扫描面 = 本文件 program + 当前模块的直接依赖模块（注解器可 pub 跨模块），
+    //   在 runFile 的 walk **之前**快照进 annotatorNames_（投递会 move 走已处理声明）。
+    // ============================================================
+    static void collectAnnotatorNames(const Program& p,
+                                      std::unordered_set<std::string>& out) {
+        for (auto& d : p.decls) {
+            const auto* f = dynamic_cast<const FunDecl*>(d.get());
+            if (!f || !f->isComptime || f->params.empty()) continue;
+            const auto* nt = dynamic_cast<const NamedType*>(f->params.back().type.get());
+            if (nt && nt->name == "Target" && !nt->namespacePrefix.empty()
+                && nt->namespacePrefix.back() == "#reflect")
+                out.insert(f->name);
+        }
+    }
+
+    [[nodiscard]] bool annotatorNamed(const std::string& name) const {
+        return annotatorNames_.contains(name);
+    }
+
     void ambiguousAt(const ASTNode& at, const std::string& name) {
         diag_.error(at.line, at.col, "ambiguous '#const' reference '" + name + "'");
         errors_ = true;
@@ -766,7 +806,19 @@ private:
             const ConstEntry* ce = resolveConst(table_, file_, blocks_, ref->name, ref->line, ref->col, &ambiguous);
             drop.push_back(i);                                   // 默认丢弃该裸名前缀
             if (ambiguous) { ambiguousAt(*ref, ref->name); continue; }
-            if (!ce)       { notDefined(*ref, ref->name); continue; }
+            if (!ce) {
+                // 批 F（F2）：声明前缀位裸名命中注解器 ⇒ 提示补括号（见 annotatorNamed 注释）
+                if (annotatorNamed(ref->name)) {
+                    diag_.error(ref->line, ref->col,
+                                "'#const' reference '#" + ref->name + "' is not defined; "
+                                "did you mean '#" + ref->name + "()'? (annotators must be "
+                                "written with parentheses, even with no arguments)");
+                    errors_ = true;
+                } else {
+                    notDefined(*ref, ref->name);
+                }
+                continue;
+            }
             if (!ce->value) continue;
 
             if (dynamic_cast<QuoteExpr*>(ce->value.get())) {      // 拼接
@@ -911,6 +963,7 @@ private:
     std::string       file_;
     std::vector<const BlockStmt*> blocks_;
     bool              errors_ = false;
+    std::unordered_set<std::string> annotatorNames_;   // 批 F（F2）：本文件+直接依赖里的注解器名（walk 前快照）
 };
 
 // ============================================================

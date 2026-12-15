@@ -535,7 +535,7 @@ std::string CodeGenerator::genMethodCall(const MethodCallExpr& e, bool isCorouti
     //    Io 异步方法与 channel 的 send/receive **不延迟**——它们不是「返回值被当值消费
     //    的协程调用」，而是内建挂起点（sync 块内若延迟就成了未消费的 task，语义错）。
     bool deferredBySyncBlock = false;
-    if (needAwait && isCoroutine && isDeferredCoroutineCall(c)) {
+    if (needAwait && isCoroutine && isDeferredCoroutineCall(c) && !forceCoroAwaitOnErrorProp_) {
         bool isBuiltinAsync = isIoCall
             && BuiltinRegistry::get().methodHasAsync("Io", e.method);
         bool isCoroChannel = false;

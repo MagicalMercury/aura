@@ -583,6 +583,20 @@ void SemAnalyzer::checkSpawnStmt(const SpawnStmt& stmt) {
         return;
     }
 
+    // bug-201（批 F，F5）：`try { spawn … } catch` 的 catch 是死代码 —— spawn 是语句，
+    //   任务体错误在**外层 sync 块尾** wait_all() 才抛出，早已脱离该 try 的词法范围。
+    //   判据（spawnInsideDeadTry）：spawn 处于某 try 块体内、且其间未跨过任何
+    //   sync/spawn 任务边界 ⇒ 那个 try 在 sync 块内部，catch 永不触发。
+    //   ✅ 放行：`try { sync { spawn … } } catch`（try 在 sync 外，能捕到）与
+    //   `try { if c { spawn … } }` 仍会被本判据拒绝（catch 同样是死代码，比「仅直接父块」
+    //   更严）；`sync { spawn { try { … } catch } }`（try 在任务体内）不受影响。
+    if (spawnInsideDeadTry()) {
+        error(stmt, "'spawn' cannot be wrapped in 'try' — the task body runs as a separate "
+                    "coroutine and its error is re-thrown at the end of the enclosing 'sync' "
+                    "block, so this 'catch' would never run. Put the 'try' inside the spawn body "
+                    "(to handle one task) or around the whole 'sync' block.");
+    }
+
     // === 调用形态：spawn func(args) ===
     // 无 body、无 params 作用域；callee/参数匹配由 inferExpr 保证；
     // R3 天然满足：args 中标识符显式可见，无隐式捕获

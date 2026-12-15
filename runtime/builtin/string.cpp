@@ -11,6 +11,7 @@
 #include <atomic>
 #include <cctype>
 #include <cerrno>
+#include <charconv>
 #include <climits>
 #include <cmath>
 #include <cstdio>
@@ -22,6 +23,25 @@
 #include <vector>
 
 namespace aura_rt {
+
+namespace {
+
+// 批 F（F3 / bug-214）：double 的最短可往返文本（`str(float)` / `s += float`）。
+// ⚠️ 与 src/CodeGen/ExprGen.cpp 的 formatDoubleShortest **数值判据/回退逐字同源**：
+//   `std::to_chars` 无格式参数 = 最短表示 + 保证 `float(str(x)) == x`；失败回退 `%.17g`。
+//   CodeGen 侧额外在无 `.`/e 时补 `.0` 以保持 C++ 浮点字面量（`1.0 / 3.0` 不能变整数除法）；
+//   `str(float)` 输出纯最短文本（`str(1.0)` = `"1"`），不补 `.0`。
+//   旧实现 `%.6g` 只有 6 位有效数字（0.1+0.2 与 0.3 都打印 "0.3"）。
+size_t formatDoubleShortest(double val, char* buf, size_t cap) {
+    auto res = std::to_chars(buf, buf + cap, val);
+    if (res.ec == std::errc()) {
+        return static_cast<size_t>(res.ptr - buf);
+    }
+    int len = std::snprintf(buf, cap, "%.17g", val);
+    return len > 0 ? static_cast<size_t>(len) : 0;
+}
+
+} // namespace
 
 // ============================================================
 // GcString::_desc — TypeDescriptor
@@ -95,9 +115,10 @@ GcString* GcString::from(int64_t val) {
 }
 
 GcString* GcString::from(double val) {
+    // 批 F（F3）：str(float) 用「最短可往返」表示（见 formatDoubleShortest）
     char buf[64];
-    int len = snprintf(buf, sizeof(buf), "%.6g", val);
-    return make(buf, static_cast<size_t>(len));
+    size_t len = formatDoubleShortest(val, buf, sizeof(buf));
+    return make(buf, len);
 }
 
 GcString* GcString::from(bool val) {
@@ -492,9 +513,10 @@ GcString* GcString::append(int32_t val) {
 }
 
 GcString* GcString::append(double val) {
+    // 批 F（F3）：与 GcString::from(double) 同源 —— `s += float` 也走最短可往返表示
     char buf[64];
-    int n = std::snprintf(buf, sizeof(buf), "%.6g", val);
-    return append(buf, static_cast<size_t>(n));
+    size_t len = formatDoubleShortest(val, buf, sizeof(buf));
+    return append(buf, len);
 }
 
 GcString* GcString::append(bool val) {
@@ -831,12 +853,19 @@ int32_t string_to_int(GcString* s, int32_t base) {
     if (!s) throw make_value_error("invalid literal for int(): <None>");
     aura_rt::GcRootHandle<GcString*> root(s);  // 绑定栈上指针变量，compact 时自动更新
     std::string input(s->view());
+    std::string_view orig = input;   // 原样（错误文案保留输入空白，与 Python 报错一致）
     std::string_view v = input;
+    // 批 F（F7 / CT_R3 §9.13，裁定 a）：两侧裁剪空白（对齐 Python 3 int()）
+    //   `int(" 42")` / `int("42 ")` / `int(" 42 ")` / `int("\tff\n", 16)` 均可解析；
+    //   旧实现只靠 strtoll 吃掉**前导**空白，尾随空白 ⇒ ValueError（不对称）。
+    while (!v.empty() && std::isspace(static_cast<unsigned char>(v.front()))) v.remove_prefix(1);
+    while (!v.empty() && std::isspace(static_cast<unsigned char>(v.back()))) v.remove_suffix(1);
     // 错误消息统一构造（make_value_error 仅接受 const char* / GcString*，std::string 需 .c_str()）
-    auto err = [base, &v](const std::string& msg) -> void {
+    auto err = [](const std::string& msg) -> void {
         throw make_value_error(msg.c_str());
     };
-    if (v.empty()) err("invalid literal for int() with base " + std::to_string(base) + ": ''");
+    if (v.empty())
+        err("invalid literal for int() with base " + std::to_string(base) + ": '" + std::string(orig) + "'");
     if (base != 0 && (base < 2 || base > 36))
         err("int() base must be >= 2 and <= 36, or 0");
 
@@ -845,7 +874,7 @@ int32_t string_to_int(GcString* s, int32_t base) {
     if (v[0] == '+' || v[0] == '-') { neg = (v[0] == '-'); start = 1; }
     std::string_view body = v.substr(start);
     if (body.empty())
-        err("invalid literal for int() with base " + std::to_string(base) + ": '" + std::string(v) + "'");
+        err("invalid literal for int() with base " + std::to_string(base) + ": '" + std::string(orig) + "'");
 
     // 前缀自动检测（Python 3.11 行为：base=10 也认前缀；显式 base 与前缀冲突 → ValueError）
     int32_t effBase = base;
@@ -856,7 +885,7 @@ int32_t string_to_int(GcString* s, int32_t base) {
         if (c == 'x') want = 16; else if (c == 'o') want = 8; else if (c == 'b') want = 2;
         if (want != 0) {
             if (effBase != 0 && effBase != want)
-                err("invalid literal for int() with base " + std::to_string(base) + ": '" + std::string(v) + "'");
+                err("invalid literal for int() with base " + std::to_string(base) + ": '" + std::string(orig) + "'");
             effBase = want;
             bodyStart = 2;
         }
@@ -864,16 +893,16 @@ int32_t string_to_int(GcString* s, int32_t base) {
 
     std::string cstr(body.substr(bodyStart));
     if (cstr.empty())
-        err("invalid literal for int() with base " + std::to_string(base) + ": '" + std::string(v) + "'");
+        err("invalid literal for int() with base " + std::to_string(base) + ": '" + std::string(orig) + "'");
     errno = 0;
     char* end = nullptr;
     long long val = std::strtoll(cstr.c_str(), &end, effBase);
     bool consumed = (end == cstr.c_str() + cstr.size()) && end != cstr.c_str();
     if (!consumed || errno == ERANGE)
-        err("invalid literal for int() with base " + std::to_string(base) + ": '" + std::string(v) + "'");
+        err("invalid literal for int() with base " + std::to_string(base) + ": '" + std::string(orig) + "'");
     long long result = neg ? -val : val;
     if (result > INT32_MAX || result < INT32_MIN)
-        err("int() overflow: '" + std::string(v) + "'");
+        err("int() overflow: '" + std::string(orig) + "'");
     return static_cast<int32_t>(result);
 }
 
@@ -886,11 +915,17 @@ double string_to_float(GcString* s) {
     if (!s) throw make_value_error("could not convert string to float: <None>");
     aura_rt::GcRootHandle<GcString*> root(s);  // 绑定栈上指针变量，compact 时自动更新
     std::string input(s->view());
+    std::string_view orig = input;   // 原样（错误文案保留输入空白）
     std::string_view v = input;
-    auto err = [&v](const std::string& msg) -> void {
+    // 批 F（F7 / CT_R3 §9.13，裁定 a）：两侧裁剪空白（对齐 Python 3 float()）
+    //   `float(" 3.5 ")` / `float("+inf ")` / `float("\t-2.5\n")` 均可解析；
+    //   旧实现 strtod 只接受前导空白，尾随空白 ⇒ ValueError（不对称）。
+    while (!v.empty() && std::isspace(static_cast<unsigned char>(v.front()))) v.remove_prefix(1);
+    while (!v.empty() && std::isspace(static_cast<unsigned char>(v.back()))) v.remove_suffix(1);
+    auto err = [](const std::string& msg) -> void {
         throw make_value_error(msg.c_str());
     };
-    if (v.empty()) err("could not convert string to float: ''");
+    if (v.empty()) err("could not convert string to float: '" + std::string(orig) + "'");
 
     size_t start = 0;
     bool neg = false;
@@ -907,7 +942,7 @@ double string_to_float(GcString* s) {
     double val = std::strtod(cstr.c_str(), &end);
     bool consumed = (end == cstr.c_str() + cstr.size()) && end != cstr.c_str();
     if (!consumed)
-        err("could not convert string to float: '" + std::string(v) + "'");
+        err("could not convert string to float: '" + std::string(orig) + "'");
     return val;   // ERANGE 溢出 → ±inf（Python 行为，不报错）
 }
 

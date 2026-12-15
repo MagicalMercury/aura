@@ -3,7 +3,7 @@ type: bug_report
 module: src/Sema（缺诊断）+ src/CodeGen（try 包 spawn 的错误落点）
 sub_module: `try { spawn (...) { throw ... } } catch (e) { ... }` —— 编译通过、catch **静默不触发**，错误逃逸到 sync 块尾再冒到进程顶层
 status:
-  - pending_fix
+  - fixed
 severity:
   - medium
 discover_date: 2026-12-14
@@ -20,12 +20,17 @@ tags:
   - diagnostics
 ---
 
-# [ ] bug-201 —— `try { spawn ... } catch` 是「语法通、语义空」的陷阱：catch 静默不触发
+# [x] bug-201 —— `try { spawn ... } catch` 是「语法通、语义空」的陷阱：catch 静默不触发
 
 > **一句话摘要**：`spawn` 是**语句**（无值、无句柄），任务体是独立协程；`try` 只能包住
 > 「提交任务」这一步（同步、几乎不抛），而任务体的抛出点在 **sync 块尾的
 > `co_await _ctx.wait_all()`** —— 早已脱离该 `try` 的词法范围 ⇒ catch 永不触发，
 > 错误反而**逃逸到进程顶层**（打印 `Unhandled error` + `exit(1)`）。
+> **修复（批 F5，2026-12-15）**：Sema 在 `checkSpawnStmt` 拒绝「`spawn` 与某个 `try` 之间
+> 没有 sync/spawn 任务边界」的写法（即 try 在外层 sync 块内部、catch 是死代码）；核心
+> 文案 `'spawn' cannot be wrapped in 'try' — … this 'catch' would never run. Put the 'try'
+> inside the spawn body (to handle one task) or around the whole 'sync' block.`；
+> `try { sync { spawn } }`、`try` 内再嵌一层 `sync { spawn }`、以及任务体内的 `try` 全部放行。
 
 ## 1. 现象（实测，2026-12-14）
 
@@ -98,6 +103,8 @@ Unhandled error: [boom] D-spawn failed
 
 ## 5. 修法方向（建议：Sema 明确拒绝，与 9.1 的裁定同款取向）
 
+> **已按方向 A 落地（Lead 裁定，批 F5）—— 实际实现/判据/验收见 §8。**
+
 判据：**`spawn` 语句直接位于 `try` 块体内**（词法上，`StmtTry` 的 body 里出现 `SpawnStmt`）
 ⇒ 报错并给出正确写法：
 
@@ -129,3 +136,42 @@ Put the 'try' inside the spawn body (to handle one task) or around the whole 'sy
   为回答该问题做的落点矩阵探针（`scripts/_tmp/probe_catch/p*.aura`）。
 - 本条的 `Unhandled error` 输出本身是**正确**的（`formatError` 工作正常），问题只在
   「用户的 catch 被静默绕过」。
+
+## 8. 修复记录（批 F5，2026-12-15）
+
+### 8.1 改动
+
+| 文件:行 | 改动 |
+| :-- | :-- |
+| `src/Sema/SemAnalyzer.h`（`syncBoundaryStack_` 旁新增 `tryEntrySyncDepth_`；声明 `spawnInsideDeadTry()` 等） | 每个 try 块体入口记录 `syncBoundaryStack_.size()`（栈深）；`spawnInsideDeadTry()` = `insideTry_ > 0 && tryEntrySyncDepth_.back() == syncBoundaryStack_.size()`。 |
+| `src/Sema/Checker/StmtFlow.cpp`（`checkTryCatchStmt`） | 进入 try body 时 push 当前 sync 栈深，退出 pop；与既有 `insideTry_++/--` 同步。 |
+| `src/Sema/Checker/BodyChecker.cpp`（`checkFunBody` / `checkMethodBody` 入口） | 与 `syncBoundaryStack_.clear()` 同步 `tryEntrySyncDepth_.clear()`，防跨函数残留。 |
+| `src/Sema/Checker/StmtSync.cpp`（`checkSpawnStmt`，L6 lock 检查之后） | 命中 `spawnInsideDeadTry()` 报 bug-201 诊断（§5 文案）；放在 `stmt.callExpr` 提前 return 之前 ⇒ 块形态/调用形态都覆盖。 |
+| 单测 `test/sema/test_sema_spawn.cpp` | 新增 5 条：`TryWrappingSpawnRejected`、`TryNestedIfWrappingSpawnRejected`、`TryAroundWholeSyncAllowsSpawn`、`TryInsideNestedSyncAllowsSpawn`、`TryInsideSpawnBodyAllowed`（+ F5 其它 3 条见 9.8 记录/报告）。 |
+| 文档 `READMEs/11-concurrency.md` | 「`try { spawn … } catch` 不成立」改为「被 Sema 拒绝」并说明判据/正确写法；异常 help 示例同步。 |
+
+### 8.2 判据说明（比 bug 笔记的「词法直接父块」更严）
+
+- 采用「**spawn 与 try 之间未跨 sync/spawn 任务边界**」而不是仅「直接父块」：`try { if c { spawn … } }`
+  的 spawn 仍归属外层 sync 的 `wait_all()`，catch 同样是死代码；`try { sync { spawn } }`
+  与 `try { sync { if … { spawn } } }` 在 spawn 前遇到内层 sync 边界 ⇒ 放行（catch 有效）。
+- 实测 `scripts/_tmp/b26/f5_b201e.aura`（`sync { try { if true { spawn } } catch }`）⇒ 拒绝；
+  `f5_b201f.aura`（`sync { try { sync { spawn } } catch }`）⇒ 编译运行 `F: caught F-spawn failed`。
+
+### 8.3 验收（实测 stdout）
+
+| 探针 | 期望 | 实际 |
+| :-- | :-- | :-- |
+| `f5_b201d.aura`（D：sync { try { spawn } catch }） | 1 条 bug-201 诊断 | `error: 'spawn' cannot be wrapped in 'try' — … this 'catch' would never run. …`（1 条，rc=1） |
+| `f5_b201a.aura`（A：try { sync { spawn } } catch） | 编译通过 + 捕获 | `A: begin` / `A: caught A-spawn failed` / `A: after` / `done` |
+| `f5_b201b.aura`（B：spawn 体内 try） | 编译通过 + 任务内捕获 | `B: begin` / `B: task caught B-spawn failed` / `B: after` / `done` |
+| `f5_b201f.aura`（try 内嵌 sync 再 spawn） | 编译通过 + 捕获 | `F: caught F-spawn failed` / `F: after` / `done` |
+| `f5_b201e.aura`（try 内 if 再 spawn） | 拒绝（catch 同样是死代码） | bug-201 诊断（1 条，rc=1） |
+
+### 8.4 filter
+
+`SemaSpawn` 42/0、`SemaFunctions` 55/0、`CodeGen` 377/0；整类 `aura_tests_sema.exe` 876/0、
+`aura_tests_codegen.exe` 536/0（测试总数 2135 → **2144**，+5 bug-201 + 3 F5 help + 1 bug-202）。
+
+---
+**当前状态**：`2026-12-15` 已修（批 F5，随 Lead 复核/提交）

@@ -1030,7 +1030,8 @@ TEST(CodeGen, ValueVariantGenerated) {
 TEST(CodeGen, ValueVariantImplicitCtor) {
     // feature-05 隐式构造三形态：int|None = 7（int 隐式构造直赋）、
     // int|None = none()（NoneType 值 aura_rt::None 直赋）、int|float = 7.0
-    //（float 隐式构造直赋，浮点字面量 std::to_string 定态 6 位小数）——均无装箱
+    //（float 隐式构造直赋，浮点字面量按最短往返发射：to_chars，失败回退 %.17g；
+    //  最短文本不含 `.`/e 时补 `.0` 保浮点字面量 ⇒ 源码 7.0 生成为 7.0）——均无装箱
     Aura::DiagnosticEngine diag;
     auto unit = compileSource(
         "fun main(io: Io) {\n"
@@ -1045,7 +1046,7 @@ TEST(CodeGen, ValueVariantImplicitCtor) {
     EXPECT_FALSE(diag.hasErrors());
     EXPECT_CONTAINS(unit.impl, "aura_rt::ValueVariant<int32_t, aura_rt::NoneType> a = 7;");
     EXPECT_CONTAINS(unit.impl, "aura_rt::ValueVariant<int32_t, aura_rt::NoneType> b = aura_rt::None;");
-    EXPECT_CONTAINS(unit.impl, "aura_rt::ValueVariant<int32_t, double> c = 7.000000;");
+    EXPECT_CONTAINS(unit.impl, "aura_rt::ValueVariant<int32_t, double> c = 7.0;");
     EXPECT_NOT_CONTAINS(unit.impl, "make_variant");
 }
 

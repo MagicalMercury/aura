@@ -93,6 +93,7 @@ bool SemAnalyzer::stmtAllPathsReturn(const Stmt& stmt) {
 void SemAnalyzer::checkFunBody(const FunDecl& decl) {
     loopDepth_ = 0;
     syncBoundaryStack_.clear();
+    tryEntrySyncDepth_.clear();   // bug-201：与 syncBoundaryStack_ 同步复位
 
     symtab_.enterScope(ScopeKind::Function);
 
@@ -198,6 +199,7 @@ void SemAnalyzer::checkFunBody(const FunDecl& decl) {
 void SemAnalyzer::checkMethodBody(const MethodDecl& decl) {
     loopDepth_ = 0;
     syncBoundaryStack_.clear();
+    tryEntrySyncDepth_.clear();   // bug-201：与 syncBoundaryStack_ 同步复位
 
     symtab_.enterScope(ScopeKind::Function);
 

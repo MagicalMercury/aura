@@ -303,9 +303,14 @@ fun worker(io: Io) {                                  // ← 没标 throws
 
 ```
 error: 'throw' used in non-throwing function
+   = help: the spawn task body inherits the throwing context of the enclosing function; the error is re-thrown at the end of the enclosing 'sync' block, i.e. it escapes that function.
+           1) wrap the spawn body in try/catch        (handle this task only)
+           2) wrap the whole 'sync' block in try/catch (handle the batch)
+           3) mark the enclosing function 'throws'     (let it escape to the caller)
+           a spawn task body cannot declare 'throws' of its own
 ```
 
-调用 `throws` 函数也一样（缺 `!` 报 `E016`，带 `!` 报 `'!' used in non-throwing function`）。
+调用 `throws` 函数也一样（缺 `!` 报 `E016`，带 `!` 报 `'!' used in non-throwing function`；spawn 任务体内的 `!` 同样附带上面的三条出路 help）。
 
 **异常路径是固定的**：
 
@@ -346,9 +351,13 @@ sync {
 }
 ```
 
-> ⚠️ **`try { spawn … } catch` 不成立**：`spawn` 是语句，`try` 只包住「提交任务」这一步，
-> 任务体的抛出点在 `sync` 块尾，早已脱离该 `try` ⇒ catch 是**死代码**，错误反而逃逸到进程顶层。
-> 要处理某一个任务的失败，**必须把 `try` 写进任务体**（写法 3）。
+> ⚠️ **`try { spawn … } catch` 被 Sema 拒绝**：`spawn` 是语句，`try` 只包住「提交任务」这一步，
+> 任务体的抛出点在 `sync` 块尾，早已脱离该 `try` ⇒ catch 是**死代码**。直接写在 `try` 块体内
+> （且与 `try` 之间没有 `sync` 任务边界）的 `spawn` 会报
+> `error: 'spawn' cannot be wrapped in 'try' — ... this 'catch' would never run ...`。
+> 要处理某一个任务的失败，**必须把 `try` 写进任务体**（写法 3）；整批兜底则把 `try` 包在
+> `sync` 块**外面**（写法 1）；`try` 内若还有一层嵌套 `sync { spawn … }`，spawn 归内层 sync
+> 自兜，合法。
 >
 > ⚠️ `spawn (params) throws { … }` **不是合法语法** —— 任务体没有自己的 `throws` 位。
 

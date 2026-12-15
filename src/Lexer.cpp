@@ -257,10 +257,11 @@ Token Lexer::scanString() {
     // 当前 peek 是 '"'，消费它
     advance(); // '"'
     std::string result;
+    std::string errorMsg;   // 首个未知转义（延迟到闭合引号后再返回 Error token）
     while (!atEnd() && peek() != '"') {
         char c = advance();
         if (c == '\\') {
-            if (atEnd()) break;
+            if (atEnd()) break;   // 反斜杠后直接 EOF ⇒ 未闭合（下面统一报）
             char esc = advance();
             switch (esc) {
             case 'n':  result += '\n'; break;
@@ -268,15 +269,28 @@ Token Lexer::scanString() {
             case '\\': result += '\\'; break;
             case '"':  result += '"';  break;
             case 'r':  result += '\r'; break;
-            default:   result += '\\'; result += esc; break;
+            default:
+                // 批 F（F4 / CT_R3 §9.7）：未知转义不再静默保留为 `\q`，报词法错。
+                //   记录首个错误后**继续扫到闭合引号**：否则剩余串体（如 `escape")`）
+                //   会被重新词法化，把后面的引号当成新字符串开头 ⇒ 级联出第二条
+                //   `unterminated string literal` + 无关语法错（f4a 实测）。
+                if (errorMsg.empty()) {
+                    errorMsg = std::string("unknown escape sequence '\\") + esc + "'";
+                }
+                break;
             }
         } else {
             result += c;
         }
     }
-    if (!atEnd() && peek() == '"') {
-        advance();
+    if (atEnd()) {
+        // 批 F（F4 / CT_R3 §9.7）：EOF 前未闭合字符串报专门诊断（旧实现静默产出
+        //   截断的 StringLiteral，Parser 随后报无关的 `expected ')' ...`）。
+        //   若此前已有未知转义（如 `"a\q` 同时未闭合），报首个错误（根因）。
+        return makeError(errorMsg.empty() ? std::string("unterminated string literal") : errorMsg);
     }
+    advance(); // 闭合的 '"'
+    if (!errorMsg.empty()) return makeError(errorMsg);
     Token tok{TokType::StringLiteral, result, 0, 0};
     tok.literal = result;
     return tok;

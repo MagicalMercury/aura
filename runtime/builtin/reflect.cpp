@@ -293,10 +293,31 @@ Any invoke(const Entry& entry, const Array<Any>* args) {
 }
 Any call(GcString* owner, GcString* member, const Array<Any>* args) {
     if (!owner || !member) throw make_type_error("reflect.call: null owner/member");
-    const std::string full = std::string(owner->view()) + "." + std::string(member->view());
+    const std::string ownerStr(owner->view());
+    const std::string memberStr(member->view());
+    const std::string full = ownerStr + "." + memberStr;
     for (uint32_t i = 0; i < meta::kSymbolCount; ++i) {
         const meta::SymbolInfo* s = symbolAt(i);
         if (s && s->name && full == s->name) return invoke(Entry{0, i}, args);
+    }
+    // ============================================================
+    // 批 F（F1 / CT_R3 §8.9）：`reflect.call` 调**顶层自由函数**。
+    //   病因：自由函数在符号表的 Aura 限定名是**裸名**（SymbolInfo.name = "target"，
+    //   kind = Fn、owner = nullptr；只有方法才是 "Sq.area"），而本函数此前只按
+    //   `owner + "." + member` 精确匹配 ⇒
+    //     reflect.call("", "target", [3,4])     ⇒ symbol not found: .target
+    //     reflect.call("main", "target", [3,4]) ⇒ symbol not found: main.target
+    //   修法：精确匹配未命中后，owner 为空串（或旧惯用的 "main"）时按**裸名**匹配自由函数
+    //   （限定 kind == Fn + owner == nullptr，避免把方法/构造器/内置函数误当自由函数）。
+    //   方法调用（"Sq","area"）走上方精确匹配、`reflect.invoke(entry, args)` 不受影响。
+    // ============================================================
+    if (ownerStr.empty() || ownerStr == "main") {
+        for (uint32_t i = 0; i < meta::kSymbolCount; ++i) {
+            const meta::SymbolInfo* s = symbolAt(i);
+            if (!s || !s->name) continue;
+            if (s->kind != meta::SymbolKind::Fn || s->owner != nullptr) continue;
+            if (memberStr == s->name) return invoke(Entry{0, i}, args);
+        }
     }
     // R6：`make_type_error` 只有 `const char*` / `GcString*` 两个重载（error.h:37-44）⇒ 先拼 std::string 再传 c_str()
     const std::string msg = std::string("reflect.call: symbol not found: ") + full;

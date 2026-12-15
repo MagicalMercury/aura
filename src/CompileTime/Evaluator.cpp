@@ -610,8 +610,15 @@ Task<Value> Evaluator::evalMember(const MemberAccessExpr& e, Env& env) {
         }
     }
     Value obj = co_await evalExpr(*e.object, env);
-    if (obj.kind != Value::Kind::Record)
+    if (obj.kind != Value::Kind::Record) {
+        // 批 F（F8 / BUG-C）：`let ms = #reflect.metadata(); ms.config` —— 与
+        //   `#reflect.metadata().config` 同源误用：metadata() 返回的是列表 [Metadata]，
+        //   需先取元素（`ms[i].config` / `for m in ms`）。旧文案只说「需要 record」。
+        if (obj.kind == Value::Kind::List)
+            fail(e, "field access requires a record value, but this value is a list; "
+                    "take an element first (e.g. '[0]')");
         fail(e, "field access requires a record value");
+    }
     for (size_t k = 0; k < obj.names.size(); ++k)
         if (obj.names[k] == e.member) co_return obj.elems[k];
     fail(e, "record '" + obj.s + "' has no field '" + e.member + "'");
@@ -622,8 +629,31 @@ Task<Value> Evaluator::evalMetaMember(const MetaMemberExpr& e, Env& env) {
         if (id->name == "reflect")
             fail(e, "'#reflect' is not supported in Phase 3 (Phase 5)");
     Value obj = co_await evalExpr(*e.base, env);
-    if (obj.kind != Value::Kind::Record)
+    if (obj.kind != Value::Kind::Record) {
+        // 批 F（F8 / BUG-C）：`#reflect.metadata()` 返回**列表** [Metadata]（含当前注解
+        //   自身；见 README §17.6.6），直接 `.config`/`.annotator` 是最常见误用。
+        //   旧文案 `'#' member access requires a compile-time record` 会让人以为元数据
+        //   不是 record，实际只需先取元素（`#reflect.metadata()[0]` / 先绑变量再 ms[i] /
+        //   `for m in ...`）。定向识别 `#reflect.metadata()` 这个 AST 形态再给专属文案。
+        if (obj.kind == Value::Kind::List) {
+            auto isMetadataCall = [](const ASTNode* n) -> bool {
+                auto* mc = dynamic_cast<const MetaCallExpr*>(n);
+                if (!mc) return false;
+                auto* mm = dynamic_cast<const MetaMemberExpr*>(mc->callee.get());
+                if (!mm) return false;
+                auto* ref = dynamic_cast<const MetaValueRefExpr*>(mm->base.get());
+                return ref && ref->name == "reflect" && mm->member == "metadata";
+            };
+            if (isMetadataCall(e.base.get())) {
+                fail(e, "'#reflect.metadata()' returns a list [Metadata]; take an element "
+                        "first (e.g. bind it and index 'ms[0].config', or iterate with "
+                        "'for m in ...')");
+            }
+            fail(e, "'#' member access requires a compile-time record, but this value is a "
+                    "list; take an element first (e.g. '[0]')");
+        }
         fail(e, "'#' member access requires a compile-time record");
+    }
     for (size_t k = 0; k < obj.names.size(); ++k)
         if (obj.names[k] == e.member) co_return obj.elems[k];
     fail(e, "record '" + obj.s + "' has no field '" + e.member + "'");

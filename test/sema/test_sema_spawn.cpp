@@ -490,3 +490,125 @@ TEST(SemaSpawnP3, UndecidableCallExemptsE018) {
         diag);
     EXPECT_FALSE(hasErrorCode(diag, Aura::DiagCode::E018_SpawnOutsideSync));
 }
+
+// ============================================================
+// 批 F（F5）：9.8 spawn 体 throws 的 help + bug-201 try 包 spawn 拒绝
+// ============================================================
+TEST(SemaSpawn, ThrowInSpawnBodyHasThreeWayHelp) {
+    // 9.8（裁定 a）：spawn 体继承外层函数的 throwing 上下文；诊断补 help（三条出路 +
+    //   错误从 sync 块尾逃出 + spawn 体不能自己声明 throws）。
+    Aura::DiagnosticEngine diag;
+    analyzeSource(
+        "fun worker(io: Io) {"
+        " sync { spawn (io: Io) { throw { kind = \"b\", message = \"x\" } } }"
+        " }"
+        " fun main(io: Io) { worker(io) }",
+        diag);
+    EXPECT_TRUE(diag.hasErrors());
+    EXPECT_TRUE(hasErrorContaining(diag, "'throw' used in non-throwing function"));
+    EXPECT_TRUE(hasErrorHintContaining(diag, "spawn task body inherits the throwing context"));
+    EXPECT_TRUE(hasErrorHintContaining(diag, "re-thrown at the end of the enclosing 'sync' block"));
+    EXPECT_TRUE(hasErrorHintContaining(diag, "wrap the spawn body in try/catch"));
+    EXPECT_TRUE(hasErrorHintContaining(diag, "wrap the whole 'sync' block in try/catch"));
+    EXPECT_TRUE(hasErrorHintContaining(diag, "mark the enclosing function 'throws'"));
+    EXPECT_TRUE(hasErrorHintContaining(diag, "cannot declare 'throws' of its own"));
+}
+
+TEST(SemaSpawn, ThrowsOuterFunctionAllowsSpawnBodyThrow) {
+    // 对照（t6）：外层标 throws ⇒ 任务体 throw 合法
+    Aura::DiagnosticEngine diag;
+    analyzeSource(
+        "fun worker(io: Io) throws {"
+        " sync { spawn (io: Io) { throw { kind = \"b\", message = \"x\" } } }"
+        " }"
+        " fun main(io: Io) { try { worker(io) } catch (e) { io.println(\"caught\") } }",
+        diag);
+    EXPECT_FALSE(diag.hasErrors());
+}
+
+TEST(SemaSpawn, BangInSpawnBodyHasThreeWayHelp) {
+    // 9.8：`!` 同口径 —— spawn 体内非 throws 上下文的 `!` 也带三条出路 help
+    Aura::DiagnosticEngine diag;
+    analyzeSource(
+        "fun risky() throws { throw { kind = \"b\", message = \"x\" } }"
+        " fun worker(io: Io) { sync { spawn (io: Io) { risky()! } } }"
+        " fun main(io: Io) { worker(io) }",
+        diag);
+    EXPECT_TRUE(diag.hasErrors());
+    EXPECT_TRUE(hasErrorHintContaining(diag, "spawn task body inherits the throwing context"));
+    EXPECT_TRUE(hasErrorHintContaining(diag, "wrap the spawn body in try/catch"));
+}
+
+TEST(SemaSpawn, TryWrappingSpawnRejected) {
+    // bug-201（D 形态）：sync { try { spawn … } catch } —— catch 是死代码，Sema 拒绝
+    Aura::DiagnosticEngine diag;
+    analyzeSource(
+        "fun testD(io: Io) {"
+        " sync {"
+        "  try { spawn (io: Io) { io.println(\"x\") } }"
+        "  catch (e) { io.println(\"caught\") }"
+        " }"
+        " }"
+        " fun main(io: Io) { testD(io) }",
+        diag);
+    EXPECT_TRUE(diag.hasErrors());
+    EXPECT_EQ(diag.errorCount(), 1);
+    EXPECT_TRUE(hasErrorContaining(diag, "'spawn' cannot be wrapped in 'try'"));
+    EXPECT_TRUE(hasErrorContaining(diag, "this 'catch' would never run"));
+}
+
+TEST(SemaSpawn, TryNestedIfWrappingSpawnRejected) {
+    // bug-201 同族：try { if c { spawn } } 的 catch 同样是死代码（spawn 与 try 之间
+    //   没有任何 sync 任务边界）⇒ 同样拒绝（比「仅词法直接父块」更严，锁住语义）
+    Aura::DiagnosticEngine diag;
+    analyzeSource(
+        "fun testE(io: Io) {"
+        " sync {"
+        "  try { if true { spawn (io: Io) { io.println(\"x\") } } }"
+        "  catch (e) { io.println(\"caught\") }"
+        " }"
+        " }"
+        " fun main(io: Io) { testE(io) }",
+        diag);
+    EXPECT_TRUE(hasErrorContaining(diag, "'spawn' cannot be wrapped in 'try'"));
+}
+
+TEST(SemaSpawn, TryAroundWholeSyncAllowsSpawn) {
+    // bug-201 反控（A 形态）：try 在 sync 外 —— 异常在 sync 块尾抛、能被外层 try 捕获
+    Aura::DiagnosticEngine diag;
+    analyzeSource(
+        "fun testA(io: Io) {"
+        " try { sync { spawn (io: Io) { io.println(\"x\") } } }"
+        " catch (e) { io.println(\"caught\") }"
+        " }"
+        " fun main(io: Io) { testA(io) }",
+        diag);
+    EXPECT_FALSE(diag.hasErrors());
+}
+
+TEST(SemaSpawn, TryInsideNestedSyncAllowsSpawn) {
+    // bug-201 反控：try 内有嵌套 sync { spawn } —— 由内层 sync 自兜，catch 有效
+    Aura::DiagnosticEngine diag;
+    analyzeSource(
+        "fun testF(io: Io) {"
+        " sync { try { sync { spawn (io: Io) { io.println(\"x\") } } }"
+        " catch (e) { io.println(\"caught\") } }"
+        " }"
+        " fun main(io: Io) { testF(io) }",
+        diag);
+    EXPECT_FALSE(diag.hasErrors());
+}
+
+TEST(SemaSpawn, TryInsideSpawnBodyAllowed) {
+    // bug-201 反控（B 形态）：try 写在任务体内（单任务隔离）—— 仍然合法
+    Aura::DiagnosticEngine diag;
+    analyzeSource(
+        "fun testB(io: Io) {"
+        " sync { spawn (io: Io) {"
+        "  try { io.println(\"x\") } catch (e) { io.println(\"caught\") }"
+        " } }"
+        " }"
+        " fun main(io: Io) { testB(io) }",
+        diag);
+    EXPECT_FALSE(diag.hasErrors());
+}

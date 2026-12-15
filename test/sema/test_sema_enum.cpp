@@ -678,3 +678,32 @@ TEST(SemaEnum, EnumPlainBareMissingVariantUnchanged) {
         diag);
     EXPECT_TRUE(hasErrorCode(diag, Aura::DiagCode::E014_MatchNotExhaustive));
 }
+
+// ============================================================
+// 批 F（F6 / CT_R3 §9.12）：`str(enum)` 放行（CodeGen 走内建裸变体名分支）
+// ============================================================
+TEST(SemaEnum, StrEnumAllowed) {
+    Aura::DiagnosticEngine diag;
+    analyzeSource(
+        "enum type Color = { Red, Green, Blue }"
+        " enum type ErrorCode<string> = { not_found = \"NOT_FOUND\" }"
+        " fun main(io: Io) {"
+        "   let c: Color = Color.Red"
+        "   io.println(str(c))"
+        "   io.println(str(Color.Green))"
+        "   io.println(str(ErrorCode.not_found))"
+        " }",
+        diag);
+    EXPECT_FALSE(diag.hasErrors());
+}
+
+TEST(SemaEnum, StrEnumWithUserStringerStillAllowed) {
+    // E5 的本地 enum `impl Stringer` 仍合法；str(enum) 统一走内建分支（不依赖 impl）
+    Aura::DiagnosticEngine diag;
+    analyzeSource(
+        "enum type Color = { Red, Green }"
+        " fun (self Color impl Stringer) to_string() -> string { return \"Color!\" }"
+        " fun main(io: Io) { io.println(str(Color.Red)) }",
+        diag);
+    EXPECT_FALSE(diag.hasErrors());
+}

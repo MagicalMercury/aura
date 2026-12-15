@@ -327,6 +327,14 @@ private:
     //   边界（只拒值类型；record 字段 / GC 指针 / 普通 for+sync 一律放行）见实现处注释。
     void checkSyncForOuterValueWrite(const SyncForStmt& stmt);
     void checkSpawnStmt(const SpawnStmt& stmt);
+    // ============ 批 F（F5 / CT_R3 §9.8 + bug-201） ============
+    // 当前是否位于某个 spawn 任务体内（syncBoundaryStack_ 含 "spawn"）。
+    [[nodiscard]] bool insideSpawnBody() const;
+    // spawn 任务体内 throw/! 的 non-throwing 诊断 help（三条出路；单源）。
+    [[nodiscard]] static std::string spawnTaskBodyThrowsHint();
+    // bug-201：当前 spawn 是否落在一个「词法上包着它、但运行期捕不到它」的 try 范围内
+    //   （spawn 与 try 之间没有 sync 任务边界 ⇒ try 在外层 sync 块内部，catch 永不触发）。
+    [[nodiscard]] bool spawnInsideDeadTry() const;
     // ============ feature-14 P3：spawn 约束改「函数级可达性」 ============
     //
     // 语义变更：spawn 的合法性判定从「词法必须在 sync 块内」（insideSync_，
@@ -483,6 +491,10 @@ private:
         int loopDepthAtEntry;   // 进入块时的 loopDepth_
     };
     std::vector<SyncBoundary> syncBoundaryStack_;
+    // 批 F（F5 / bug-201）：每个 try 块体入口处记录的 syncBoundaryStack_.size()。
+    //   spawn 若在当前 try 块内且其间未跨 sync/spawn 边界（栈深相等）⇒ 该 try 在
+    //   外层 sync 块内部，spawn 任务体的错误在 sync 块尾才抛 ⇒ catch 永不触发。
+    std::vector<size_t> tryEntrySyncDepth_;
 
     // RAII：进入/退出同步块边界（push/pop syncBoundaryStack_）
     class SyncBoundaryGuard {

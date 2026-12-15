@@ -165,3 +165,48 @@ TEST(ReflectRuntime, InvokeRejectsAnyWithoutKnownType) {
     EXPECT_EQ(r.as_int(), static_cast<int64_t>(7));
     EXPECT_TRUE(r.type_ != nullptr);
 }
+
+// ── 批 F（F1 / CT_R3 §8.9）：call 调顶层自由函数 ───────────────────────────
+// 病因：自由函数在符号表是**裸名**（std::string("okFn")，kind=Fn、owner=nullptr），而
+// `call` 只按 `owner + "." + member` 精确匹配 ⇒ reflect.call("", "target", ...) 报
+// `symbol not found: .target`。修法：精确匹配未命中后，owner 为空串（或 "main"）时按裸名
+// 匹配自由函数（kind==Fn && owner==nullptr）；非空非 main 的 owner 仍不得裸名匹配。
+TEST(ReflectRuntime, CallFreeFunctionBareName) {
+    Array<Any>* args = Array<Any>::make(0);
+    ASSERT_TRUE(args != nullptr);
+    GcRootHandle<Array<Any>*> h(args);
+    GcString* emptyOwner = GcString::make("");
+    GcRootHandle<GcString*> hEmpty(emptyOwner);
+    GcString* mainOwner = GcString::make("main");
+    GcRootHandle<GcString*> hMain(mainOwner);
+    GcString* okName = GcString::make("okFn");
+    GcRootHandle<GcString*> hOk(okName);
+
+    const Any r1 = call(emptyOwner, okName, args);
+    EXPECT_EQ(r1.as_int(), static_cast<int64_t>(7));
+    const Any r2 = call(mainOwner, okName, args);
+    EXPECT_EQ(r2.as_int(), static_cast<int64_t>(7));
+
+    // 非空且非 "main" 的 owner 不得按裸名匹配（仍 symbol not found）
+    GcString* other = GcString::make("Other");
+    GcRootHandle<GcString*> hOther(other);
+    std::string msg;
+    EXPECT_TRUE(catchTypeError([&] { call(other, okName, args); }, msg));
+    EXPECT_CONTAINS(msg, "reflect.call: symbol not found: Other.okFn");
+}
+
+// 方法精确匹配（owner.member）优先于裸名回退：call("T","m") 仍命中 "T.m"（Method 条目），
+// 由 invoke 的 Method 分支报缺接收者 —— 证明精确匹配路径未被新判据取代。
+TEST(ReflectRuntime, CallMethodExactMatchStillFirst) {
+    Array<Any>* args = Array<Any>::make(0);
+    ASSERT_TRUE(args != nullptr);
+    GcRootHandle<Array<Any>*> h(args);
+    GcString* owner = GcString::make("T");
+    GcRootHandle<GcString*> hOwner(owner);
+    GcString* member = GcString::make("m");
+    GcRootHandle<GcString*> hMember(member);
+    std::string msg;
+    EXPECT_TRUE(catchTypeError([&] { call(owner, member, args); }, msg));
+    EXPECT_CONTAINS(msg, "reflect.invoke: method entries need a receiver (not supported in 5b)");
+}
+

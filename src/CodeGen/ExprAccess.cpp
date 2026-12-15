@@ -632,7 +632,19 @@ std::string CodeGenerator::genErrorPropagation(const ErrorPropagationExpr& e,
                                                 bool isCoroutine, FunctionGenContext& c) {
     // plan §4.6: ! 操作符不生成额外代码
     // 异常自然传播，C++ 异常机制自动处理
-    return genExpr(*e.expr, isCoroutine, c);
+    if (!e.expr) return "/* error propagation: missing operand */";
+    // 批 F（F5 / bug-202）：`!` 的直接操作数是协程调用时，调用形态不应因 sync 块而改变
+    //   —— `let r = coro(io)!` 期望在调用点立即等待（co_await）并把错误就地抛出。
+    //   旧行为：sync 块内走「延迟成隐式 future」⇒ 生成 `<IIFE 返回 task<T>>` 赋给 T
+    //   （`int32_t r = [&]()->auto{...return coroRisky(io);}()`）⇒ g++ 坏 C++。
+    //   仅对直接 CallExpr/MethodCallExpr 置位（不波及实参里的其它调用）。
+    const bool directCall = dynamic_cast<const CallExpr*>(e.expr.get()) != nullptr
+                         || dynamic_cast<const MethodCallExpr*>(e.expr.get()) != nullptr;
+    const bool savedForce = forceCoroAwaitOnErrorProp_;
+    if (directCall) forceCoroAwaitOnErrorProp_ = true;
+    std::string result = genExpr(*e.expr, isCoroutine, c);
+    forceCoroAwaitOnErrorProp_ = savedForce;
+    return result;
 }
 
 std::string CodeGenerator::genPipeExpr(const PipeExpr& e, bool isCoroutine) {

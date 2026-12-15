@@ -31,6 +31,7 @@ let maybe: int | None = None     // 初始为空
 - **`int → float` 单向隐式加宽**：二元算术运算中任一操作数为 `float` 时，`int` 操作数自动提升为 `float`，结果类型为 `float`；两个 `int` 运算结果为 `int`。该加宽同样适用于赋值与三元条件（JLS 5.2 / 5.6.2 单向兼容规则）。
 - **取余 `%` 仅支持整数**：浮点取余编译期报错（`%` 是纯整数运算）。
 - **复合赋值二次求值限制**：`x += v` 脱糖为 `x = x + v`。若 target 的子表达式含副作用（如 `getObj().f += 1`、`a[next()] += 1`），该子表达式会求值两次；target 无副作用场景（普通变量 / 简单字段 / 简单索引）语义正确。
+- **`float` ↔ 文本用最短可往返表示**：`str(float)`、`s += float` 与浮点字面量发射都输出对该 `double` 最短的十进制文本（`std::to_chars` 最短表示，失败回退 `%.17g`），保证 `float(str(x)) == x`。例如 `str(1.0)` = `"1"`、`str(0.1 + 0.2)` = `"0.30000000000000004"`、`str(1.0 / 3.0)` = `"0.3333333333333333"`、`str(123456789.5)` = `"123456789.5"`、`str(1e-7)` = `"1e-07"`；源码字面量 `1.23456789012345` / `1e-7` 也保留完整精度（旧实现固定 6 位有效数字/6 位小数会静默丢信息，`1e-7` 字面量甚至变成 `0`）。与 Python 不同，整数值浮点不带 `.0` 后缀。
 
 ```aura
 let a: int = 3
@@ -339,6 +340,7 @@ enum type ErrorCode<string> = { not_found = "NOT_FOUND" }     // 形态 2：stri
 - **变体访问**：`Color.Red`（类型名 + `.` + 变体名），可赋给带标注的变量（`let c: Color = Color.Red`）；
 - **比较**：`c == Color.Red` / `c != Color.Green` 按**变体身份**比较，不比较关联值；
 - **方法**：`fun (self Color) code() -> int { ... }` 与 record 同款（见 [§7](07-methods-interfaces.md)）；
+- **字符串化 `str(enum)`**：返回**裸变体名**（`str(Color.Red)` ⇒ `"Red"`、`str(Color.Red) == "Red"`），与 `match` 里的裸变体名写法一致；形态 1 与形态 2 都返回变体名（不含关联值）。`str(enum)` 统一走 enum 内建分支，不依赖用户 `impl Stringer` 的 `to_string()`（直接调用 `.to_string()` 才走用户实现）；
 - **空枚举**：`enum type Never = { }` 合法（但没有可构造的值）；
 - **`match`**：按变体穷尽匹配，见 [§9](09-pattern-matching.md)；
 - **限制**：形态 3（泛型绑定，如 `enum type Option<T> = { Some }`）v1 **未支持**，Sema 报 `generic enum type binding (spectrum 3) is not supported in v1`；`None` 不能作变体名。

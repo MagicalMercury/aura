@@ -331,7 +331,12 @@ std::unique_ptr<ASTNode> Parser::parsePrimary() {
     // 词法错误 Token 检测
     if (check(TokType::Error)) {
         Token& errTok = advance();
-        error("lexical error: " + errTok.lexeme);
+        // 批 F（F4）：直接 diag().error(errTok 的位置, 错误 token 自带消息) —— 旧写法
+        //   advance 后 error() 取的是**下一个** token 的位置并追加 `(got "...")`；
+        //   Error token 的 lexeme 本身就是消息，再走 errorAt 会重复 `(got "unknown ...")`。
+        diag_.error(errTok.line, errTok.col, "lexical error: " + errTok.lexeme);
+        // 批 F（F4）：该词法错已到 EOF（如未闭合字符串）⇒ 后续缺 ')'/'}' 是级联噪声
+        if (atEnd()) suppressFollowupErrors_ = true;
         return nullptr;
     }
 

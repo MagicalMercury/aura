@@ -324,3 +324,71 @@ TEST(Phase5cByPredicate, X7ReflectTargetAndTypeNames) {
     EXPECT_FALSE(diag.hasErrors());
     if (!ok) aura_test::fail(__FILE__, __LINE__, "diag: " + allErrorsOf(diag));
 }
+
+// ============================================================
+// 批 F（F8 / BUG-C）：`#reflect.metadata()` 返回的是列表 [Metadata] —— 误用文案定向
+// ============================================================
+TEST(Phase5cByPredicate, MetadataDirectMemberDiagnostic) {
+    // `#reflect.metadata().config`：旧文案 `'#' member access requires a compile-time record`
+    //   会让人以为元数据不是 record；新文案明确指出返回列表、需先取元素。
+    DiagnosticEngine diag;
+    const bool ok = runMetaPipeline(
+        "type P = { x: int }\n"
+        "#fun has_tag(t: #reflect.Target) -> bool {\n"
+        "    return #reflect.metadata().config.get(\"tag\") == \"ok\"\n"
+        "}\n"
+        "#type Tag = { tag: string }\n"
+        "#type H #where { method : by #has_tag } = { }\n"
+        "#Tag{ tag = \"ok\" }\n"
+        "#H{}\n"
+        "fun (self P) m() { }\n",
+        diag);
+    EXPECT_FALSE(ok);
+    EXPECT_TRUE(diag.hasErrors());
+    EXPECT_TRUE(hasErrorContaining(diag, "'#reflect.metadata()' returns a list [Metadata]"));
+    EXPECT_TRUE(hasErrorContaining(diag, "take an element first"));
+    // 旧误导文案不再出现
+    EXPECT_FALSE(hasErrorContaining(diag, "member access requires a compile-time record"));
+}
+
+TEST(Phase5cByPredicate, MetadataVariableListMemberDiagnostic) {
+    // `let ms = #reflect.metadata(); ms.config`：同族误用（普通成员访问路径）也给
+    //   list-aware 文案，而不是只说 `field access requires a record value`
+    DiagnosticEngine diag;
+    const bool ok = runMetaPipeline(
+        "type P = { x: int }\n"
+        "#fun has_tag(t: #reflect.Target) -> bool {\n"
+        "    let ms = #reflect.metadata()\n"
+        "    return ms.config.get(\"tag\") == \"ok\"\n"
+        "}\n"
+        "#type Tag = { tag: string }\n"
+        "#type H #where { method : by #has_tag } = { }\n"
+        "#Tag{ tag = \"ok\" }\n"
+        "#H{}\n"
+        "fun (self P) m() { }\n",
+        diag);
+    EXPECT_FALSE(ok);
+    EXPECT_TRUE(diag.hasErrors());
+    EXPECT_TRUE(hasErrorContaining(diag, "this value is a list; take an element first"));
+}
+
+TEST(Phase5cByPredicate, MetadataTakeElementThenConfigWorks) {
+    // 对照：先取元素（`ms[0].config`）仍正常（语义/返回类型未动）
+    DiagnosticEngine diag;
+    const bool ok = runMetaPipeline(
+        "type P = { x: int }\n"
+        "#fun has_tag(t: #reflect.Target) -> bool {\n"
+        "    let ms = #reflect.metadata()\n"
+        "    let c = ms[0].config\n"
+        "    return true\n"
+        "}\n"
+        "#type Tag = { tag: string }\n"
+        "#type H #where { method : by #has_tag } = { }\n"
+        "#Tag{ tag = \"ok\" }\n"
+        "#H{}\n"
+        "fun (self P) m() { }\n",
+        diag);
+    EXPECT_TRUE(ok);
+    EXPECT_FALSE(diag.hasErrors());
+    if (!ok) aura_test::fail(__FILE__, __LINE__, "diag: " + allErrorsOf(diag));
+}

@@ -277,6 +277,9 @@ private:
     // --- 数据 ---
     std::vector<Token> tokens_;
     size_t currentIdx_ = 0;
+    // 批 F（F4）：词法 Error token 是最后一个有效 token（如未闭合字符串一路吞到 EOF）时置位；
+    //   后续 `expected ')'`/`expected '}'` 全是级联噪声，统一抑制，只留词法错误本身。
+    bool suppressFollowupErrors_ = false;
     DiagnosticEngine& diag_;
 };
 

@@ -580,6 +580,10 @@ fun (self P) four(a: int, b: int, c: int, d: int) { }    // 4 个参数 ⇒ 编�
   > ⚠️ 别假设「目标注解就是 `[0]`」：列表**含当前注解自身**，且表序不保证按书写顺序
   > （实测 `#Tag{...} #API{}` 挂在同一方法上时，`ms[0]` 是 `API` 自己、`Tag` 在 `ms[1]`）。
   > 按 `annotator` 遍历匹配才稳。
+  >
+  > ⚠️ 直接写 `#reflect.metadata().config`（或 `let ms = #reflect.metadata(); ms.config`）会报
+  > `'#reflect.metadata()' returns a list [Metadata]; take an element first ...` ——
+  > `metadata()` 返回的是**列表**，必须先取元素（`ms[i].config` / `for m in ms`）。
 - 失败给**一条**带原因诊断：`metadata 'API' cannot be mounted here: 'by #small_params' predicate returned false`；
 - `#reflect.target()`/`#reflect.metadata()` 只在谓词求值期间可用，其它位置报 `'#reflect.target' is only available during mount evaluation`；
 - 泛型侧的 `by #f`（收 `#reflect.Type`）**✅ Phase 7 已实现**：谓词在**实例化点**调用，返回值视为该界的判定；失败报 `constraint 'by #f' returned false for 'Y'`（`Y` 是实参类型名）。

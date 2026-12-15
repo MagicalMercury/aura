@@ -392,6 +392,44 @@ std::string CodeGenerator::genCallExpr(const CallExpr& e, bool isCoroutine,
         // C5.6: str(obj) 衔接 Stringer：实参 record 实现 Stringer → obj->to_string()
         // 判定用组合收集集合 interfaceImplementations_（与 C3.2 同一数据源）
         if (calleeName == "str" && e.args.size() == 1 && e.args[0]->inferredType) {
+            // ============================================================
+            // 批 F（F6 / CT_R3 §9.12）：`str(enum)` ⇒ **裸变体名**（如 `Red`），与 `match`
+            //   裸变体名规则一致；形态 1（int 支撑）与形态 2（关联值）都返回变体名。
+            //   病因：Sema 此前拒绝 `str(enum)`（CallInfer bug-119 白名单）；放行后若落到
+            //   下方 `aura_rt::string_of`：枚举壳是值类型，会被隐式转成 bool 命中
+            //   `string_of(bool)`（静默得到 "true"）。
+            //   生成：无捕获 lambda 接收枚举值（形参 const Shell&），按 `_tag` 分派到
+            //   `intern_string("<原变体名>")`；`_tag` 项名走 safeName（经 `_Tag`），
+            //   字符串用 Aura 原变体名（与 match/tag 表示同源）。**只求值实参一次**；
+            //   用 lambda 实参（而非 IIFE 包住表达式）⇒ 实参含 `co_await` 也合法。
+            //   不依赖用户 `impl Stringer`：统一走本分支（E5 已把 enum impl 限为内置 Stringer）。
+            // ============================================================
+            if (auto* en = dynamic_cast<const EnumSemType*>(e.args[0]->inferredType)) {
+                const std::string shell = enumCppShellName(*en);
+                if (!shell.empty()) {
+                    // 实参含 co_await（协程枚举调用 `!` 等）⇒ 先提到语句级临时，避免
+                    //   co_await 被外层 genGcRootedArgs 的 deduced-return IIFE 吞进去
+                    //   （`co_await cannot be used in a function with a deduced return type`，
+                    //   f6c 实测）。
+                    std::string enumArg = argExprs[0];
+                    if (enumArg.find("co_await") != std::string::npos) {
+                        const std::string tmp = "_estrn"
+                            + std::to_string(enumStrHoistCounter_++);
+                        hoistPrefixPending_ += "auto " + tmp + " = (" + enumArg + ");\n";
+                        enumArg = tmp;
+                    }
+                    std::string expr = "[](const " + shell
+                        + "& _v) -> aura_rt::GcString* { switch (_v._tag) { ";
+                    for (const auto& v : en->variants) {
+                        expr += "case " + shell + "::_Tag::" + safeName(v.name)
+                              + ": return aura_rt::intern_string(\""
+                              + escapeStringLiteral(v.name) + "\"); ";
+                    }
+                    expr += "default: return aura_rt::intern_string(\"\"); } }(("
+                          + enumArg + "))";
+                    return expr;
+                }
+            }
             if (auto* rt = dynamic_cast<const RecordSemType*>(e.args[0]->inferredType)) {
                 std::string recName = rt->canonicalName;
                 if (auto recIt = interfaceImplementations_.find(recName); recIt != interfaceImplementations_.end()
@@ -575,7 +613,7 @@ std::string CodeGenerator::genCallExpr(const CallExpr& e, bool isCoroutine,
             // 兑现。块外保持现状（change.md §8.3 约束 1：f14 与 feature-17 的分界线）。
             // ⚠️ 范围：本判据只关掉「等待」，不关掉「调用」——实参与 callee 物化路径
             //    （genGcRootedArgs / IIFE 包装）照旧生成。
-            needAwait = isCoroCall && !isDeferredCoroutineCall(c);
+            needAwait = isCoroCall && (!isDeferredCoroutineCall(c) || forceCoroAwaitOnErrorProp_);
         } else {
             // bug-104（B7）：**非协程上下文**（典型 = `sync thread { spawn {...} }` 的
             // 线程 body：普通 lambda，禁止 co_await；submit 的 std::function<void()>

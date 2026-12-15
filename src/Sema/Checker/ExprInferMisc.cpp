@@ -468,7 +468,14 @@ std::unique_ptr<SemType> SemAnalyzer::inferAssign(const AssignExpr& e) {
 
 std::unique_ptr<SemType> SemAnalyzer::inferErrorPropagation(const ErrorPropagationExpr& e) {
     if (!currentFunctionThrows_ && insideTry_ == 0) {
-        error(e, "'!' used in non-throwing function");
+        // 批 F（F5 / CT_R3 §9.8）：与 checkThrowStmt 同口径 —— spawn 体内给三条出路 help，
+        //   其它位置给通用的 throws/try-catch 出路（原文案不变，兼容既有断言）。
+        if (insideSpawnBody()) {
+            error(e, "'!' used in non-throwing function", spawnTaskBodyThrowsHint());
+        } else {
+            error(e, "'!' used in non-throwing function",
+                  "add 'throws' to the function signature or wrap the expression in 'try { ... } catch (e) { ... }'");
+        }
     }
     // 尽力模式防御：`!` 前无合法表达式（parseExpr 失败，parseCall 返回 null 被
     // ErrorPropagationExpr 包装）→ 干净报错而非空指针崩溃

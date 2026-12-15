@@ -726,3 +726,37 @@ TEST(Phase6Annotator, B6AnnotatorOnMethodAccepted) {
     EXPECT_FALSE(diag.hasErrors());
     if (!ok) aura_test::fail(__FILE__, __LINE__, "diag: " + allErrorsOf(diag));
 }
+
+// ============================================================
+// 批 F（F2 / CT_R3 §8.10）：零参注解器裸写 `#Noop`（漏括号）⇒ 提示 did you mean '#Noop()'?
+//   裸 `#Noop` 在声明前缀位被解析成 `#const` 引用；ExpandConst 的 UnquoteWalker 在
+//   「未定义」分支识别出它是注解器（#fun + 末位 #reflect.Target）后追加提示；
+//   非注解器未定义仍按原文案（`#const` 引用不回归）。
+// ============================================================
+TEST(Phase6Annotator, BareAnnotatorNameSuggestsParens) {
+    DiagnosticEngine diag;
+    const bool ok = runPipeline(
+        "#fun Noop(target: #reflect.Target) -> Code { return Aura { } }\n"
+        "#Noop\n"
+        "fun v() { }\n",
+        diag);
+    EXPECT_FALSE(ok);
+    EXPECT_DIAG_CONTAINS(diag, "did you mean '#Noop()'?");
+
+    // 反面控制：不是注解器的裸名未定义 ⇒ 原文案、无注解器提示
+    DiagnosticEngine diag2;
+    const bool ok2 = runPipeline("#Missing\nfun v() { }\n", diag2);
+    EXPECT_FALSE(ok2);
+    EXPECT_DIAG_CONTAINS(diag2, "'#const' reference '#Missing' is not defined");
+    EXPECT_TRUE(allErrorsOf(diag2).find("did you mean") == std::string::npos);
+
+    // 加括号形态正常（既有行为）
+    DiagnosticEngine diag3;
+    const bool ok3 = runPipeline(
+        "#fun Noop(target: #reflect.Target) -> Code { return Aura { } }\n"
+        "#Noop()\n"
+        "fun v() { }\n",
+        diag3);
+    EXPECT_TRUE(ok3);
+    if (!ok3) aura_test::fail(__FILE__, __LINE__, "diag: " + allErrorsOf(diag3));
+}

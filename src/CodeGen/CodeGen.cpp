@@ -51,6 +51,19 @@ void CodeGenerator::clearFutureVar(const std::string& name, FunctionGenContext& 
     }
 }
 
+// 批 F（bug-203）：消费点已 `co_await` 兑现过的 future，不得在块尾再驱动一次 ——
+//   失败的 task 被二次 `co_await` 会再 throw（`await_resume` 见 has_error_ 仍 true），
+//   导致同一次失败上报两次、第二次还绕过使用点的 try/catch。
+//   按**源头名**（resolveFutureVar 的结果）移除；所有层都删（future 可在外层声明、
+//   内层消费；别名链由调用方解好传入）。
+void CodeGenerator::unregisterFutureForDrive(const std::string& name) {
+    if (name.empty()) return;
+    for (auto& frame : futureBlockStack_) {
+        auto& names = frame.names;
+        names.erase(std::remove(names.begin(), names.end(), name), names.end());
+    }
+}
+
 // ============================================================
 // feature-14 U5（change.md §3.5「U5 驱动语句生成」）
 //

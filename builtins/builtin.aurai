@@ -2,9 +2,11 @@
 // builtins/builtin.aurai — 基础内置全局函数（始终加载）
 //
 // int/float/str 语义对齐 Python 3；解析失败抛 ValueError（throws）
-//   - int(s, base=10)：十进制解析，0x/0o/0b 前缀自动检测；base 0 或 2~36
-//   - float(s)：支持 inf/infinity/nan（大小写不敏感）
+//   - int(s, base=10)：两侧空白裁剪（同 Python 3），十进制解析，0x/0o/0b 前缀自动检测；base 0 或 2~36
+//   - float(s)：两侧空白裁剪（同 Python 3），支持 inf/infinity/nan（大小写不敏感）
 //   - str(x)：int/float/bool → 字符串（string 原样返回）
+//       float 用最短可往返表示（如 str(1.0)="1"、str(0.1+0.2)="0.30000000000000004"，
+//       保证 float(str(x)) == x；与 Python 的 "1.0" 不同）
 // range/channel/sync.* 保留硬编码注册（BuiltinRegistry.h）
 //
 // 声明中的 '...' = C++ 桥接标记：aura 层无实现，c++ 层有实现

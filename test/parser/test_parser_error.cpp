@@ -39,6 +39,36 @@ TEST(ParserError, LexicalErrorRecoversToNextDecl) {
 }
 
 // ============================================================
+// 批 F（F4 / CT_R3 §9.7）：字符串词法错误诊断（干净 1 条、不级联无关语法错）
+// ============================================================
+TEST(ParserError, UnknownEscapeDiagnosticClean) {
+    DiagnosticEngine diag;
+    auto prog = parseSource(
+        "fun main(io: Io) {\n"
+        "    io.println(\"bad\\qescape\")\n"
+        "}\n", diag);
+    ASSERT_TRUE(prog != nullptr);
+    EXPECT_EQ(diag.errorCount(), 1);
+    EXPECT_TRUE(hasErrorContaining(diag, "lexical error: unknown escape sequence '\\q'"));
+    // 不得再报旧行为下的假接受/级联错误
+    EXPECT_FALSE(hasErrorContaining(diag, "expected ')' after method arguments"));
+}
+
+TEST(ParserError, UnterminatedStringDiagnosticClean) {
+    DiagnosticEngine diag;
+    auto prog = parseSource(
+        "fun main(io: Io) {\n"
+        "    io.println(\"unterminated)\n"
+        "}\n", diag);
+    ASSERT_TRUE(prog != nullptr);
+    EXPECT_EQ(diag.errorCount(), 1);
+    EXPECT_TRUE(hasErrorContaining(diag, "lexical error: unterminated string literal"));
+    // 词法错已到 EOF：缺 ')' / '}' 是级联噪声，必须抑制
+    EXPECT_FALSE(hasErrorContaining(diag, "expected ')' after method arguments"));
+    EXPECT_FALSE(hasErrorContaining(diag, "expected '}'"));
+}
+
+// ============================================================
 // 声明级错误恢复
 // ============================================================
 TEST(ParserError, BadDeclRecoversToNext) {

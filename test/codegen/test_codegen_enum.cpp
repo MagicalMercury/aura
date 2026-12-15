@@ -959,3 +959,74 @@ TEST(CodeGenEnum, ClosureCaptureValueReceiverControl) {
     EXPECT_CONTAINS(decl, "Point*");
     EXPECT_NOT_CONTAINS(decl, "remove_const_t");
 }
+
+// ============================================================
+// 批 F（F6 / CT_R3 §9.12）：`str(enum)` ⇒ 裸变体名（形态 1/2 同款）
+// ============================================================
+TEST(CodeGenEnum, StrEnumBareVariantName) {
+    Aura::DiagnosticEngine diag;
+    auto unit = compileSource(
+        "enum type Color = { Red, Green, Blue }"
+        " enum type WebColor = { Red = 0xFF0000, Green = 0x00FF00 }"
+        " enum type ErrorCode<string> = { not_found = \"NOT_FOUND\" }"
+        " fun main(io: Io) {"
+        "   io.println(str(Color.Red))"
+        "   io.println(str(WebColor.Green))"
+        "   io.println(str(ErrorCode.not_found))"
+        " }",
+        diag);
+    EXPECT_FALSE(diag.hasErrors());
+    // 生成：按 `_tag` 分派到 intern_string(原变体名)；形态 1（自增/显式值）与形态 2（关联值）同款
+    EXPECT_CONTAINS(unit.impl, "switch (_v._tag)");
+    EXPECT_CONTAINS(unit.impl,
+        "case Color::_Tag::Red: return aura_rt::intern_string(\"Red\");");
+    EXPECT_CONTAINS(unit.impl,
+        "case WebColor::_Tag::Green: return aura_rt::intern_string(\"Green\");");
+    EXPECT_CONTAINS(unit.impl,
+        "case ErrorCode::_Tag::not_found: return aura_rt::intern_string(\"not_found\");");
+    // 不得落回 string_of(enum)（枚举值 → bool 隐式转换 ⇒ 静默 "true"，bug-119 老路）
+    EXPECT_NOT_CONTAINS(unit.impl, "string_of(Color::Red)");
+    EXPECT_NOT_CONTAINS(unit.impl, "string_of(WebColor::");
+    EXPECT_NOT_CONTAINS(unit.impl, "string_of(ErrorCode::");
+}
+
+TEST(CodeGenEnum, StrEnumKeywordVariantUsesRawName) {
+    // 变体名撞 C++ 保留字：`_Tag` case 标签走 safeName，字符串仍是 Aura 原变体名
+    Aura::DiagnosticEngine diag;
+    auto unit = compileSource(
+        "enum type ErrorCode<string> = { class = \"X\" }"
+        " fun main(io: Io) { io.println(str(ErrorCode.class)) }",
+        diag);
+    EXPECT_FALSE(diag.hasErrors());
+    EXPECT_CONTAINS(unit.impl,
+        "case ErrorCode::_Tag::class_: return aura_rt::intern_string(\"class\");");
+}
+
+TEST(CodeGenEnum, StrEnumCoroutineCallBangHoistsAwait) {
+    // 批 F（F6）：协程返回 enum + `!` 作为 `str(enum)` 实参 —— 实参含 co_await ⇒
+    //   先 hoist 到语句级 `_estrnN`，避免 co_await 被外层 genGcRootedArgs 的
+    //   deduced-return IIFE 包住（g++: co_await cannot be used in a function with a
+    //   deduced return type；scripts/_tmp/b26/f6c.aura 实测）。非 co_await 实参不 hoist。
+    Aura::DiagnosticEngine diag;
+    auto unit = compileSource(
+        "enum type Color = { Red, Green }"
+        " fun risky(io: Io) throws -> Color {"
+        "   io.println(\"enter\")"
+        "   throw { kind = \"b\", message = \"x\" }"
+        " }"
+        " fun testC(io: Io) {"
+        "   try {"
+        "     sync {"
+        "       io.println(str(risky(io)!))"
+        "       let c = risky(io)!"
+        "       io.println(str(c))"
+        "     }"
+        "   } catch (e) { io.println(\"caught \" + e.message) }"
+        " }",
+        diag);
+    EXPECT_FALSE(diag.hasErrors());
+    EXPECT_CONTAINS(unit.impl, "auto _estrn0 = (co_await ");
+    EXPECT_CONTAINS(unit.impl, "} }((_estrn0))");
+    // 对照：`str(c)` 的实参不含 co_await ⇒ 直接内联变量名（不无谓 hoist）
+    EXPECT_CONTAINS(unit.impl, "} }((c))");
+}

@@ -446,3 +446,32 @@ TEST(CodeGen, PureForInChannelMarksCoroutine) {
 #endif
 }
 
+// ============================================================
+// 批 F（F5 / bug-202）：sync 块内 `let r = coro(io)!` 必须在调用点 co_await
+// ============================================================
+TEST(CodeGen, SyncBlockCoroCallBangAwaits) {
+    // 修前：`!` 表达式让 StmtLet 的隐式 future 登记失明，调用仍走 sync 延迟路径，
+    //   实参含堆类型 ⇒ genGcRootedArgs 生成 IIFE 返回 task<int> ⇒
+    //   `int32_t r = [&]() -> auto { ... return coroRisky(io); }()`（g++: cannot convert
+    //   'task<int>' to 'int32_t'）。修后：`!` 直接操作数的协程调用在 sync 内也立即
+    //   co_await，生成 `int32_t r = co_await [&]() -> auto { ... }();`。
+    Aura::DiagnosticEngine diag;
+    auto unit = compileSource(
+        "fun coroRisky(io: Io) throws -> int {"
+        "    io.println(\"enter\")"
+        "    throw { kind = \"boom\", message = \"x\" }"
+        "}"
+        "fun testC(io: Io) {"
+        "    try {"
+        "        sync {"
+        "            let r = coroRisky(io)!"
+        "            io.println(\"got \" + str(r))"
+        "        }"
+        "    } catch (e) { io.println(\"caught \" + e.message) }"
+        "}",
+        diag);
+    EXPECT_FALSE(diag.hasErrors());
+    EXPECT_CONTAINS(unit.impl, "int32_t r = co_await ");
+    EXPECT_NOT_CONTAINS(unit.impl, "int32_t r = [&]");
+}
+
