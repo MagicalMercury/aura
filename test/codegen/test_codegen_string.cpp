@@ -135,3 +135,41 @@ TEST(CodeGen, StringPointerParamMethodsNotDereferenced) {
     EXPECT_NOT_CONTAINS(unit.impl, "->append((*");
 }
 
+// ============================================================
+// 批 E（E6，2026-12-15 / CT_R3 §8.7）：`str(内置值类型)` 走它自己的 to_string()
+//
+// 现象（修前）：`import path` + `str(p)` 通过 Sema（Path 是 GenericSemType 占位，
+//   CallInfer 对未物化泛型放行），CodeGen 落进 `kGlobalFnMap["str"]` ⇒
+//   `aura_rt::string_of(p)`；runtime `string_of` 只有标量/string 5 重载
+//   （string.h:244-248，无 Path）⇒ g++ `no matching function for call to
+//   'string_of(aura_rt::Path&)'`。
+// 修法（ExprCall.cpp 的 str 分支，record 分支之后）：BuiltinRegistry **非堆内置类型** +
+//   注册了 0 参 `to_string`（现仅 Path：`builtins/path.aurai:22` 的 impl Stringer）
+//   ⇒ 值语义 `p.to_string()`（经 genGcRootedArgs 包实参；Path 是值类型，不是 record
+//   指针、没有 PathStringer 适配器）。端到端探针 `scripts/_tmp/b25/e6a.aura` 实跑输出
+//   `/tmp/a/b.txt` 两次（rc=0）。
+// 本用例只断言发射形态（compileSource 无运行时；真实 g++ 链接已由探针覆盖）。
+// ============================================================
+TEST(CodeGen, StrsBuiltinValueTypeUsesToString) {
+    Aura::DiagnosticEngine diag;
+    auto unit = compileSource(
+        "import path\n"
+        "fun show(p: Path) -> string { return str(p) }\n"
+        "fun main(io: Io) { }\n",
+        diag);
+    EXPECT_FALSE(diag.hasErrors());
+    // 内置值类型（Path）走成员 to_string()（值语义 `.`）；不得再落到 string_of(Path)
+    EXPECT_CONTAINS(unit.impl, ".to_string()");
+    EXPECT_NOT_CONTAINS(unit.impl, "string_of(p");
+}
+
+TEST(CodeGen, StrsScalarStillUsesStringOf) {
+    // 反面控制：标量 str(...) 仍走 aura_rt::string_of（不被内置值类型分支误伤）
+    Aura::DiagnosticEngine diag;
+    auto unit = compileSource(
+        "fun main(io: Io) { io.println(str(42)) }",
+        diag);
+    EXPECT_FALSE(diag.hasErrors());
+    EXPECT_CONTAINS(unit.impl, "aura_rt::string_of(");
+}
+

@@ -136,6 +136,24 @@ let u: User = { name = "World" }
 welcome(u, io)
 ```
 
+> **已知限制（v1）：接口方法不支持自由泛型 / 方法级泛型参数**
+>
+> 接口值在运行时是 `{ 方法函数指针…, self }` 的**值视图**，函数指针签名固定，
+> 承载不了调用点才确定的类型参数（object-safety 限制，与 Rust 的 `dyn Trait` 不能
+> 调用泛型方法同理）。因此：
+>
+> - **自由泛型**（签名里出现接口未声明的裸泛型名）：`interface Mapper { map(f: fun(int) -> U) -> U }`
+>   可以声明，也可以在**具体类型上直调**（`sq.map(f)`，靠模板推导），但**对接口值调用**
+>   （`let m: Mapper = a; m.map(f)`）会报 Sema 错：
+>   `cannot call interface method 'map' with free type parameter 'U' on an interface value; ...`。
+>   需要多态时请把类型参数提到**接口**上（实例化后签名唯一）：
+>   `interface Mapper<T> { map(f: fun(int) -> T) -> T }`；或直接对具体 record 调用。
+> - **方法级显式泛型参数**：`interface Mapper { map<U>(f: fun(int) -> U) -> U }`
+>   不支持，接口声明处报 Parser 错
+>   `generic methods are not supported in interface declarations; ...`。
+>
+> record 上的**显式泛型方法**（`fun (self Rec) m<U>(...)`）不受此限制，见 §7.1。
+
 ## 7.4 内置接口
 
 编译器内置以下常见接口（`builtins/interfaces.aurai`，始终加载，无需 import）。

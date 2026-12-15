@@ -792,6 +792,28 @@ std::string CodeGenerator::genMethodCall(const MethodCallExpr& e, bool isCorouti
                 }
             }
         }
+        // 批 E（E1，BUG-2，2026-12-15）：内置 `[T]` 方法的**元素形参**（append(value) /
+        //   insert(idx, value) 的 T 位）—— 列表元素是接口视图时，record 实参必须
+        //   record→view 物化（与 genListExpr 的 #7 分支同一个 genRecordToViewIIFE 单元）。
+        //   修前直传 record 指针 ⇒ `Array<Shape>::append(Sq*)` 坏 C++：
+        //   `cannot convert 'Sq*' to 'Shape'`。视图实参（InterfaceSemType）不在此分支
+        //   （RecordSemType 判据不命中）⇒ 透传不二次包装。
+        if (builtinMethodEntry && !isNs && !isNsCtor
+            && i < builtinMethodEntry->params.size()
+            && builtinMethodEntry->params[i].typeName == "T"
+            && e.object && e.object->inferredType) {
+            if (auto* ls = dynamic_cast<const ListSemType*>(e.object->inferredType);
+                ls && ls->elementType) {
+                const std::string viewCpp = mapSemType(*ls->elementType);
+                if (isIfaceViewTypeName(viewCpp)) {
+                    if (auto* rt = dynamic_cast<const RecordSemType*>(e.args[i]->inferredType);
+                        rt && !rt->canonicalName.empty()) {
+                        marg = genRecordToViewIIFE(marg, rt->canonicalName, viewCpp);
+                        viewArgTypes[i] = makeIfaceViewMarker(viewCpp);
+                    }
+                }
+            }
+        }
         // feature-06（阶段 B）：方法 FunctionType 形参回调（methodCallbackParams_ 消费）——
         // 闭包实参已是 CallableObj 基指针（新路径产物/根化值），方法模板形参
         // CallableObj<U,U>* 由 g++ 从实参静态类型推导——旧 std::function 包装退役

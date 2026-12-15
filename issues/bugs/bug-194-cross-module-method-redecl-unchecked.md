@@ -227,6 +227,13 @@ for (auto& [key, sigs] : exports.methods) {
 
 `aura_tests` 基线 **2087 → 2089**。
 
+> **批 E3 备注（2026-12-15）**：E3 实施「不能给导入类型定义（裸）方法」后，本用例的
+> 声明在更早处被 E3 拒绝（`cannot define a method on an imported type 'Pair'; define it
+> in the type's own module`）⇒ **旧断言文案已被 E3 取代**，`test_sema_modules.cpp:288`
+> 已按 Lead 裁定改为 E3 文案（`errorCount() == 1` 保留、测试名保留历史名）；
+> 「跨模块同名方法查重」这条防线对本地类型仍有效，导入类型场景由 E3 统一拦截。
+> `recordMethodNames_` 的跨模块预填本身保留不动。
+
 ### 7.6 遗留
 
 1. **alias 场景不可构造**（§7.4）—— 语言能力边界，非本条的漏检；判据已按同源键写好，等

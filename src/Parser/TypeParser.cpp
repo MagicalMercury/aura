@@ -338,6 +338,26 @@ InterfaceMethodSig Parser::parseInterfaceMethodSig() {
     auto& nameTok = consume(TokType::Identifier, "expected method name in interface");
     sig.name = nameTok.lexeme;
 
+    // 批 E（E7，2026-12-15 / CT_R3 §8.12，Lead 裁定方案 ③(b)）：接口方法**显式泛型参数**
+    //   `map<U>(...)` 不支持 —— 接口值视图 `{ Fn 指针…, self }` 是固定签名，承载不了方法级
+    //   泛型实参（与「自由泛型」同一 object-safety 限制；Sema 侧接口调用诊断见
+    //   CallInfer.cpp 的 `cannot call interface method ... with free type parameter`）。
+    //   修前：这里只报语法错 `expected '(' after method name in interface (got "<")`，
+    //   并级联 10 条噪音（探针 e7b：`expected parameter name (got "<")` 等）。
+    //   改为：给出可操作文案（建议把类型参数提到接口上），并**吞掉 `<...>`**（按尖括号
+    //   深度平衡，含嵌套）让后续参数/返回类型照常解析 ⇒ 每个声明只报 1 条诊断。
+    if (check(TokType::Less)) {
+        error("generic methods are not supported in interface declarations; "
+              "declare the type parameter on the interface instead "
+              "(e.g. 'interface Mapper<T> { ... }')");
+        int depth = 0;
+        do {
+            if (check(TokType::Less)) ++depth;
+            else if (check(TokType::Greater)) --depth;
+            advance();
+        } while (!check(TokType::Eof) && depth > 0);
+    }
+
     consume(TokType::LParen, "expected '(' after method name in interface");
     if (!check(TokType::RParen)) {
         sig.params = parseParams();

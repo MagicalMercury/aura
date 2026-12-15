@@ -33,6 +33,14 @@ void SemAnalyzer::setComptimeDeps(const ct::DeclIndex* idx, const ct::TypeIndex*
 
 bool SemAnalyzer::analyze(const Program& program) {
     registerBuiltinImportAliases(program);
+    // E3（批 E）：先记录本模块**本地定义**的 TypeDecl 名（须在 declareTopLevel 之前——
+    //   declareDecl 收集的构造函数要据此避免并入导入类型符号；buildTypeMethods 也要用）。
+    localTypeDeclNames_.clear();
+    for (auto& d : program.decls) {
+        if (auto* t = dynamic_cast<const TypeDecl*>(d.get()))
+            localTypeDeclNames_.insert(t->name);
+    }
+    enumImplIfaceRejected_.clear();   // E5：enum impl 拒绝去重表（每模块 analyze 一次）
     declareTopLevel(program);
     // feature-21 Phase 4a §5.1：挂载字段校验——declare 全遍之后（所有类型名已登记）、
     // check 全遍之前。

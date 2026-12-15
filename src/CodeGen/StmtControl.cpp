@@ -743,23 +743,60 @@ void CodeGenerator::genForStmt(std::ostream& cpp, const ForStmt& stmt,
     //   `valueTypeVarNames_`（块作用域，循环结束恢复；仅影响 `.`/`->` 与根化的判定）。
     // ============================================================
     bool elemIsValueSem = false;
+    bool elemIsIfaceView = false;
+    std::string elemViewCpp;
     if (stmt.iterable->inferredType) {
-        if (auto* ls = dynamic_cast<const ListSemType*>(stmt.iterable->inferredType))
+        if (auto* ls = dynamic_cast<const ListSemType*>(stmt.iterable->inferredType)) {
             elemIsValueSem = isValueSemType(ls->elementType.get());
+            // 批 E（E1，BUG-2 连带，2026-12-15）：接口视图元素（[Shape] / [Stringer] /
+            //   [Comparable<T>]…）的读取侧同样缺接口视图绑定：旧产物 `for (auto x : ...)`
+            //   是视图值拷贝，循环变量无 inferredType ⇒ 方法调用落 `->` 兜底
+            //   （实测 `x->area()` 坏 C++）；且 self 裸指针跨 GC 不更新。修法对齐 StmtLet
+            //   的接口视图 let 绑定：`x_raw` 循环变量 + `ViewRoot<视图>` + 两张名字表。
+            if (ls->elementType
+                && dynamic_cast<const InterfaceSemType*>(ls->elementType.get())) {
+                const std::string etCpp = mapSemType(*ls->elementType);
+                if (isIfaceViewTypeName(etCpp)) {
+                    elemIsIfaceView = true;
+                    elemViewCpp = etCpp;
+                }
+            }
+        }
     }
     const bool savedValueSem = valueTypeVarNames_.contains(itemVar);
     const bool savedForElem = forElemValueVars_.contains(itemVar);
+    const bool savedViewRoot = viewRootVarNames_.contains(itemVar);
+    std::string savedViewRootType;
+    if (savedViewRoot) savedViewRootType = viewRootTypes_[itemVar];
     if (elemIsValueSem) {
         valueTypeVarNames_.insert(itemVar);   // access 判据（`.`）
         forElemValueVars_.insert(itemVar);    // 「接收者不包 GC 根」判据（表达式方法调用的根化）
     }
-    cpp << indentStr() << "for (auto " << itemVar
-        << " : *" << iter << ") {\n";
+    if (elemIsIfaceView) {
+        valueTypeVarNames_.insert(itemVar);   // 视图是值类型 ⇒ `.` 访问
+        forElemValueVars_.insert(itemVar);    // 视图接收者不包 GcRootHandle（假根）
+        viewRootVarNames_.insert(itemVar);    // genIdentifier → itemVar.get()（self 跨 GC 更新）
+        viewRootTypes_[itemVar] = elemViewCpp;
+    }
+    if (elemIsIfaceView) {
+        // 视图元素：loop 变量是 view 值（含 self）→ 用 ViewRoot 包一层（self 经
+        // GcRootHandle 随 compact 更新；视图重建由 .get() 完成），与 let 视图绑定同构。
+        cpp << indentStr() << "for (auto " << itemVar << "_raw : *" << iter << ") {\n";
+        writeLine(cpp, "aura_rt::ViewRoot<" + elemViewCpp + "> " + itemVar
+                          + "(" + itemVar + "_raw);");
+    } else {
+        cpp << indentStr() << "for (auto " << itemVar
+            << " : *" << iter << ") {\n";
+    }
     if (stmt.body) genBlock(cpp, *stmt.body, isCoroutine, c, /*opensScope=*/true);
     writeLine(cpp, "aura_rt::gc_safepoint();");  // L2 safepoint
     cpp << indentStr() << "}\n";
     if (!savedValueSem) valueTypeVarNames_.erase(itemVar);
     if (!savedForElem) forElemValueVars_.erase(itemVar);
+    if (elemIsIfaceView) {
+        if (savedViewRoot) viewRootTypes_[itemVar] = savedViewRootType;
+        else { viewRootVarNames_.erase(itemVar); viewRootTypes_.erase(itemVar); }
+    }
     if (savedElemIsFun) callableObjVars_.erase(itemVar);
 }
 

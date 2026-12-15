@@ -522,3 +522,43 @@ TEST(SemaFunType, GenericFunTypeParamIfaceReuseGeneric) {
         diag);
     EXPECT_FALSE(diag.hasErrors());
 }
+
+// ============================================================
+// 批 E（E7，2026-12-15 / CT_R3 §8.12，Lead 裁定方案 ③）：接口方法自由泛型/显式泛型的诊断
+//
+// 接口值视图是 `{ Fn 指针…, self }` 值视图，Fn 签名固定 ⇒ 承载不了调用点才确定的类型
+// 参数（object-safety；CodeGen `ifaceMethodHasFreeGeneric` 直接跳过该方法的 Fn/转发成员）。
+// 修前：接口值调用漏出裸 `<U>`（`expected 'string', got '<U>'`）或漏到 g++
+// `'struct Mapper' has no member named 'map'`；显式 `map<U>(...)` 在接口声明处只报语法错
+// 并级联 10 条噪音。修后：(a) 接口值调用报清晰 Sema 诊断；(b) Parser 报 1 条清晰错。
+// record 直调自由泛型方法（上方 GenericFunTypeParamIfaceMethod）保持合法。
+// ============================================================
+TEST(SemaFunType, GenericFunTypeParamIfaceViewCallRejected) {
+    Aura::DiagnosticEngine diag;
+    analyzeSource(
+        "interface Applier { apply(f: fun(U) -> U) -> int }"
+        " type Box = { value: int }"
+        " fun (self Box impl Applier) apply(f: fun(U) -> U) -> int { return f(42) }"
+        " fun main(io: Io) {"
+        " let b = Box { value = 1 }"
+        " let m: Applier = b"
+        " io.println(str(m.apply(fun(x: int) -> int { return x + 1 }))) }",
+        diag);
+    EXPECT_TRUE(diag.hasErrors());
+    EXPECT_TRUE(hasErrorContaining(diag,
+        "cannot call interface method 'apply' with free type parameter 'U'"));
+}
+
+TEST(SemaFunType, IfaceMethodExplicitGenericRejected) {
+    // 接口方法显式 `<U>`：Parser 在接口声明处报 1 条清晰诊断（不再级联语法噪音）
+    Aura::DiagnosticEngine diag;
+    analyzeSource(
+        "interface Mapper { map<U>(f: fun(int) -> U) -> U }"
+        " fun main(io: Io) { io.println(\"ok\") }",
+        diag);
+    EXPECT_TRUE(diag.hasErrors());
+    EXPECT_TRUE(hasErrorContaining(diag,
+        "generic methods are not supported in interface declarations"));
+    EXPECT_EQ(diag.errorCount(), 1);
+}
+

@@ -733,4 +733,54 @@ TEST(CodeGen, NonGenericIfaceViewBoxUnchanged) {
     EXPECT_CONTAINS(unit.header, "offsetof(NamedBox, v) + offsetof(Named, self)");
 }
 
+// ============================================================
+// 批 E（E1 / BUG-2，2026-12-15）：`[Interface]` 列表的**写入侧**（append 的元素形参）
+//   元素类型是接口视图时，record 实参必须 record→view 物化——修前直传 `Sq*` ⇒
+//   `Array<Shape>::append(Sq*)` 坏 C++：`cannot convert 'Sq*' to 'Shape'`。
+//   断言：append 实参走 `gcConstruct<适配器>` + `::view`（与列表字面量 #7 分支同一单元）。
+// ============================================================
+TEST(CodeGen, ListOfIfaceViewAppendRecordToView) {
+    Aura::DiagnosticEngine diag;
+    auto unit = compileSource(
+        "interface Shape { area() -> int }"
+        " type Sq = { s: int }"
+        " fun (self Sq impl Shape) area() -> int { return self.s * self.s }"
+        " fun main(io: Io) {"
+        " let sq: Sq = { s = 2 }"
+        " let xs: [Shape] = []"
+        " xs.append(sq)"
+        " io.println(str(xs.len())) }",
+        diag);
+    EXPECT_FALSE(diag.hasErrors());
+    if (diag.hasErrors()) aura_test::fail(__FILE__, __LINE__, "unexpected errors");
+    EXPECT_CONTAINS(unit.impl, "aura_rt::gcConstruct<SqShape>");
+    EXPECT_CONTAINS(unit.impl, "SqShape::view");
+    EXPECT_CONTAINS(unit.impl, "Array<Shape>");
+}
+
+// ============================================================
+// 批 E（E1 / BUG-2 连带，2026-12-15）：`[Interface]` 列表的**读取侧**（for-in 元素）
+//   旧产物 `for (auto x : ...)` 的循环变量无 inferredType ⇒ 方法调用落 `->` 兜底
+//   （`x->area()` 坏 C++），且视图 self 裸指针跨 GC 不更新。
+//   修后：`x_raw` 循环变量 + `ViewRoot<Shape> x(x_raw)` + `x.get().area()`。
+// ============================================================
+TEST(CodeGen, ListOfIfaceViewForInViewRoot) {
+    Aura::DiagnosticEngine diag;
+    auto unit = compileSource(
+        "interface Shape { area() -> int }"
+        " type Sq = { s: int }"
+        " fun (self Sq impl Shape) area() -> int { return self.s * self.s }"
+        " fun total(xs: [Shape]) -> int {"
+        "   let n = 0"
+        "   for x in xs { n = n + x.area() }"
+        "   return n }",
+        diag);
+    EXPECT_FALSE(diag.hasErrors());
+    if (diag.hasErrors()) aura_test::fail(__FILE__, __LINE__, "unexpected errors");
+    EXPECT_CONTAINS(unit.impl, "for (auto x_raw : *");
+    EXPECT_CONTAINS(unit.impl, "aura_rt::ViewRoot<Shape> x(x_raw);");
+    EXPECT_CONTAINS(unit.impl, "x.get().area()");
+    EXPECT_NOT_CONTAINS(unit.impl, "x->area()");
+}
+
 

@@ -721,6 +721,22 @@ private:
     // (e.g. "p" -> "path"), filled by registerBuiltinImportAliases from
     // `import path as p` declarations. Empty when no aliased builtin import.
     std::map<std::string, std::string> builtinModuleAliases_;
+    // E3（批 E / CT_R3 §5.3，裁定 ③(b)）：本模块**本地定义**的类型名集合（TypeDecl 名；
+    //   record / enum / 类型别名都算），在 analyze() 入口、declareTopLevel 之前填充。
+    //   用途：判定方法/构造函数的 receiver 底层 record/enum 是本地类型还是导入类型。
+    //   🔴 不能用 Symbol::isImported：本地 `type P = { ... }` 遮蔽同名导入类型时（e3j 探针），
+    //   declareDecl 会把导入符号的 type 就地改写成本地类型，但 isImported 残留 true。
+    //   单一判据入口见 importedReceiverDefName（declareDecl 防构造器覆盖 + buildTypeMethods 报诊断共用）。
+    std::set<std::string> localTypeDeclNames_;
+    // E3（bug-211）：receiverType 解析到底层 record/enum 的**导入类型**定义名（剥掉别名
+    //   import 的 `alias::` 前缀与泛型实参）时返回该名（如 "P" / "Color"）；本地类型或
+    //   非 record/enum receiver（未知类型/接口，recordTypeKey 为空）返回 ""。
+    [[nodiscard]] std::string importedReceiverDefName(const std::string& receiverType) const;
+    // E5（批 E / CT_R3 §5.5，Lead 裁定方案 B）：enum 实现接口（内置 Stringer 除外）的拒绝
+    //   去重表 —— 同一 (enum, interface) 只报一条（多方法接口不重复刷屏）。
+    //   键 = enum canonicalName + "\x1f" + interface 名；analyze() 入口清空。
+    //   落点在 checkMethodBody 的 impl 一致性校验块（与 generic record impl 拒绝同位）。
+    std::set<std::string> enumImplIfaceRejected_;
     // 第 1 遍末尾统一构建（resolveType 安全时刻）
     void buildTypeMethods(const Program& program);
     // receiverType 规范名（查符号表 RecordSemType.canonicalName）

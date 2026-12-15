@@ -298,6 +298,48 @@ void SemAnalyzer::checkMethodBody(const MethodDecl& decl) {
         if (!ifaceSym || ifaceSym->kind != SymKind::Interface) {
             error(decl, "interface '" + decl.implInterface + "' not found");
         } else {
+            // ============================================================
+            // E5（批 E / CT_R3 §5.5，Lead 裁定方案 B）：**enum 不能实现接口（内置 Stringer 除外）**。
+            //   病因：接口值/传参的构造只支持 `RecordSemType`（Assignability.cpp:318-338：
+            //   接口目标 `hasIface(rec->canonicalName, iface)`）⇒ enum 无论如何都构造不出
+            //   接口视图，`impl` 声明被接受却永不可用（`let d: I = Color.Green` 报
+            //   `type mismatch: cannot assign 'enum Color' to 'interface I'`）。
+            //   裁定：按 §10「拒绝不误伤，排除内置 Stringer（否则与 F6 `str(enum)` 冲突）」：
+            //     · 除内置 `Stringer` 外一律拒绝 —— 含用户接口 + 其它内置接口
+            //       （Comparable / Iterator 等）：它们的自动能力在 enum 上也被 v1 限制
+            //       （`<` ⇒ `enum values support only '==' and '!=' in v1`；
+            //        for-in ⇒ `'for' expects an iterable value (got 'enum Color')`），
+            //       放行同样是「impl 被接受但接口不可用」的死胡同。
+            //     · 只对 enum receiver 生效（符号 type 是 EnumSemType；本地 enum、本地类型
+            //       别名指向 enum、导入 enum 都覆盖）；record impl 接口不受影响。
+            //     · **只报诊断、不移除方法表**（checkMethodBody 在 buildTypeMethods 之后）⇒
+            //       直调点（`Color.Red.describe()/cmp()/next()/to_string()`）不产生 E013 级联。
+            //     · 同一 (enum, interface) 只报一条（多方法接口不重复刷屏，去重表
+            //       enumImplIfaceRejected_，键 = enum canonicalName + "\x1f" + iface）。
+            //     · 落点与「generic type ... cannot implement interface in v1」同位（声明期）。
+            // ============================================================
+            if (decl.implInterface != "Stringer") {
+                const Symbol* recvSym = symtab_.lookup(decl.receiverType);
+                const auto* en = (recvSym && recvSym->kind == SymKind::TypeAlias
+                                  && recvSym->type)
+                    ? dynamic_cast<const EnumSemType*>(recvSym->type.get())
+                    : nullptr;
+                if (en) {
+                    // bug-212（E5 收尾）：**导入 enum** 的 impl 方法已由 E3 判据拒绝（DeclChecker
+                    //   buildTypeMethods 的 importedReceiverDefName，文案 `cannot define a method
+                    //   on an imported type 'Color'; ...`）⇒ 这里跳过，避免同一方法两条诊断
+                    //   （e5l 实测要求只报 1 条 E3 文案）。本地 enum（含本地别名指向本地 enum）
+                    //   importedReceiverDefName 为空 ⇒ 仍由 E5 判据报告。
+                    if (importedReceiverDefName(decl.receiverType).empty()) {
+                        const std::string dedupKey = en->canonicalName + "\x1f" + decl.implInterface;
+                        if (enumImplIfaceRejected_.insert(dedupKey).second) {
+                            error(decl, "enum type '" + en->name
+                                      + "' cannot implement interface '" + decl.implInterface
+                                      + "'; enum types cannot be used as interface values in v1");
+                        }
+                    }
+                }
+            }
             // 泛型接口：implTypeArgs ↔ typeParams 数量校验（substitute 前置条件）
             if (!ifaceSym->typeParams.empty() && decl.implTypeArgs.size() != ifaceSym->typeParams.size()) {
                 error(decl, "interface '" + decl.implInterface + "' expects " +

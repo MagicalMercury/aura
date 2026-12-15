@@ -56,6 +56,8 @@ let isAbs = home.is_absolute()
 // 转为字符串表示
 let s = full.to_string()
 // → "/home/aura/docs/readme.md"
+
+// `str(full)` 等价（走内置值类型 to_string 分支）
 ```
 
 `Path` 是内建结构类型，字段不公开，只能通过上述方法访问。

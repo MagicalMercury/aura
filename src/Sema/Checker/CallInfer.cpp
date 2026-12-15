@@ -784,6 +784,53 @@ std::unique_ptr<SemType> SemAnalyzer::inferMethodCall(const MethodCallExpr& e) {
         for (auto& m : iface->methods) {
             if (m.name == e.method) {
                 checkThrowsContext(e, e.method, m.throws);
+                // ============================================================
+                // 批 E（E7，2026-12-15 / CT_R3 §8.12，Lead 裁定方案 ③(a)）：
+                //   **接口方法含「自由泛型」时，不能在接口值上调用**。
+                //   判据与 CodeGen `ifaceMethodHasFreeGeneric`（DeclGen.cpp:208-217）同源：
+                //   收集方法签名（paramTypes + returnType）里的裸泛型名（`collectGenericNames`，
+                //   自动跳过内置具体类型 Path/Io 等），减去接口 `typeParams`，剩下的即「自由
+                //   泛型」（接口无此形参，C++ 视图里也无从表达）。
+                //   病因：接口视图是 `{ Fn 指针…, self }` 值视图，Fn 签名固定，无法承载调用点
+                //   才确定的 U（object-safety；CodeGen 在 `ifaceMethodHasFreeGeneric` 处跳过
+                //   该方法的 Fn 字段/转发成员，DeclGen.cpp:309-310/323-324/802-806）。修前：
+                //     · e7a `io.println(m.map(closure))` ⇒ 返回类型漏出裸 `<U>`，报
+                //       `argument type mismatch: expected 'string', got '<U>'`（指不到病因）；
+                //     · e7c `str(m.map(closure))` 反而 Sema 放行，漏到 g++
+                //       `'struct Mapper' has no member named 'map'`。
+                //   本诊断只拦「经接口值调用」这条修前必坏的路：
+                //     · record 直调自由泛型方法（e7d / SemaFunType.GenericFunTypeParamIfaceMethod）
+                //       不走本分支（record 分支有 genericMap 推断）⇒ 不受影响；
+                //     · Stringer / Comparable 方法无自由泛型、泛型接口 `Cmp<T>` 的 T 在
+                //       interface typeParams 内 ⇒ 不误伤；
+                //     · 内置 `Iterator<T>` 是 GenericSemType 载体，不走本 InterfaceSemType 分支。
+                // ============================================================
+                {
+                    std::vector<std::string> sigGen;
+                    for (auto& pt : m.paramTypes) collectGenericNames(pt.get(), sigGen);
+                    collectGenericNames(m.returnType.get(), sigGen);
+                    const Symbol* ifaceSymFree = symtab_.lookup(iface->name);
+                    std::vector<std::string> freeGen;
+                    for (const auto& g : sigGen) {
+                        const bool inIfaceParams = ifaceSymFree
+                            && std::find(ifaceSymFree->typeParams.begin(),
+                                         ifaceSymFree->typeParams.end(), g)
+                                   != ifaceSymFree->typeParams.end();
+                        if (!inIfaceParams) freeGen.push_back(g);
+                    }
+                    if (!freeGen.empty()) {
+                        std::string genList;
+                        for (size_t gi = 0; gi < freeGen.size(); ++gi) {
+                            if (gi) genList += ", ";
+                            genList += "'" + freeGen[gi] + "'";
+                        }
+                        error(e, "cannot call interface method '" + m.name + "' with free "
+                                 "type parameter " + genList + " on an interface value; "
+                                 "declare the type parameter on the interface type instead, "
+                                 "or call the method on a concrete value");
+                        return ErrorSemType::make();
+                    }
+                }
                 // #1（决策 A）：接口方法实参——record 字面量按形参类型带期望推断 +
                 // canonicalName 传播（否则匿名 record 无上下文报错 / 退化为 designated init）
                 for (size_t ai = 0; ai < e.args.size(); ++ai) {

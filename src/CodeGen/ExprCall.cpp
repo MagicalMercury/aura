@@ -406,7 +406,26 @@ std::string CodeGenerator::genCallExpr(const CallExpr& e, bool isCoroutine,
                     //   本模块 record：两条路径皆原样 ⇒ 产物不变。
                     //   ⚠️ 接口名片段 `Stringer` 不受模块影响（内置接口，C++ 侧是
                     //      `aura_rt::Stringer` 的视图族，命名不随模块走）。
-                    std::string adName = recordCppName(safeName(recName)) + "Stringer";
+                    // 批 E（E2，2026-12-15）：适配器**归属模块**按 impl 声明所在模块判定
+                    //   （与 `genRecordToViewIIFE` 的 localImpl 口径逐字一致：
+                    //   `recordMethodIface_.contains(recBare) || contains(recName)` ⇒ 本模块
+                    //   命名空间裸名；否则 record 的模块 ⇒ recordCppName）。
+                    //   修前一律 `recordCppName` ⇒ imported record + **本地** Stringer impl
+                    //   生成 `aura_mod_x::Pt2Stringer` 但适配器由本单元生成（g++：has not
+                    //   been declared）；本地 record impl（既有一致）与非别名跨模块 impl
+                    //   （bug-145 原形态）产物逐字不变。别名 import 的跨模块 impl 仍走
+                    //   recordCppName（既有 `alias::Rec` 含 `::` 原样，`lib::PtStringer`）。
+                    const std::string recNs = importedRecordNs(recName);
+                    std::string recBare = recName;
+                    if (!recNs.empty()) {
+                        if (const auto sc = recName.find("::"); sc != std::string::npos)
+                            recBare = recName.substr(sc + 2);
+                    }
+                    const bool localImpl = recordMethodIface_.contains(recBare)
+                                        || recordMethodIface_.contains(recName);
+                    std::string adName = (localImpl ? safeName(recBare)
+                                                    : recordCppName(safeName(recName)))
+                                       + "Stringer";
                     std::vector<std::pair<std::string, const SemType*>> stArgs;
                     stArgs.emplace_back(argExprs[0], e.args[0]->inferredType);
                     // P1 视图分派：同比较运算符，适配器由 gcConstruct 分配（{0} 已保护），
@@ -414,6 +433,29 @@ std::string CodeGenerator::genCallExpr(const CallExpr& e, bool isCoroutine,
                     std::string callExpr = adName + "::view(aura_rt::gcConstruct<"
                         + adName + ">(&" + adName + "::desc(), {0})).to_string()";
                     return genGcRootedArgs(stArgs, callExpr, isCoroutine, c);
+                }
+            }
+            // ============================================================
+            // 批 E（E6，2026-12-15 / CT_R3 §8.7）：`str(内置值类型)` 走它自己的 to_string()。
+            //   病因：内置值类型（Path 等）在 Sema 是 GenericSemType{isBuiltinConcrete}，
+            //   `str(path)` 通过 Sema 检查（CallInfer 对未物化 GenericSemType 放行）后落到
+            //   下方 `aura_rt::string_of(p)` —— 5 个重载只有标量/string（string.h:244-248）
+            //   ⇒ g++ `no matching function for call to 'string_of(aura_rt::Path&)'`。
+            //   判据（数据驱动，不写死 Path）：BuiltinRegistry 非堆内置类型 + 注册了 0 参
+            //   `to_string`（现仅 Path：`builtins/path.aurai:22` 的 `impl Stringer`）。
+            //   发射：**值语义** `p.to_string()`（Path 是值类型、非 record 指针、没有
+            //   `PathStringer` 适配器）—— 与 `p.to_string()` 方法调用同形，经 genGcRootedArgs
+            //   包实参临时（`if constexpr` 判 GcObject* 可转换性，值类型走 else 分支，逐字同
+            //   e6a 的 `p.to_string()` 产物）。record 分支（RecordSemType + 适配器 view）在上方，
+            //   先命中者优先；PrimSemType（int/float/bool/string）根本不会进本分支。
+            // ============================================================
+            if (auto* g = dynamic_cast<const GenericSemType*>(e.args[0]->inferredType)) {
+                if (g->resolvedName.empty() && isBuiltinConcreteTypeName(g->name)
+                    && !BuiltinRegistry::get().isHeapType(g->name)
+                    && BuiltinRegistry::get().findMethod(g->name, "to_string", 0)) {
+                    std::vector<std::pair<std::string, const SemType*>> stArgs;
+                    stArgs.emplace_back(argExprs[0], e.args[0]->inferredType);
+                    return genGcRootedArgs(stArgs, "{0}.to_string()", isCoroutine, c);
                 }
             }
         }

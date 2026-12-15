@@ -183,6 +183,24 @@ std::string SemAnalyzer::recordTypeKey(const std::string& receiverType) const {
     return "";   // 非 record 接收者（v1 接口仅支持 record 实现）
 }
 
+// E3（批 E / CT_R3 §5.3，裁定 ③(b)）：receiverType 解析到底层 record/enum 的**导入类型**
+//   定义名时返回该名；本地类型（含本地别名、本地泛型、本地遮蔽同名导入类型）或非 record/enum
+//   receiver（未知类型、接口 —— recordTypeKey 返回 ""）返回 ""。
+//   定义名 = `recordTypeKey` 返回的 canonicalName 剥掉别名 import 的 `alias::` 前缀
+//   与泛型实参（`alias::Box<T>` → `Box`），再与本模块本地 TypeDecl 名集合比对。
+//   这是 E3 判据的**单一来源**（declareDecl 防构造器覆盖 + buildTypeMethods 报诊断共用）。
+std::string SemAnalyzer::importedReceiverDefName(const std::string& receiverType) const {
+    if (receiverType.empty()) return "";
+    std::string defName = recordTypeKey(receiverType);
+    if (defName.empty()) return "";
+    if (auto sc = defName.rfind("::"); sc != std::string::npos)
+        defName = defName.substr(sc + 2);
+    if (auto lt = defName.find('<'); lt != std::string::npos)
+        defName = defName.substr(0, lt);
+    if (defName.empty() || localTypeDeclNames_.contains(defName)) return "";
+    return defName;
+}
+
 // 构建 receiverType → 方法签名映射（接口结构匹配数据源）
 void SemAnalyzer::buildTypeMethods(const Program& program) {
     typeMethods_.clear();
@@ -204,6 +222,83 @@ void SemAnalyzer::buildTypeMethods(const Program& program) {
     for (auto& d : program.decls) {
         if (isComptimeDecl(*d)) continue;   // feature-21：`#` 接收者方法不进接口结构匹配数据
         if (auto* m = dynamic_cast<const MethodDecl*>(d.get())) {
+            // ============================================================
+            // E3（批 E / CT_R3 §5.3，裁定 ③(b)）：**不能给导入类型定义裸方法 / 构造函数**。
+            //   · 裸方法 `fun (self P) bump()`：Sema 放行后 CodeGen 把方法当成员函数发射进
+            //     **别的模块**的 struct ⇒ `aura_mod_lib::P* aura_mod_lib::P::bump()` ⇒ g++
+            //     `is not in namespace enclosing 'aura_mod_lib::P'` + `P has no member 'bump'`（坏 C++）。
+            //   · 构造函数 `fun (self P) P(...)`（bug-211）：Sema 放行后 `Scope::define`
+            //     （SymbolTable.cpp:17-24）把**导入符号原有的构造器签名覆盖掉**（e3k 实测
+            //     `Q(7)` 变成 `expects 2 arguments`），CodeGen 又在**本模块命名空间**发射
+            //     未限定的 `P* P_ctor(...)` / `gc_alloc<P>` ⇒ g++ `'P' does not name a type`。
+            //   裁定：扩展方法/给导入类型加构造函数都是语言特性，需独立设计 ⇒ 先 Sema
+            //   明确拒绝、文案指向归属模块（e3f/e3k 修后出本条、不再落到 g++）。
+            //   判据（实读口径）：见本文件 importedReceiverDefName —— receiver 解析到底层
+            //   record / enum 的**定义名**（canonicalName 剥掉别名 import 的 `alias::` 前缀
+            //   与泛型实参），不在本模块本地 TypeDecl 名集合（`localTypeDeclNames_`）里
+            //   ⇒ 该类型来自 import。这样同时盖住「本地类型别名指向导入 record/enum」的
+            //   形态（实测探针 `e3h.aura`/`e3i.aura`：`type MyP = P` / `type MyColor = Color`
+            //   后定义方法同样生成坏 C++）；而本地 record/enum（含本地别名、本地泛型）在
+            //   TypeDecl 集合里有定义名 ⇒ 放行。
+            //   🔴 不能只用 `recvSym->isImported`：本地 `type P = { ... }` 遮蔽同名导入类型
+            //     时（实测 `e3j.aura` 合法可跑），导入符号被就地改写成本地类型但 isImported
+            //     残留 true ⇒ 误杀本地 record 方法。
+            //   🔴 只放行「**导入 record** + 本地 `impl`」这一种接口适配器方法
+            //     （`m->implInterface` 非空）：`fun (self P impl I)` 是既有合法跨模块形态
+            //     （bug-171，发射成本模块适配器 `PDesc::describeImpl(aura_mod_lib::P*)`，
+            //     不会往 P 里塞成员；实测 `e3c.aura` 实跑 `p=5`）。
+            //     ⚠️ **导入 enum** 的 impl 方法不放行（bug-212，E5 收尾）：enum 没有跨模块
+            //     适配器路径，`fun (self Color impl Stringer)` 同样生成坏 C++（e5k）⇒ 同判据
+            //     拒绝（含内置 Stringer）；见下方 else 分支。
+            //   🔴 只拒**本模块的声明**：导入构造器的**调用**（别名 `a.C(7)` / 非别名
+            //     `Q(7)`）不走这边（program.decls 无导入模块声明），零影响（e3n/e3o 探针验证）。
+            //   ⚠️ 放在 `m->isConstructor` 早退**之前**（构造函数此前跳过全部接收者校验）；
+            //     接口 receiver 的 `recordTypeKey` 返回 ""（接口符号 type 为空）⇒ 自然落到
+            //     下方 bug-196「不能给接口定义方法」诊断，不叠加；未知 receiver 同理留给
+            //     bug-195。位置也在 bug-199/197 之前：导入泛型类型即便实参写法有误，根本
+            //     病因仍是「不能给导入类型定义方法」，同一源码只报一条。
+            //   ⚠️ bug-211（构造函数）另在 declareDecl 里拦截「并入导入符号」这一步：否则
+            //     `Scope::define` 的 ctor 合并会先把导入构造器签名覆盖掉 ⇒ e3k 的调用点
+            //     `Q(7)` 会连带误报 `expects 2 arguments`（见 DeclChecker.cpp 的 MethodDecl
+            //     分支注释）。
+            // ============================================================
+            if (m->isConstructor || m->implInterface.empty()) {
+                const std::string importedType = importedReceiverDefName(m->receiverType);
+                if (!importedType.empty()) {
+                    error(*m, std::string(m->isConstructor ? "cannot define a constructor"
+                                                             : "cannot define a method")
+                              + " on an imported type '" + importedType
+                              + "'; define it in the type's own module");
+                    continue;
+                }
+            } else {
+                // ============================================================
+                // bug-212（E5 收尾，Lead 裁定方向 A）：**导入 enum 的 impl 方法同 E3 判据拒绝**。
+                //   E3 的 `implInterface` 放行原本只给「导入 record + 本地 impl」的合法跨模块
+                //   形态（bug-171：发射本模块适配器 `PDesc::describeImpl(aura_mod_lib::P*)`，
+                //   e3c 实测 `p=5`）；**导入 enum 没有跨模块适配器路径** ⇒ CodeGen 往
+                //   `aura_mod_e5lib::Color` 上塞成员/适配器 owner 错位 ⇒ g++ 坏 C++
+                //   （e5k 实测：`'const struct aura_mod_e5lib::Color' has no member named
+                //   'to_string'` + `cannot convert 'aura_mod_e5lib::Color' to
+                //   'aura_mod_e5k::Color*'`）。含内置 Stringer（e5k）一视同仁拒绝。
+                //   判据与文案**沿用 E3**（importedReceiverDefName，不造第二套）。
+                //   ⚠️ 此处只报诊断、**不 continue**：E3 裸方法的 continue 会丢方法注册
+                //   ⇒ 调用点 E013 级联；Lead 要求 e5k = 1 条 E3 文案（其 `Color.Red.to_string()`
+                //   直调不得级联），故方法仍登记进 typeMethods_（编译已红，不影响 CodeGen）。
+                //   ⚠️ E5 判据对「导入 enum」跳过（已由本条覆盖）⇒ e5l 只报 1 条（E3 文案）。
+                // ============================================================
+                const Symbol* recvSymE3 = symtab_.lookup(m->receiverType);
+                const bool recvIsEnum = recvSymE3 && recvSymE3->kind == SymKind::TypeAlias
+                    && recvSymE3->type
+                    && dynamic_cast<const EnumSemType*>(recvSymE3->type.get()) != nullptr;
+                if (recvIsEnum) {
+                    const std::string importedType = importedReceiverDefName(m->receiverType);
+                    if (!importedType.empty()) {
+                        error(*m, "cannot define a method on an imported type '" + importedType
+                                  + "'; define it in the type's own module");
+                    }
+                }
+            }
             if (m->isConstructor || m->receiverType.empty()) continue;
             // ============================================================
             // bug-195（批 13）：receiver 类型的**存在性**校验。
@@ -715,6 +810,16 @@ void SemAnalyzer::declareDecl(const Decl& decl) {
         sym.typeParams = m->typeParams;
         symtab_.exitScope();
         sym.where = m->where.get();   // feature-21 Phase 7：泛型约束载体
+        // E3（bug-211）：给导入类型声明构造函数 ⇒ 由 buildTypeMethods 统一报诊断（E3 判据），
+        //   此处**不再并入**导入的 TypeAlias 符号。原因：`Scope::define` 的构造器合并分支
+        //   （SymbolTable.cpp:17-24）会把导入符号上原有的 ctorParams/ctorReturnType 覆盖掉
+        //   （e3k 实测：导入 `Q(v)`，本地再写 `Q(v,w)` 后 `Q(7)` 变 `expects 2 arguments`）——
+        //   既污染调用点诊断（误伤「导入 ctor 的调用用导入签名」），也让被拒的本地声明仍然
+        //   生效。裸方法（非构造）同名不同 kind 时 `Scope::define` 本就拒收、不会覆盖导入
+        //   符号，故只对构造器做这一步。本地类型（含本地遮蔽同名导入类型，e3j/e3q 探针）不在
+        //   此列；导入类型判定用 E3 唯一判据 importedReceiverDefName。
+        if (m->isConstructor && !importedReceiverDefName(m->receiverType).empty())
+            return;
         symtab_.defineGlobal(std::move(sym));
         return;
     }

@@ -285,7 +285,9 @@ TEST(SemaModules, CrossModuleDuplicateMethodRejected) {
     Aura::DiagnosticEngine diag;
     bool ok = analyzeFile(entry, diag);
     EXPECT_FALSE(ok);
-    EXPECT_TRUE(hasErrorContaining(diag, "duplicate method 'dup' on type 'Pair'"));
+    // 批 E3（5.3 裁定 ③(b)）：bug-194 的 `duplicate method 'dup' on type 'Pair'` 文案已被 E3
+    // 「不能给导入类型定义方法」取代（更早命中、仍是 1 条诊断；改名同样不合法）。
+    EXPECT_TRUE(hasErrorContaining(diag, "cannot define a method on an imported type 'Pair'"));
     EXPECT_EQ(diag.errorCount(), 1);   // 同一重名**只报一条**（红线 3）
     std::filesystem::remove_all(dir);
 }
