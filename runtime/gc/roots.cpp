@@ -42,7 +42,7 @@ void GcHeap::registerRootThreadLocal(GcRootHandleBase* root) {
     list->head = root;
 }
 
-void GcHeap::unregisterRootThreadLocal(GcRootHandleBase* root) {
+void GcHeap::unregisterRootThreadLocal(const GcRootHandleBase* root) {
     ThreadRootList* list = tl_roots_;
     if (!list) return;
     // 摘除（O(1)，无锁）
@@ -110,7 +110,7 @@ void GcHeap::releaseThreadRootList() {
     // 注：调用前应保证该线程所有 GcRootHandle 已析构（链表应为空）
     {
         std::lock_guard<std::mutex> lk(threadRootLists_m_);
-        auto it = std::find(threadRootLists_.begin(), threadRootLists_.end(), tl_roots_);
+        const auto it = std::ranges::find(threadRootLists_, tl_roots_);
         if (it != threadRootLists_.end()) threadRootLists_.erase(it);
     }
     // P2：同步移除中断句柄（与根链表生命周期对齐）。
@@ -119,8 +119,8 @@ void GcHeap::releaseThreadRootList() {
     {
         auto tid = std::this_thread::get_id();
         std::lock_guard<std::mutex> lk(threadHandlesM_);
-        auto it = std::find_if(threadHandles_.begin(), threadHandles_.end(),
-            [tid](const ThreadHandle& th) { return th.id == tid; });
+        const auto it = std::ranges::find_if(threadHandles_,
+                                       [tid](const ThreadHandle& th) { return th.id == tid; });
         if (it != threadHandles_.end()) {
 #ifdef _WIN32
             if (it->native) CloseHandle(static_cast<HANDLE>(it->native));

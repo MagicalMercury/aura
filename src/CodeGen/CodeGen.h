@@ -301,7 +301,6 @@ public:
     //   本批取**最小侵入**：新增一个显式 setter（既有签名/collector 构造均不变）。
     void setThrowSiteModuleIdx(uint32_t idx) { throwSiteModuleIdx_ = idx; }
 
-public:
     // ============================================================
     // AST 遍历 Visitor（基于 ASTWalker 模板）
     // 供 genSpawnStmt / genFunExpr 等复用

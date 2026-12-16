@@ -317,7 +317,7 @@ public:
     // 根集合管理（线程局部侵入式链表）
     // 构造/析构在 mutator 线程无锁操作自己的链表；GC 在 STW 期间遍历所有线程链表
     void registerRootThreadLocal(GcRootHandleBase* root);
-    void unregisterRootThreadLocal(GcRootHandleBase* root);
+    void unregisterRootThreadLocal(const GcRootHandleBase* root);
     // 原位替换：摘除 oldNode、newNode 插入同一位置（O(1)，移动构造用）
     void moveRootNode(GcRootHandleBase* newNode, GcRootHandleBase* oldNode);
     ThreadRootList* ensureThreadRootList();   // registerThread 时分配（懒分配）
