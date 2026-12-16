@@ -19,6 +19,7 @@ bool Scope::define(Symbol sym) {
                 && sym.name == name) {
                 it->second.ctorParams = std::move(sym.params);
                 it->second.ctorReturnType = std::move(sym.type);
+                it->second.ctorWhere = sym.where;   // feature-24 批 3（B13）：构造器自己的 where
                 it->second.ctorDeclared = true;  // 无参构造函数 params 为空，需独立标志
                 return true;
             }

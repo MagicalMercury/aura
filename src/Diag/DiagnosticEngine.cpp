@@ -5,6 +5,27 @@
 
 namespace Aura {
 
+namespace {
+// 从给定源码文本提取第 N 行（1-based；去尾 \r）。sourceText 为空/越界返回空串。
+// 与 getSourceLine 同口径，但不依赖引擎自身的 source_（D1：reportAt 用）。
+std::string lineAtText(const std::string& text, int line) {
+    if (text.empty() || line < 1) return {};
+    std::size_t start = 0;
+    int cur = 1;
+    while (cur < line) {
+        const std::size_t nl = text.find('\n', start);
+        if (nl == std::string::npos) return {};
+        start = nl + 1;
+        ++cur;
+    }
+    std::size_t end = text.find('\n', start);
+    if (end == std::string::npos) end = text.size();
+    std::string s = text.substr(start, end - start);
+    if (!s.empty() && s.back() == '\r') s.pop_back();
+    return s;
+}
+} // namespace
+
 // ============================================================
 // report — 核心入口
 // ============================================================
@@ -39,6 +60,46 @@ void DiagnosticEngine::report(const Diagnostic& diag) {
     if (diag.code != DiagCode::None) oss << diagCodeStr(diag.code) << " ";
     if (diag.severity == DiagSeverity::Warning) oss << "warning: ";
     oss << diag.message;
+    errorMessages_.push_back(oss.str());
+}
+
+// ============================================================
+// reportAt — 直接指定 file + sourceText 的诊断入口（feature-24 批 3，D1）
+//   ⚠️ 不调用 report()（它会覆盖 file/sourceLine）；去重/计数/截断/errorMessages_
+//   的规则与 report() 保持一致（report() 既有语义不动）。
+// ============================================================
+void DiagnosticEngine::reportAt(const DiagSeverity sev, const DiagCode code,
+                                const std::string& file, const std::string& sourceText,
+                                const int line, const int col, const std::string& msg,
+                                const std::string& hint) {
+    for (const auto& d : diags_) {
+        if (d.range.line == line && d.range.colStart == col
+            && d.severity == sev && d.code == code
+            && d.message == msg && d.file == file) {
+            return;
+        }
+    }
+    if (sev == DiagSeverity::Error) {
+        if (errorCount_ >= maxErrors_) return;
+        errorCount_++;
+    } else if (sev == DiagSeverity::Warning) {
+        warningCount_++;
+    }
+    Diagnostic d;
+    d.severity = sev;
+    d.code = code;
+    d.range = SourceRange{.line = line, .colStart = col, .colEnd = col};
+    d.message = msg;
+    d.fixHint = hint;
+    d.file = file;
+    if (!sourceText.empty()) d.sourceLine = lineAtText(sourceText, line);
+    diags_.push_back(std::move(d));
+
+    std::ostringstream oss;
+    oss << "[line " << line << ":" << col << "] ";
+    if (code != DiagCode::None) oss << diagCodeStr(code) << " ";
+    if (sev == DiagSeverity::Warning) oss << "warning: ";
+    oss << msg;
     errorMessages_.push_back(oss.str());
 }
 

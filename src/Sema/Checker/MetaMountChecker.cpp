@@ -148,38 +148,44 @@ std::string valueTypeNameForInfer(const Value& v) {
 //   · 有实参时现场解析 `implDecl->implTypeArgs`（容器保活，照抄 evaluateBound 的 resolved 模式）。
 bool SemAnalyzer::implHas(const std::string& typeName, const std::string& iface,
                           const std::vector<const SemType*>* implArgs) {
-    // recordImplIfaces_ 的键来自 recordTypeKey（DeclChecker.cpp:172），统一走同函数（审查 🔴-4）
-    // feature-21 P8：跨模块 SemType 的 canonicalName 形如 `a::B`（qualifyRecordTypes 产物），
-    //   它不是符号名 ⇒ recordTypeKey 查不到；此时直接用规范名作键（导入 impls 表即按此键合并）。
-    std::string key = recordTypeKey(typeName);
-    if (key.empty() && typeName.find("::") != std::string::npos) key = typeName;
-    if (const std::vector<ImplRec>* recs = implsOf(key)) {
-        const ImplRec* match = nullptr;
-        int matchCount = 0;
-        for (const ImplRec& r : *recs) {
-            if (r.iface != iface) continue;
-            match = &r; ++matchCount;
+    // feature-24 批 3（A14 / bug-215）：记录/接口两侧都经身份键归一 ——
+    //   · 记录：先 recordTypeKey 取底层规范名再 resolveTypeKey（本地/本地别名/导入别名/裸名/
+    //     导入 canonicalName `a::B`）；
+    //   · 接口：resolveTypeKey（本地 key / 导入目标 key / 内置 {"builtin:interfaces",name}）。
+    //   导入 record 的 impl 记录（summary 投影）与本地 `impl lib.Shape` 都按同一键比较，
+    //   因此 `where { T impl lib.Shape }` 对两种形态都能命中（bug-215 ② 根治）。
+    if (auto recKey = resolveImplRecordKey(typeName)) {
+        auto ifaceKey = resolveTypeKey(iface);
+        if (!ifaceKey) return builtinImpl(typeName, iface);  // 接口名解析失败 → 旧 fallback
+        auto it = recordImplIfaces_.find(*recKey);
+        if (it != recordImplIfaces_.end()) {
+            const ImplRef* match = nullptr;
+            int matchCount = 0;
+            for (const ImplRef& r : it->second) {
+                if (!(r.iface == *ifaceKey)) continue;
+                match = &r; ++matchCount;
+            }
+            if (matchCount == 0) return builtinImpl(typeName, iface);       // 内置 fallback（D9）
+            if (!implArgs || implArgs->empty() || matchCount > 1) {
+                // 调用方没给实参（或给不出）：同名接口**唯一**实现才命中，多份不猜（P1-2 定案）
+                // P1-6：**空 vector 也视为「未约束实参」**（`impl Iterator` 这种裸接口约束的常态）
+                return matchCount == 1;
+            }
+            // 精确比较：现场解析 implDecl->implTypeArgs（容器保活到函数返回）
+            if (!match->implDecl) return false;
+            const std::vector<std::unique_ptr<TypeExpr>>& src = match->implDecl->implTypeArgs;
+            if (src.size() != implArgs->size()) return false;
+            std::vector<std::unique_ptr<SemType>> resolved;
+            resolved.reserve(src.size());
+            for (const auto& ta : src) resolved.push_back(ta ? resolveType(*ta) : nullptr);
+            for (size_t k = 0; k < src.size(); ++k) {
+                const SemType* a = resolved[k].get();
+                const SemType* b = (*implArgs)[k];
+                if (!a || !b) return false;
+                if (!a->equals(*b)) return false;
+            }
+            return true;
         }
-        if (matchCount == 0) return builtinImpl(typeName, iface);       // 内置 fallback（D9）
-        if (!implArgs || implArgs->empty() || matchCount > 1) {
-            // 调用方没给实参（或给不出）：同名接口**唯一**实现才命中，多份不猜（P1-2 定案）
-            // P1-6：**空 vector 也视为「未约束实参」**（`impl Iterator` 这种裸接口约束的常态）
-            return matchCount == 1;
-        }
-        // 精确比较：现场解析 implDecl->implTypeArgs（容器保活到函数返回）
-        if (!match->implDecl) return false;
-        const std::vector<std::unique_ptr<TypeExpr>>& src = match->implDecl->implTypeArgs;
-        if (src.size() != implArgs->size()) return false;
-        std::vector<std::unique_ptr<SemType>> resolved;
-        resolved.reserve(src.size());
-        for (const auto& ta : src) resolved.push_back(ta ? resolveType(*ta) : nullptr);
-        for (size_t k = 0; k < src.size(); ++k) {
-            const SemType* a = resolved[k].get();
-            const SemType* b = (*implArgs)[k];
-            if (!a || !b) return false;
-            if (!a->equals(*b)) return false;
-        }
-        return true;
     }
     return builtinImpl(typeName, iface);                                 // 内置 fallback（S2b）
 }

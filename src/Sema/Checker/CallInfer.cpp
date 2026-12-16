@@ -318,7 +318,10 @@ std::unique_ptr<SemType> SemAnalyzer::inferCall(const CallExpr& e,
                 genericMap[sym->typeParams[k]] = resolveType(*e.typeArgs[k]);
             }
         }
-        checkCallArgs(e, callee->name, "constructor", formalTypes, e.args, genericMap, dc, sym->where);
+        // feature-24 批 3（B13）：构造器自己的 where 优先（导入投影字段 ctorWhere）；
+        //   缺省（本地无自己的 where / 导入构造器无 where）回退类型 where —— 旧行为保留。
+        checkCallArgs(e, callee->name, "constructor", formalTypes, e.args, genericMap, dc,
+                      sym->ctorWhere ? sym->ctorWhere : sym->where);
         // 泛型 record 构造调用点 receiver 泛型 T 无法从形参推导时的干净报错。
         // 泛型 record B<T> 的 ctor 形参若不含 T（如 B(f: Transform<int>)），
         // collectMethodTParams 仍按 receiverTypeArgs 模板化 B_ctor → C++ 函数模板
@@ -618,12 +621,11 @@ std::unique_ptr<SemType> SemAnalyzer::inferFunctorCall(
     auto lt = rec.canonicalName.find('<');
     if (lt != std::string::npos) {
         auto recTypeArgs = extractTypeArgsFromCanonicalName(rec.canonicalName);
-        auto* recSym = symtab_.lookup(rec.canonicalName.substr(0, lt));
-        if (recSym && !recSym->typeParams.empty()) {
-            for (size_t k = 0; k < recSym->typeParams.size() && k < recTypeArgs.size(); ++k)
-                if (recTypeArgs[k])
-                    result = substitute(*result, recSym->typeParams[k], *recTypeArgs[k]);
-        }
+        // A8：本地/别名/`lib::Stack` 写法统一经身份键取 receiver 泛型形参表
+        const std::vector<std::string> recTypeParams = receiverTypeParamsOf(rec.canonicalName);
+        for (size_t k = 0; k < recTypeParams.size() && k < recTypeArgs.size(); ++k)
+            if (recTypeArgs[k])
+                result = substitute(*result, recTypeParams[k], *recTypeArgs[k]);
     }
     attachWhere(result, m->where);   // S4：functor 调用点的隐式约束（R-S4-3）
     return result;
@@ -975,27 +977,20 @@ std::unique_ptr<SemType> SemAnalyzer::inferMethodCall(const MethodCallExpr& e) {
     // （键由 recordTypeKey 提供，见 §4.4-④ 改动 5）。enum 无字段 ⇒ 无需字段回退。
     // ⚠️ 本分支【独立复制】call 校验逻辑，不改动下面 record 分支（后者耦合字段回退 + E013 文案）
     if (auto* en = dynamic_cast<const EnumSemType*>(objType.get())) {
-        auto findMethods = [&](const std::string& key)
-            -> const std::vector<InterfaceSemType::MethodSig>* {
-            auto it = typeMethods_.find(key);
-            if (it != typeMethods_.end()) return &it->second;
-            auto it2 = importedMethods_.find(key);
-            if (it2 != importedMethods_.end()) return &it2->second;
-            return nullptr;
-        };
-        // 🔴 批 6（B2）跨模块（导入）enum 的方法表键 = **模块限定名 + canonicalName**
-        //   （change.md §4.9.4-L18）。实读依据：
-        //     · 建键侧 `importExports`：`qkey = alias + "::" + key`（SemAnalyzer.cpp:267-277）
-        //       ⇒ 导入模块的方法表键是 `a::Color`；
-        //     · F-1 有意让 enum 的 `canonicalName` **不带**模块前缀（`qualifyRecordTypes`
-        //       只写 `declModule`，SemAnalyzer.cpp:61-67）⇒ 只查 `canonicalName`（= `Color`）
-        //       对导入 enum **恒不命中** ⇒ 误报 E013「enum type 'Color' has no method 'hex'」。
-        //   限定名真源 = `declModule`（F-1 的类型身份字段），与 record 侧靠
-        //   `canonicalName` 自带前缀（`qualifyRecordTypes` 写 record 的 canonicalName）
-        //   **等价**；本单元声明的 enum `declModule` 为空 ⇒ 走原路径，行为逐字不变。
-        const auto* methods = findMethods(en->canonicalName);
-        if (!methods && !en->declModule.empty())
-            methods = findMethods(en->declModule + "::" + en->canonicalName);
+        // feature-24 批 3（A7/A8/A14）：方法表查找按接收者 SymbolKey ——
+        //   枚举身份 = {目标模块, 本地名}；导入 enum 的 declModule 是别名（非别名留空），
+        //   经 resolveTypeKey（别名/裸名/模块名皆可）归一；本地 enum 直接本地键。
+        std::optional<meta::SymbolKey> enKey;
+        if (!en->declModule.empty())
+            enKey = resolveTypeKey(en->declModule + "::" + en->name);
+        if (!enKey) enKey = resolveTypeKey(en->name.empty() ? en->canonicalName : en->name);
+        const std::vector<InterfaceSemType::MethodSig>* methods =
+            enKey ? findMethodsByReceiver(*enKey) : nullptr;
+        if (!methods) {
+            // 兼容回退：旧字符串键（本地 typeMethods_ / canonicalName）
+            if (auto it = typeMethods_.find(en->canonicalName); it != typeMethods_.end())
+                methods = &it->second;
+        }
         if (methods) {
             for (auto& m : *methods) {
                 if (m.name != e.method) continue;
@@ -1034,24 +1029,24 @@ std::unique_ptr<SemType> SemAnalyzer::inferMethodCall(const MethodCallExpr& e) {
     // （闭包字段按调用处理，见 L548 下方），字段也未命中 → 报 E013 干净报错，
     // 阻断坏 C++/G4 误导（原"由 C++ 编译器兜底"设计意图已被本修复推翻）。
     if (auto* rec = dynamic_cast<const RecordSemType*>(objType.get())) {
-        // 方法查找：本模块声明（typeMethods_）+ 跨模块导入（importedMethods_，
-        // 由 importExports 注入，key = 限定 canonicalName 如 "math::Pair"）
-        auto findMethods = [&](const std::string& key)
-            -> const std::vector<InterfaceSemType::MethodSig>* {
-            auto it = typeMethods_.find(key);
-            if (it != typeMethods_.end()) return &it->second;
-            auto it2 = importedMethods_.find(key);
-            if (it2 != importedMethods_.end()) return &it2->second;
-            return nullptr;
-        };
-        const std::vector<InterfaceSemType::MethodSig>* methods = nullptr;
-        methods = findMethods(rec->canonicalName);
+        // 方法查找（feature-24 批 3）：按接收者 SymbolKey —— 本地 typeMethods_ 按
+        //   key.name（规范名/基名）；跨模块查 importedMethods_[key]（A8：lib::Stack /
+        //   lib.Stack 经 resolveTypeName 归一，不再用 substr 查 symtab_）。
+        std::optional<meta::SymbolKey> recIdent = resolveTypeKey(rec->canonicalName);
+        const std::vector<InterfaceSemType::MethodSig>* methods =
+            recIdent ? findMethodsByReceiver(*recIdent) : nullptr;
         if (!methods) {
-            // 泛型 record：canonicalName 已物化为实例名（如 "Stack<int32_t>"），
-            // typeMethods_ 的 key 是声明时的基名，按基名回退查找
-            auto lt = rec->canonicalName.find('<');
-            if (lt != std::string::npos)
-                methods = findMethods(rec->canonicalName.substr(0, lt));
+            // 兼容回退：旧字符串键（本地 typeMethods_ 全名/泛型基名）
+            if (auto it = typeMethods_.find(rec->canonicalName); it != typeMethods_.end())
+                methods = &it->second;
+            if (!methods) {
+                auto lt = rec->canonicalName.find('<');
+                if (lt != std::string::npos) {
+                    if (auto it = typeMethods_.find(rec->canonicalName.substr(0, lt));
+                        it != typeMethods_.end())
+                        methods = &it->second;
+                }
+            }
         }
         if (methods) {
             for (auto& m : *methods) {
@@ -1066,17 +1061,20 @@ std::unique_ptr<SemType> SemAnalyzer::inferMethodCall(const MethodCallExpr& e) {
                     for (auto& pt : m.paramTypes) formalTypes.push_back(pt.get());
                     auto recLt = rec->canonicalName.find('<');
                     std::vector<std::unique_ptr<SemType>> recTypeArgs;
-                    Symbol* recSym = nullptr;
+                    std::vector<std::string> recTypeParams;
                     if (recLt != std::string::npos) {
                         recTypeArgs = extractTypeArgsFromCanonicalName(rec->canonicalName);
-                        recSym = symtab_.lookup(rec->canonicalName.substr(0, recLt));
-                        if (recSym && !recSym->typeParams.empty()) {
+                        // A8：receiver 泛型形参来源 —— 本地 symtab_ / 导入 summary 的
+                        //   TypeFact::typeParams（经 resolveTypeKey 归一 lib::Stack /
+                        //   lib.Stack）；取不到再回退旧 symtab_ 子串查找。
+                        recTypeParams = receiverTypeParamsOf(rec->canonicalName);
+                        if (!recTypeParams.empty()) {
                             for (size_t i = 0; i < formalTypes.size(); ++i) {
                                 if (!formalTypes[i]) continue;
                                 auto inst = formalTypes[i]->clone();
-                                for (size_t k = 0; k < recSym->typeParams.size() && k < recTypeArgs.size(); ++k)
+                                for (size_t k = 0; k < recTypeParams.size() && k < recTypeArgs.size(); ++k)
                                     if (recTypeArgs[k])
-                                        inst = substitute(*inst, recSym->typeParams[k], *recTypeArgs[k]);
+                                        inst = substitute(*inst, recTypeParams[k], *recTypeArgs[k]);
                                 ownedFormals.push_back(std::move(inst));
                                 formalTypes[i] = ownedFormals.back().get();
                             }
@@ -1094,10 +1092,10 @@ std::unique_ptr<SemType> SemAnalyzer::inferMethodCall(const MethodCallExpr& e) {
                     // 已物化（"Runner<int32_t>"），提取 <...> 内实参按符号表 typeParams
                     // 逐个 substitute（参照接口视图分支形参面模式），否则 T 泄漏 →
                     // 有标注 isAssignable 误报 / 无标注 G4 兜底 auto → 坏 C++。
-                    if (recSym && !recSym->typeParams.empty() && recLt != std::string::npos) {
-                        for (size_t k = 0; k < recSym->typeParams.size() && k < recTypeArgs.size(); ++k)
+                    if (!recTypeParams.empty() && recLt != std::string::npos) {
+                        for (size_t k = 0; k < recTypeParams.size() && k < recTypeArgs.size(); ++k)
                             if (recTypeArgs[k])
-                                result = substitute(*result, recSym->typeParams[k], *recTypeArgs[k]);
+                                result = substitute(*result, recTypeParams[k], *recTypeArgs[k]);
                     }
                     return result;
                 }

@@ -10,8 +10,10 @@
 #include "SymbolTable.h"
 #include "BuiltinRegistry.h"
 #include "../Diag/DiagnosticEngine.h"
+#include "../Metadata/SymbolKey.h"   // feature-24 批 3：身份键（A7/A8/A14）
 #include <functional>
 #include <map>
+#include <optional>
 #include <set>
 #include <string>
 #include <string_view>
@@ -35,9 +37,18 @@ class Evaluator;
 // feature-24 批 2（P2-1）：跨模块元数据（影子；不切 importExports/extractExports）
 namespace meta {
 struct ModuleSummary;
+struct CallableFact;
 class ModuleSummaryBuilder;
 class CrossModuleContext;
 } // namespace meta
+
+// feature-24 批 3（A14）：显式 impl 记录（Sema 身份表用 SymbolKey 接口身份）。
+//   ⚠️ 与 ImplRec（字符串 iface，ModuleExports 共用）并存：ImplRec 保留给 extractExports
+//      / 旧 CodeGen；ImplRef 只用于 Sema 内部 recordImplIfaces_。
+struct ImplRef {
+    meta::SymbolKey iface;              // 解析后的接口身份键
+    const MethodDecl* implDecl = nullptr; // 携带 implTypeArgs 的 AST 节点（常驻）
+};
 
 // ============================================================
 // SemAnalyzer — 语义分析器（类型检查 + 符号解析）
@@ -73,8 +84,9 @@ public:
     void setComptimeDeps(const ct::DeclIndex* idx, const ct::TypeIndex* ti,
                          std::string modulePath);
 
-    // ============ 跨模块导入/导出（Phase A）============
-    void importExports(const std::string& alias, const ModuleExports& exports);
+    // ============ 跨模块导入/导出（Phase A；feature-24 批 3：导入改走 Context 投影）============
+    // 旧 `importExports(alias, ModuleExports)` 已在批 3 删除；导入由 analyze() 内的
+    // installImports()（src/Sema/ImportProjection.cpp）从 ModuleSummary 投影。
     [[nodiscard]] ModuleExports extractExports() const;
 
     // ============ feature-24 批 2（P2-1）：跨模块元数据（影子）============
@@ -90,9 +102,10 @@ public:
     // the alias must be translated to the real module name at that query.
     void registerBuiltinImportAliases(const Program& program);
 
-    // importExports 辅助：将一个导出函数/构造函数导入为 Function 符号
-    void importFuncSymbol(const std::string& name, const FuncExport& f,
-                          const std::string& alias = "");
+    // 导入投影辅助（feature-24 批 3）：将一个导出函数/构造函数导入为 Function 符号。
+    //   第二参改为 CallableFact（ModuleSummary）——类型经 TypeProjector 投影。
+    void importFuncSymbol(const std::string& name, const meta::CallableFact& f,
+                          const meta::ImportBinding& bind);
 
     // 错误列表
     const std::vector<std::string>& errors() const { return diag_.errorMessages(); }
@@ -106,6 +119,36 @@ private:
     void error(const ASTNode& node, DiagCode code, const std::string& msg, const std::string& hint = "");
     void error(int line, int col, const std::string& msg);
     void error(int line, int col, DiagCode code, const std::string& msg, const std::string& hint = "");
+
+    // ============ feature-24 批 3（P2-2）：ImportProjection + 身份键 ============
+    // 从 xmod_ 的 importsOf(modulePath_) 一次性投影导入（analyze() 开头调用；不再 importExports）。
+    void installImports();
+    // 投影一个依赖模块的 ModuleSummary 到本模块符号表/身份表（bind.alias 可空/别名/多别名）。
+    void projectModule(const meta::ModuleSummary& src, const meta::ImportBinding& bind);
+    // 裁定 ①（非别名同名导入）：返回 true = 允许定义；false = 已报错误（先到先得、跳过）。
+    bool importNameAllowed(const std::string& name, const meta::ImportBinding& bind);
+    // ImportBinding.targetPath → 目标模块名（xmod entry 取不到时回退路径）；诊断/来源表用
+    [[nodiscard]] std::string targetModuleName(const meta::ImportBinding& bind) const;
+    // 身份键解析：本地类型/接口 → {modulePath_, name}；内置接口 → {"builtin:interfaces", name}；
+    // 导入/别名拼写 → xmod_->resolveTypeName；解析失败 → nullopt（不崩、不误匹配）。
+    [[nodiscard]] std::optional<meta::SymbolKey> resolveTypeKey(std::string_view spelling) const;
+    // impl 记录键归一：先按 recordTypeKey 取底层 Record/Enum canonicalName（处理本地
+    //   `type AliasP = P` 的别名形态），再 resolveTypeKey；导入 canonicalName `a::B` 走后者。
+    [[nodiscard]] std::optional<meta::SymbolKey> resolveImplRecordKey(const std::string& typeName) const;
+    [[nodiscard]] bool isBuiltinIfaceName(std::string_view name) const;
+    // 按已解析的 receiver 键取方法签名表（本地 typeMethods_ / 跨模块 importedMethods_）。
+    [[nodiscard]] const std::vector<InterfaceSemType::MethodSig>*
+    findMethodsByReceiver(const meta::SymbolKey& key) const;
+    // 泛型 receiver 的形参表（canonicalName 含 '<' 时）：本地 symtab_ → 导入 summary
+    //   TypeFact::typeParams → 旧 symtab_ 前缀回退（A8：lib::Stack / lib.Stack 归一）。
+    [[nodiscard]] std::vector<std::string> receiverTypeParamsOf(const std::string& canonicalName) const;
+    // 诊断/旧 CodeGen 导出用拼写：本地/内置 → name；导入别名 → alias + (dot ? "." : "::")
+    // + name；非别名 → name；找不到 import 边 → name。
+    [[nodiscard]] std::string displayTypeKey(const meta::SymbolKey& key, bool dotSep = false) const;
+    // N4：与 ModuleSummary::isExported 同式（单一真源）
+    [[nodiscard]] bool isExportedSymbol(bool isPublic) const { return !hasAnyPub_ || isPublic; }
+    // P0-2：导出默认值可移植性检查（analyze() 末尾、CT 展开之后）
+    void checkExportedDefaults(const Program& program);
 
     // ============ 语义类型工具 ============
     // AST 类型 → 语义类型
@@ -710,9 +753,18 @@ private:
     const ct::MetaRegistry* metaRegistry_ = nullptr;
     const ct::MountTable* metaMounts_ = nullptr;
     std::string modulePath_;
-    // feature-24 批 2：跨模块元数据上下文（只读；批 2 仅存指针，不参与导入/导出行为）
+    // feature-24 批 2：跨模块元数据上下文（只读）
     friend class meta::ModuleSummaryBuilder;
     const meta::CrossModuleContext* xmod_ = nullptr;
+    // feature-24 批 3（T3）：导入投影/裁定① 所需的本模块运行时信息（analyze() 填充）
+    //   · importDecls_：AST 顶层 ImportDecl 声明序（与 xmod_ importsOf 边同序，供诊断定位）；
+    //   · currentImportNode_：当前正在投影的 import 声明节点（裁定① 报错锚点）；
+    //   · curProgram_：当前 analyze 的 Program（仅 analyze 期间有效）；
+    //   · importNameOrigin_：非别名导入符号名 → 来源模块名（裁定①/先到先得判定）。
+    const Program* curProgram_ = nullptr;
+    std::vector<const ImportDecl*> importDecls_;
+    const ImportDecl* currentImportNode_ = nullptr;
+    std::map<std::string, std::string> importNameOrigin_;
     // ============ feature-21 Phase 7（S3）：`by #f` 的编译期依赖 ============
     // 索引只读（DeclIndex 同模块优先 / TypeIndex 按名查 id）；Evaluator 每模块一个。
     const ct::DeclIndex* ctIndex_ = nullptr;
@@ -722,11 +774,13 @@ private:
     // ============ 接口显式 impl（Interface 改造）============
     // receiverType 规范名 → 该 record 类型拥有的方法签名（buildTypeMethods 构建）
     std::map<std::string, std::vector<InterfaceSemType::MethodSig>> typeMethods_;
-    // 跨模块导入的 record 方法：限定 canonicalName（如 "math::Pair"）→ 方法签名。
+    // 跨模块导入的方法：接收者身份键（SymbolKey：目标模块路径 + 本地类型名）→ 方法签名。
+    // feature-24 批 3（A7/A8/A14）：键从 "alias::Rec" 字符串迁移到 SymbolKey（不含别名）；
+    //   多别名 import 同一依赖只保留一份（按方法名去重，见 projectModule）。
     // 与 typeMethods_ 分离存放——buildTypeMethods 会 clear typeMethods_（每模块只含
-    // 本模块声明），而 importedMethods_ 由 importExports 注入且须在 analyze 全程存活，
+    // 本模块声明），而 importedMethods_ 由 installImports 投影且须在 analyze 全程存活，
     // 否则跨模块 record 方法调用被 bug-01 E013 误伤。
-    std::map<std::string, std::vector<InterfaceSemType::MethodSig>> importedMethods_;
+    std::map<meta::SymbolKey, std::vector<InterfaceSemType::MethodSig>> importedMethods_;
     // 批 8 T4（L3）：方法位同层重声明登记表 —— receiver **规范名** → 已声明的方法名集合
     //   （由 buildTypeMethods 填充与清空，与 typeMethods_ 同生命周期：每模块一遍）。
     //   为什么必须另起一张表、而不是复用 Scope 的键：
@@ -743,6 +797,9 @@ private:
     //   （实测 u_t4_same_receiver_overload：同 receiver 同名不同参数时，方法表只保留
     //   第一个，调用 `p.m(10)` 报 `method 'm' expects 0 arguments, got 1`）⇒ 一律按
     //   重名报，不做签名区分。
+    // feature-24 批 3：键仍为接收者**本地规范名**（recordMethodNames_ 只用于「本模块
+    // 声明的方法名 vs 导入方法名」同名查重；导入方法按 receiver->name 登记 —— 旧行为
+    // 的 exports.methods 键即本地 canonicalName，不含 alias）。bug-194 行为保持。
     std::map<std::string, std::set<std::string>> recordMethodNames_;
 
     // feature-13 C0-5 (2026-09-17): builtin import alias -> real module name
@@ -769,111 +826,29 @@ private:
     void buildTypeMethods(const Program& program);
     // receiverType 规范名（查符号表 RecordSemType.canonicalName）
     [[nodiscard]] std::string recordTypeKey(const std::string& receiverType) const;
-    // receiverType 规范名 → 显式 impl 记录（declareDecl 收集；结构匹配已移除，
+    // receiverType 规范名 → 显式 impl 记录（declareTopLevel 收集；结构匹配已移除，
     // 接口实现必须显式声明 impl。isAssignable / Comparable / `where` 校验据此判定）
+    // feature-24 批 3（A7/A8/A14）：键 = 接收者 SymbolKey（本地 {modulePath_, name} /
+    //   导入目标 {targetPath, name} / 内置接口与目标均用真实键）；不再存 alias 字符串。
+    //   ImplRef.iface 同为 SymbolKey（本地/导入/内置），比较一律键相等。
     // feature-21 P8（B8，v6 纠正）：**不得**存 `const SemType*`（resolveType 返回
     //   unique_ptr，implTypeArgs->inferredType 全仓无写回 ⇒ 裸指针必悬垂）。
     //   存 AST 指针（全编译期常驻），需要比较时现场 resolveType。
-    std::map<std::string, std::vector<ImplRec>> recordImplIfaces_;
-    // bug-147 遗留（接口类型名）：**跨模块导入的 impl 键**集合（含非别名的裸键）。
-    //   为什么需要它：`verifyImplCompleteness` 原来只靠「键里含 `::`」识别跨模块 impl
-    //   （别名 import 的 qkey 是 `alias::recKey`），但**非别名** import 的 qkey 就是裸
-    //   `recKey`（无 `::`）⇒ 修复前因「导入方查不到接口符号」而恰好被 `!sym` 提前跳过；
-    //   接口现在能导入了，该跳过条件失效 ⇒ 会在导入方误报
-    //   `type 'Pt' implements interface 'Shape' but does not implement required method 'area'`
-    //   （导入方 typeMethods_ 只有本模块 record 的方法，跨模块方法在 importedMethods_）。
+    std::map<meta::SymbolKey, std::vector<ImplRef>> recordImplIfaces_;
+    // bug-147 遗留（接口类型名）：**跨模块导入的 impl 键**集合（SymbolKey）。
+    //   为什么需要它：`verifyImplCompleteness` 原来只靠「键里含 `::`」识别跨模块 impl，
+    //   但**非别名** import 的键就是裸名 ⇒ 修复前因「导入方查不到接口符号」而恰好被
+    //   `!sym` 提前跳过；接口现在能导入了，该跳过条件失效 ⇒ 会在导入方误报
+    //   `type 'Pt' implements interface 'Shape' but does not implement required method 'area'`。
     //   ⇒ 用这张显式集合（与键形态无关）标记「这条 impl 是借来的」，完整性由依赖模块自己验。
-    std::set<std::string> importedImplKeys_;
-    // 只读访问器：set → vector 的改动收敛到一处（消费者统一走这两个入口）
-    bool hasIface(const std::string& recKey, std::string_view iface) const {
-        auto it = recordImplIfaces_.find(recKey);
-        if (it == recordImplIfaces_.end()) {
-            // 批 B（B3，2026-12-14）：泛型规范名（`Box<T>` / `Box<int>`）→ 按**基名**回退。
-            //   键 = 声明期基名（DeclChecker 收集 impl 时用 `t->name`）；B3 让含未绑定形参
-            //   的 canonicalName 也落盘为 `Box<T>`，不回退会让 `hasIface(Box<T>, …)` miss。
-            if (const auto lt = recKey.find('<'); lt != std::string::npos)
-                it = recordImplIfaces_.find(recKey.substr(0, lt));
-        }
-        if (it == recordImplIfaces_.end()) return false;
-        // bug-147 遗留（接口类型名·L2）/ bug-148：接口身份的**模块段必须对齐**。
-        //   ⚠️ bug-209（批 G）起：Parser 接受限定接口名（`impl lib.Shape`）⇒ 本地 record 的
-        //      `ImplRec.iface` 可为**源码限定名**（`lib.Shape`）；导入 record 的 impl 记录来自
-        //      声明模块，ImplRec.iface 仍是裸名（见下方匹配段）。旧描述「恒裸名」已不成立。
-        //   `ImplRec::iface` 在 bug-209 前恒为声明侧裸名（ImplRec.h:15 契约 + DeclChecker 取原文），
-        //   而别名 import 的
-        //   接口在 Sema 里以 `alias.Name` 形式存在（importExports 注册的 sym.name；
-        //   resolveNamedType 的 Interface 分支把它原样写进 `InterfaceSemType::name`）。
-        //   ⇒ `let s: lib.Shape = p` 走 Assignability.cpp:327 时用 `iface->name`（`lib.Shape`）
-        //   比 `ImplRec::iface`（`Shape`）永远不等 ⇒ 别名形态的跨模块接口赋值从未工作过。
-        //   ⚠️ 但**不能**「无条件剥掉 iface 的 `.` 前缀再比裸名」——那会让
-        //      `hasIface("LPt", "a.Shape")` 剥成 `Shape`，与本模块 `LPt` 的
-        //      `ImplRec.iface == "Shape"` 撞车 ⇒ 误判「已实现 a.Shape」⇒ Sema 放行、
-        //      g++ 报坏 C++（实测 mconfuse_main：
-        //      `conversion from 'aura_mod_mconfuse_main::Shape' to 'aura_mod_mconfuse_lib::Shape'`）
-        //      ⇒ **明确诊断退化成坏 C++**，比原缺陷更糟。
-        //   recKey 形如 `a::Pt`（导入，模块段 = `a`）/ `LPt`（本模块，模块段 = 空）；
-        //   iface 形如 `a.Shape`（模块段 = `a`）/ `Shape`（裸名）。
-        std::string_view recMod;
-        if (const auto p = recKey.find("::"); p != std::string::npos)
-            recMod = std::string_view(recKey).substr(0, p);
-        std::string_view ifaceMod;
-        if (const auto d = iface.rfind('.'); d != std::string_view::npos)
-            ifaceMod = iface.substr(0, d);
-        // 裸名 iface 有两类，必须区别对待（否则会打破 bug-145）：
-        //   ① **内置接口**（Stringer / Comparable / Iterator …，定义在 `builtins/*.aurai`）
-        //      ⇒ **永远无模块归属**：任意模块的 record 都可 impl 它们 —— 跨模块
-        //      `impl Stringer`（m3）/ `impl Comparable`（m6b）的判定靠这条。
-        //      ⚠️ 这些名字在符号表里也查得到（aurai 声明注册的 Interface 符号），所以
-        //      **不能**只靠 `lookupGlobal` 判定，必须先按 BuiltinRegistry 排除。
-        //   ② 本模块**自己声明**的用户接口 ⇒ 要求 recMod 为空（本模块 record 实现的只能是
-        //      本模块接口；导入 record 的 impl 属于它自己的模块）。
-        bool moduleScoped = !ifaceMod.empty();
-        if (ifaceMod.empty()) {
-            bool builtinIface = false;
-            for (const auto& bi : BuiltinRegistry::get().auraiInterfaces())
-                if (bi->name == iface) { builtinIface = true; break; }
-            const Symbol* s = builtinIface ? nullptr : symtab_.lookupGlobal(std::string(iface));
-            moduleScoped = s && s->kind == SymKind::Interface && !s->isImported;
-        }
-        const std::string_view bare =
-            ifaceMod.empty() ? iface : iface.substr(ifaceMod.size() + 1);
-        for (const ImplRec& r : it->second) {
-            if (!ifaceMod.empty()) {
-                // bug-209（批 G）：限定接口名（别名 import 的 `lib.Shape`）。
-                //   · 本地 record + `impl lib.Shape`：ImplRec.iface 原文即限定名（Parser 保留
-                //     点号链后）⇒ 精确同名；
-                //   · 导入 record（`lib::Pt`）：impl 记录来自声明模块，ImplRec.iface 恒为裸名
-                //     `Shape`（ImplRec.h 契约）⇒ 只有模块段（recMod == ifaceMod）才允许比裸名；
-                //   · 本地 record 只 impl 了裸 `Shape` 时，`r.iface == "Shape"` ≠ `lib.Shape`
-                //     ⇒ 不会把 `lib.Shape` 误当本地 `Shape`（bug-148 红线保持）。
-                if (recMod.empty()) {
-                    if (r.iface == iface) return true;
-                } else if (recMod == ifaceMod && (r.iface == bare || r.iface == iface)) {
-                    return true;
-                }
-                continue;
-            }
-            if (moduleScoped) {
-                // 本模块接口：只认本模块 record 的裸名 impl。
-                //   导入 record（recMod 非空）不得隐式匹配本模块同名接口（bug-148 ⑬）；
-                //   本地 record 的 `impl lib.Shape`（ImplRec.iface 为限定名）也不匹配裸 `Shape`（⑫）。
-                if (recMod.empty() && r.iface == iface) return true;
-            } else {
-                // 内置接口 / 非别名导入接口：裸名比较（导入 record 的 impl 记录也存裸名）。
-                if (r.iface == iface || r.iface == bare) return true;
-            }
-        }
-        return false;
-    }
-    const std::vector<ImplRec>* implsOf(const std::string& recKey) const {
-        auto it = recordImplIfaces_.find(recKey);
-        if (it == recordImplIfaces_.end()) {
-            // 批 B（B3）：泛型规范名按基名回退（同 hasIface）
-            if (const auto lt = recKey.find('<'); lt != std::string::npos)
-                it = recordImplIfaces_.find(recKey.substr(0, lt));
-        }
-        return it == recordImplIfaces_.end() ? nullptr : &it->second;
-    }
+    std::set<meta::SymbolKey> importedImplKeys_;
+    // 只读访问器（定义在 ImportProjection.cpp）：两侧都经 resolveTypeKey → SymbolKey 比较。
+    //   · recKey 可为 canonicalName（本地 `Pt`/`Box<T>`、导入 `a::Pt`/`Pt`）或符号名；
+    //   · iface 可为本地 `Shape`、导入 `a.Shape`、内置 `Stringer`/`Comparable`。
+    //   内置接口键 {"builtin:interfaces", name} ⇒ 任意 record 可 impl（旧 bug-145 行为）；
+    //   本地接口只匹配本地键、导入接口只匹配目标模块键（旧 bug-148 红线保持）。
+    bool hasIface(std::string_view recKey, std::string_view iface) const;
+    const std::vector<ImplRef>* implsOf(std::string_view recKey) const;
     // 显式 impl 完整性验证：record 声明 impl 接口 → 接口所有非默认方法必须已实现
     // （第 1 遍末尾调用；报错定位用带 impl 的方法声明节点）
     void verifyImplCompleteness(const Program& program);

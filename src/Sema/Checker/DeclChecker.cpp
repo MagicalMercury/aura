@@ -496,9 +496,15 @@ void SemAnalyzer::declareTopLevel(const Program& program) {
         if (isComptimeDecl(*d)) continue;   // feature-21：`#` 方法的 impl 不污染 recordImplIfaces_
         if (auto* m = dynamic_cast<const MethodDecl*>(d.get())) {
             if (m->implInterface.empty() || m->receiverType.empty()) continue;
-            std::string key = recordTypeKey(m->receiverType);
-            if (!key.empty())
-                recordImplIfaces_[key].push_back(ImplRec{ m->implInterface, m });   // P8：保留 AST 节点（实参比较时现解析）
+            // feature-24 批 3（A14）：键 = 接收者 SymbolKey；先经 recordTypeKey 取底层规范名
+            auto recKey = resolveImplRecordKey(m->receiverType);
+            if (!recKey) continue;   // 未知/接口 receiver：由既有诊断路径处理
+            auto ifaceKey = resolveTypeKey(m->implInterface);
+            // 接口名解析失败 → 回退本地键（名字原文）；不匹配任何已解析接口键 → 视为未实现
+            const meta::SymbolKey ik = ifaceKey
+                ? *ifaceKey
+                : meta::SymbolKey{modulePath_, m->implInterface};
+            recordImplIfaces_[*recKey].push_back(ImplRef{ik, m});   // P8：保留 AST 节点
         }
     }
     // 显式 impl 完整性验证：record 声明 impl 接口 → 接口所有非默认方法必须已实现
@@ -512,15 +518,15 @@ void SemAnalyzer::verifyImplCompleteness(const Program& program) {
     for (auto& [recKey, recs] : recordImplIfaces_) {
         // feature-21 P8（B8/6.4）+ bug-147 遗留：跨模块**借来的** impl 由依赖模块自己完成
         //   完整性验证（本模块 typeMethods_ 不含其方法 ⇒ 在此重验会误报）。
-        //   bug-147 前这里靠「键含 `::`」识别（别名 import 的 qkey = `alias::recKey`），
-        //   但**非别名** import 的 qkey 就是裸 recKey（无 `::`，见 SemAnalyzer.cpp importExports）
-        //   ⇒ 该启发式对非别名 import 失效。改为查 importExports 登记的显式集合（与键形态无关）。
+        // feature-24 批 3：importedImplKeys_ 已迁为 SymbolKey 集合（与键形态无关）。
         if (importedImplKeys_.contains(recKey)) continue;
-        for (const ImplRec& rec : recs) {
-            const std::string& ifaceName = rec.iface;
+        const std::string recDisplay = displayTypeKey(recKey, /*dotSep=*/false);
+        for (const ImplRef& rec : recs) {
+            const std::string ifaceName = rec.implDecl ? rec.implDecl->implInterface : std::string();
             auto* sym = symtab_.lookup(ifaceName);
             if (!sym || sym->kind != SymKind::Interface) continue;  // 未找到接口 → 已报错
-            auto tmIt = typeMethods_.find(recKey);
+            // 本地 impl 的接收者规范名 = recordTypeKey(receiverType)（类型别名取底层名）
+            auto tmIt = typeMethods_.find(recKey.name);
             for (auto& m : sym->interfaceMethods) {
                 if (m.hasDefault || m.hasCppImpl) continue;  // 默认方法 / C++ 桥接豁免
                 bool found = false;
@@ -532,7 +538,7 @@ void SemAnalyzer::verifyImplCompleteness(const Program& program) {
                     for (auto& d : program.decls) {
                         if (auto* md = dynamic_cast<const MethodDecl*>(d.get())) {
                             if (md->implInterface == ifaceName && !md->receiverType.empty()
-                                && recordTypeKey(md->receiverType) == recKey) {
+                                && resolveImplRecordKey(md->receiverType) == recKey) {
                                 argAnchor = md;
                                 break;
                             }
@@ -565,7 +571,7 @@ void SemAnalyzer::verifyImplCompleteness(const Program& program) {
                     for (auto& d : program.decls) {
                         if (auto* md = dynamic_cast<const MethodDecl*>(d.get())) {
                             if (md->implInterface == ifaceName && !md->receiverType.empty()
-                                && recordTypeKey(md->receiverType) == recKey) {
+                                && resolveImplRecordKey(md->receiverType) == recKey) {
                                 anchor = md;
                                 break;
                             }
@@ -573,10 +579,10 @@ void SemAnalyzer::verifyImplCompleteness(const Program& program) {
                     }
                     if (anchor) {
                         error(*anchor,
-                              "type '" + recKey + "' implements interface '" + ifaceName +
+                              "type '" + recDisplay + "' implements interface '" + ifaceName +
                               "' but does not implement required method '" + m.name + "'");
                     } else {
-                        error(0, 0, "type '" + recKey + "' implements interface '" + ifaceName +
+                        error(0, 0, "type '" + recDisplay + "' implements interface '" + ifaceName +
                               "' but does not implement required method '" + m.name + "'");
                     }
                 }

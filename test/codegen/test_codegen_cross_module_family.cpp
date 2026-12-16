@@ -65,6 +65,8 @@ compileModuleGraph(const std::string& entry, Aura::DiagnosticEngine& diag) {
     if (!mgr.loadAll(entry)) return units;
     if (mgr.hasCycle()) return units;
     auto layers = mgr.topologicalLayers();
+    Aura::meta::CrossModuleContext xmod;
+    aura_test::initXmodForModules(mgr, xmod);
 
     std::map<std::string, std::unique_ptr<Aura::DiagnosticEngine>> diags;
     // 🔴 必须把每个模块的 SemAnalyzer **保活到 CodeGen 结束**：CodeGen 读的是
@@ -85,16 +87,14 @@ compileModuleGraph(const std::string& entry, Aura::DiagnosticEngine& diag) {
         }
         for (auto* mod : tasks) {
             auto sema = std::make_unique<Aura::SemAnalyzer>(*diags[mod->sourcePath]);
-            for (auto& depPath : mod->deps) {
-                auto depIt = mgr.modules().find(depPath);
-                if (depIt == mgr.modules().end()) continue;
-                std::string alias;
-                for (auto& imp : mod->imports)
-                    if (imp.path == depPath) { alias = imp.alias; break; }
-                sema->importExports(alias, depIt->second.exports);
+            // feature-24 批 3：导入由 analyze() 内 installImports() 从 xmod 投影
+            sema->setCrossModule(&xmod, mod->sourcePath);
+            const bool ok = sema->analyze(*mod->ast);
+            if (ok) {
+                mod->exports = sema->extractExports();
+                auto summary = sema->buildSummary(*mod->ast);
+                if (summary) xmod.publish(std::move(summary));
             }
-            (void)sema->analyze(*mod->ast);
-            mod->exports = sema->extractExports();
             semas[mod->sourcePath] = std::move(sema);   // 保活（见上）
         }
         for (auto* mod : tasks) diag.mergeFrom(*diags[mod->sourcePath]);

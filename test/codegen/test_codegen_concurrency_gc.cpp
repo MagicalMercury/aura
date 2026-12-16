@@ -499,6 +499,8 @@ Aura::CompileUnit compileMultiModuleCg(const std::string& entryPath,
     if (mgr.hasCycle()) return unit;
     std::map<std::string, std::unique_ptr<Aura::SemAnalyzer>> moduleSemas;
     auto layers = mgr.topologicalLayers();
+    Aura::meta::CrossModuleContext xmod;
+    aura_test::initXmodForModules(mgr, xmod);
     std::map<std::string, std::unique_ptr<Aura::DiagnosticEngine>> moduleDiags;
     for (auto& layer : layers) {
         std::vector<Aura::ModuleInfo*> tasks;
@@ -512,16 +514,14 @@ Aura::CompileUnit compileMultiModuleCg(const std::string& entryPath,
         }
         for (auto* mod : tasks) {
             auto sema = std::make_unique<Aura::SemAnalyzer>(*moduleDiags[mod->sourcePath]);
-            for (auto& depPath : mod->deps) {
-                auto depIt = mgr.modules().find(depPath);
-                if (depIt == mgr.modules().end()) continue;
-                std::string alias;
-                for (auto& imp : mod->imports)
-                    if (imp.path == depPath) { alias = imp.alias; break; }
-                sema->importExports(alias, depIt->second.exports);
+            // feature-24 批 3：导入由 analyze() 内 installImports() 从 xmod 投影
+            sema->setCrossModule(&xmod, mod->sourcePath);
+            const bool ok = sema->analyze(*mod->ast);
+            if (ok) {
+                mod->exports = sema->extractExports();
+                auto summary = sema->buildSummary(*mod->ast);
+                if (summary) xmod.publish(std::move(summary));
             }
-            (void)sema->analyze(*mod->ast);
-            mod->exports = sema->extractExports();
             moduleSemas[mod->sourcePath] = std::move(sema);
         }
         for (auto* mod : tasks) diag.mergeFrom(*moduleDiags[mod->sourcePath]);

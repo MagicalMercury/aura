@@ -626,24 +626,23 @@ void SemAnalyzer::joinOrigins(
 
 const InterfaceSemType::MethodSig* SemAnalyzer::findRecordMethod(
     const std::string& canonicalName, const std::string& methodName) const {
-    auto findIn = [&](const std::map<std::string,
-                     std::vector<InterfaceSemType::MethodSig>>& tbl,
-                     const std::string& key)
-        -> const std::vector<InterfaceSemType::MethodSig>* {
-        auto it = tbl.find(key);
-        return it != tbl.end() ? &it->second : nullptr;
-    };
-    // canonicalName 先全名（typeMethods_ 本模块 / importedMethods_ 跨模块导入），
-    // 泛型 record 物化实例名（如 "Stack<int32_t>"）按基名回退查找
-    const std::vector<InterfaceSemType::MethodSig>* methods =
-        findIn(typeMethods_, canonicalName);
-    if (!methods) methods = findIn(importedMethods_, canonicalName);
+    // feature-24 批 3（A7/A8/A14）：canonicalName → SymbolKey → 本地 typeMethods_ 按
+    //   key.name（底层规范名/泛型基名）或 importedMethods_[key]；不再按 alias 字符串匹配。
+    const std::vector<InterfaceSemType::MethodSig>* methods = nullptr;
+    if (auto key = resolveTypeKey(canonicalName)) {
+        methods = findMethodsByReceiver(*key);
+    }
     if (!methods) {
-        auto lt = canonicalName.find('<');
-        if (lt != std::string::npos) {
-            std::string base = canonicalName.substr(0, lt);
-            methods = findIn(typeMethods_, base);
-            if (!methods) methods = findIn(importedMethods_, base);
+        // 兼容回退：旧字符串键（本地 typeMethods_ 全名/泛型基名）
+        if (auto it = typeMethods_.find(canonicalName); it != typeMethods_.end())
+            methods = &it->second;
+        if (!methods) {
+            auto lt = canonicalName.find('<');
+            if (lt != std::string::npos) {
+                if (auto it = typeMethods_.find(canonicalName.substr(0, lt));
+                    it != typeMethods_.end())
+                    methods = &it->second;
+            }
         }
     }
     if (!methods) return nullptr;

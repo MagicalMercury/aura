@@ -28,6 +28,7 @@
 #include "CodeGen/MetaEmit.h"      // feature-18 P3：emitMetaHeader / emitMetaImpl
 #include "Module/ModuleManager.h"
 #include "Metadata/CrossModuleContext.h"   // feature-24 批 2（P2-1）：跨模块元数据（影子）
+#include "Metadata/MetadataDiag.h"          // feature-24 批 3（D1）：reportOrigin（重复 impl 诊断）
 #include "Module/CompilationDriver.h"   // feature-21 Phase 2 S5：`#const` 展开驱动
 #include "CompileTime/EvalPass.h"      // feature-21 Phase 3 S5：`#(...)` / `#{...}` 求值回写
 #include "CompileTime/AnnotatePass.h"  // feature-21 Phase 6（B2）：注解器织入 + 语句位 `#c` 注入
@@ -619,23 +620,40 @@ int compileMultiFile(const CliOptions& opts, bool keepIntermediate, Aura::Diagno
         sema->setMetaContext(&metaReg, &mounts, mod->sourcePath);
         // feature-21 Phase 7（S3）：`by #f` 的编译期依赖（索引只读共享；Evaluator 每模块一个）。
         sema->setComptimeDeps(&ctIndex, &typeIndex, mod->sourcePath);
-        // feature-24 批 2（P2-1）：注入跨模块元数据上下文（影子；批 2 只存指针，不切导入）
+        // feature-24 批 3（T5）：注入跨模块元数据上下文；导入由 analyze() 内的
+        //   installImports() 从 ModuleSummary 投影（旧 importExports 循环已删除）。
         sema->setCrossModule(&xmod, mod->sourcePath);
-        // 注入依赖模块的导出表（Phase A；exports 来自前序层，层间 join 保证可见）
-        for (auto& depPath : mod->deps) {
-            auto depIt = mgr.modules().find(depPath);
-            if (depIt == mgr.modules().end()) continue;
-            // 找到 dep 对应的 import alias
-            std::string alias;
-            for (auto& imp : mod->imports) {
-                if (imp.path == depPath) { alias = imp.alias; break; }
-            }
-            sema->importExports(alias, depIt->second.exports);
-        }
-        (void)sema->analyze(*mod->ast);
-        // 提取本模块导出表，供后续层依赖使用
-        mod->exports = sema->extractExports();
+        const bool ok = sema->analyze(*mod->ast);
+        // 成功模块才提取旧 ModuleExports（旧 CodeGen 消费）；失败模块不导出/不发布
+        if (ok) mod->exports = sema->extractExports();
         return sema;   // 交回主线程统一存入 moduleSemas
+    };
+
+    // feature-24 批 3（A15）：Sema 失败短路状态机（Pending/Ok/Failed/Skipped）
+    enum class SemaModState { Pending, Ok, Failed, Skipped };
+    std::map<std::string, SemaModState> semaState;
+    bool semaFailed = false;
+
+    // 找 mod 中对应 depPath 的 ImportDecl 节点（mod->imports 与 AST ImportDecl 同序；供诊断定位）
+    auto findImportDeclForPath = [&](Aura::ModuleInfo* mod,
+                                     const std::string& depPath) -> const Aura::ASTNode* {
+        if (!mod || !mod->ast) return nullptr;
+        std::size_t want = 0;
+        bool found = false;
+        for (const auto& imp : mod->imports) {
+            if (imp.path == depPath) { found = true; break; }
+            ++want;
+        }
+        if (!found) return nullptr;
+        std::size_t k = 0;
+        for (const auto& d : mod->ast->decls) {
+            if (!d) continue;
+            auto* id = dynamic_cast<const Aura::ImportDecl*>(d.get());
+            if (!id) continue;
+            if (k == want) return id;
+            ++k;
+        }
+        return nullptr;
     };
 
     for (auto& layer : layers) {
@@ -653,14 +671,51 @@ int compileMultiFile(const CliOptions& opts, bool keepIntermediate, Aura::Diagno
             moduleDiags[mod->sourcePath] = std::move(modDiag);
         }
 
-        int n = parallelJobs(opts, tasks.size());
+        // ---- A15 第 1 步：评估跳过集合 ----
+        //   · 任一直接依赖状态为 Failed/Skipped ⇒ Skipped + 单条诊断（取第一个失败依赖）；
+        //   · 层内已有失败（semaFailed）⇒ 后续层全部 Skipped（不再 Sema；无级联诊断）。
+        std::vector<Aura::ModuleInfo*> runTasks;
+        for (auto* mod : tasks) {
+            const std::string& p = mod->sourcePath;
+            std::string badDepPath;
+            for (const auto& depPath : mod->deps) {
+                auto st = semaState.find(depPath);
+                if (st != semaState.end()
+                    && (st->second == SemaModState::Failed
+                        || st->second == SemaModState::Skipped)) {
+                    badDepPath = depPath;
+                    break;
+                }
+            }
+            if (!badDepPath.empty()) {
+                semaState[p] = SemaModState::Skipped;
+                std::string depName = badDepPath;
+                if (auto* depMod = mgr.moduleAt(badDepPath)) depName = depMod->moduleName;
+                const std::string msg = "dependency '" + depName + "' failed to analyze";
+                Aura::DiagnosticEngine& md = *moduleDiags[p];
+                if (const Aura::ASTNode* impNode = findImportDeclForPath(mod, badDepPath))
+                    md.error(*impNode, msg);
+                else
+                    md.error(0, 0, msg);
+                continue;
+            }
+            if (semaFailed) {
+                semaState[p] = SemaModState::Skipped;
+                continue;
+            }
+            semaState[p] = SemaModState::Pending;
+            runTasks.push_back(mod);
+        }
+
+        // ---- A15 第 2 步：其余任务照常并行 Sema（跳过的模块不跑 Sema）----
+        int n = parallelJobs(opts, runTasks.size());
         if (n < 2) {
             // 串行路径（等价于原逻辑）；moduleSemas 写入在主线程
-            for (auto* mod : tasks)
+            for (auto* mod : runTasks)
                 moduleSemas[mod->sourcePath] = runSemaModule(mod, *moduleDiags[mod->sourcePath]);
         } else {
             std::vector<std::future<std::unique_ptr<Aura::SemAnalyzer>>> futs;
-            for (auto* mod : tasks) {
+            for (auto* mod : runTasks) {
                 // 主线程先绑定 diag 引用，任务体内不再触碰 moduleDiags（map 只读也避免）
                 Aura::DiagnosticEngine& modDiag = *moduleDiags[mod->sourcePath];
                 futs.push_back(std::async(std::launch::async,
@@ -668,25 +723,60 @@ int compileMultiFile(const CliOptions& opts, bool keepIntermediate, Aura::Diagno
             }
             // 主线程按任务序取结果写入 moduleSemas（map 写仅发生在主线程，无 data race）
             for (size_t i = 0; i < futs.size(); ++i)
-                moduleSemas[tasks[i]->sourcePath] = futs[i].get();   // 异常在此重抛（由 main 捕获）
+                moduleSemas[runTasks[i]->sourcePath] = futs[i].get();   // 异常在此重抛
         }
-        // 主线程按层内顺序合并诊断（总数守恒，不截断）
-        for (auto* mod : tasks) diag.mergeFrom(*moduleDiags[mod->sourcePath]);
 
-        // feature-24 批 2（P2-1）：主线程按层内任务序构建并发布 ModuleSummary（影子）。
-        //   · 仅对无诊断错误的模块构建/发布；失败模块不发布；
-        //   · 依赖模块 summary 在更早层已发布（拓扑层保证）；
-        //   · 不修改 moduleDiags / moduleSemas / mod->exports 的既有流程。
+        // ---- A15 第 3 步：主线程按层内任务序收尾状态 + build/publish summary ----
+        //   · analyze 失败（modDiag 有错）→ Failed，不 publish；
+        //   · buildSummary / publish 失败按 Failed 处理（补一条内部错误诊断并回报）；
+        //   · 成功 → Ok，summary 发布供后续层依赖模块投影。
         for (auto* mod : tasks) {
             const std::string& p = mod->sourcePath;
-            auto diagIt = moduleDiags.find(p);
-            if (diagIt == moduleDiags.end() || !diagIt->second) continue;
-            if (diagIt->second->hasErrors()) continue;
+            if (semaState[p] != SemaModState::Pending) continue;
+            Aura::DiagnosticEngine& md = *moduleDiags[p];
+            if (md.hasErrors()) {
+                semaState[p] = SemaModState::Failed;
+                semaFailed = true;
+                continue;
+            }
             auto semaIt = moduleSemas.find(p);
-            if (semaIt == moduleSemas.end() || !semaIt->second) continue;
-            if (!mod->ast) continue;
-            auto summary = semaIt->second->buildSummary(*mod->ast);
-            if (summary) xmod.publish(std::move(summary));
+            std::unique_ptr<Aura::meta::ModuleSummary> summary;
+            if (semaIt != moduleSemas.end() && semaIt->second && mod->ast)
+                summary = semaIt->second->buildSummary(*mod->ast);
+            if (summary && xmod.publish(std::move(summary))) {
+                semaState[p] = SemaModState::Ok;
+            } else {
+                md.error(0, 0, "internal error: failed to publish module summary for '" + p + "'");
+                semaState[p] = SemaModState::Failed;
+                semaFailed = true;
+            }
+        }
+
+        // ---- A15 第 4 步：主线程按层内顺序合并诊断（总数守恒，不截断；含 Skipped 单条）----
+        for (auto* mod : tasks) diag.mergeFrom(*moduleDiags[mod->sourcePath]);
+    }
+
+    // ---- A15：有失败/跳过（或既有错误）⇒ 打印诊断并 return 1（不进 CodeGen）----
+    if (semaFailed || diag.hasErrors()) {
+        std::cerr << "Compilation failed with " << diag.errorCount() << " error(s):\n";
+        diag.print(std::cerr);
+        return 1;
+    }
+
+    // ---- P1-5：跨模块重复 impl 拒绝（全部 summary 发布后、CodeGen 之前）----
+    //   同一 {record, iface} 在本模块内多方法合法；多模块各有 ImplFact ⇒ 各 origin 报一条
+    //   `duplicate impl of '<I>' for '<R>'`，有错 return 1（不进 CodeGen）。
+    {
+        const auto conflicts = xmod.findImplConflicts();
+        auto conflictName = [&](const Aura::meta::SymbolKey& k) {
+            const auto* ent = xmod.entry(k.modulePath);
+            const std::string mn = ent ? ent->id.moduleName : std::string();
+            return Aura::meta::SymbolSpeller::diagnostic(mn, k.name);
+        };
+        for (const auto& c : conflicts) {
+            const std::string msg = "duplicate impl of '" + conflictName(c.iface)
+                                  + "' for '" + conflictName(c.record) + "'";
+            for (const auto& o : c.origins) Aura::meta::reportOrigin(diag, xmod, o, msg);
         }
     }
     if (diag.hasErrors()) {

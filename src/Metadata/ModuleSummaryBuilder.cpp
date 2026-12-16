@@ -445,18 +445,17 @@ std::unique_ptr<ModuleSummary> ModuleSummaryBuilder::build(const SemAnalyzer& se
 
     // ------------------------------------------------------------
     // buildImpls：recordImplIfaces_ 里由本 Program 声明的 impl 方法
-    //   （跳过 importExports 注入的借用 impl —— implDecl 不在本 program 的
-    //    MethodDecl 指针集合中；否则 ownerPath 会被错标为本模块）
+    //   （feature-24 批 3：Sema 表已迁为 map<SymbolKey, vector<ImplRef>>，记录/接口
+    //    身份键直接用；仍只收 implDecl 属于本 Program 的 MethodDecl 指针集合的条目 ——
+    //    跳过投影注入的借用 impl，否则 ownerPath 会被错标为本模块）
     // ------------------------------------------------------------
-    for (const auto& [recKey, recs] : sema.recordImplIfaces_) {
-        for (const ImplRec& imp : recs) {
+    for (const auto& [recKey, refs] : sema.recordImplIfaces_) {
+        for (const ImplRef& imp : refs) {
             if (!imp.implDecl) continue;
             if (!localMethodDecls.contains(imp.implDecl)) continue;
             ImplFact im;
-            if (auto rk = resolveTypeKey(recKey); rk) im.record = *rk;
-            else im.record = SymbolKey{modPath, stripPrefixAndGenerics(recKey)};
-            if (auto ik = resolveTypeKey(imp.iface); ik) im.iface = *ik;
-            else im.iface = SymbolKey{modPath, stripPrefixAndGenerics(imp.iface)};
+            im.record = recKey;
+            im.iface = imp.iface;
             im.methodName = imp.implDecl->name;
             im.ownerPath = modPath;
             im.implDecl = imp.implDecl;

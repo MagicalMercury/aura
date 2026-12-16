@@ -274,6 +274,8 @@ MultiMetaResult compileMultiModuleWithMeta(const std::string& entryPath,
     if (mgr.hasCycleOn())              { out.error = "dependency cycle";          return out; }
     if (!mgr.loadAllScanned())         { out.error = "loadAllScanned failed";     return out; }
     const std::vector<std::vector<std::string>> layers = mgr.topologicalLayersOn();
+    Aura::meta::CrossModuleContext xmod;
+    aura_test::initXmodForModules(mgr, xmod);
 
     // ---- ② 确定性模块序（复刻 main.cpp:116-125 的 flattenLayersDeterministic）----
     for (const auto& layer : layers) {
@@ -303,16 +305,14 @@ MultiMetaResult compileMultiModuleWithMeta(const std::string& entryPath,
         }
         for (Aura::ModuleInfo* mod : tasks) {
             auto sema = std::make_unique<Aura::SemAnalyzer>(*moduleDiags[mod->sourcePath]);
-            for (const std::string& depPath : mod->deps) {
-                auto depIt = mgr.modules().find(depPath);
-                if (depIt == mgr.modules().end()) continue;
-                std::string alias;
-                for (const auto& imp : mod->imports)
-                    if (imp.path == depPath) { alias = imp.alias; break; }
-                sema->importExports(alias, depIt->second.exports);
+            // feature-24 批 3：导入由 analyze() 内 installImports() 从 xmod 投影
+            sema->setCrossModule(&xmod, mod->sourcePath);
+            const bool ok = sema->analyze(*mod->ast);
+            if (ok) {
+                mod->exports = sema->extractExports();
+                auto summary = sema->buildSummary(*mod->ast);
+                if (summary) xmod.publish(std::move(summary));
             }
-            (void)sema->analyze(*mod->ast);
-            mod->exports = sema->extractExports();
             moduleSemas[mod->sourcePath] = std::move(sema);
         }
         for (Aura::ModuleInfo* mod : tasks) diag.mergeFrom(*moduleDiags[mod->sourcePath]);

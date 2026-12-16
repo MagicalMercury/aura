@@ -19,6 +19,13 @@ public:
     // 兼容旧 API（无代码）
     void error(int line, int col, const std::string& msg, const std::string& hint = "");
     void error(const ASTNode& node, const std::string& msg, const std::string& hint = "");
+    // feature-24 批 3（D1）：直接给「文件 + 源码文本」的诊断入口（跨模块来源归属）。
+    //   ⚠️ 不能复用 report()：它会把 file 覆盖成 fileName_、sourceLine 从当前 source_ 取。
+    //   本函数不覆盖 file、按 sourceText 快照行文本；去重/计数/maxErrors/errorMessages_
+    //   与 report() 同规则（去重键 = 同位置/同 severity/同 code/同 message/同 file）。
+    void reportAt(DiagSeverity sev, DiagCode code, const std::string& file,
+                  const std::string& sourceText, int line, int col,
+                  const std::string& msg, const std::string& hint = "");
     void warn(int line, int col, const std::string& msg);
     void note(int line, int col, const std::string& msg);
 

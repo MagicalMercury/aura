@@ -327,3 +327,28 @@ TEST(SemaModules, BuiltinModuleFnArgTypeMismatchRejected) {
     EXPECT_TRUE(diag.hasErrors());
     EXPECT_TRUE(hasErrorContaining(diag, "argument type mismatch: expected '[Any]', got 'string'"));
 }
+
+// ============================================================
+// feature-24 批 3（A15）：失败短路 —— 依赖失败 → 下游 Skipped 单条诊断（无级联多条）。
+//   a 语义失败（undefined identifier，1 条）→ b（import a）跳过：dependency 'a' failed...
+//   → main（import b）跳过：dependency 'b' failed...  合计 3 条（每个下游模块只 1 条）。
+// ============================================================
+TEST(SemaModules, DependencyFailureShortCircuitsDownstream) {
+    auto dir = modTempDir();
+    writeModAura(dir, "a.aura",
+        "pub fun bad() -> int { return missing_ident }\n");
+    writeModAura(dir, "b.aura",
+        "import \"a.aura\"\n"
+        "pub fun use() -> int { return bad() }\n");
+    std::string entry = writeModAura(dir, "main.aura",
+        "import \"b.aura\"\n"
+        "fun main(io: Io) { let r = use() }\n");
+    Aura::DiagnosticEngine diag;
+    const bool ok = analyzeFile(entry, diag);
+    EXPECT_FALSE(ok);
+    EXPECT_TRUE(hasErrorContaining(diag, "dependency 'a' failed to analyze"));
+    EXPECT_TRUE(hasErrorContaining(diag, "dependency 'b' failed to analyze"));
+    // a 的原始错误只有 1 条（不重复/不级联放大）：1 + b 跳过 1 + main 跳过 1 = 3
+    EXPECT_EQ(diag.errorCount(), 3);
+    std::filesystem::remove_all(dir);
+}

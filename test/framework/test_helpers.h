@@ -16,7 +16,9 @@
 #include "CodeGen/CodeGen.h"
 #include "Module/ModuleManager.h"
 #include "Diag/DiagnosticEngine.h"
+#include "Metadata/CrossModuleContext.h"   // feature-24 批 3：Sema 导入投影驱动
 
+#include <algorithm>
 #include <map>
 #include <memory>
 #include <sstream>
@@ -152,44 +154,140 @@ inline Aura::CompileUnit compileSource(
 
 // ============================================================
 // 多文件模块分析：按拓扑层分析所有模块
-// 与 main.cpp compileMultiFile 的 Sema 流程一致：
-//   每模块独立 SemAnalyzer/DiagnosticEngine，依赖模块导出表按层注入，
-//   诊断按层内顺序 merge 到主 diag。
+// 与 main.cpp compileMultiFile 的 Sema 流程一致（feature-24 批 3 起）：
+//   · 构造 CrossModuleContext（entries 按层序×同层路径字典序，imports/source 同 main）；
+//   · 每模块 setCrossModule(&xmod, sourcePath) → analyze() 内 installImports() 投影；
+//   · A15 状态机：依赖失败/跳过 → Skipped + 单条 `dependency '<x>' failed to analyze`；
+//     失败模块不 publish；后续层全部 Skipped；有失败即返回 false；
+//   · 成功模块仍 `mod->exports = extractExports()`（给批 4 前的旧 CodeGen 消费）。
 // 返回 false = 有错误（含循环依赖）
 // ============================================================
+// 按 mgr 当前模块图构造 CrossModuleContext（main.cpp 的 entries 填充同口径；
+// 供 analyzeModuleGraph 与各 codegen 测试的本地 Sema 驱动复用）。
+inline void initXmodForModules(Aura::ModuleManager& mgr,
+                               Aura::meta::CrossModuleContext& xmod) {
+    auto layers = mgr.topologicalLayers();
+    std::vector<Aura::meta::ModuleEntry> entries;
+    uint32_t order = 0;
+    for (auto& layer : layers) {
+        std::vector<Aura::ModuleInfo*> sorted;
+        for (auto* mod : layer)
+            if (mod && !mod->isBuiltin && mod->ast) sorted.push_back(mod);
+        std::sort(sorted.begin(), sorted.end(),
+                  [](const Aura::ModuleInfo* a, const Aura::ModuleInfo* b) {
+                      return a->sourcePath < b->sourcePath;
+                  });
+        for (auto* mod : sorted) {
+            Aura::meta::ModuleEntry e;
+            e.id.path = mod->sourcePath;
+            e.id.moduleName = mod->moduleName;
+            e.id.nsName = mod->nsName;
+            e.id.order = order++;
+            for (const auto& imp : mod->imports) {
+                Aura::meta::ImportEdge ie;
+                ie.alias = imp.alias;
+                ie.isBuiltin = imp.isBuiltin;
+                if (imp.isBuiltin) {
+                    ie.builtinName = imp.path;
+                } else {
+                    ie.targetPath = imp.path;
+                    auto it = mgr.modules().find(imp.path);
+                    if (it != mgr.modules().end()) {
+                        ie.nsName = it->second.nsName;
+                        ie.moduleName = it->second.moduleName;
+                    }
+                }
+                e.imports.push_back(std::move(ie));
+            }
+            e.source = Aura::readFile(mod->sourcePath);
+            entries.push_back(std::move(e));
+        }
+    }
+    xmod.buildDecls(std::move(entries));
+}
+
 inline bool analyzeModuleGraph(Aura::ModuleManager& mgr,
-                               Aura::DiagnosticEngine& diag) {
+                               Aura::DiagnosticEngine& diag,
+                               Aura::meta::CrossModuleContext* outXmod = nullptr) {
     if (mgr.hasCycle()) return false;
     auto layers = mgr.topologicalLayers();
+    Aura::meta::CrossModuleContext xmod;
+    initXmodForModules(mgr, xmod);
+
     std::map<std::string, std::unique_ptr<Aura::DiagnosticEngine>> moduleDiags;
     std::map<std::string, std::unique_ptr<Aura::SemAnalyzer>> moduleSemas;
+    enum class State { Pending, Ok, Failed, Skipped };
+    std::map<std::string, State> state;
+    bool failedSeen = false;
+
     for (auto& layer : layers) {
         std::vector<Aura::ModuleInfo*> tasks;
         for (auto* mod : layer) {
-            if (mod->isBuiltin || !mod->ast) continue;
+            if (!mod || mod->isBuiltin || !mod->ast) continue;
             tasks.push_back(mod);
             auto modDiag = std::make_unique<Aura::DiagnosticEngine>();
             modDiag->setSourceView(Aura::readFile(mod->sourcePath));
             modDiag->setFileName(mod->sourcePath);
             moduleDiags[mod->sourcePath] = std::move(modDiag);
         }
+        // A15 跳过集合
+        std::vector<Aura::ModuleInfo*> runTasks;
         for (auto* mod : tasks) {
-            auto sema = std::make_unique<Aura::SemAnalyzer>(*moduleDiags[mod->sourcePath]);
-            for (auto& depPath : mod->deps) {
-                auto depIt = mgr.modules().find(depPath);
-                if (depIt == mgr.modules().end()) continue;
-                std::string alias;
-                for (auto& imp : mod->imports)
-                    if (imp.path == depPath) { alias = imp.alias; break; }
-                sema->importExports(alias, depIt->second.exports);
+            const std::string& p = mod->sourcePath;
+            std::string badDep;
+            for (const auto& depPath : mod->deps) {
+                auto st = state.find(depPath);
+                if (st != state.end()
+                    && (st->second == State::Failed || st->second == State::Skipped)) {
+                    badDep = depPath;
+                    break;
+                }
             }
-            (void)sema->analyze(*mod->ast);
-            mod->exports = sema->extractExports();
+            if (!badDep.empty()) {
+                state[p] = State::Skipped;
+                std::string depName = badDep;
+                if (auto* dm = mgr.moduleAt(badDep)) depName = dm->moduleName;
+                moduleDiags[p]->error(0, 0,
+                    "dependency '" + depName + "' failed to analyze");
+                continue;
+            }
+            if (failedSeen) {
+                state[p] = State::Skipped;
+                continue;
+            }
+            state[p] = State::Pending;
+            runTasks.push_back(mod);
+        }
+        for (auto* mod : runTasks) {
+            auto sema = std::make_unique<Aura::SemAnalyzer>(*moduleDiags[mod->sourcePath]);
+            sema->setCrossModule(&xmod, mod->sourcePath);
+            const bool ok = sema->analyze(*mod->ast);
+            if (ok) {
+                mod->exports = sema->extractExports();
+                auto summary = sema->buildSummary(*mod->ast);
+                if (!summary || !xmod.publish(std::move(summary))) {
+                    moduleDiags[mod->sourcePath]->error(0, 0,
+                        "internal error: failed to publish module summary for '"
+                        + mod->sourcePath + "'");
+                }
+            }
             moduleSemas[mod->sourcePath] = std::move(sema);
+        }
+        for (auto* mod : tasks) {
+            const std::string& p = mod->sourcePath;
+            if (state[p] == State::Pending) {
+                if (moduleDiags[p]->hasErrors()) {
+                    state[p] = State::Failed;
+                    failedSeen = true;
+                } else {
+                    state[p] = State::Ok;
+                }
+            }
         }
         for (auto* mod : tasks) diag.mergeFrom(*moduleDiags[mod->sourcePath]);
     }
-    return !diag.hasErrors();
+    if (outXmod) *outXmod = std::move(xmod);
+    return !(failedSeen || diag.hasErrors());
 }
 
 // 分析一个 .aura 文件（含用户模块 import 依赖，递归加载）
