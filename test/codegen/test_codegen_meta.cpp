@@ -46,7 +46,7 @@ namespace {
 //
 // `test/CMakeLists.txt:202` 是 `add_test(NAME aura_tests COMMAND aura_tests)`，**没有
 // `WORKING_DIRECTORY`** ⇒ ctest 下 **CWD = `test/build`** ⇒ ⑩ 的 `-I runtime` /
-// `runtime/build/libaura_rt.a` **两处相对路径都解析失败**。
+// `build/runtime/libaura_rt.a` **两处相对路径都解析失败**。
 // 裁定（change.md §4.2-O34）：**修法 ①（绝对路径）**，而不是给 `add_test` 加 WORKING_DIRECTORY
 // （那会改变既有用例的运行目录 ⇒ 有外溢风险）。
 //
@@ -763,7 +763,7 @@ TEST(CodeGenMeta, MultiModuleLinksAndRuns) {
     std::string cmd = "g++ -std=gnu++20 -fcoroutines -w -I \"" + dir + "\" -I \"" +
                       repo + "/runtime\"";
     for (const std::string& c : cppPaths) cmd += " \"" + c + "\"";
-    cmd += " \"" + repo + "/runtime/build/libaura_rt.a\" -o \"" + dir + "/a.exe\" 2>&1";
+    cmd += " \"" + repo + "/build/runtime/libaura_rt.a\" -o \"" + dir + "/a.exe\" 2>&1";
     const int rc = std::system(cmd.c_str());
 
     // R1 的唯一判据：链接成功（rc == 0）

@@ -66,7 +66,7 @@ std::string buildAndRun(const Aura::CompileUnit& unit, const std::string& dir,
     const std::string exe = dir + "/" + stem + ".exe";
     std::string cmd = "g++ -std=gnu++20 -fcoroutines -g -O0 -w -I \"" + dir +
                       "\" -I \"" + kRepo + "/runtime\" \"" + cpp + "\" \"" + kRepo +
-                      "/runtime/build/libaura_rt.a\" -o \"" + exe + "\" 2>&1";
+                      "/build/runtime/libaura_rt.a\" -o \"" + exe + "\" 2>&1";
     buildRc = std::system(cmd.c_str());
     const std::string outPath = dir + "/" + stem + ".out";
     if (buildRc == 0) {
