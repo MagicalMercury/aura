@@ -462,10 +462,29 @@ void SemAnalyzer::collectDeclTypeParams(const Decl& decl, std::set<std::string>&
     }
 }
 
-// ---- 辅助：接口名存在性（符号表查询；接口经 declareInterface 注册为 SymKind::Interface）----
+// ---- 辅助：接口名存在性（身份解析；接口经 declareInterface 注册为 SymKind::Interface）----
+// feature-24 批 3.5（裁定 ①）：`where { T impl lib.Shape }` 的限定接口名经身份键归一：
+//   · 内置接口键 → 符号表 Interface（兜底 BuiltinRegistry 名单）；
+//   · 本地键 → symtab_.lookupGlobal(key.name) 为 Interface；
+//   · 导入键（别名/裸名/模块名限定）→ xmod_ 目标 summary 的 TypeFact 为 Interface。
+// 解析失败（未知限定名如 lib.Nope）→ false → 现有 `unknown interface '...' in 'where'`。
 bool SemAnalyzer::isInterfaceName(const std::string& name) const {
-    const Symbol* s = symtab_.lookupGlobal(name);      // ⚠️ lookupGlobal 的实际名字以 SymbolTable 为准
-    return s && s->kind == SymKind::Interface;
+    auto key = resolveTypeKey(name);
+    if (!key) return false;
+    if (key->modulePath == "builtin:interfaces") {
+        if (const Symbol* s = symtab_.lookupGlobal(key->name))
+            return s->kind == SymKind::Interface;
+        return isBuiltinIfaceName(key->name);
+    }
+    if (key->modulePath == modulePath_) {
+        const Symbol* s = symtab_.lookupGlobal(key->name);
+        return s && s->kind == SymKind::Interface;
+    }
+    if (!xmod_) return false;
+    const meta::ModuleSummary* sum = xmod_->summary(key->modulePath);
+    if (!sum) return false;
+    const meta::TypeFact* tf = sum->type(key->name);
+    return tf && tf->kind == meta::TypeFact::Kind::Interface;
 }
 
 // ---- 前三条校验（结构）；allowSelf=false 用于 `#fun`/`#type` ----
@@ -703,7 +722,7 @@ void SemAnalyzer::checkExportedDefaults(const Program& program) {
         error(expr,
               "default value of exported '" + name + "' must be portable across modules "
               "(literal, foldable constant expression, or self-contained closure)",
-              "跨模块默认值不能引用声明模块的局部名；请在调用点显式传参");
+              "cross-module default values cannot reference names local to the declaring module; pass the argument explicitly at the call site");
     };
     // 隐式函数类型泛型名收集（`fun(T) -> T` 里的裸 T）：与 registerFuncTypeGenerics
     // 同判据（无实参、无命名空间前缀、非内置类型、非已声明 TypeAlias/Interface），

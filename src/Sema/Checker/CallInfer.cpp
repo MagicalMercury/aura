@@ -380,17 +380,15 @@ std::unique_ptr<SemType> SemAnalyzer::inferCall(const CallExpr& e,
                 // 三重守卫防误伤：expected 必须为本 record 实例化形态
                 // （RecordSemType + canonicalName 含 '<' + lookup 基名 == callee 符号）
                 if (auto* rec = dynamic_cast<const RecordSemType*>(expected)) {
-                    auto lt = rec->canonicalName.find('<');
-                    if (lt != std::string::npos) {
-                        auto* expSym = symtab_.lookup(rec->canonicalName.substr(0, lt));
-                        if (expSym == sym) {
-                            auto typeArgs = extractTypeArgsFromCanonicalName(rec->canonicalName);
-                            for (size_t k = 0; k < sym->typeParams.size() && k < typeArgs.size(); ++k) {
-                                if (!typeArgs[k]) continue;
-                                if (dynamic_cast<const ErrorSemType*>(typeArgs[k].get())) continue;
-                                if (genericMap.find(sym->typeParams[k]) == genericMap.end())
-                                    genericMap[sym->typeParams[k]] = typeArgs[k]->clone();
-                            }
+                    // feature-24 批 3.5（裁定 ②）：本地符号查表 / 导入别名与非别名 canonicalName
+                    //   形态统一由 expectedIsCtorRecordInstance 判定。
+                    if (expectedIsCtorRecordInstance(*rec, *sym)) {
+                        auto typeArgs = extractTypeArgsFromCanonicalName(rec->canonicalName);
+                        for (size_t k = 0; k < sym->typeParams.size() && k < typeArgs.size(); ++k) {
+                            if (!typeArgs[k]) continue;
+                            if (dynamic_cast<const ErrorSemType*>(typeArgs[k].get())) continue;
+                            if (genericMap.find(sym->typeParams[k]) == genericMap.end())
+                                genericMap[sym->typeParams[k]] = typeArgs[k]->clone();
                         }
                     }
                 }
@@ -402,6 +400,12 @@ std::unique_ptr<SemType> SemAnalyzer::inferCall(const CallExpr& e,
         // 空）不受影响。
         auto result = sym->type ? sym->type->clone() : ErrorSemType::make();
         auto applied = applyGenericMap(std::move(result), genericMap);
+        // feature-24 批 3.5（裁定 ②，根因修复）：泛型 record 构造器返回类型的 canonicalName
+        //   从未带模板实参（`Box` / `lib::Box`）——本地标注遮住（decl.type）、本地无标注靠
+        //   CodeGen `auto` 兜底（typeAliasTemplateParams_ 含本地 Box）；导入无标注/别名就走
+        //   `recordCppName(canonicalName)+"*"` ⇒ `aura_mod_lib::Box*` 缺模板实参（坏 C++）。
+        //   ⇒ 物化为 `Box<int32_t>` / `lib::Box<int32_t>`（非别名导入同修）。
+        applied = materializeCtorRecordType(*applied, sym->typeParams, genericMap);
         attachWhere(applied, sym ? sym->where : nullptr);   // S4：构造器闭包约束
         return applied;
     }
@@ -631,7 +635,8 @@ std::unique_ptr<SemType> SemAnalyzer::inferFunctorCall(
     return result;
 }
 
-std::unique_ptr<SemType> SemAnalyzer::inferMethodCall(const MethodCallExpr& e) {
+std::unique_ptr<SemType> SemAnalyzer::inferMethodCall(const MethodCallExpr& e,
+                                                      const SemType* expected) {
     // Phase A: import 命名空间调用（如 math.Point(3, 4), math.zip(1, "x")）
     if (auto* id = dynamic_cast<const Identifier*>(e.object.get())) {
         auto* objSym = symtab_.lookup(id->name);
@@ -640,7 +645,87 @@ std::unique_ptr<SemType> SemAnalyzer::inferMethodCall(const MethodCallExpr& e) {
             if (imported && (imported->kind == SymKind::Function || imported->kind == SymKind::TypeAlias)) {
                 // 类型构造函数调用 → 返回该类型
                 if (imported->kind == SymKind::TypeAlias) {
-                    return imported->type ? imported->type->clone() : ErrorSemType::make();
+                    // feature-24 批 3.5（裁定 ②）：非构造器 TypeAlias 命名空间调用保持旧行为；
+                    //   构造器（ctorDeclared）照抄本地构造器分支完整流程（实参校验 / genericMap /
+                    //   显式类型实参 / expected 反哺 / 未绑定干净报错 / 返回类型代换 + canonicalName
+                    //   物化）——修 `lib.Box(7)` 别名命名空间泛型构造器。
+                    if (!imported->ctorDeclared)
+                        return imported->type ? imported->type->clone() : ErrorSemType::make();
+                    const std::string ctorName = e.method;
+                    std::vector<const SemType*> formalTypes;
+                    for (auto& p : imported->ctorParams) formalTypes.push_back(p.type.get());
+                    size_t dc = 0;
+                    for (auto it = imported->ctorParams.rbegin();
+                         it != imported->ctorParams.rend() && it->hasDefault; ++it) ++dc;
+                    std::map<std::string, std::unique_ptr<SemType>> genericMap;
+                    // 注：MethodCallExpr 无边语法类型实参（`lib.Box<int>(7)` 当前语法不支持）；
+                    //   显式类型实参仅 CallExpr 本地分支有（N2），此处与观测语法一致省略。
+                    const WhereClause* ctorWhere = imported->ctorWhere
+                        ? imported->ctorWhere : imported->where;
+                    checkCallArgs(e, ctorName, "constructor", formalTypes, e.args,
+                                  genericMap, dc, ctorWhere);
+                    // 未绑定泛型时与本地同款干净报错（不能留坏 C++）
+                    if (!imported->typeParams.empty() && !diag_.hasErrors() && !expected) {
+                        std::vector<std::string> unboundFromFormal;
+                        for (auto& tp : imported->typeParams)
+                            if (genericMap.find(tp) == genericMap.end())
+                                unboundFromFormal.push_back(tp);
+                        if (!unboundFromFormal.empty()) {
+                            bool providedByOuterFn = !e.args.empty() ? false : true;
+                            if (providedByOuterFn) {
+                                for (auto& tp : unboundFromFormal) {
+                                    bool inStack = false;
+                                    for (auto& layer : fnGenericStack_)
+                                        if (std::find(layer.begin(), layer.end(), tp) != layer.end()) {
+                                            inStack = true; break;
+                                        }
+                                    if (!inStack) { providedByOuterFn = false; break; }
+                                }
+                            }
+                            if (!providedByOuterFn) {
+                                std::string tps;
+                                for (size_t i = 0; i < unboundFromFormal.size(); ++i) {
+                                    if (i > 0) tps += ", ";
+                                    tps += unboundFromFormal[i];
+                                }
+                                error(e, "cannot infer type parameter(s) '" + tps
+                                      + "' of constructor for record '" + ctorName
+                                      + "'; add a type annotation (e.g. let x: " + ctorName
+                                      + "<int> = " + ctorName + "(...)) or reference the type parameter(s) in constructor parameters");
+                            }
+                        }
+                    }
+                    // expected 反哺（标注为同一导入类型的实例化）：别名 canonicalName 是
+                    //   `lib::Box<int>`、非别名是 `Box<int>` —— 与符号模板基名比较（不查符号表）
+                    if (expected && !imported->typeParams.empty() && !diag_.hasErrors()) {
+                        bool anyUnbound = false;
+                        for (auto& tp : imported->typeParams)
+                            if (genericMap.find(tp) == genericMap.end()) {
+                                anyUnbound = true; break;
+                            }
+                        if (anyUnbound) {
+                            if (auto* rec = dynamic_cast<const RecordSemType*>(expected)) {
+                                if (expectedIsCtorRecordInstance(*rec, *imported)) {
+                                    auto typeArgs = extractTypeArgsFromCanonicalName(rec->canonicalName);
+                                    for (size_t k = 0; k < imported->typeParams.size()
+                                                       && k < typeArgs.size(); ++k) {
+                                        if (!typeArgs[k]) continue;
+                                        if (dynamic_cast<const ErrorSemType*>(typeArgs[k].get())) continue;
+                                        if (genericMap.find(imported->typeParams[k]) == genericMap.end())
+                                            genericMap[imported->typeParams[k]] = typeArgs[k]->clone();
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    // 返回类型来源与本地一致（sym->type clone）；物化 canonicalName（根因修复）
+                    const SemType* tsrc = imported->type ? imported->type.get()
+                                                         : imported->ctorReturnType.get();
+                    auto result = tsrc ? tsrc->clone() : ErrorSemType::make();
+                    auto applied = applyGenericMap(std::move(result), genericMap);
+                    applied = materializeCtorRecordType(*applied, imported->typeParams, genericMap);
+                    attachWhere(applied, ctorWhere);
+                    return applied;
                 }
                 // 函数调用 — 复用 checkCallArgs 检查逻辑（泛型绑定：实参→形参映射用于实例化返回类型）
                 checkThrowsContext(e, e.method, imported->throws);

@@ -1224,9 +1224,12 @@ std::string CodeGenerator::genMethodCall(const MethodCallExpr& e, bool isCorouti
                 std::string boundIface;
                 std::function<bool(const Bound&)> findImpl = [&](const Bound& b) -> bool {
                     if (b.kind == Bound::Kind::Impl) {
-                        if (adapterRefIfaceEmitted_.contains(b.name)
-                            && ifaceMethodHasAdapterImpl(b.name, e.method)) {
-                            boundIface = b.name;
+                        // feature-24 批 3.5（裁定 ①）：`where { T impl lib.Shape }` 的限定
+                        // bound 归一为裸名 —— 集合/trait 名/适配器判据都按裸名（`ShapeAdapterRef`）。
+                        const std::string bare = adapterRefIfaceBare(b.name);
+                        if (adapterRefIfaceEmitted_.contains(bare)
+                            && ifaceMethodHasAdapterImpl(bare, e.method)) {
+                            boundIface = bare;
                             return true;
                         }
                         return false;

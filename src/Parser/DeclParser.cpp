@@ -592,7 +592,14 @@ Bound Parser::parseBound(bool allowMount) {
         advance();                                   // impl
         b.kind = Bound::Kind::Impl;
         b.selfTarget = true;
-        b.name = consume(TokType::Identifier, "expected interface name after 'Self impl'").lexeme;
+        // feature-24 批 3.5（裁定 ①）：接口名接受源码限定名 `alias.Interface`（同
+        //   implInterface 的 impl 声明写法，DeclParser.cpp 的 MethodDecl 接收者段）。
+        std::string ifaceName = consume(TokType::Identifier, "expected interface name after 'Self impl'").lexeme;
+        while (match(TokType::Dot)) {
+            auto& seg = consume(TokType::Identifier, "expected interface name after '.'");
+            ifaceName += "." + seg.lexeme;
+        }
+        b.name = std::move(ifaceName);
         if (match(TokType::Less)) {                  // Self impl Iterator<int>
             // feature-21 Phase 7：保留实参（原先 parseType() 结果被丢弃）
             while (!check(TokType::Greater) && !atEnd()) {
@@ -607,7 +614,14 @@ Bound Parser::parseBound(bool allowMount) {
     }
     if (match(TokType::Impl)) {
         b.kind = Bound::Kind::Impl;
-        b.name = consume(TokType::Identifier, "expected interface name after 'impl'").lexeme;
+        // feature-24 批 3.5（裁定 ①）：`impl lib.Shape` / `impl lib.Shape<int>` 限定名
+        //   （只认 '.' 链；`<...>` 实参逻辑仍作用在末段之后，保持不变）。
+        std::string ifaceName = consume(TokType::Identifier, "expected interface name after 'impl'").lexeme;
+        while (match(TokType::Dot)) {
+            auto& seg = consume(TokType::Identifier, "expected interface name after '.'");
+            ifaceName += "." + seg.lexeme;
+        }
+        b.name = std::move(ifaceName);
         if (match(TokType::Less)) {           // impl Iterator<int>
             // feature-21 Phase 7：保留实参（原先 parseType() 结果被丢弃）
             while (!check(TokType::Greater) && !atEnd()) {

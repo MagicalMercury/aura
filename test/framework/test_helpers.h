@@ -218,7 +218,6 @@ inline bool analyzeModuleGraph(Aura::ModuleManager& mgr,
     std::map<std::string, std::unique_ptr<Aura::SemAnalyzer>> moduleSemas;
     enum class State { Pending, Ok, Failed, Skipped };
     std::map<std::string, State> state;
-    bool failedSeen = false;
 
     for (auto& layer : layers) {
         std::vector<Aura::ModuleInfo*> tasks;
@@ -230,7 +229,8 @@ inline bool analyzeModuleGraph(Aura::ModuleManager& mgr,
             modDiag->setFileName(mod->sourcePath);
             moduleDiags[mod->sourcePath] = std::move(modDiag);
         }
-        // A15 跳过集合
+        // A15（批 3.5 裁定 ③ 尽力模式）：只有直接依赖 Failed/Skipped 的模块才跳过（各一条
+        //   dependency 诊断）；没有坏直接依赖的模块即使他人失败也照常 Sema（不全局短路）。
         std::vector<Aura::ModuleInfo*> runTasks;
         for (auto* mod : tasks) {
             const std::string& p = mod->sourcePath;
@@ -249,10 +249,6 @@ inline bool analyzeModuleGraph(Aura::ModuleManager& mgr,
                 if (auto* dm = mgr.moduleAt(badDep)) depName = dm->moduleName;
                 moduleDiags[p]->error(0, 0,
                     "dependency '" + depName + "' failed to analyze");
-                continue;
-            }
-            if (failedSeen) {
-                state[p] = State::Skipped;
                 continue;
             }
             state[p] = State::Pending;
@@ -278,7 +274,6 @@ inline bool analyzeModuleGraph(Aura::ModuleManager& mgr,
             if (state[p] == State::Pending) {
                 if (moduleDiags[p]->hasErrors()) {
                     state[p] = State::Failed;
-                    failedSeen = true;
                 } else {
                     state[p] = State::Ok;
                 }
@@ -287,7 +282,7 @@ inline bool analyzeModuleGraph(Aura::ModuleManager& mgr,
         for (auto* mod : tasks) diag.mergeFrom(*moduleDiags[mod->sourcePath]);
     }
     if (outXmod) *outXmod = std::move(xmod);
-    return !(failedSeen || diag.hasErrors());
+    return !diag.hasErrors();
 }
 
 // 分析一个 .aura 文件（含用户模块 import 依赖，递归加载）

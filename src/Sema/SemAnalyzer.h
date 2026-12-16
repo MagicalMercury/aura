@@ -229,6 +229,16 @@ private:
 
     // SemType → C++ 类型名（供 ExprInfer 的 Iterator 桥接方法返回类型推导复用）
     [[nodiscard]] std::string semTypeToCppName(const SemType& t) const;
+    // feature-24 批 3.5（裁定 ②）：构造器调用结果物化 —— 泛型 record 模板的
+    //   canonicalName（`Box` / `lib::Box`）按 typeParams 顺序补 `<实参>`（全部形参已绑定
+    //   才补；已含 `<` 或非 RecordSemType 原样）；本地/非别名导入/别名导入共用。
+    [[nodiscard]] std::unique_ptr<SemType> materializeCtorRecordType(
+        const SemType& templateType, const std::vector<std::string>& typeParams,
+        const std::map<std::string, std::unique_ptr<SemType>>& genericMap) const;
+    // 构造器标注 expected 是否就是符号 sym 对应 record 的实例化形态（本地：符号表解析
+    //   回同一符号；导入别名/非别名：expected canonicalName 基名 == sym.type 模板基名）。
+    [[nodiscard]] bool expectedIsCtorRecordInstance(const RecordSemType& exp,
+                                                    const Symbol& sym) const;
 
     // 判断类型是否为内置迭代器（Iterator 接口 / GenericSemType(name="Iterator")）
     [[nodiscard]] bool isIteratorType(const SemType* t) const;
@@ -487,7 +497,10 @@ private:
     [[nodiscard]] std::unique_ptr<SemType> inferUnaryExpr(const UnaryExpr& e);
     [[nodiscard]] std::unique_ptr<SemType> inferCall(const CallExpr& e,
                                                      const SemType* expected = nullptr);
-    [[nodiscard]] std::unique_ptr<SemType> inferMethodCall(const MethodCallExpr& e);
+    // feature-24 批 3.5（裁定 ②）：补 expected 形参（仅 import 命名空间 TypeAlias 构造器
+    //   分支消费；其它分支不使用）。默认 nullptr 保持旧调用面。
+    [[nodiscard]] std::unique_ptr<SemType> inferMethodCall(const MethodCallExpr& e,
+                                                          const SemType* expected = nullptr);
     [[nodiscard]] std::unique_ptr<SemType> inferMemberAccess(const MemberAccessExpr& e);
     [[nodiscard]] std::unique_ptr<SemType> inferIndexExpr(const IndexExpr& e);
     [[nodiscard]] std::unique_ptr<SemType> inferAssign(const AssignExpr& e);

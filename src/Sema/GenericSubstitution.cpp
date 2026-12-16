@@ -263,6 +263,48 @@ std::unique_ptr<SemType> SemAnalyzer::applyGenericMap(
 }
 
 // ============================================================
+// feature-24 批 3.5（裁定 ②）：构造器调用结果物化 + expected 反哺判据
+// ============================================================
+
+std::unique_ptr<SemType> SemAnalyzer::materializeCtorRecordType(
+    const SemType& templateType, const std::vector<std::string>& typeParams,
+    const std::map<std::string, std::unique_ptr<SemType>>& genericMap) const {
+    std::unique_ptr<SemType> out = templateType.clone();
+    auto* rec = out ? dynamic_cast<RecordSemType*>(out.get()) : nullptr;
+    if (!rec || typeParams.empty()) return out;
+    if (rec->canonicalName.empty() || rec->canonicalName.find('<') != std::string::npos)
+        return out;
+    // 全部形参已绑定才物化；未全绑定保留模板名（由未绑定泛型干净报错 / auto 兜底处理）
+    std::string args;
+    for (std::size_t i = 0; i < typeParams.size(); ++i) {
+        auto it = genericMap.find(typeParams[i]);
+        if (it == genericMap.end() || !it->second) return out;
+        if (i > 0) args += ", ";
+        args += semTypeToCppName(*it->second);
+    }
+    rec->canonicalName += "<" + args + ">";
+    return out;
+}
+
+bool SemAnalyzer::expectedIsCtorRecordInstance(const RecordSemType& exp,
+                                               const Symbol& sym) const {
+    const auto lt = exp.canonicalName.find('<');
+    if (lt == std::string::npos) return false;
+    const std::string base = exp.canonicalName.substr(0, lt);
+    if (base.empty()) return false;
+    // 本地：canonicalName 基名经符号表解析回同一符号（旧判据保持）
+    if (symtab_.lookup(base) == &sym) return true;
+    // 导入（别名 `lib::Box` / 非别名 `Box`）：expected 基名 == 符号模板 record 基名
+    //   （symtab 里别名符号名是 `lib.Box`、非别名是 `Box`，不能只靠基名查符号表）
+    const auto* tmpl = sym.type ? dynamic_cast<const RecordSemType*>(sym.type.get()) : nullptr;
+    if (!tmpl || tmpl->canonicalName.empty()) return false;
+    std::string tmplBase = tmpl->canonicalName;
+    if (const auto tlt = tmplBase.find('<'); tlt != std::string::npos)
+        tmplBase = tmplBase.substr(0, tlt);
+    return tmplBase == base;
+}
+
+// ============================================================
 // collectGenericMapping — 递归匹配形参/实参，收集泛型→具体映射
 // ============================================================
 

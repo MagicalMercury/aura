@@ -514,6 +514,54 @@ TEST(ParserMeta, WhereOnFun) {
     EXPECT_EQ(fd->where->items[0].bound.name, "Comparable");
 }
 
+// feature-24 批 3.5（裁定 ①）：`where` 界的限定接口名（`lib.Shape` / `lib.Shape<int>`）
+TEST(ParserMeta, WhereImplQualifiedInterfaceName) {
+    DiagnosticEngine diag;
+    auto prog = parseMetaOk(
+        "fun f(a: <T>) -> T where { T impl lib.Shape } { return a }", diag);
+    ASSERT_TRUE(prog != nullptr);
+    EXPECT_FALSE(diag.hasErrors());
+    const auto* fd = as<FunDecl>(declAt(*prog, 0));
+    ASSERT_TRUE(fd != nullptr);
+    ASSERT_TRUE(fd->where != nullptr);
+    ASSERT_EQ(fd->where->items.size(), (size_t)1);
+    EXPECT_TRUE(fd->where->items[0].hasBound);
+    EXPECT_TRUE(fd->where->items[0].bound.kind == Bound::Kind::Impl);
+    EXPECT_EQ(fd->where->items[0].bound.name, "lib.Shape");
+}
+
+TEST(ParserMeta, WhereImplQualifiedWithTypeArgs) {
+    DiagnosticEngine diag;
+    auto prog = parseMetaOk(
+        "fun f(a: <T>) -> T where { T impl lib.Shape<int> } { return a }", diag);
+    ASSERT_TRUE(prog != nullptr);
+    EXPECT_FALSE(diag.hasErrors());
+    const auto* fd = as<FunDecl>(declAt(*prog, 0));
+    ASSERT_TRUE(fd != nullptr);
+    ASSERT_TRUE(fd->where != nullptr);
+    ASSERT_EQ(fd->where->items.size(), (size_t)1);
+    EXPECT_EQ(fd->where->items[0].bound.name, "lib.Shape");
+    EXPECT_EQ(fd->where->items[0].bound.implArgs.size(), (size_t)1);
+}
+
+TEST(ParserMeta, MountWhereSelfImplQualifiedName) {
+    // `#where { method : Self impl lib.Shape }`（parseBound 的 Self impl 分支）
+    DiagnosticEngine diag;
+    auto prog = parseMetaOk(
+        "#type X #where { method : Self impl lib.Shape } = { }", diag);
+    ASSERT_TRUE(prog != nullptr);
+    EXPECT_FALSE(diag.hasErrors());
+    const auto* md = as<MetaTypeDecl>(declAt(*prog, 0));
+    ASSERT_TRUE(md != nullptr);
+    ASSERT_TRUE(md->mountWhere != nullptr);
+    ASSERT_EQ(md->mountWhere->items.size(), (size_t)1);
+    const WhereItem& it = md->mountWhere->items[0];
+    EXPECT_TRUE(it.hasBound);
+    EXPECT_TRUE(it.bound.kind == Bound::Kind::Impl);
+    EXPECT_TRUE(it.bound.selfTarget);
+    EXPECT_EQ(it.bound.name, "lib.Shape");
+}
+
 TEST(ParserMeta, WhereOnIface) {
     DiagnosticEngine diag;
     // 接口体方法不带 `fun` 前缀（builtins/interfaces.aurai 同款语法）

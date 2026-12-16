@@ -352,3 +352,38 @@ TEST(SemaModules, DependencyFailureShortCircuitsDownstream) {
     EXPECT_EQ(diag.errorCount(), 3);
     std::filesystem::remove_all(dir);
 }
+
+// ============================================================
+// feature-24 批 3.5（裁定 ③）：A15 尽力模式 —— 只有直接依赖坏模块的才跳过；
+//   c 只 import 成功的 ok（尽管 a 失败、b 被跳过）仍照常分析，其自身错误照常报出。
+//   诊断：a 的 undefined identifier（1）+ b 跳过（1）+ c 自身错误（1）+ main 跳过（1）= 4。
+// ============================================================
+TEST(SemaModules, DependencyFailureBestEffortAnalyzesIndependentModules) {
+    auto dir = modTempDir();
+    writeModAura(dir, "a.aura",
+        "pub fun bad() -> int { return missing_ident }\n");
+    writeModAura(dir, "ok.aura", "pub fun good() -> int { return 1 }\n");
+    writeModAura(dir, "b.aura",
+        "import \"a.aura\"\n"
+        "pub fun useA() -> int { return bad() }\n");
+    writeModAura(dir, "c.aura",
+        "import \"ok.aura\"\n"
+        "pub fun useC() -> int { return c_missing }\n");
+    std::string entry = writeModAura(dir, "main.aura",
+        "import \"b.aura\"\n"
+        "import \"c.aura\"\n"
+        "fun main(io: Io) { let x = useA(); let y = useC() }\n");
+    Aura::DiagnosticEngine diag;
+    const bool ok = analyzeFile(entry, diag);
+    EXPECT_FALSE(ok);
+    // c 被真实分析（尽力模式）：其自身错误出现
+    EXPECT_TRUE(hasErrorContaining(diag, "undefined identifier 'missing_ident'"));
+    EXPECT_TRUE(hasErrorContaining(diag, "undefined identifier 'c_missing'"));
+    // 跳过诊断：b（直接依赖 a 失败）；main（直接依赖 b 跳过，取第一个坏依赖 b）
+    EXPECT_TRUE(hasErrorContaining(diag, "dependency 'a' failed to analyze"));
+    EXPECT_TRUE(hasErrorContaining(diag, "dependency 'b' failed to analyze"));
+    // c 没有跳过诊断（它的直接依赖 ok 成功）
+    EXPECT_FALSE(hasErrorContaining(diag, "dependency 'ok' failed to analyze"));
+    EXPECT_EQ(diag.errorCount(), 4);
+    std::filesystem::remove_all(dir);
+}

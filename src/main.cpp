@@ -629,10 +629,11 @@ int compileMultiFile(const CliOptions& opts, bool keepIntermediate, Aura::Diagno
         return sema;   // 交回主线程统一存入 moduleSemas
     };
 
-    // feature-24 批 3（A15）：Sema 失败短路状态机（Pending/Ok/Failed/Skipped）
+    // feature-24 批 3.5（裁定 ③，A15 尽力模式）：Sema 失败状态机（Pending/Ok/Failed/Skipped）
+    //   · 只有「任一直接依赖最终状态为 Failed/Skipped」的模块才 Skipped（一条 dependency 诊断）；
+    //   · 没有坏直接依赖的模块（无论他人是否失败）都照常跑 Sema —— 不再有全局层短路。
     enum class SemaModState { Pending, Ok, Failed, Skipped };
     std::map<std::string, SemaModState> semaState;
-    bool semaFailed = false;
 
     // 找 mod 中对应 depPath 的 ImportDecl 节点（mod->imports 与 AST ImportDecl 同序；供诊断定位）
     auto findImportDeclForPath = [&](Aura::ModuleInfo* mod,
@@ -671,9 +672,9 @@ int compileMultiFile(const CliOptions& opts, bool keepIntermediate, Aura::Diagno
             moduleDiags[mod->sourcePath] = std::move(modDiag);
         }
 
-        // ---- A15 第 1 步：评估跳过集合 ----
-        //   · 任一直接依赖状态为 Failed/Skipped ⇒ Skipped + 单条诊断（取第一个失败依赖）；
-        //   · 层内已有失败（semaFailed）⇒ 后续层全部 Skipped（不再 Sema；无级联诊断）。
+        // ---- A15（尽力模式）第 1 步：评估跳过集合 ----
+        //   · 任一**直接**依赖最终状态为 Failed/Skipped ⇒ Skipped + 一条诊断（取第一个坏依赖）；
+        //   · 其余（没有坏直接依赖）无论别的模块是否失败 → 照常 Sema（Pending → runTasks）。
         std::vector<Aura::ModuleInfo*> runTasks;
         for (auto* mod : tasks) {
             const std::string& p = mod->sourcePath;
@@ -699,10 +700,6 @@ int compileMultiFile(const CliOptions& opts, bool keepIntermediate, Aura::Diagno
                     md.error(0, 0, msg);
                 continue;
             }
-            if (semaFailed) {
-                semaState[p] = SemaModState::Skipped;
-                continue;
-            }
             semaState[p] = SemaModState::Pending;
             runTasks.push_back(mod);
         }
@@ -726,7 +723,7 @@ int compileMultiFile(const CliOptions& opts, bool keepIntermediate, Aura::Diagno
                 moduleSemas[runTasks[i]->sourcePath] = futs[i].get();   // 异常在此重抛
         }
 
-        // ---- A15 第 3 步：主线程按层内任务序收尾状态 + build/publish summary ----
+        // ---- A15（尽力模式）第 3 步：主线程按层内任务序收尾状态 + build/publish summary ----
         //   · analyze 失败（modDiag 有错）→ Failed，不 publish；
         //   · buildSummary / publish 失败按 Failed 处理（补一条内部错误诊断并回报）；
         //   · 成功 → Ok，summary 发布供后续层依赖模块投影。
@@ -736,7 +733,6 @@ int compileMultiFile(const CliOptions& opts, bool keepIntermediate, Aura::Diagno
             Aura::DiagnosticEngine& md = *moduleDiags[p];
             if (md.hasErrors()) {
                 semaState[p] = SemaModState::Failed;
-                semaFailed = true;
                 continue;
             }
             auto semaIt = moduleSemas.find(p);
@@ -748,7 +744,6 @@ int compileMultiFile(const CliOptions& opts, bool keepIntermediate, Aura::Diagno
             } else {
                 md.error(0, 0, "internal error: failed to publish module summary for '" + p + "'");
                 semaState[p] = SemaModState::Failed;
-                semaFailed = true;
             }
         }
 
@@ -756,8 +751,10 @@ int compileMultiFile(const CliOptions& opts, bool keepIntermediate, Aura::Diagno
         for (auto* mod : tasks) diag.mergeFrom(*moduleDiags[mod->sourcePath]);
     }
 
-    // ---- A15：有失败/跳过（或既有错误）⇒ 打印诊断并 return 1（不进 CodeGen）----
-    if (semaFailed || diag.hasErrors()) {
+    // ---- A15（尽力模式）：有任何错误（Failed/Skipped 诊断/其它）⇒ 打印诊断并 return 1（不进 CodeGen）----
+    //   注：每个 Skipped 模块都带一条 dependency 诊断、每个 Failed 模块带其 Sema 错误 ⇒
+    //   diag.hasErrors() 覆盖全部失败形态（无全局 semaFailed 短路标志）。
+    if (diag.hasErrors()) {
         std::cerr << "Compilation failed with " << diag.errorCount() << " error(s):\n";
         diag.print(std::cerr);
         return 1;

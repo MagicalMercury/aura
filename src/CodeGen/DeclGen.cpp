@@ -605,16 +605,29 @@ void CodeGenerator::emitIfaceRecordForwardDecls(std::ostream& h,
 // 设计见 `CodeGen.h` 的声明处注释（三段式：主模板 / 按 record 特化 / 同名静态转发成员）。
 // 这里只管**产物文本**，两个函数共用一套（AST 版适配器、SemType 版适配器、Iterator 特判）。
 // ============================================================
+std::string CodeGenerator::adapterRefIfaceBare(std::string_view iface) {
+    std::size_t pos = 0;
+    const std::size_t dot = iface.rfind('.');
+    const std::size_t colon = iface.rfind("::");
+    if (dot != std::string_view::npos) pos = dot + 1;
+    if (colon != std::string_view::npos && colon + 2 > pos) pos = colon + 2;
+    return std::string(iface.substr(pos));
+}
+
 void CodeGenerator::emitIfaceAdapterRefTrait(
         std::ostream& h, const std::string& ifaceName, const std::string& recCpp,
         const std::string& adapterName, const std::vector<std::string>& implMethods) {
+    // feature-24 批 3.5（裁定 ①）：限定 bound 归一为裸名（别名 import 的局部 impl 适配器
+    //   在生成 SemType 版时 `iface.name` 是源码限定名 `lib.Shape`）→ trait 名/集合/回退
+    //   比较都按裸名；未限定 bound 恒等（产物不变）。
+    const std::string ifaceBare = adapterRefIfaceBare(ifaceName);
     // 🔴 按需发射（见 `CodeGen.h` 的 `adapterRefNeededIfaces_`）：程序里没有泛型 `where`
     //    引用该接口 ⇒ 一行都不发 ⇒ 既有产物逐字不变（md5 红线）。
-    if (!adapterRefNeededIfaces_.contains(ifaceName)) return;
-    const std::string traitName = ifaceName + "AdapterRef";
+    if (!adapterRefNeededIfaces_.contains(ifaceBare)) return;
+    const std::string traitName = ifaceBare + "AdapterRef";
     // 🔴 主模板**每个接口只发一次**（同一接口可有多个 record 实现 ⇒ 多个特化、一个主模板）。
     //    集合同时是调用点的回退门槛（未发过的接口 ⇒ 泛型体内仍按成员调用）。
-    if (adapterRefIfaceEmitted_.insert(ifaceName).second)
+    if (adapterRefIfaceEmitted_.insert(ifaceBare).second)
         h << "template<class R> struct " << traitName << ";\n";
     h << "template<> struct " << traitName << "<" << recCpp << "*> {\n";
     h << "  using type = " << adapterName << ";\n";
@@ -641,11 +654,14 @@ void CodeGenerator::emitIfaceAdapterRefTrait(
 
 bool CodeGenerator::ifaceMethodHasAdapterImpl(const std::string& ifaceName,
                                               const std::string& method) const {
+    // feature-24 批 3.5（裁定 ①）：限定接口名（`lib.Shape`）先归一为裸名 —— AST 接口
+    //   `i->name` 与导出表 `exports->types` 键都是裸名。
+    const std::string ifaceBare = adapterRefIfaceBare(ifaceName);
     // ① 本模块 AST 接口（含 BuiltinRegistry 的 auraiInterfaces）。
     //    跳过判据与 `genIfaceAdapter` 的 `for (auto& m : iface.methods)` 循环**逐字同源**
     //    （DeclGen.cpp 的 `m.defaultBody || CppBridge || ifaceMethodHasFreeGeneric`）。
     for (const auto* i : allIfaces_) {
-        if (!i || i->name != ifaceName) continue;
+        if (!i || i->name != ifaceBare) continue;
         for (const auto& m : i->methods) {
             if (m.name != method) continue;
             if (m.defaultBody || m.bodyKind == InterfaceMethodSig::BodyKind::CppBridge
@@ -658,7 +674,7 @@ bool CodeGenerator::ifaceMethodHasAdapterImpl(const std::string& ifaceName,
     // ② 导入接口（`genIfaceAdapterFromSemType` 的产物面）：跳过判据同源（hasDefault / hasCppImpl）。
     for (const auto& imp : imports_) {
         if (imp.isBuiltin || !imp.exports) continue;
-        const auto tIt = imp.exports->types.find(ifaceName);
+        const auto tIt = imp.exports->types.find(ifaceBare);
         if (tIt == imp.exports->types.end() || !tIt->second) continue;
         const auto* iface = dynamic_cast<const InterfaceSemType*>(tIt->second.get());
         if (!iface) continue;
@@ -675,9 +691,10 @@ void CodeGenerator::collectAdapterRefNeeded(const Decl& decl) {
     if (!decl.where) return;
     // target 不筛选：Sema 的 `checkWhereTargets` 已保证 `where` 的 target 是**本声明的
     //   类型形参**（FunDecl/MethodDecl 的 `<T>`）。`Self impl I`（方法 where）也一并收集。
+    // feature-24 批 3.5（裁定 ①）：限定 bound（`T impl lib.Shape`）归一为裸名入库。
     std::function<void(const Bound&)> walk = [&](const Bound& b) {
         if (b.kind == Bound::Kind::Impl) {
-            adapterRefNeededIfaces_.insert(b.name);
+            adapterRefNeededIfaces_.insert(adapterRefIfaceBare(b.name));
             return;
         }
         if (b.kind == Bound::Kind::Pack)

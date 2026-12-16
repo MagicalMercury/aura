@@ -104,7 +104,7 @@ std::unique_ptr<SemType> SemAnalyzer::inferExpr(const ASTNode& expr,
     else if (auto* e = dynamic_cast<const BinaryExpr*>(&expr))          result = inferBinaryExpr(*e);
     else if (auto* e = dynamic_cast<const UnaryExpr*>(&expr))           result = inferUnaryExpr(*e);
     else if (auto* e = dynamic_cast<const CallExpr*>(&expr))            result = inferCall(*e, expected);
-    else if (auto* e = dynamic_cast<const MethodCallExpr*>(&expr))      result = inferMethodCall(*e);
+    else if (auto* e = dynamic_cast<const MethodCallExpr*>(&expr))      result = inferMethodCall(*e, expected);
     else if (auto* e = dynamic_cast<const MemberAccessExpr*>(&expr))    result = inferMemberAccess(*e);
     else if (auto* e = dynamic_cast<const IndexExpr*>(&expr))           result = inferIndexExpr(*e);
     else if (auto* e = dynamic_cast<const AssignExpr*>(&expr))          result = inferAssign(*e);

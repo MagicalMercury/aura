@@ -200,3 +200,16 @@ TEST(SemaExportedDefaults, NoPubModuleStillChecked) {
         "fun f(x: int = helper()) -> int { return x }\n",
         kPortableMsg);
 }
+
+// feature-24 批 3.5（裁定 ④）：hint 改英文（与编译器其它诊断一致）；主消息不动。
+TEST(SemaExportedDefaults, HintIsEnglish) {
+    DiagnosticEngine diag;
+    analyzeSource(
+        "fun helper() -> int { return 1 }\n"
+        "pub fun f(x: int = helper()) -> int { return x }\n",
+        diag);
+    EXPECT_TRUE(hasErrorHintContaining(
+        diag,
+        "cross-module default values cannot reference names local to the declaring module; "
+        "pass the argument explicitly at the call site"));
+}

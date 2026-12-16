@@ -350,3 +350,183 @@ TEST(SemaImportProjection, MethodsFollowReceiverTypeVisibility) {
     }
     std::filesystem::remove_all(dir);
 }
+
+// ============================================================
+// ⑥ feature-24 批 3.5（裁定 ①）：`where { T impl lib.Shape }` 限定接口 bound
+// ============================================================
+TEST(SemaImportProjection, WhereQualifiedInterfaceAliasEndToEnd) {
+    auto dir = projTempDir();
+    writeProjFile(dir, "libq.aura",
+        "pub interface Shape { area() -> int }\n"
+        "pub type Pt = { x: int }\n"
+        "pub fun (self Pt impl Shape) area() -> int { return self.x }\n");
+    std::string entry = writeProjFile(dir, "main.aura",
+        "import \"libq.aura\" as lib\n"
+        "type LSq = { s: int }\n"
+        "fun (self LSq impl lib.Shape) area() -> int { return self.s }\n"
+        "fun useShape(v: <T>) -> T where { T impl lib.Shape } { return v }\n"
+        "fun main(io: Io) {\n"
+        "    let sq: LSq = { s = 3 };\n"
+        "    let a = useShape(sq);\n"
+        "    let p: lib.Pt = { x = 4 };\n"
+        "    let b = useShape(p)\n"
+        "}\n");
+    DiagnosticEngine diag;
+    const bool ok = analyzeFile(entry, diag);
+    std::filesystem::remove_all(dir);
+    EXPECT_TRUE(ok);
+    EXPECT_NO_SEMA_ERRORS(diag);
+}
+
+TEST(SemaImportProjection, WhereQualifiedInterfaceUnknownRejected) {
+    auto dir = projTempDir();
+    writeProjFile(dir, "libq.aura", "pub interface Shape { area() -> int }\n");
+    std::string entry = writeProjFile(dir, "main.aura",
+        "import \"libq.aura\" as lib\n"
+        "fun f(v: <T>) -> T where { T impl lib.Nope } { return v }\n"
+        "fun main(io: Io) { }\n");
+    DiagnosticEngine diag;
+    const bool ok = analyzeFile(entry, diag);
+    std::filesystem::remove_all(dir);
+    EXPECT_FALSE(ok);
+    EXPECT_SEMA_DIAG(diag, "unknown interface 'lib.Nope' in 'where'");
+}
+
+TEST(SemaImportProjection, WhereQualifiedByModuleNameNonAliased) {
+    // 非别名 import：where bound 用**模块名**限定（`libqm.Shape`）经 ctx.resolve
+    //   （e.moduleName == prefix）归一为目标模块键。
+    auto dir = projTempDir();
+    writeProjFile(dir, "libqm.aura",
+        "pub interface Shape { area() -> int }\n"
+        "pub type Pt = { x: int }\n"
+        "pub fun (self Pt impl Shape) area() -> int { return self.x }\n");
+    std::string entry = writeProjFile(dir, "main.aura",
+        "import \"libqm.aura\"\n"
+        "fun useShape(v: <T>) -> T where { T impl libqm.Shape } { return v }\n"
+        "fun main(io: Io) {\n"
+        "    let p: Pt = { x = 1 };\n"
+        "    let a = useShape(p)\n"
+        "}\n");
+    DiagnosticEngine diag;
+    const bool ok = analyzeFile(entry, diag);
+    std::filesystem::remove_all(dir);
+    EXPECT_TRUE(ok);
+    EXPECT_NO_SEMA_ERRORS(diag);
+}
+
+// ============================================================
+// ⑦ feature-24 批 3.5（裁定 ②）：泛型构造器（别名 / 非别名 / 标注 / 无标注 / 反哺 / 负例）
+// ============================================================
+TEST(SemaImportProjection, AliasedGenericCtorAnnotated) {
+    auto dir = projTempDir();
+    writeProjFile(dir, "blib.aura",
+        "pub type Box<T> = { value: T }\n"
+        "pub fun (self Box<T>) Box(v: T) { self.value = v }\n"
+        "pub fun (self Box<T>) get() -> T { return self.value }\n");
+    std::string entry = writeProjFile(dir, "main.aura",
+        "import \"blib.aura\" as lib\n"
+        "fun main(io: Io) {\n"
+        "    let b: lib.Box<int> = lib.Box(7);\n"
+        "    let v = b.get()\n"
+        "}\n");
+    DiagnosticEngine diag;
+    const bool ok = analyzeFile(entry, diag);
+    std::filesystem::remove_all(dir);
+    EXPECT_TRUE(ok);
+    EXPECT_NO_SEMA_ERRORS(diag);
+}
+
+TEST(SemaImportProjection, AliasedGenericCtorUnannotated) {
+    auto dir = projTempDir();
+    writeProjFile(dir, "blib.aura",
+        "pub type Box<T> = { value: T }\n"
+        "pub fun (self Box<T>) Box(v: T) { self.value = v }\n"
+        "pub fun (self Box<T>) get() -> T { return self.value }\n");
+    std::string entry = writeProjFile(dir, "main.aura",
+        "import \"blib.aura\" as lib\n"
+        "fun main(io: Io) {\n"
+        "    let b = lib.Box(7);\n"
+        "    let v = b.get()\n"
+        "}\n");
+    DiagnosticEngine diag;
+    const bool ok = analyzeFile(entry, diag);
+    std::filesystem::remove_all(dir);
+    EXPECT_TRUE(ok);
+    EXPECT_NO_SEMA_ERRORS(diag);
+}
+
+TEST(SemaImportProjection, PlainGenericCtorUnannotated) {
+    auto dir = projTempDir();
+    writeProjFile(dir, "blib.aura",
+        "pub type Box<T> = { value: T }\n"
+        "pub fun (self Box<T>) Box(v: T) { self.value = v }\n"
+        "pub fun (self Box<T>) get() -> T { return self.value }\n");
+    std::string entry = writeProjFile(dir, "main.aura",
+        "import \"blib.aura\"\n"
+        "fun main(io: Io) {\n"
+        "    let b = Box(7);\n"
+        "    let v = b.get()\n"
+        "}\n");
+    DiagnosticEngine diag;
+    const bool ok = analyzeFile(entry, diag);
+    std::filesystem::remove_all(dir);
+    EXPECT_TRUE(ok);
+    EXPECT_NO_SEMA_ERRORS(diag);
+}
+
+TEST(SemaImportProjection, PlainGenericCtorAnnotated) {
+    auto dir = projTempDir();
+    writeProjFile(dir, "blib.aura",
+        "pub type Box<T> = { value: T }\n"
+        "pub fun (self Box<T>) Box(v: T) { self.value = v }\n"
+        "pub fun (self Box<T>) get() -> T { return self.value }\n");
+    std::string entry = writeProjFile(dir, "main.aura",
+        "import \"blib.aura\"\n"
+        "fun main(io: Io) {\n"
+        "    let b: Box<int> = Box(7);\n"
+        "    let v = b.get()\n"
+        "}\n");
+    DiagnosticEngine diag;
+    const bool ok = analyzeFile(entry, diag);
+    std::filesystem::remove_all(dir);
+    EXPECT_TRUE(ok);
+    EXPECT_NO_SEMA_ERRORS(diag);
+}
+
+TEST(SemaImportProjection, AliasedGenericCtorExpectedBackfill) {
+    // 构造器形参不含 receiver 泛型 T ⇒ 只能靠 `let b: lib.Box<int>` 标注反哺；
+    //   别名 imported 的 canonicalName 是 `lib::Box<int>`（不能靠符号表基名查符号）。
+    auto dir = projTempDir();
+    writeProjFile(dir, "blib.aura",
+        "pub type Box<T> = { value: T }\n"
+        "pub fun (self Box<T>) Box(n: int) { }\n"
+        "pub fun (self Box<T>) get() -> T { return self.value }\n");
+    std::string entry = writeProjFile(dir, "main.aura",
+        "import \"blib.aura\" as lib\n"
+        "fun main(io: Io) {\n"
+        "    let b: lib.Box<int> = lib.Box(7);\n"
+        "    let v = b.get()\n"
+        "}\n");
+    DiagnosticEngine diag;
+    const bool ok = analyzeFile(entry, diag);
+    std::filesystem::remove_all(dir);
+    EXPECT_TRUE(ok);
+    EXPECT_NO_SEMA_ERRORS(diag);
+}
+
+TEST(SemaImportProjection, AliasedGenericCtorCannotInferRejected) {
+    // 无标注 + 形参不含 T ⇒ 干净报错（不能留坏 C++）
+    auto dir = projTempDir();
+    writeProjFile(dir, "blib.aura",
+        "pub type Box<T> = { value: T }\n"
+        "pub fun (self Box<T>) Box(n: int) { }\n"
+        "pub fun (self Box<T>) get() -> T { return self.value }\n");
+    std::string entry = writeProjFile(dir, "main.aura",
+        "import \"blib.aura\" as lib\n"
+        "fun main(io: Io) { let b = lib.Box(7) }\n");
+    DiagnosticEngine diag;
+    const bool ok = analyzeFile(entry, diag);
+    std::filesystem::remove_all(dir);
+    EXPECT_FALSE(ok);
+    EXPECT_SEMA_DIAG(diag, "cannot infer type parameter(s)");
+}

@@ -16,6 +16,7 @@
 #include <ostream>
 #include <set>
 #include <string>
+#include <string_view>
 #include <unordered_map>
 #include <vector>
 
@@ -880,6 +881,12 @@ private:
     // A2：把声明 `where` 里的 Impl 界接口名记入 `adapterRefNeededIfaces_`（Pack 递归）。
     //   由 `generate()` 在第三遍 A 之前对所有 FunDecl / MethodDecl 调用。
     void collectAdapterRefNeeded(const Decl& decl);
+    // feature-24 批 3.5（裁定 ①）：where bound 的接口拼写 → adapterRef 机制用的**裸名**
+    //   （取最后一个 '.' / "::" 之后；`lib.Shape` → `Shape`，本地/内置名恒等）。
+    //   adapterRefNeededIfaces_ / adapterRefIfaceEmitted_ / ifaceMethodHasAdapterImpl /
+    //   trait 名（`ShapeAdapterRef`）与调用点比较全部先过本归一，避免限定名匹配不上
+    //   并产生非法 C++ 标识符（`lib.ShapeAdapterRef`）。
+    [[nodiscard]] static std::string adapterRefIfaceBare(std::string_view iface);
     // A2：接口方法是否**确实有**适配器 `methodImpl`（默认方法 / CppBridge / 自由泛型 ⇒ 无）。
     //   本模块接口查 `allIfaces_`（AST）；导入接口查 `imports_[].exports->types` 的
     //   `InterfaceSemType`（hasDefault / hasCppImpl 跳过，与 `genIfaceAdapterFromSemType` 同源）。
