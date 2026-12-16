@@ -27,6 +27,7 @@
 #include "CodeGen/MetaCollect.h"   // feature-18 P3：MetaCollector（**完整定义** —— CgResult 需值语义）/ MetaMerger
 #include "CodeGen/MetaEmit.h"      // feature-18 P3：emitMetaHeader / emitMetaImpl
 #include "Module/ModuleManager.h"
+#include "Metadata/CrossModuleContext.h"   // feature-24 批 2（P2-1）：跨模块元数据（影子）
 #include "Module/CompilationDriver.h"   // feature-21 Phase 2 S5：`#const` 展开驱动
 #include "CompileTime/EvalPass.h"      // feature-21 Phase 3 S5：`#(...)` / `#{...}` 求值回写
 #include "CompileTime/AnnotatePass.h"  // feature-21 Phase 6（B2）：注解器织入 + 语句位 `#c` 注入
@@ -544,6 +545,46 @@ int compileMultiFile(const CliOptions& opts, bool keepIntermediate, Aura::Diagno
     };
 
     // ============================================================
+    // feature-24 批 2（P2-1）：跨模块元数据上下文（影子）
+    //   拓扑后按 orderedModules 顺序建 decls（ModuleId/ImportEdge/source）；本批只用于
+    //   「Sema 后构建并发布 ModuleSummary」，不改旧 ModuleExports/CodeGen 管线。
+    // ============================================================
+    Aura::meta::CrossModuleContext xmod;
+    {
+        std::vector<Aura::meta::ModuleEntry> entries;
+        entries.reserve(orderedModules.size());
+        for (std::size_t i = 0; i < orderedModules.size(); ++i) {
+            const std::string& p = orderedModules[i];
+            auto* mod = mgr.moduleAt(p);
+            if (!mod || mod->isBuiltin || !mod->ast) continue;
+            Aura::meta::ModuleEntry e;
+            e.id.path = mod->sourcePath;
+            e.id.moduleName = mod->moduleName;
+            e.id.nsName = mod->nsName;
+            e.id.order = static_cast<uint32_t>(i);
+            for (const auto& imp : mod->imports) {
+                Aura::meta::ImportEdge ie;
+                ie.alias = imp.alias;
+                ie.isBuiltin = imp.isBuiltin;
+                if (imp.isBuiltin) {
+                    ie.builtinName = imp.path;
+                } else {
+                    ie.targetPath = imp.path;
+                    auto it = mgr.modules().find(imp.path);
+                    if (it != mgr.modules().end()) {
+                        ie.nsName = it->second.nsName;
+                        ie.moduleName = it->second.moduleName;
+                    }
+                }
+                e.imports.push_back(std::move(ie));
+            }
+            e.source = Aura::readFile(mod->sourcePath);
+            entries.push_back(std::move(e));
+        }
+        xmod.buildDecls(std::move(entries));
+    }
+
+    // ============================================================
     // 🔵 feature-21 Phase 5（P5-6，change.md §10）：运行期注解表 gate（多文件口径）
     //   §10：「`reflectUsed` **任一模块** import」⇒ 全局一个 bool（表是全局的：`aura.meta.cpp`
     //   由主线程统一发射）。**不按模块各算**：模块 B 未 import reflect 但它的 `#type`/挂载
@@ -578,6 +619,8 @@ int compileMultiFile(const CliOptions& opts, bool keepIntermediate, Aura::Diagno
         sema->setMetaContext(&metaReg, &mounts, mod->sourcePath);
         // feature-21 Phase 7（S3）：`by #f` 的编译期依赖（索引只读共享；Evaluator 每模块一个）。
         sema->setComptimeDeps(&ctIndex, &typeIndex, mod->sourcePath);
+        // feature-24 批 2（P2-1）：注入跨模块元数据上下文（影子；批 2 只存指针，不切导入）
+        sema->setCrossModule(&xmod, mod->sourcePath);
         // 注入依赖模块的导出表（Phase A；exports 来自前序层，层间 join 保证可见）
         for (auto& depPath : mod->deps) {
             auto depIt = mgr.modules().find(depPath);
@@ -629,6 +672,22 @@ int compileMultiFile(const CliOptions& opts, bool keepIntermediate, Aura::Diagno
         }
         // 主线程按层内顺序合并诊断（总数守恒，不截断）
         for (auto* mod : tasks) diag.mergeFrom(*moduleDiags[mod->sourcePath]);
+
+        // feature-24 批 2（P2-1）：主线程按层内任务序构建并发布 ModuleSummary（影子）。
+        //   · 仅对无诊断错误的模块构建/发布；失败模块不发布；
+        //   · 依赖模块 summary 在更早层已发布（拓扑层保证）；
+        //   · 不修改 moduleDiags / moduleSemas / mod->exports 的既有流程。
+        for (auto* mod : tasks) {
+            const std::string& p = mod->sourcePath;
+            auto diagIt = moduleDiags.find(p);
+            if (diagIt == moduleDiags.end() || !diagIt->second) continue;
+            if (diagIt->second->hasErrors()) continue;
+            auto semaIt = moduleSemas.find(p);
+            if (semaIt == moduleSemas.end() || !semaIt->second) continue;
+            if (!mod->ast) continue;
+            auto summary = semaIt->second->buildSummary(*mod->ast);
+            if (summary) xmod.publish(std::move(summary));
+        }
     }
     if (diag.hasErrors()) {
         std::cerr << "Compilation failed with " << diag.errorCount() << " error(s):\n";

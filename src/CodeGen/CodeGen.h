@@ -308,9 +308,6 @@ public:
 
     // IdRefCollector / DeclaredCollector 已提升到 Aura:: 命名空间（N3：src/AST/AstWalk.h）
 
-    // CoroScanner — 协程挂起点扫描器（实现见 CoroDecide.cpp）
-    class CoroScanner;
-
 private:
 
     // feature-15 S2：闭包属性包 —— 随顶层表达式返回，不再落成员。

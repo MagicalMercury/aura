@@ -32,6 +32,13 @@ class TypeIndex;
 class Evaluator;
 } // namespace ct
 
+// feature-24 批 2（P2-1）：跨模块元数据（影子；不切 importExports/extractExports）
+namespace meta {
+struct ModuleSummary;
+class ModuleSummaryBuilder;
+class CrossModuleContext;
+} // namespace meta
+
 // ============================================================
 // SemAnalyzer — 语义分析器（类型检查 + 符号解析）
 //
@@ -69,6 +76,12 @@ public:
     // ============ 跨模块导入/导出（Phase A）============
     void importExports(const std::string& alias, const ModuleExports& exports);
     [[nodiscard]] ModuleExports extractExports() const;
+
+    // ============ feature-24 批 2（P2-1）：跨模块元数据（影子）============
+    // 注入只读上下文（批 2 只保存指针/路径，不切 importExports；批 3 才切换导入）。
+    void setCrossModule(const meta::CrossModuleContext* ctx, std::string modulePath);
+    // 构建本模块的 ModuleSummary（Sema 成功后由主线程调用；xmod_ 为空或 entry 缺失返回空）
+    [[nodiscard]] std::unique_ptr<meta::ModuleSummary> buildSummary(const Program& program) const;
 
     // feature-13 C0-5 (2026-09-17): register `import <builtin> as <alias>`
     // mappings so that alias-qualified calls (`p.new(...)`, `m.sqrt(...)`)
@@ -697,6 +710,9 @@ private:
     const ct::MetaRegistry* metaRegistry_ = nullptr;
     const ct::MountTable* metaMounts_ = nullptr;
     std::string modulePath_;
+    // feature-24 批 2：跨模块元数据上下文（只读；批 2 仅存指针，不参与导入/导出行为）
+    friend class meta::ModuleSummaryBuilder;
+    const meta::CrossModuleContext* xmod_ = nullptr;
     // ============ feature-21 Phase 7（S3）：`by #f` 的编译期依赖 ============
     // 索引只读（DeclIndex 同模块优先 / TypeIndex 按名查 id）；Evaluator 每模块一个。
     const ct::DeclIndex* ctIndex_ = nullptr;

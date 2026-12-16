@@ -4,6 +4,9 @@
 // Evaluator 与 TypeIndex 的完整定义（SemAnalyzer.h 只做前置声明，避免循环依赖）。
 #include "CompileTime/Evaluator.h"
 #include "CompileTime/TypeIndex.h"
+// feature-24 批 2（P2-1）：跨模块元数据（影子）
+#include "../Metadata/CrossModuleContext.h"
+#include "../Metadata/ModuleSummaryBuilder.h"
 #include <algorithm>
 
 namespace Aura {
@@ -17,6 +20,23 @@ SemAnalyzer::SemAnalyzer(DiagnosticEngine& diag) : diag_(diag) {}
 // feature-21 Phase 7（S3）：`unique_ptr<ct::Evaluator>` 的不完整类型析构必须定义在
 // Evaluator 完整类型可见的翻译单元（本文件已 include CompileTime/Evaluator.h）。
 SemAnalyzer::~SemAnalyzer() = default;
+
+// ============================================================
+// feature-24 批 2（P2-1）：跨模块元数据（影子）
+//   · setCrossModule 只保存只读上下文与模块路径，不参与导入/导出（批 3 才切导入）
+//   · buildSummary 仅在 Sema 成功后调用；取 xmod 条目里的 ModuleId 交 builder
+// ============================================================
+void SemAnalyzer::setCrossModule(const meta::CrossModuleContext* ctx, std::string modulePath) {
+    xmod_ = ctx;
+    modulePath_ = std::move(modulePath);
+}
+
+std::unique_ptr<meta::ModuleSummary> SemAnalyzer::buildSummary(const Program& program) const {
+    if (!xmod_) return nullptr;
+    const meta::ModuleEntry* e = xmod_->entry(modulePath_);
+    if (!e) return nullptr;
+    return meta::ModuleSummaryBuilder::build(*this, program, e->id, *xmod_);
+}
 
 // feature-21 Phase 7（S3）：`by #f` 的编译期依赖注入（索引 + modulePath_ + Evaluator）。
 void SemAnalyzer::setComptimeDeps(const ct::DeclIndex* idx, const ct::TypeIndex* ti,
