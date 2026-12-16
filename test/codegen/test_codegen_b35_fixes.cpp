@@ -49,6 +49,18 @@ int b35Aurac(const std::string& entry, const std::string& outDir) {
     return std::system(cmd.c_str());
 }
 
+// 单文件模式（无 import）：`--cpp` 必须是**文件路径**（给目录会报 cannot write）
+int b35AuracSingle(const std::string& entry, const std::string& outDir,
+                   const std::string& cppName) {
+    std::error_code ec;
+    std::filesystem::create_directories(outDir, ec);
+    const std::string exe = kRepo + "/build/aurac.exe";
+    std::string cmd = "cd /d \"" + kRepo + "\" && \"" + exe + "\" \"" + entry +
+                      "\" --cpp \"" + outDir + "/" + cppName + "\" -S > \"" + outDir +
+                      "/gen.log\" 2>&1";
+    return std::system(cmd.c_str());
+}
+
 // 编译 outDir 下全部生成 .cpp + 链接 build/runtime/libaura_rt.a + 运行；返回 stdout 文本
 std::string b35CompileAndRun(const std::string& outDir, int& buildRc, int& runRc) {
     std::vector<std::string> cpps;
@@ -86,9 +98,9 @@ TEST(CodeGenB35, QualifiedWhereInterfaceAdapterRefRuns) {
         "type LSq = { s: int }\n"
         "fun (self LSq impl lib.Shape) area() -> int { return self.s }\n"
         "fun useShape(v: <T>) -> T where { T impl lib.Shape } { return v }\n"
-        // 注：`return v.area()` 该形态此行 Sema 尚无「泛型 T + where impl 界」的方法返回
-        //   类型推断（既有缺口，不在批 3.5 命名归一范围）；这里用既有 W11 同款的
-        //   `v.area() > 5` 比较形式（Error 放行）驱动同一 AdapterRef 调用路径并可运行验证。
+        // 注（feature-24 批 3.6 起）：`return v.area()` 的 Sema 泛型 where-bound 接口方法
+        //   返回类型推断已补齐（见本文件 WhereBoundInterfaceMethodReturnRuns）；本用例保留
+        //   原有的 `v.area() > 5` 比较形式覆盖，作为同一 AdapterRef 路径的既有回归。
         "fun areaOf(v: <T>) -> int where { T impl lib.Shape } {\n"
         "    if v.area() > 5 { return 1 }\n"
         "    return 0\n"
@@ -163,6 +175,89 @@ TEST(CodeGenB35, GenericCtorAliasAndPlainUnannotatedRun) {
         } else {
             EXPECT_EQ(runRc, 0);
             EXPECT_TRUE(output.find("7") != std::string::npos);
+        }
+    }
+    std::filesystem::remove_all(dir);
+}
+
+// ============================================================
+// ③ feature-24 批 3.6：泛型 where-bound 接口方法返回类型推断端到端
+//    `return v.area()`（别名限定 lib.Shape 与本地接口两版）→ 生成/编译/运行输出 7
+// ============================================================
+TEST(CodeGenB35, WhereBoundInterfaceMethodReturnRuns) {
+    const std::string dir = b35TempDir("whereret");
+    // ---- 别名限定接口 `lib.Shape` ----
+    b35Write(dir, "wlib.aura", "pub interface Shape { area() -> int }\n");
+    b35Write(dir, "wmain.aura",
+        "import \"wlib.aura\" as lib\n"
+        "type LSq = { s: int }\n"
+        "fun (self LSq impl lib.Shape) area() -> int { return self.s }\n"
+        "fun useShape(v: <T>) -> T where { T impl lib.Shape } { return v }\n"
+        "fun areaOf(v: <T>) -> int where { T impl lib.Shape } { return v.area() }\n"
+        "fun areaOfUnann(v: <T>) -> int where { T impl lib.Shape } {\n"
+        "    let a = v.area();\n"
+        "    return a\n"
+        "}\n"
+        "fun main(io: Io) {\n"
+        "    let sq: LSq = { s = 7 };\n"
+        "    let x: LSq = useShape(sq);\n"
+        "    io.println(str(areaOf(sq)));\n"
+        "    io.println(str(areaOfUnann(sq)))\n"
+        "}\n");
+    {
+        const std::string outDir = dir + "/out_alias";
+        const int genRc = b35Aurac(dir + "/wmain.aura", outDir);
+        EXPECT_EQ(genRc, 0);
+        if (genRc != 0) {
+            aura_test::fail(__FILE__, __LINE__,
+                            "alias gen failed: " + Aura::readFile(outDir + "/gen.log"));
+        } else {
+            const std::string hdr = Aura::readFile(outDir + "/wmain.aura.h");
+            const std::string cpp = Aura::readFile(outDir + "/wmain.aura.cpp");
+            EXPECT_TRUE(hdr.find("ShapeAdapterRef") != std::string::npos);
+            EXPECT_TRUE(hdr.find("lib.ShapeAdapterRef") == std::string::npos);
+            EXPECT_TRUE(cpp.find("lib.ShapeAdapterRef") == std::string::npos);
+            // `return v.area()` 形态由 A2 的 AdapterRef 调用路径承载
+            EXPECT_TRUE(hdr.find("ShapeAdapterRef<T>::areaImpl") != std::string::npos);
+            int buildRc = -1, runRc = -1;
+            const std::string output = b35CompileAndRun(outDir, buildRc, runRc);
+            if (buildRc != 0) {
+                aura_test::fail(__FILE__, __LINE__, "alias g++ build failed; hdr:\n" + hdr);
+            } else {
+                EXPECT_EQ(runRc, 0);
+                EXPECT_TRUE(output.find("7") != std::string::npos);
+            }
+        }
+    }
+    // ---- 本地接口 `Shape`（单文件模式：无 import）----
+    b35Write(dir, "lmain.aura",
+        "interface Shape { area() -> int }\n"
+        "type LSq = { s: int }\n"
+        "fun (self LSq impl Shape) area() -> int { return self.s }\n"
+        "fun areaOf(v: <T>) -> int where { T impl Shape } { return v.area() }\n"
+        "fun main(io: Io) {\n"
+        "    let sq: LSq = { s = 7 };\n"
+        "    io.println(str(areaOf(sq)))\n"
+        "}\n");
+    {
+        const std::string outDir = dir + "/out_local";
+        const int genRc = b35AuracSingle(dir + "/lmain.aura", outDir, "lmain.cpp");
+        EXPECT_EQ(genRc, 0);
+        if (genRc != 0) {
+            aura_test::fail(__FILE__, __LINE__,
+                            "local gen failed: " + Aura::readFile(outDir + "/gen.log"));
+        } else {
+            const std::string cpp = Aura::readFile(outDir + "/lmain.cpp");
+            EXPECT_TRUE(cpp.find("ShapeAdapterRef") != std::string::npos);
+            EXPECT_TRUE(cpp.find("lib.ShapeAdapterRef") == std::string::npos);
+            int buildRc = -1, runRc = -1;
+            const std::string output = b35CompileAndRun(outDir, buildRc, runRc);
+            if (buildRc != 0) {
+                aura_test::fail(__FILE__, __LINE__, "local g++ build failed; cpp:\n" + cpp);
+            } else {
+                EXPECT_EQ(runRc, 0);
+                EXPECT_TRUE(output.find("7") != std::string::npos);
+            }
         }
     }
     std::filesystem::remove_all(dir);

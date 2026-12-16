@@ -533,6 +533,12 @@ private:
     // ============ 当前上下文 ============
     // 当前正在检查的函数的返回类型（用于 return 检查）
     std::unique_ptr<SemType> currentReturnType_;
+    // feature-24 批 3.6：当前正在检查的函数/方法声明的 `where` 子句。
+    //   仅 checkFunBody/checkMethodBody 以 RAII 保存/设置（闭包体不重置 —— 继承外层，
+    //   与 CodeGen 的 DeclWhereScope 只在 genFunDecl/genMethodDecl 设置同语义）。
+    //   用途：inferMethodCall 对「未绑定泛型形参 T + where { T impl I/Pack }」的接口方法
+    //   返回类型 / 实参期望 / 可赋值校验（`return v.area()` 此前落放行 → ErrorSemType）。
+    const WhereClause* currentDeclWhere_ = nullptr;
     // bug-173（feature-21 P8 A1 返回位特化，plan/reflect-any-design.md §2.1）：
     //   `fun f() -> Any { return 5 }` 的返回位 inner。**独立于 currentReturnType_**
     //   —— 后者必须保持裸 `Any{}`，否则 isAssignable 会按 A3「定型后不可换类型」

@@ -1484,6 +1484,111 @@ std::unique_ptr<SemType> SemAnalyzer::inferMethodCall(const MethodCallExpr& e,
         return ErrorSemType::make();
     }
 
+    // ============================================================
+    // feature-24 批 3.6：泛型形参接收者 + 当前声明 `where` 界 的接口方法推断
+    // ------------------------------------------------------------
+    // 缺口：`fun areaOf(v: <T>) -> int where { T impl lib.Shape } { return v.area() }`
+    //   —— 接收者 T 是未绑定 GenericSemType，不在 BuiltinRegistry ⇒ typeKey 为空 ⇒
+    //   落到函数末尾放行返回 ErrorSemType ⇒ StmtFlow 的 return 检查报
+    //   `cannot infer the type of the returned expression`。
+    // 方案：仅当接收者是**未绑定泛型形参**（resolvedName 空、非 BuiltinRegistry 内置具体
+    //   类型）且当前声明有 `where`（currentDeclWhere_，checkFunBody/checkMethodBody 设置）时，
+    //   按出现顺序遍历与 T 同名的 WhereItem 的 bound（Impl / Pack 递归），取第一个
+    //   「接口存在且含 e.method」的界，用接口方法签名（接口形参用 bound.implArgs 代入）
+    //   做返回类型推断 + 实参期望推断 + isAssignable 校验（与 InterfaceSemType 接收者
+    //   分支 CallInfer.cpp:1025-1035 同源判据/文案）。
+    //   未命中任何界 ⇒ 不新增诊断，继续原兜底路径（下方 return ErrorSemType）。
+    // ============================================================
+    if (auto* g = dynamic_cast<const GenericSemType*>(objType.get())) {
+        if (g->resolvedName.empty() && !g->name.empty()
+            && !BuiltinRegistry::get().findType(g->name)
+            && currentDeclWhere_) {
+            std::vector<std::unique_ptr<SemType>> ifaceKeepAlive;
+            const InterfaceSemType::MethodSig* hitMethod = nullptr;
+            const Bound* hitBound = nullptr;
+            auto probe = [&](auto&& self, const Bound& b) -> bool {
+                if (b.kind == Bound::Kind::Impl && !b.name.empty()) {
+                    auto ifaceT = resolveNamedType(b.name);
+                    auto* iface = dynamic_cast<const InterfaceSemType*>(ifaceT.get());
+                    if (iface) {
+                        for (const auto& m : iface->methods) {
+                            if (m.name != e.method) continue;
+                            ifaceKeepAlive.push_back(std::move(ifaceT));
+                            hitMethod = &m;
+                            hitBound = &b;
+                            return true;
+                        }
+                    }
+                }
+                if (b.kind == Bound::Kind::Pack) {
+                    for (const auto& sub : b.pack)
+                        if (self(self, sub)) return true;
+                }
+                return false;
+            };
+            for (const auto& item : currentDeclWhere_->items) {
+                if (item.target != g->name || !item.hasBound) continue;
+                if (probe(probe, item.bound)) break;
+            }
+            if (hitMethod) {
+                // 接口形参：符号表里的 typeParams + bound 的 implArgs（如 Cmp<int>）。
+                //   implArgs 缺位/解析失败 ⇒ 该实参留 nullptr（不代入、不误报）。
+                std::vector<std::string> ifaceTypeParams;
+                if (const Symbol* ifaceSym = symtab_.lookupGlobal(hitBound->name))
+                    ifaceTypeParams = ifaceSym->typeParams;
+                std::vector<std::unique_ptr<SemType>> ifaceArgs;
+                for (const auto& ta : hitBound->implArgs) {
+                    if (!ta) { ifaceArgs.push_back(nullptr); continue; }
+                    ifaceArgs.push_back(resolveType(*ta));
+                }
+                auto substituteIfaceArgs = [&](std::unique_ptr<SemType> t) {
+                    for (size_t k = 0; k < ifaceTypeParams.size() && k < ifaceArgs.size(); ++k)
+                        if (ifaceArgs[k])
+                            t = substitute(*t, ifaceTypeParams[k], *ifaceArgs[k]);
+                    return t;
+                };
+                checkThrowsContext(e, e.method, hitMethod->throws);
+                for (size_t ai = 0; ai < e.args.size(); ++ai) {
+                    if (!e.args[ai]) continue;
+                    const SemType* formalRaw = ai < hitMethod->paramTypes.size()
+                        ? hitMethod->paramTypes[ai].get() : nullptr;
+                    std::unique_ptr<SemType> substituted;
+                    const SemType* formal = formalRaw;
+                    if (formalRaw) {
+                        substituted = substituteIfaceArgs(formalRaw->clone());
+                        formal = substituted.get();
+                        // 形参类型无法解析（Error / 未绑定泛型）⇒ 该位跳过期望与校验，不误报
+                        if (dynamic_cast<const ErrorSemType*>(formal)
+                            || containsUnboundGenericParam(formal))
+                            formal = nullptr;
+                    }
+                    if (!formal) {
+                        (void)inferExpr(*e.args[ai]);
+                        continue;
+                    }
+                    if (isRecordLiteralArg(*e.args[ai]) && canCarryRecordLiteral(*formal)) {
+                        // 与接口接收者分支同款：匿名 record 实参带期望推断 + canonicalName 传播
+                        typeStore_.push_back(formal->clone());
+                        (void)inferExpr(*e.args[ai], typeStore_.back().get());
+                        // inferExpr 内部会 push 结果使 typeStore_.back() 改变，传播前重新保活
+                        typeStore_.push_back(formal->clone());
+                        propagateCanonicalName(*e.args[ai], typeStore_.back().get());
+                    } else {
+                        auto argTy = inferExpr(*e.args[ai], formal);
+                        if (argTy && !isAssignable(*formal, *argTy)) {
+                            error(*e.args[ai], "argument type mismatch: expected '"
+                                  + formal->toString() + "', got '" + argTy->toString() + "'");
+                        }
+                    }
+                }
+                if (!hitMethod->returnType) return NoneSemType::make();
+                auto retType = substituteIfaceArgs(hitMethod->returnType->clone());
+                attachWhere(retType, hitMethod->where);   // 接口方法返回闭包带出约束
+                return retType;
+            }
+        }
+    }
+
     // 不在表中 → 放行，由 C++ 编译器验证方法存在性
     return ErrorSemType::make();
 }

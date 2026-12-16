@@ -174,6 +174,9 @@ void SemAnalyzer::checkFunBody(const FunDecl& decl) {
     // 判定签名引用的泛型参数可引用），退出函数体时恢复
     fnGenericStack_.push_back(std::move(fnGenerics));
     [[maybe_unused]] FnCtxGuard fc(*this, retType ? retType->clone() : nullptr, decl.throws);
+    // feature-24 批 3.6：当前声明的 `where`（泛型形参 T 的 impl/Pack 界 → 接口方法推断）。
+    //   RAII 析构恢复（覆盖所有退出路径）；闭包体检查（FnCtxGuard）**不**重置本成员 ⇒ 继承外层。
+    [[maybe_unused]] ScopedValue<const WhereClause*> declWhereGuard(currentDeclWhere_, decl.where.get());
 
     // 默认参数声明规则检查（尾部连续、类型可赋值、泛型参数拒绝）
     checkDefaultArgRules(decl, decl.params);
@@ -259,6 +262,8 @@ void SemAnalyzer::checkMethodBody(const MethodDecl& decl) {
     // 判定签名引用的泛型参数可引用），退出方法体时恢复
     fnGenericStack_.push_back(std::move(fnGenerics));
     [[maybe_unused]] FnCtxGuard fc(*this, retType ? retType->clone() : nullptr, decl.throws);
+    // feature-24 批 3.6：当前方法声明的 `where`（同 checkFunBody；RAII 恢复、闭包继承外层）。
+    [[maybe_unused]] ScopedValue<const WhereClause*> declWhereGuard(currentDeclWhere_, decl.where.get());
 
     // 默认参数声明规则检查（尾部连续、类型可赋值、泛型参数拒绝）
     checkDefaultArgRules(decl, decl.params);

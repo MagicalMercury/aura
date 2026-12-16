@@ -530,3 +530,155 @@ TEST(SemaImportProjection, AliasedGenericCtorCannotInferRejected) {
     EXPECT_FALSE(ok);
     EXPECT_SEMA_DIAG(diag, "cannot infer type parameter(s)");
 }
+
+// ============================================================
+// ⑧ feature-24 批 3.6：泛型 where-bound 接口方法返回类型推断
+//    （`fun f(v: <T>) -> int where { T impl I } { return v.area() }`）
+// ============================================================
+TEST(SemaImportProjection, WhereBoundMethodReturnLocalInterface) {
+    auto dir = projTempDir();
+    std::string entry = writeProjFile(dir, "main.aura",
+        "interface Shape { area() -> int }\n"
+        "type LSq = { s: int }\n"
+        "fun (self LSq impl Shape) area() -> int { return self.s }\n"
+        "fun areaOf(v: <T>) -> int where { T impl Shape } { return v.area() }\n"
+        "fun main(io: Io) {\n"
+        "    let sq: LSq = { s = 7 };\n"
+        "    let n = areaOf(sq)\n"
+        "}\n");
+    DiagnosticEngine diag;
+    const bool ok = analyzeFile(entry, diag);
+    std::filesystem::remove_all(dir);
+    EXPECT_TRUE(ok);
+    EXPECT_NO_SEMA_ERRORS(diag);
+}
+
+TEST(SemaImportProjection, WhereBoundMethodReturnQualifiedInterface) {
+    auto dir = projTempDir();
+    writeProjFile(dir, "shape_lib.aura", "pub interface Shape { area() -> int }\n");
+    std::string entry = writeProjFile(dir, "main.aura",
+        "import \"shape_lib.aura\" as lib\n"
+        "type LSq = { s: int }\n"
+        "fun (self LSq impl lib.Shape) area() -> int { return self.s }\n"
+        "fun areaOf(v: <T>) -> int where { T impl lib.Shape } { return v.area() }\n"
+        "fun main(io: Io) {\n"
+        "    let sq: LSq = { s = 7 };\n"
+        "    let n = areaOf(sq)\n"
+        "}\n");
+    DiagnosticEngine diag;
+    const bool ok = analyzeFile(entry, diag);
+    std::filesystem::remove_all(dir);
+    EXPECT_TRUE(ok);
+    EXPECT_NO_SEMA_ERRORS(diag);
+}
+
+TEST(SemaImportProjection, WhereBoundMethodUnannotatedLet) {
+    // 无标注 `let a = v.area()`：a 被推断为 int（接口方法返回类型），能赋给 int 标注
+    auto dir = projTempDir();
+    std::string entry = writeProjFile(dir, "main.aura",
+        "interface Shape { area() -> int }\n"
+        "type LSq = { s: int }\n"
+        "fun (self LSq impl Shape) area() -> int { return self.s }\n"
+        "fun twice(v: <T>) -> int where { T impl Shape } {\n"
+        "    let a = v.area();\n"
+        "    let b: int = a;\n"
+        "    return a + b\n"
+        "}\n"
+        "fun main(io: Io) {\n"
+        "    let sq: LSq = { s = 3 };\n"
+        "    let n = twice(sq)\n"
+        "}\n");
+    DiagnosticEngine diag;
+    const bool ok = analyzeFile(entry, diag);
+    std::filesystem::remove_all(dir);
+    EXPECT_TRUE(ok);
+    EXPECT_NO_SEMA_ERRORS(diag);
+}
+
+TEST(SemaImportProjection, WhereBoundMethodPack) {
+    // Pack 界 `T: {impl Shape, impl Named}`：两接口的方法都能按界推断返回类型
+    auto dir = projTempDir();
+    std::string entry = writeProjFile(dir, "main.aura",
+        "interface Shape { area() -> int }\n"
+        "interface Named { name() -> string }\n"
+        "type Pt = { x: int }\n"
+        "fun (self Pt impl Shape) area() -> int { return self.x }\n"
+        "fun (self Pt impl Named) name() -> string { return \"p\" }\n"
+        "fun useBoth(v: <T>) -> int where { T: {impl Shape, impl Named} } {\n"
+        "    let a = v.area();\n"
+        "    let n = v.name();\n"
+        "    return a\n"
+        "}\n"
+        "fun main(io: Io) {\n"
+        "    let p: Pt = { x = 5 };\n"
+        "    let r = useBoth(p)\n"
+        "}\n");
+    DiagnosticEngine diag;
+    const bool ok = analyzeFile(entry, diag);
+    std::filesystem::remove_all(dir);
+    EXPECT_TRUE(ok);
+    EXPECT_NO_SEMA_ERRORS(diag);
+}
+
+TEST(SemaImportProjection, WhereBoundMethodArgMismatch) {
+    // 实参面：接口方法形参 string 收到 int ⇒ 与接口接收者分支同文案的可赋值报错
+    auto dir = projTempDir();
+    std::string entry = writeProjFile(dir, "main.aura",
+        "interface Taker { take(s: string) -> int }\n"
+        "type Pt = { x: int }\n"
+        "fun (self Pt impl Taker) take(s: string) -> int { return self.x }\n"
+        "fun bad(v: <T>) -> int where { T impl Taker } { return v.take(5) }\n"
+        "fun main(io: Io) {\n"
+        "    let p: Pt = { x = 1 };\n"
+        "    let r = bad(p)\n"
+        "}\n");
+    DiagnosticEngine diag;
+    const bool ok = analyzeFile(entry, diag);
+    std::filesystem::remove_all(dir);
+    EXPECT_FALSE(ok);
+    EXPECT_SEMA_DIAG(diag, "argument type mismatch: expected 'string', got 'int'");
+}
+
+TEST(SemaImportProjection, WhereBoundMethodGenericInterfaceArgs) {
+    // 带类型实参的接口界 `T impl Conv<int>` / `T impl Boxer<int>`：接口形参按
+    //   bound.implArgs 代入 ⇒ 返回类型/形参期望正确（若未代入，`return v.get()` 的
+    //   未绑定 T 会被 isAssignable 按 return type mismatch 拒掉）。
+    auto dir = projTempDir();
+    std::string entry = writeProjFile(dir, "main.aura",
+        "interface Conv<T> { conv(v: T) -> int }\n"
+        "interface Boxer<T> { get() -> T }\n"
+        "type Pt = { x: int }\n"
+        "fun (self Pt impl Conv<int>) conv(v: int) -> int { return self.x + v }\n"
+        "fun (self Pt impl Boxer<int>) get() -> int { return self.x }\n"
+        "fun useConv(v: <T>, o: int) -> int where { T impl Conv<int> } { return v.conv(o) }\n"
+        "fun useBox(v: <T>) -> int where { T impl Boxer<int> } { return v.get() }\n"
+        "fun main(io: Io) {\n"
+        "    let p: Pt = { x = 5 };\n"
+        "    let a = useConv(p, 2);\n"
+        "    let b = useBox(p)\n"
+        "}\n");
+    DiagnosticEngine diag;
+    const bool ok = analyzeFile(entry, diag);
+    std::filesystem::remove_all(dir);
+    EXPECT_TRUE(ok);
+    EXPECT_NO_SEMA_ERRORS(diag);
+}
+
+TEST(SemaImportProjection, WhereBoundMethodGenericInterfaceArgMismatch) {
+    // 带类型实参的接口界 + 实参不匹配：`v.conv("x")` 期望代入后的 int
+    auto dir = projTempDir();
+    std::string entry = writeProjFile(dir, "main.aura",
+        "interface Conv<T> { conv(v: T) -> int }\n"
+        "type Pt = { x: int }\n"
+        "fun (self Pt impl Conv<int>) conv(v: int) -> int { return self.x + v }\n"
+        "fun bad(v: <T>) -> int where { T impl Conv<int> } { return v.conv(\"x\") }\n"
+        "fun main(io: Io) {\n"
+        "    let p: Pt = { x = 1 };\n"
+        "    let r = bad(p)\n"
+        "}\n");
+    DiagnosticEngine diag;
+    const bool ok = analyzeFile(entry, diag);
+    std::filesystem::remove_all(dir);
+    EXPECT_FALSE(ok);
+    EXPECT_SEMA_DIAG(diag, "argument type mismatch: expected 'int', got 'string'");
+}
