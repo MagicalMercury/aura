@@ -1,0 +1,57 @@
+#pragma once
+#include "CrossModuleContext.h"
+#include <optional>
+#include <string>
+#include <string_view>
+#include <vector>
+
+namespace Aura {
+struct ASTNode;
+}
+namespace Aura::meta {
+
+class ModuleView {
+public:
+    ModuleView(const CrossModuleContext& ctx, std::string selfPath);
+
+    const ModuleSummary& self() const;            // 必须存在（Sema 成功后才会进 CodeGen）
+    const ModuleEntry& selfEntry() const;
+    const std::string& selfPath() const { return selfPath_; }
+    const std::vector<ImportEdge>& imports() const { return selfEntry().imports; }
+
+    // 解析 / 可见性 / 拼写（固定 fromPath = selfPath_）
+    std::optional<CrossModuleContext::Resolved> resolve(
+        std::string_view name,
+        CrossModuleContext::Space space = CrossModuleContext::Space::Any) const;
+    std::optional<SymbolKey> resolveTypeName(std::string_view typeName) const;
+    bool visible(const SymbolKey& key, bool comptime = false) const;
+    bool visibleMethod(const std::string& ownerPath, const SymbolKey& recv,
+                       const std::string& method) const;
+    std::string cppName(const SymbolKey& key) const;
+    const ModuleSummary* summaryOf(const SymbolKey& key) const;
+
+    // 类型化查询（本地/导入/别名限定/裸名统一入口）
+    const TypeFact* typeFact(std::string_view name) const;
+    const FuncFact* funcFact(std::string_view name) const;
+    bool isKnownTypeName(std::string_view name) const;   // A6 伪模板判据
+    const MethodFact* method(std::string_view recvSpelling,
+                             const std::string& methodName) const;
+    const MethodFact* ctor(std::string_view typeSpelling) const;   // 构造器（isConstructor）
+    std::vector<const ASTNode*> defaultsOfFunc(std::string_view callee) const;
+    std::vector<const ASTNode*> defaultsOfCtor(std::string_view callee) const;
+    std::vector<const ASTNode*> defaultsOfMethod(std::string_view recvSpelling,
+                                                 const std::string& methodName) const;
+    bool isCoroutineFunc(std::string_view callee) const;
+    bool isCoroutineMethod(std::string_view recvSpelling,
+                           const std::string& methodName) const;
+
+    // 适配器（A2/A5）：委托 ctx.adapterOwner（唯一模块）+ 名字拼装
+    const ModuleSummary* adapterOwner(const SymbolKey& rec, const SymbolKey& iface) const;
+    bool adapterOwnedHere(const SymbolKey& rec, const SymbolKey& iface) const;
+    std::string adapterCppName(const SymbolKey& rec, const SymbolKey& iface,
+                               const std::string& method, bool wantImpl) const;
+private:
+    const CrossModuleContext* ctx_;
+    std::string selfPath_;
+};
+} // namespace Aura::meta

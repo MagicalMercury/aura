@@ -1,6 +1,7 @@
 #include <algorithm>
 
 #include "CodeGen.h"
+#include "../Metadata/AuraNames.h"
 #include "../Sema/BuiltinRegistry.h"
 #include "../Sema/SemType.h"
 #include <cctype>
@@ -49,19 +50,7 @@ std::string formatDoubleShortest(double val) {
 // feature-18 P2：提升为成员（供 StmtControl 使用）
 // ============================================================
 std::string CodeGenerator::escapeStringLiteral(const std::string& s) {
-    std::string out;
-    out.reserve(s.size() + 8);
-    for (char c : s) {
-        switch (c) {
-            case '"':  out += "\\\""; break;
-            case '\\': out += "\\\\"; break;
-            case '\n': out += "\\n"; break;
-            case '\t': out += "\\t"; break;
-            case '\r': out += "\\r"; break;
-            default:   out += c;
-        }
-    }
-    return out;
+    return meta::AuraNames::escapeStringLiteral(s);
 }
 
 // ============================================================

@@ -101,7 +101,7 @@ target_compile_definitions(aura_test_core PRIVATE
 #   aura_tests_<cat>  : 单类别 exe（只编/链接该类）
 #   aura_tests        : 兼容总入口（链接全部 OBJECT，不重复编译测试源）
 # ============================================================
-set(AURA_TEST_CATEGORIES rt lexer parser ast sema codegen diag module compile_time integration)
+set(AURA_TEST_CATEGORIES rt lexer parser ast sema codegen diag metadata module compile_time integration)
 set(AURA_TEST_OBJECTS "")
 
 function(aura_add_test_exe name)
