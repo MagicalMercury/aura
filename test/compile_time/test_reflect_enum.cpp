@@ -137,8 +137,9 @@ MetaGenOut genWithMeta(const std::string& src, const std::string& sourcePath) {
     cfg.metaMode = CodeGenConfig::MetaMode::Inline;
     cfg.reflectUsed = true;
     CodeGenerator cg(diag);
-    out.unit = cg.generate(*prog, "main", {}, "", cfg, {}, {}, sourcePath,
-                           MetadataSink::collect(collector));
+    // feature-24 批 4：GenerateOptions + 单文件 self summary（统一 helper）
+    out.unit = generateSingleFile(sema, *prog, cg, diag, "main", {}, "", cfg, sourcePath,
+                                  MetadataSink::collect(collector));
     out.ok = !diag.hasErrors();
     return out;
 }

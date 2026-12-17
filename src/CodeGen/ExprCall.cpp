@@ -844,16 +844,12 @@ std::string CodeGenerator::genCallExpr(const CallExpr& e, bool isCoroutine,
     //   ⇒ 导入函数少参调用 ⇒ g++ `too few arguments`。别名 import 的 `lib.fn(...)` 走
     //   ExprMethodCall + crossDefaults_（已有）。只认归属经 importedSymbolNs 确认的模块
     //   （与调用点 callee 限定的归属判定同源）。
-    auto importedFnParams = [this, &calleeName]() -> const std::vector<SymParam>* {
-        if (calleeName.empty()) return nullptr;
-        for (const auto& imp : imports_) {
-            if (imp.isBuiltin || !imp.alias.empty() || !imp.exports) continue;
-            auto fIt = imp.exports->funcs.find(calleeName);
-            if (fIt == imp.exports->funcs.end()) continue;
-            if (importedSymbolNs(calleeName) != imp.nsName) continue;
-            return &fIt->second.params;
-        }
-        return nullptr;
+    // feature-24 批 4：改从 ModuleView/导入 summary 取默认值（旧 exports->funcs 的
+    //   params[k].defaultExpr）；仍只认归属经 importedSymbolNs 确认的非别名导入函数。
+    auto importedFnDefaults = [this, &calleeName]() -> std::vector<const ASTNode*> {
+        if (calleeName.empty()) return {};
+        if (importedSymbolNs(calleeName).empty()) return {};
+        return env_.defaultsOfFunc(calleeName);
     };
 
     // C5.1/C5.3: 同模块函数 / ctor 默认参数补齐（调用点补实参，支持任意表达式）
@@ -891,14 +887,13 @@ std::string CodeGenerator::genCallExpr(const CallExpr& e, bool isCoroutine,
             argExprs.push_back(genExpr(*fit->second[k], isCoroutine, c));
         }
         if (!materialized.empty()) defaultArgMaterializedTypes_ = savedMat;
-    } else if (const auto* ip = importedFnParams()) {
-        // 批 C（C4，2026-12-14）：**跨模块导入函数默认参数**——从导出表
-        //   `params[k].defaultExpr`（clone 的 AST，类型已 qualify）生成补参。
-        //   默认值里的名字（如 `= mk()`）由 genIdentifier/callee 的 importedSymbolNs
-        //   限定到依赖模块（`aura_mod_lib::mk()`）；字面量直接生成。
-        for (size_t k = e.args.size(); k < ip->size(); ++k)
-            if ((*ip)[k].defaultExpr)
-                argExprs.push_back(genExpr(*(*ip)[k].defaultExpr, isCoroutine, c));
+    } else if (const auto ip = importedFnDefaults(); !ip.empty()) {
+        // 批 C（C4，2026-12-14）：**跨模块导入函数默认参数**——从 summary 的
+        //   `params[k].defaultExpr` 生成补参。默认值里的名字（如 `= mk()`）由
+        //   genIdentifier/callee 的 importedSymbolNs 限定到依赖模块；字面量直接生成。
+        for (size_t k = e.args.size(); k < ip.size(); ++k)
+            if (ip[k])
+                argExprs.push_back(genExpr(*ip[k], isCoroutine, c));
     }
 
     // feature-06（B3a）：函数值调用判别——CallableObj 值须经 __invoke 槽接线
@@ -1117,7 +1112,7 @@ std::string CodeGenerator::genCallExpr(const CallExpr& e, bool isCoroutine,
             } else {
                 if (auto fit = fnDefaultArgs_.find(calleeName); fit != fnDefaultArgs_.end() && fit->second[i])
                     ty = fit->second[i]->inferredType;
-                else if (i >= e.args.size() && importedFnParams()) {
+                else if (i >= e.args.size() && !importedFnDefaults().empty()) {
                     // 批 C（C4，2026-12-14）：跨模块导入默认实参——clone 的 AST **不复制
                     //   inferredType**（ASTNode::clone 手写、不设该字段）⇒ 取不到类型；
                     //   保守按「堆」根化（isHeapSemType 的「未知一律判堆」口径）。

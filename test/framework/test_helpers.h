@@ -17,6 +17,7 @@
 #include "Module/ModuleManager.h"
 #include "Diag/DiagnosticEngine.h"
 #include "Metadata/CrossModuleContext.h"   // feature-24 批 3：Sema 导入投影驱动
+#include "module_graph.h"                  // feature-24 批 4：统一多模块/单文件 CodeGen 驱动
 
 #include <algorithm>
 #include <map>
@@ -135,155 +136,20 @@ inline Aura::CompileUnit compileSource(
     (void)sema.analyze(*program);
     if (diag.hasErrors()) return unit;
     Aura::CodeGenerator cg(diag);
-    // 🔴 **显式声明「本框架默认不收集元数据」**（2026-10-02 主 Agent，见 change.md §11.11）：
-    //    原先只写 5 个实参、靠末位默认值 ⇒ `metaCollector == nullptr`。而 feature-18 P4a 的
-    //    `emitEntryFrame` 当时**无条件**查 `frameSeqOf_` 并硬报错 ⇒ **411 个走本函数的用例
-    //    全部转红**（另有 5 个在 test_codegen_concurrency_gc.cpp 直调 `generate` 的 7 参形态）。
-    //    ⇒ 现在把 8 个可选参数**全部显式列出**，其中 `nullptr` = 「本框架这趟不收集元数据」
-    //      —— 这是**合法模式**（不发射元数据表 ⇒ 不注入帧/行号，产物与 feature-17 逐字一致），
-    //      由 `CodeGenFrame.NoCollectorProducesNoInjection` 用例显式断言。
-    //    ⚠️ 若将来需要本框架也收集元数据，改这里的 `nullptr` 为 `&collector` 即可（单点）。
+    // 🔴 **显式声明「本框架默认不收集元数据」**（`NullMetadata`，强类型表态；见 change.md §11.11）：
+    //    不发射元数据表 ⇒ 不注入帧/行号，产物与 feature-17 一致；
+    //    由 `CodeGenFrame.NoCollector*` 用例显式断言。
     // ---- feature-15 S9-C7：组位（G1..G5）与旧轨均已删除，帧根表是**唯一**根载体 ----
-    //   本框架不再需要「按组置位」的双轨参数：`CodeGenConfig::frameRoots` 恒为 true，
-    //   故 cfg 直接透传即可（保留拷贝是为了未来可能的就地覆盖点，语义与透传等价）。
+    // feature-24 批 4：单文件也走 GenerateOptions + self summary（generateSingleFile helper）。
     Aura::CodeGenConfig effectiveCfg = cfg;
-    return cg.generate(*program, moduleName, /*imports=*/{}, /*nsName=*/"", effectiveCfg,
-                       /*crossDefaults=*/{}, /*crossParamSemTypes=*/{},
-                       /*sourcePath=*/"", /*metaCollector=*/Aura::NullMetadata);
+    return generateSingleFile(sema, *program, cg, diag, moduleName, {}, "", effectiveCfg,
+                              /*sourcePath=*/"", Aura::NullMetadata);
 }
 
 // ============================================================
-// 多文件模块分析：按拓扑层分析所有模块
-// 与 main.cpp compileMultiFile 的 Sema 流程一致（feature-24 批 3 起）：
-//   · 构造 CrossModuleContext（entries 按层序×同层路径字典序，imports/source 同 main）；
-//   · 每模块 setCrossModule(&xmod, sourcePath) → analyze() 内 installImports() 投影；
-//   · A15 状态机：依赖失败/跳过 → Skipped + 单条 `dependency '<x>' failed to analyze`；
-//     失败模块不 publish；后续层全部 Skipped；有失败即返回 false；
-//   · 成功模块仍 `mod->exports = extractExports()`（给批 4 前的旧 CodeGen 消费）。
-// 返回 false = 有错误（含循环依赖）
+// feature-24 批 4：`initXmodForModules` / `analyzeModuleGraph` 已统一搬迁到
+//   `framework/module_graph.h`（本文件已 include）；`analyzeFile` 仍走统一驱动。
 // ============================================================
-// 按 mgr 当前模块图构造 CrossModuleContext（main.cpp 的 entries 填充同口径；
-// 供 analyzeModuleGraph 与各 codegen 测试的本地 Sema 驱动复用）。
-inline void initXmodForModules(Aura::ModuleManager& mgr,
-                               Aura::meta::CrossModuleContext& xmod) {
-    auto layers = mgr.topologicalLayers();
-    std::vector<Aura::meta::ModuleEntry> entries;
-    uint32_t order = 0;
-    for (auto& layer : layers) {
-        std::vector<Aura::ModuleInfo*> sorted;
-        for (auto* mod : layer)
-            if (mod && !mod->isBuiltin && mod->ast) sorted.push_back(mod);
-        std::sort(sorted.begin(), sorted.end(),
-                  [](const Aura::ModuleInfo* a, const Aura::ModuleInfo* b) {
-                      return a->sourcePath < b->sourcePath;
-                  });
-        for (auto* mod : sorted) {
-            Aura::meta::ModuleEntry e;
-            e.id.path = mod->sourcePath;
-            e.id.moduleName = mod->moduleName;
-            e.id.nsName = mod->nsName;
-            e.id.order = order++;
-            for (const auto& imp : mod->imports) {
-                Aura::meta::ImportEdge ie;
-                ie.alias = imp.alias;
-                ie.isBuiltin = imp.isBuiltin;
-                if (imp.isBuiltin) {
-                    ie.builtinName = imp.path;
-                } else {
-                    ie.targetPath = imp.path;
-                    auto it = mgr.modules().find(imp.path);
-                    if (it != mgr.modules().end()) {
-                        ie.nsName = it->second.nsName;
-                        ie.moduleName = it->second.moduleName;
-                    }
-                }
-                e.imports.push_back(std::move(ie));
-            }
-            e.source = Aura::readFile(mod->sourcePath);
-            entries.push_back(std::move(e));
-        }
-    }
-    xmod.buildDecls(std::move(entries));
-}
-
-inline bool analyzeModuleGraph(Aura::ModuleManager& mgr,
-                               Aura::DiagnosticEngine& diag,
-                               Aura::meta::CrossModuleContext* outXmod = nullptr) {
-    if (mgr.hasCycle()) return false;
-    auto layers = mgr.topologicalLayers();
-    Aura::meta::CrossModuleContext xmod;
-    initXmodForModules(mgr, xmod);
-
-    std::map<std::string, std::unique_ptr<Aura::DiagnosticEngine>> moduleDiags;
-    std::map<std::string, std::unique_ptr<Aura::SemAnalyzer>> moduleSemas;
-    enum class State { Pending, Ok, Failed, Skipped };
-    std::map<std::string, State> state;
-
-    for (auto& layer : layers) {
-        std::vector<Aura::ModuleInfo*> tasks;
-        for (auto* mod : layer) {
-            if (!mod || mod->isBuiltin || !mod->ast) continue;
-            tasks.push_back(mod);
-            auto modDiag = std::make_unique<Aura::DiagnosticEngine>();
-            modDiag->setSourceView(Aura::readFile(mod->sourcePath));
-            modDiag->setFileName(mod->sourcePath);
-            moduleDiags[mod->sourcePath] = std::move(modDiag);
-        }
-        // A15（批 3.5 裁定 ③ 尽力模式）：只有直接依赖 Failed/Skipped 的模块才跳过（各一条
-        //   dependency 诊断）；没有坏直接依赖的模块即使他人失败也照常 Sema（不全局短路）。
-        std::vector<Aura::ModuleInfo*> runTasks;
-        for (auto* mod : tasks) {
-            const std::string& p = mod->sourcePath;
-            std::string badDep;
-            for (const auto& depPath : mod->deps) {
-                auto st = state.find(depPath);
-                if (st != state.end()
-                    && (st->second == State::Failed || st->second == State::Skipped)) {
-                    badDep = depPath;
-                    break;
-                }
-            }
-            if (!badDep.empty()) {
-                state[p] = State::Skipped;
-                std::string depName = badDep;
-                if (auto* dm = mgr.moduleAt(badDep)) depName = dm->moduleName;
-                moduleDiags[p]->error(0, 0,
-                    "dependency '" + depName + "' failed to analyze");
-                continue;
-            }
-            state[p] = State::Pending;
-            runTasks.push_back(mod);
-        }
-        for (auto* mod : runTasks) {
-            auto sema = std::make_unique<Aura::SemAnalyzer>(*moduleDiags[mod->sourcePath]);
-            sema->setCrossModule(&xmod, mod->sourcePath);
-            const bool ok = sema->analyze(*mod->ast);
-            if (ok) {
-                mod->exports = sema->extractExports();
-                auto summary = sema->buildSummary(*mod->ast);
-                if (!summary || !xmod.publish(std::move(summary))) {
-                    moduleDiags[mod->sourcePath]->error(0, 0,
-                        "internal error: failed to publish module summary for '"
-                        + mod->sourcePath + "'");
-                }
-            }
-            moduleSemas[mod->sourcePath] = std::move(sema);
-        }
-        for (auto* mod : tasks) {
-            const std::string& p = mod->sourcePath;
-            if (state[p] == State::Pending) {
-                if (moduleDiags[p]->hasErrors()) {
-                    state[p] = State::Failed;
-                } else {
-                    state[p] = State::Ok;
-                }
-            }
-        }
-        for (auto* mod : tasks) diag.mergeFrom(*moduleDiags[mod->sourcePath]);
-    }
-    if (outXmod) *outXmod = std::move(xmod);
-    return !diag.hasErrors();
-}
 
 // 分析一个 .aura 文件（含用户模块 import 依赖，递归加载）
 inline bool analyzeFile(const std::string& path, Aura::DiagnosticEngine& diag) {

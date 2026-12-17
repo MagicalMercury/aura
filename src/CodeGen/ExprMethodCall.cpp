@@ -704,12 +704,13 @@ std::string CodeGenerator::genMethodCall(const MethodCallExpr& e, bool isCorouti
     std::vector<std::pair<size_t, std::string>> nsFuncIfaceParams;
     if (isNs && miIt == methodInterfaceParams_.end()) {
         if (auto* nsId = dynamic_cast<const Identifier*>(e.object.get())) {
-            for (const auto& imp : imports_) {
-                if (imp.isBuiltin || !imp.exports || imp.alias != nsId->name) continue;
-                if (const auto fIt = imp.exports->funcIfaceParams.find(e.method);
-                    fIt != imp.exports->funcIfaceParams.end())
-                    nsFuncIfaceParams = fIt->second;
-                break;
+            // feature-24 批 4：别名调用的跨模块函数接口形参表 —— 改查 ModuleView 的函数事实
+            //   （等价旧 exports->funcIfaceParams 的导出侧 ifaceSpelling）。
+            const meta::FuncFact* ff = env_.funcFact(nsId->name + "." + e.method);
+            if (ff) {
+                for (size_t pi = 0; pi < ff->sig.params.size(); ++pi)
+                    if (!ff->sig.params[pi].ifaceSpelling.empty())
+                        nsFuncIfaceParams.emplace_back(pi, ff->sig.params[pi].ifaceSpelling);
             }
         }
     }

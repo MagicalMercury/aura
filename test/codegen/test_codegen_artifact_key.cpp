@@ -52,8 +52,9 @@ TEST(CodeGenArtifactKey, DependencyIncludeUsesArtifactKey) {
 
     Aura::CodeGenerator cg(diag);
     Aura::CodeGenConfig cfg; cfg.setConfig(sema);
-    auto unit = cg.generate(*program, "main", {ci}, std::string(), cfg, {}, {},
-                            "", Aura::NullMetadata);
+    // feature-24 批 4：GenerateOptions + 单文件 self summary（统一 helper）
+    auto unit = generateSingleFile(sema, *program, cg, diag, "main", {ci}, std::string(),
+                                   cfg, "", Aura::NullMetadata);
 
     EXPECT_CONTAINS(unit.header, "#include \"a_util.aura.h\"");       // 用身份键
     EXPECT_NOT_CONTAINS(unit.header, "#include \"util.aura.h\"");     // 不得回落裸 stem

@@ -109,45 +109,11 @@ void CodeGenerator::genFunDecl(std::ostream& h, std::ostream& cpp,
     //   无 Guard：c 显式传给 genBlock/genStmt。
 
     // 注册回调类型参数（必须在 declarationsOnly return 之前，确保其他函数闭包体可见）
-    fnInterfaceParams_.erase(decl.name);
     fnCallbackParams_.erase(decl.name);
-    // G1：注册函数形参 C++ 类型名（供 genCallExpr 的 Optional/Union 形参装箱判定）。
-    // 同样必须在 declarationsOnly return 之前注册（调用点可能先于定义生成）。
-    // 与 funSignature/mapParamType 同源（mapType），前缀判定只认 Optional/Variant，
-    // 泛型形参 T（mapType → "T"）与普通 record/list 形参均不命中、不装箱。
-    {
-        std::vector<std::string> ptys;
-        ptys.reserve(decl.params.size());
-        for (auto& p : decl.params)
-            ptys.push_back(p.type ? mapType(*p.type) : "");
-        fnParamCppTypes_[decl.name] = std::move(ptys);
-    }
-    // M3：注册函数形参类型表达式列表（供调用点补默认参数闭包时推导泛型绑定）。
-    // 与 fnParamCppTypes_ 同机制在 A 遍注册（调用点可能先于定义生成）。
-    {
-        std::vector<const TypeExpr*> ptes;
-        ptes.reserve(decl.params.size());
-        for (auto& p : decl.params)
-            ptes.push_back(p.type.get());
-        fnParamTypeExprs_[decl.name] = std::move(ptes);
-    }
+    // feature-24 批 4：fnInterfaceParams_ / fnParamCppTypes_ / fnParamTypeExprs_ /
+    //   fnDefaultArgs_ / gcUClosureReturningFns_ / aliasRetTransparentFns_ 的注册已收敛到
+    //   CgModuleEnv::initFromSummary（唯一派生点）——此处只保留生成期状态 fnCallbackParams_。
     for (size_t i = 0; i < decl.params.size(); ++i) {
-        if (auto* nt = decl.params[i].type
-                ? dynamic_cast<const NamedType*>(decl.params[i].type.get())
-                : nullptr) {
-            // #8：fnInterfaceParams_ 注册同时纳入内置接口（interfaces.aurai：
-            // Stringer / Comparable / Iterator）。interfaceNames_ 仅收集用户接口
-            // （CodeGen.cpp:91），内置接口作函数形参时不注册 → 调用点实参
-            // record→view 不接线 → 直赋 record 指针编译失败。此放开使
-            // f(u: Stringer) / f(q: Comparable<Point>) / f(fib: Iterator<int>)
-            // 均生成 gcConstruct<适配器> + ::view。
-            bool builtinIface = false;
-            for (auto& ai : BuiltinRegistry::get().auraiInterfaces())
-                if (ai->name == nt->name) { builtinIface = true; break; }
-            if (interfaceNames_.contains(nt->name) || builtinIface) {
-                fnInterfaceParams_[decl.name].emplace_back(i, nt->name);
-            }
-        }
         // 仅当函数本身是模板时，才注册回调包装（需要模板参数 T, U 在作用域内）
         if (!tparams.empty() && decl.params[i].type) {
             if (auto* ft = dynamic_cast<const FunctionType*>(decl.params[i].type.get())) {
@@ -168,15 +134,8 @@ void CodeGenerator::genFunDecl(std::ostream& h, std::ostream& cpp,
         }
     }
 
-    // C5.1: 收集函数默认参数表（调用点补实参用；长度 = 形参总数，无默认值为 nullptr）
-    // 必须在 declarationsOnly（A 遍）收集：调用点函数可能先于定义生成（如 main 在前）
-    {
-        std::vector<const ASTNode*> defaults(decl.params.size(), nullptr);
-        bool any = false;
-        for (size_t i = 0; i < decl.params.size(); ++i)
-            if (decl.params[i].defaultExpr) { defaults[i] = decl.params[i].defaultExpr.get(); any = true; }
-        if (any) fnDefaultArgs_[decl.name] = std::move(defaults);
-    }
+    // feature-24 批 4：fnDefaultArgs_ 改由 CgModuleEnv::initFromSummary 从 summary 派生
+    //   （ParamFact::defaultExpr），此处不再从 AST 注册。
 
     // declarationsOnly 模式：仅输出前向声明
     if (declarationsOnly) {
@@ -439,16 +398,10 @@ std::string CodeGenerator::funSignature(const FunDecl& decl,
 
     // feature-12 批次 1（缺陷 B 修复）：签名降 auto 的函数按「函数体是否 return
     // 闭包字面量」再分类——这是区分 F 产物（__GcUClosure_N<...>*）与形参透传
-    // （CallableObj 指针）的唯一可靠依据。登记时机在此（第三遍 A，全部声明），
-    // 早于 B 遍所有函数体生成 → 查询点零顺序依赖。
-    //   ⚠️ 实测反例：`fun pick(f: Transform<T>) -> Transform<T> { return f }`
-    //   签名同为 auto，但体内无 FunExpr → 产物为裸 `return f;`（非 F）。
-    if (isGenClosureRet && decl.body) {
-        if (bodyReturnsFunExpr(decl.body.get()))
-            gcUClosureReturningFns_.insert(decl.name);
-        else
-            aliasRetTransparentFns_.insert(decl.name);
-    }
+    // （CallableObj 指针）的唯一可靠依据。
+    // feature-24 批 4：`gcUClosureReturningFns_` / `aliasRetTransparentFns_` 的登记已收敛到
+    //   CgModuleEnv::initFromSummary（summary FuncFact::closureReturn，TypeFacts 分类）；
+    //   本处只保留 isGenClosureRet → returns auto 的签名处理。
 
     // feature-15 S1：返回上下文写入调用方的 ctx（不再直接写成员）
     fillReturnCtx(decl.returnType.get(), retType, outCtx);
@@ -504,62 +457,10 @@ void CodeGenerator::genMethodDecl(std::ostream& h, std::ostream& cpp,
     //   与 genFunDecl 同一机制（RAII）。构造器没有 where 约束 ⇒ 一致地设为 nullptr。
     DeclWhereScope whereScope(*this, decl.where.get());
 
-    // C5.3: 收集方法默认参数表（调用点补实参用；键 = ReceiverType 或 ReceiverType.methodName）
-    // 必须在 declarationsOnly（A 遍）收集：调用点函数可能先于方法定义生成（如 main 在前）
-    {
-        std::vector<const ASTNode*> defaults(decl.params.size(), nullptr);
-        bool any = false;
-        for (size_t i = 0; i < decl.params.size(); ++i)
-            if (decl.params[i].defaultExpr) { defaults[i] = decl.params[i].defaultExpr.get(); any = true; }
-        if (any) methodDefaultArgs_[decl.isConstructor
-            ? decl.receiverType                                   // ctor 键 = "ReceiverType"
-            : decl.receiverType + "." + decl.name] = std::move(defaults);
-    }
-    // G1：注册方法/构造形参 C++ 类型名（供 genMethodCall / genCallExpr isCtor 的
-    // Optional/Union 形参装箱）。构造函数键 = receiverType（genCallExpr isCtor 的
-    // calleeName = 记录名）；方法键 = "ReceiverType.methodName"。必须在 A 遍注册。
-    {
-        std::vector<std::string> ptys;
-        ptys.reserve(decl.params.size());
-        for (auto& p : decl.params)
-            ptys.push_back(p.type ? mapType(*p.type) : "");
-        if (decl.isConstructor)
-            fnParamCppTypes_[decl.receiverType] = std::move(ptys);
-        else
-            methodParamCppTypes_[decl.receiverType + "." + decl.name] = std::move(ptys);
-    }
-    // bug-18：注册 ctor 模板参数名（receiverTypeArgs，声明顺序），供调用点
-    // instantiateCtorParamCpp 替换形参 C++ 类型中的裸泛型名（Optional<T> 的 T）为
-    // 具体类型实参。与 fnParamCppTypes_ 同机制在 A 遍注册。
-    if (decl.isConstructor)
-        ctorTemplateParams_[decl.receiverType] = decl.receiverTypeArgs;
-    // G3：注册方法接口参数（键 = "ReceiverType.methodName"，与 methodParamCppTypes_
-    // 同键机制；record 方法实参 record 直传接口视图形参 → genMethodCall 做
-    // record→view）。构造函数注册进 fnInterfaceParams_[receiverType]（genCallExpr
-    // isCtor 分支 calleeName = 记录名，L924 查表即命中，构造实参同样 record→view）。
-    // 注册条件与 genFunDecl（#8）一致：用户接口（interfaceNames_）+ 内置接口
-    // （Stringer/Comparable/Iterator，auraiInterfaces）。必须在 A 遍注册。
-    {
-        auto regIface = [&](std::map<std::string, std::vector<std::pair<size_t, std::string>>>& tbl,
-                            const std::string& key) {
-            tbl.erase(key);
-            for (size_t i = 0; i < decl.params.size(); ++i) {
-                auto* nt = decl.params[i].type
-                    ? dynamic_cast<const NamedType*>(decl.params[i].type.get())
-                    : nullptr;
-                if (!nt) continue;
-                bool builtinIface = false;
-                for (auto& ai : BuiltinRegistry::get().auraiInterfaces())
-                    if (ai->name == nt->name) { builtinIface = true; break; }
-                if (interfaceNames_.contains(nt->name) || builtinIface)
-                    tbl[key].emplace_back(i, nt->name);
-            }
-        };
-        if (decl.isConstructor)
-            regIface(fnInterfaceParams_, decl.receiverType);
-        else
-            regIface(methodInterfaceParams_, decl.receiverType + "." + decl.name);
-    }
+    // feature-24 批 4：methodDefaultArgs_ / fnParamCppTypes_（构造器）/
+    //   methodParamCppTypes_ / ctorTemplateParams_ / fnInterfaceParams_ / methodInterfaceParams_
+    //   的全部注册已收敛到 CgModuleEnv::initFromSummary（唯一派生点）；此处只保留
+    //   生成期状态（fnCallbackParams_ / methodCallbackParams_）。
     // bug-07：方法 FunctionType 形参回调注册（仿函数侧 fnCallbackParams_ 先例）。
     // 仅模板方法 + 参数 FunctionType 含"非 receiver 泛型名"（方法自身裸泛型 U）才注册。
     // receiver 泛型区分信号：T ∈ receiverTypeArgs（如 Box<T>::useCb(v:T, cb:fun(T)->T)）

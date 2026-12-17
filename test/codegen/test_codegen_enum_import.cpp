@@ -51,77 +51,8 @@ std::string writeEnumImportAura(const std::string& dir, const std::string& name,
     return path;
 }
 
-// 多文件 Sema（按拓扑层注入依赖 exports，与 analyzeModuleGraph 同口径）
-//   + 逐模块 CodeGen（与 main.cpp runCgModule 同口径）→ sourcePath → CompileUnit
-std::map<std::string, Aura::CompileUnit>
-compileModuleGraph(const std::string& entry, Aura::DiagnosticEngine& diag) {
-    std::map<std::string, Aura::CompileUnit> units;
-    Aura::ModuleManager mgr(diag);
-    mgr.loadBuiltinAurai();
-    if (!mgr.loadAll(entry)) return units;
-    if (mgr.hasCycle()) return units;
-    auto layers = mgr.topologicalLayers();
-    Aura::meta::CrossModuleContext xmod;
-    aura_test::initXmodForModules(mgr, xmod);
-
-    std::map<std::string, std::unique_ptr<Aura::DiagnosticEngine>> diags;
-    std::map<std::string, std::unique_ptr<Aura::SemAnalyzer>> semas;
-    for (auto& layer : layers) {
-        std::vector<Aura::ModuleInfo*> tasks;
-        for (auto* mod : layer) {
-            if (mod->isBuiltin || !mod->ast) continue;
-            tasks.push_back(mod);
-            auto d = std::make_unique<Aura::DiagnosticEngine>();
-            d->setSourceView(Aura::readFile(mod->sourcePath));
-            d->setFileName(mod->sourcePath);
-            diags[mod->sourcePath] = std::move(d);
-        }
-        for (auto* mod : tasks) {
-            auto sema = std::make_unique<Aura::SemAnalyzer>(*diags[mod->sourcePath]);
-            // feature-24 批 3：导入由 analyze() 内 installImports() 从 xmod 投影
-            sema->setCrossModule(&xmod, mod->sourcePath);
-            const bool ok = sema->analyze(*mod->ast);
-            if (ok) {
-                mod->exports = sema->extractExports();
-                auto summary = sema->buildSummary(*mod->ast);
-                if (summary) xmod.publish(std::move(summary));
-            }
-            semas[mod->sourcePath] = std::move(sema);
-        }
-        for (auto* mod : tasks) diag.mergeFrom(*diags[mod->sourcePath]);
-    }
-
-    for (auto& layer : layers) {
-        for (auto* mod : layer) {
-            if (mod->isBuiltin || !mod->ast) continue;
-            std::vector<Aura::CodeGenImport> cgImports;
-            for (auto& imp : mod->imports) {
-                Aura::CodeGenImport ci;
-                ci.path = imp.path;
-                ci.alias = imp.alias;
-                ci.isBuiltin = imp.isBuiltin;
-                if (!imp.isBuiltin) {
-                    auto it = mgr.modules().find(imp.path);
-                    if (it != mgr.modules().end()) {
-                        ci.nsName = it->second.nsName;
-                        ci.modName = it->second.moduleName;
-                        // 跨模块缺陷族 145/146/147：与 main.cpp 的 runCgModule 同一填充点
-                        //  （漏填 ⇒ 本测试驱动会退化成「管道断开」的旧形态）
-                        ci.exports = &it->second.exports;
-                    }
-                } else {
-                    ci.modName = imp.path;
-                }
-                cgImports.push_back(ci);
-            }
-            Aura::CodeGenerator cg(*diags[mod->sourcePath]);
-            units[mod->sourcePath] = cg.generate(*mod->ast, mod->moduleName, cgImports,
-                                                 mod->nsName, Aura::CodeGenConfig{},
-                                                 {}, {}, "", Aura::NullMetadata);
-        }
-    }
-    return units;
-}
+// feature-24 批 4：原本地 compileModuleGraph 副本已删除，统一调用
+//   framework/module_graph.h 的 aura_test::compileModuleGraph（导入项不再携带旧导出表）。
 
 // 取某模块的产物（按源文件 stem 找）
 const Aura::CompileUnit* unitOf(const std::map<std::string, Aura::CompileUnit>& units,

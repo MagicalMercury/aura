@@ -9,6 +9,8 @@
 // 🔵 feature-21 P5-6（change.md §10）：`CodeGenConfig::annotations` 持 `std::vector<AnnotSerialized>`
 //   ⇒ 需完整类型（vector 的析构/拷贝要求元素完整）⇒ 直接包含本头（它只前向声明 AST 类型，无循环）。
 #include "MetaCollect.h"
+#include "CgTypes.h"       // feature-24 批 4：MetadataSink/NullMetadata 逐字搬迁至此（强类型不变）
+#include "CgModuleEnv.h"   // feature-24 批 4：CgModuleEnv（唯一派生点 + ModuleView 查询门面）
 #include <cassert>   // feature-15：内部不变式断言（NDEBUG 生效；AURA_DEBUG 全仓无定义）
 #include <cstdint>   // feature-18 P3：throwSiteLocalSeq_ / kSlotsPerModule / throwSiteModuleIdx_
 #include <map>
@@ -52,6 +54,7 @@ struct EnumSemType;
 //   已全部写完），无写者 ⇒ 与 `mgr.modules()` 并发读同一安全级别。
 // ============================================================
 struct ModuleExports;
+struct GenerateOptions;   // feature-24 批 4：generate 选项对象（定义见本文件末尾，class CodeGenerator 之后）
 
 // ============================================================
 // PendingMethod — 暂存方法签名，供 genRecordStruct 嵌入 struct
@@ -136,10 +139,9 @@ struct CodeGenImport {
     //   多文件撞车工程下 = 相对路径 slug；空串 ⇒ 回落裸 stem
     //   （单文件 / 测试路径 / 非撞车工程 ⇒ 行为逐字节不变）
     std::string artifactKey;
-    // ---- 跨模块缺陷族 145/146/147：依赖模块的导出符号表（只读，见文件顶部前向声明处说明）----
-    //   非 builtin 且依赖模块已解析 ⇒ 非空；builtin / 依赖缺失 ⇒ nullptr
-    //   （所有新增消费点都必须先判空，空 ⇒ 行为与改动前逐字节一致）。
-    const ModuleExports* exports = nullptr;
+    // feature-24 批 4：不再携带 `ModuleExports*`（CodeGen 改从 ModuleSummary/ModuleView
+    //   取数，见 GenerateOptions::xmod / CgModuleEnv）。上方 path/alias/modName/isBuiltin/
+    //   nsName/artifactKey 字段不变。
 };
 
 // ============================================================
@@ -166,47 +168,14 @@ struct TypeMapEntry {
     bool        isGeneric;     // 是否为泛型参数
 };
 
-// ============================================================
-// MetadataSink —— `generate()` 的元数据收集目标
-//
-// 🔴 **为什么不用裸 `MetaCollector*`**（2026-10-02，主人裁定 + §11.11 的教训）：
-//    feature-18 P3 把收集器作为**末位裸指针**加入时，调用点写作 `nullptr` 或干脆省略
-//    —— **9 个调用点里 4 个静默漏传**，两种写法**看起来完全一样**：读代码分不出
-//    "我是故意不收集" 还是 "我忘了传" ⇒ 配上当时的硬报错 ⇒ **416 个单测转红**。
-//    ⇒ 改为**具名、强类型**的表达：**不收集就显式写 `NullMetadata`** ⇒
-//      ① **`nullptr` 不再编译**（强制在这一点上表态）；
-//      ② 调用点自解释，评审时一眼可辨。
-// ============================================================
-struct MetadataSink {
-    MetaCollector* collector = nullptr;
-
-    /// 「收集到指定 collector」（**非空**引用）
-    static MetadataSink collect(MetaCollector& c) noexcept { return MetadataSink{&c}; }
-
-    /// 从**可空**指针构造：`nullptr` ⇒ 等价 `NullMetadata`（不收集）。
-    /// ⚠️ 存在的理由（实测教训）：测试里 `collectors[modPath].get()` / `out.meta.get()`
-    ///     **可能是 nullptr**（"本模块没有 collector"是合法状态）。若直接写 `*ptr` 会
-    ///     **在空的 unique_ptr 上解引用** ⇒ `unique_ptr::operator*` 断言崩溃。
-    static MetadataSink of(MetaCollector* c) noexcept { return MetadataSink{c}; }
-
-    /// 语义：本趟**要**收集元数据（发射元数据表）
-    explicit operator bool() const noexcept { return collector != nullptr; }
-    MetaCollector* operator->() const noexcept { return collector; }
-    MetaCollector& operator*()  const noexcept { return *collector; }
-};
-
-/// 🔴 **显式「本趟不收集元数据」哨兵** —— `generate()` 末位参数的合法取值之一。
-///
-/// 语义：**不发射元数据表 ⇒ 不注入帧/行号**（§11.11 的门控），产物等价于 feature-17。
-/// 适用：不关心 `Error.stack` 的调用方（如测试框架 `compileSource`、纯前端分析）。
-///
-/// ⚠️ 传 `nullptr` **不编译** —— 必须写 `NullMetadata`（表态）或 `MetadataSink::collect(c)`。
-inline constexpr MetadataSink NullMetadata{};
+// feature-24 批 4（plan §5.4 P2-4）：`MetadataSink` / `NullMetadata` 已**逐字搬迁**至
+//   `CgTypes.h`（本文件已 include）；强类型语义不变（`nullptr` 仍不编译）。
 
 // ============================================================
 // CodeGenerator —— Aura → C++20 翻译器
 // ============================================================
 class CodeGenerator {
+    friend class CgModuleEnv;   // feature-24 批 4：CgModuleEnv::initFromSummary 是旧表唯一派生点
 public:
     // 跨模块函数默认参数：模块命名空间名 → (函数名 → 默认值表达式数组)（C5.4）
     // AST 指针来自依赖模块 ModuleInfo.exports（常驻内存，多文件 CodeGen 并行只读）
@@ -260,6 +229,12 @@ public:
                                         const CrossModuleParamSemTypes& crossParamSemTypes = {},
                                         const std::string& sourcePath = "",
                                         MetadataSink metaCollector = NullMetadata);  // ← feature-18 P3 新增（末位，§3.4(d)）
+
+    // feature-24 批 4（plan §5.4）：GenerateOptions 版主入口。
+    //   · `opts.xmod` 提供 `CrossModuleContext`（CodeGen 从 ModuleSummary/ModuleView 取数）；
+    //   · 旧签名重载保留（内部转 Options；批 6 删）。旧重载无 xmod ⇒ 本批无法派生 summary，
+    //     报内部错误（所有调用点已迁移到 Options）。
+    [[nodiscard]] CompileUnit generate(const Program& program, const GenerateOptions& opts);
 
     // -- 协程判定入口 --
     [[nodiscard]] CoroDecision decideCoro(const FunDecl& decl) const;
@@ -2035,11 +2010,13 @@ private:
     // 导入的命名空间名集合（路径名 + 别名，用于 genMethodCall 判断是否用 ::）
     std::set<std::string> importNsNames_;
 
-    // ---- 跨模块缺陷族 145/146/147：本单元的 import 表（generate() 入口缓存）----
-    //   `generate()` 的 `imports` 是形参（A 遍用完即失效），而修复点分散在
-    //   ExprCall/ExprMethodCall/CodeGen 的收集段 —— 统一缓存一份供它们查
-    //   `exports`（只读指针，见 CodeGenImport::exports 的说明）。
+    // ---- 本单元的 import 表（generate() 入口缓存）----
+    //   feature-24 批 4：import 项不再携带旧导出表指针；跨模块符号事实从
+    //   `xmod_`/`ModuleView` 查询（见 CgModuleEnv 与导入辅助）。
     std::vector<CodeGenImport> imports_;
+    // ---- feature-24 批 4：CgModuleEnv（唯一派生点）+ 跨模块元数据上下文（generate 入口赋值）----
+    CgModuleEnv env_;
+    const meta::CrossModuleContext* xmod_ = nullptr;
 
     // bug-147：非别名 import 的**符号归属**查询 —— 名字 `name` 属于某个非别名
     //   import 的导出表 ⇒ 返回该 import 的 C++ 命名空间名（`aura_mod_<mod>`），
@@ -2120,11 +2097,8 @@ private:
     //   实现放 CodeGen.cpp：只有那里持有 `ModuleExports` 完整定义。
     [[nodiscard]] bool isImportedIfaceViewTypeName(const std::string& cppType) const;
 
-    // bug-145：把各 import 的显式 impl（`exports->impls`）合入
-    //   `interfaceImplementations_`，键归一为**导入侧 SemType 的 canonicalName**
-    //   （= Sema `importExports` 的 `alias + "::" + key`，SemAnalyzer.cpp:308-312）——
-    //   否则合入了也查不到（`str(p)` 仍退化）。
-    void collectImportedImpls();
+    // feature-24 批 4：原 `collectImportedImpls` 删除 —— 导入 impl 条目由
+    //   `CgModuleEnv::initFromSummary`（唯一派生点，从 summary ImplFact 派生）填充。
     // bug-210（批 G）：跨模块 impl 方法直调的分派数据（依赖模块声明 impl 时适用）。
     //   与 `recordMethodIface_` **分开存**（后者语义 =「本模块声明了 impl 方法体」，
     //   ifaceAdapterCppName / genRecordToViewIIFE / 适配器生成守卫都靠它判「适配器在本模块」）。
@@ -2135,19 +2109,11 @@ private:
     //   判据与模块 A 的适配器生成同源（ifaceMethodHasAdapterImpl）；不并进 adapterImplDeclared_
     //   以免污染本模块的「适配器声明」查询面。
     std::set<std::string> importedImplAdapters_;
-    // bug-210：收集导入模块 impl 方法的直调分派数据（须在 allIfaces_ 装填之后调用：
-    //   判据 ifaceMethodHasAdapterImpl 要读 allIfaces_）。
-    void collectImportedImplAdapters();
     // bug-210：跨模块 impl 方法适配器的 C++ 全名（`<record 的模块 ns>::<Rec><Iface>`）。
     [[nodiscard]] std::string importedImplAdapterCppName(const std::string& recordKey,
                                                          const std::string& ifaceName) const;
-    // bug-159：把导入模块导出表里的「函数接口形参表」（`ModuleExports::funcIfaceParams`）
-    // 并入 `fnInterfaceParams_` —— 跨模块调用点据此把 record 实参装箱成接口视图。
-    // 必须走导出表（跨模块信息只能经 ModuleExports）；本模块同名函数优先，不同步其它表。
-    void collectImportedFnIfaceParams(const Program& program);
-    // bug-160：把导入模块导出表里的「**方法**接口形参表」（`ModuleExports::methodIfaceParams`）
-    // 并入 `methodInterfaceParams_`。键归一（别名前缀）只做在这里。
-    void collectImportedMethodIfaceParams(const Program& program);
+    // feature-24 批 4：原 `collectImportedFnIfaceParams` / `collectImportedMethodIfaceParams`
+    //   删除 —— 导入函数/方法接口形参表由 `CgModuleEnv::initFromSummary` 从导入 summary 派生。
 
     // channel 类型变量名集合（用于 genMethodCall 的 co_await 判定和 genForStmt 展开）
     std::set<std::string> channelVarNames_;
@@ -2235,6 +2201,29 @@ private:
 
     // 错误列表
     DiagnosticEngine& diag_;
+};
+
+// ============================================================
+// GenerateOptions — feature-24 批 4（plan §5.4 / change.md §批 4）
+//
+// 定义放在 CodeGenerator 之后：`crossDefaults`/`crossModuleParamSemTypes` 沿用
+// CodeGenerator 的过渡类型别名（批 5 删；批 4 由 main/测试从 summary 构造）。
+// `selfPath` 是批 4 过渡字段：CodeGen 构造 ModuleView 时用的 self 路径（默认回落
+//   sourcePath；测试里 sourcePath 为空而 xmod 键非空时显式给，保持旧 sourceFile_ 语义）。
+// ============================================================
+struct GenerateOptions {
+    std::string moduleName = "main";
+    std::vector<CodeGenImport> imports;   // 导入项（feature-24 批 4 起不含旧导出表指针）
+    std::string nsName;
+    CodeGenConfig config;
+    std::string sourcePath;               // 旧 generate 的 sourcePath（Error.file 真实来源）
+    MetadataSink metaCollector = NullMetadata;
+    const meta::CrossModuleContext* xmod = nullptr;   // 元数据上下文（必填）
+    // ---- 批 4 过渡字段（批 5 删）----
+    CodeGenerator::CrossModuleDefaults crossDefaults;
+    CodeGenerator::CrossModuleParamSemTypes crossModuleParamSemTypes;
+    // ---- 批 4 过渡辅助：xmod self 键（空 ⇒ 回落 sourcePath）----
+    std::string selfPath;
 };
 
 // 作用域屏蔽 guard：临时移出 GC 根**类型表**，析构时恢复

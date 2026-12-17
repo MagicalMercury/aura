@@ -56,8 +56,9 @@ InlineOut genMetaEnum(const std::string& src, Aura::DiagnosticEngine& diag,
     Aura::CodeGenConfig cfg;             // 默认 Inline
     Aura::MetaCollector meta(sourcePath, Aura::ModuleManager::sanitizeId(moduleName));
     Aura::CodeGenerator cg(diag);
-    out.unit = cg.generate(*program, moduleName, {}, std::string(), cfg, {}, {},
-                           sourcePath, Aura::MetadataSink::collect(meta));
+    // feature-24 批 4：GenerateOptions + 单文件 self summary（统一 helper）
+    out.unit = generateSingleFile(sema, *program, cg, diag, moduleName, {}, std::string(),
+                                  cfg, sourcePath, Aura::MetadataSink::collect(meta));
     out.ok = true;
     return out;
 }
@@ -632,8 +633,9 @@ EnumThunkOut enumThunkGen(const std::string& src, Aura::DiagnosticEngine& diag) 
     out.meta = std::make_unique<Aura::MetaCollector>(
         "", Aura::ModuleManager::sanitizeId("main"));
     Aura::CodeGenerator cg(diag);
-    out.unit = cg.generate(*program, "main", {}, "", cfg, {}, {}, "",
-                           Aura::MetadataSink::of(out.meta.get()));
+    // feature-24 批 4：GenerateOptions + 单文件 self summary（统一 helper）
+    out.unit = generateSingleFile(sema, *program, cg, diag, "main", {}, "", cfg, "",
+                                  Aura::MetadataSink::of(out.meta.get()));
     out.ok = true;
     return out;
 }

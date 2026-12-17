@@ -288,11 +288,42 @@ int compileSingleFile(const CliOptions& opts, Aura::DiagnosticEngine& diag) {
         }
     }
 
+    // feature-24 批 4：单文件也要有 self summary + xmod（CodeGen 从 summary/ModuleView 取数）。
+    //   单文件语义：self path = opts.inputPath；moduleName/nsName 与既有生成一致（nsName 恒空）；
+    //   builtin import 按既有 ImportEdge 填（其它 import 在单文件路径无依赖 summary，按原语义占位）。
+    Aura::meta::CrossModuleContext xmod;
+    {
+        std::vector<Aura::meta::ModuleEntry> entries;
+        Aura::meta::ModuleEntry e;
+        e.id.path = opts.inputPath;
+        e.id.moduleName = moduleName;
+        e.id.nsName = "";
+        e.id.order = 0;
+        for (auto& d : program->decls) {
+            auto* imp = dynamic_cast<Aura::ImportDecl*>(d.get());
+            if (!imp) continue;
+            Aura::meta::ImportEdge ie;
+            ie.alias = imp->alias;
+            ie.isBuiltin = imp->isBuiltin;
+            if (imp->isBuiltin) ie.builtinName = imp->path;
+            else {
+                ie.targetPath = imp->path;
+                ie.moduleName = imp->path;
+            }
+            e.imports.push_back(std::move(ie));
+        }
+        e.source = source;
+        entries.push_back(std::move(e));
+        xmod.buildDecls(std::move(entries));
+    }
+
     // 语义分析（尽力模式：Parser 有非致命错误也继续）
     Aura::SemAnalyzer sema(diag);
     sema.setMetaContext(&metaReg, &mounts, opts.inputPath);
     // feature-21 Phase 7（S3）：`by #f` 的编译期依赖（终审 P0-3：三参数 + 取地址）。
     sema.setComptimeDeps(&ctIndex, &typeIndex, opts.inputPath);
+    // feature-24 批 4：注入跨模块元数据上下文（单文件 self entry 已建好；导入由 analyze 内投影）
+    sema.setCrossModule(&xmod, opts.inputPath);
     (void)sema.analyze(*program);
 
     // 收集 builtin import（如 import path），传递给 CodeGen 生成命名空间别名
@@ -314,6 +345,13 @@ int compileSingleFile(const CliOptions& opts, Aura::DiagnosticEngine& diag) {
 
     // C++ 代码生成（仅在无错误时生成可用代码）
     if (!diag.hasErrors()) {
+        // feature-24 批 4：单文件 self summary 构建并发布（CodeGen 的唯一事实来源）
+        auto selfSummary = sema.buildSummary(*program);
+        if (!selfSummary) {
+            diag.error(0, 0, "internal error: failed to build module summary for single-file CodeGen");
+        } else if (!xmod.publish(std::move(selfSummary))) {
+            diag.error(0, 0, "internal error: failed to publish module summary for single-file CodeGen");
+        }
         Aura::CodeGenerator cg(diag);
         Aura::CodeGenConfig cfg;
         cfg.setConfig(sema);
@@ -331,8 +369,16 @@ int compileSingleFile(const CliOptions& opts, Aura::DiagnosticEngine& diag) {
                                           Aura::ModuleManager::sanitizeId(moduleName));
         cfg.metaMode = Aura::CodeGenConfig::MetaMode::Inline;
         // feature-18 P2：sourcePath 传真实输入路径（opts.inputPath），供 Error.file 使用
-        auto unit = cg.generate(*program, moduleName, cgImports, "", cfg, {}, {},
-                                opts.inputPath, Aura::MetadataSink::collect(metaCollector));
+        // feature-24 批 4：改走 GenerateOptions（xmod = 单文件 self summary；过渡字段为空）
+        Aura::GenerateOptions gopts;
+        gopts.moduleName = moduleName;
+        gopts.imports = cgImports;
+        gopts.nsName = "";
+        gopts.config = cfg;
+        gopts.sourcePath = opts.inputPath;
+        gopts.metaCollector = Aura::MetadataSink::collect(metaCollector);
+        gopts.xmod = &xmod;
+        auto unit = cg.generate(*program, gopts);
         // 🔴 O3：`unit.metaImpl` 由 **generate() 内部**生产（§3.5(e)），此处**只消费**
         if (diag.hasErrors()) {
             std::cerr << "Compilation failed with " << diag.errorCount() << " error(s):\n";
@@ -826,10 +872,8 @@ int compileMultiFile(const CliOptions& opts, bool keepIntermediate, Aura::Diagno
                     ci.nsName   = it->second.nsName;
                     ci.modName  = it->second.moduleName;
                     ci.artifactKey = moduleKeyOfPath(it->second.sourcePath);   // bug-94
-                    // 跨模块缺陷族 145/146/147：打通 Sema→CodeGen 的元信息管道。
-                    //   指向 `ModuleInfo::exports`（Sema 阶段已全部写完、整次编译期常驻）⇒
-                    //   本任务只读；与 `mgr.modules()` 的其它字段同一并发读安全级别。
-                    ci.exports  = &it->second.exports;
+                    // feature-24 批 4：导入项不再携带旧导出表指针（CodeGen 改从
+                    //   xmod/ModuleSummary 取数；self/依赖的 summary 在 Sema 后已发布、只读安全）。
                 }
             } else {
                 ci.modName = imp.path; // 内置模块名即命名空间键
@@ -844,20 +888,28 @@ int compileMultiFile(const CliOptions& opts, bool keepIntermediate, Aura::Diagno
         // isNs 分支 FunctionType 形参 std::function 包装 / 默认参数闭包物化。SymParam.type
         // 指针与 defaultExpr 的 AST 指针同生命周期（依赖模块 exports 常驻内存，只读安全））
         Aura::CodeGenerator::CrossModuleParamSemTypes crossParamSemTypes;
+        // feature-24 批 4：过渡表 crossDefaults / crossParamSemTypes 改从 summary 构造
+        //   （替换旧 `ModuleExports::funcs`；只导出的函数；键 = 导入访问名 nsKey）。
         for (auto& imp : mod->imports) {
             if (imp.isBuiltin) continue;
             auto it = mgr.modules().find(imp.path);
             if (it == mgr.modules().end()) continue;
+            const Aura::meta::ModuleSummary* depSum = xmod.summary(imp.path);
+            if (!depSum) continue;   // 依赖 summary 未发布（Sema 已失败路径不会进 CodeGen）
             std::string nsKey = imp.alias.empty() ? it->second.moduleName : imp.alias;
             auto& modDefaults = crossDefaults[nsKey];
             auto& modSemTypes = crossParamSemTypes[nsKey];
-            for (auto& [fnName, f] : it->second.exports.funcs) {
-                std::vector<const Aura::ASTNode*> defaults(f.params.size(), nullptr);
-                std::vector<const Aura::SemType*> pts(f.params.size(), nullptr);
+            for (auto& [fnName, f] : depSum->funcs) {
+                if (!depSum->isExported(f.isPublic)) continue;
+                std::vector<const Aura::ASTNode*> defaults(f.sig.params.size(), nullptr);
+                std::vector<const Aura::SemType*> pts(f.sig.params.size(), nullptr);
                 bool any = false;
-                for (size_t i = 0; i < f.params.size(); ++i) {
-                    if (f.params[i].defaultExpr) { defaults[i] = f.params[i].defaultExpr.get(); any = true; }
-                    pts[i] = f.params[i].type.get();
+                for (size_t i = 0; i < f.sig.params.size(); ++i) {
+                    if (f.sig.params[i].defaultExpr) {
+                        defaults[i] = f.sig.params[i].defaultExpr;
+                        any = true;
+                    }
+                    pts[i] = f.sig.params[i].type.get();
                 }
                 if (any) modDefaults[fnName] = std::move(defaults);
                 modSemTypes[fnName] = std::move(pts);
@@ -891,9 +943,19 @@ int compileMultiFile(const CliOptions& opts, bool keepIntermediate, Aura::Diagno
         // `mounts` 在 Sema 之后已只读 ⇒ 并行任务里并发读安全（无写者）。
         cfg.annotations = Aura::serializeMounts(mounts, mod->sourcePath);
         cfg.reflectUsed = reflectUsed;
-        auto unit = cg.generate(*mod->ast, mod->moduleName, cgImports, mod->nsName,
-                                cfg, crossDefaults, crossParamSemTypes,
-                                mod->sourcePath, Aura::MetadataSink::collect(localMeta));   // ← feature-18 P2 追加 / P3 末位 collector
+        // feature-24 批 4：改走 GenerateOptions（xmod = 全部模块 summary；过渡字段
+        //   crossDefaults/crossParamSemTypes 仍由 summary 构造供旧查询点用）
+        Aura::GenerateOptions gopts;
+        gopts.moduleName = mod->moduleName;
+        gopts.imports = cgImports;
+        gopts.nsName = mod->nsName;
+        gopts.config = cfg;
+        gopts.sourcePath = mod->sourcePath;
+        gopts.metaCollector = Aura::MetadataSink::collect(localMeta);
+        gopts.xmod = &xmod;
+        gopts.crossDefaults = crossDefaults;
+        gopts.crossModuleParamSemTypes = crossParamSemTypes;
+        auto unit = cg.generate(*mod->ast, gopts);
 
         // 写出头文件（feature-13 C4：文件名用源文件 stem——同 module 多文件产物互不覆盖；
         // 无 module 声明时 moduleName==stem，文件名与旧路径逐字一致（存量零变化））

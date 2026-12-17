@@ -1,7 +1,7 @@
 #include "CodeGen.h"
 #include "../Sema/BuiltinRegistry.h"
 #include "../Sema/SemType.h"
-// bug-149：别名 import 成员值的判据要读 `CodeGenImport::exports->funcs/ctors`
+// bug-149：别名 import 成员值的判据要读导入模块的导出函数/构造器（批 4 起从 summary/ModuleView 查询）
 //（CodeGen.h 对 ModuleExports 只有前置声明 ⇒ 必须拿到完整定义，与 CodeGen.cpp 同源）。
 #include "../Module/ModuleManager.h"
 #include <algorithm>
@@ -865,12 +865,13 @@ std::string CodeGenerator::genFnRefCallableObjValue(const ASTNode& init, Functio
             }
             if (importNsNames_.contains(mid->name)) {
                 for (const auto& imp : imports_) {
-                    if (imp.isBuiltin || !imp.exports || imp.alias != mid->name) continue;
-                    if (imp.exports->funcs.contains(ma->member)) {
+                    if (imp.isBuiltin || imp.alias != mid->name) continue;
+                    // feature-24 批 4：查导入 summary 的导出函数/构造器（旧 exports->funcs/ctors）
+                    if (env_.exportedFuncFromPath(imp.path, ma->member)) {
                         sp.kind = 1;
                         sp.fnNs = mid->name;
                         sp.fnCppName = ma->member;
-                    } else if (imp.exports->ctors.contains(ma->member)) {
+                    } else if (env_.hasExportedCtorFromPath(imp.path, ma->member)) {
                         sp.kind = 2;              // `_ctor` 静态工厂转发
                         sp.fnNs = mid->name;      // kind2 的拼接处已带 fnNs（见 :392 一带）
                         sp.fnCppName = ma->member;

@@ -1698,8 +1698,9 @@ MetaThunkOut metaThunkGen(const std::string& src, Aura::DiagnosticEngine& diag) 
     out.meta = std::make_unique<Aura::MetaCollector>(
         "", Aura::ModuleManager::sanitizeId("main"));
     Aura::CodeGenerator cg(diag);
-    out.unit = cg.generate(*program, "main", {}, "", cfg, {}, {}, "",
-                           Aura::MetadataSink::of(out.meta.get()));
+    // feature-24 批 4：GenerateOptions + 单文件 self summary（统一 helper）
+    out.unit = generateSingleFile(sema, *program, cg, diag, "main", {}, "", cfg, "",
+                                  Aura::MetadataSink::of(out.meta.get()));
     out.ok = true;
     return out;
 }

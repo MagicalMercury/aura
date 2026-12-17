@@ -228,8 +228,9 @@ MetaGenOut genWithMeta(const std::string& src,
             sourcePath, Aura::ModuleManager::sanitizeId(moduleName));
     }
     Aura::CodeGenerator cg(diag);
-    out.unit = cg.generate(*program, moduleName, {}, nsName, cfg,
-                           {}, {}, sourcePath, Aura::MetadataSink::of(out.meta.get()));
+    // feature-24 批 4：GenerateOptions + 单文件 self summary（统一 helper）
+    out.unit = generateSingleFile(sema, *program, cg, diag, moduleName, {}, nsName, cfg,
+                                  sourcePath, Aura::MetadataSink::of(out.meta.get()));
     out.ok = true;
     return out;
 }
@@ -309,7 +310,7 @@ MultiMetaResult compileMultiModuleWithMeta(const std::string& entryPath,
             sema->setCrossModule(&xmod, mod->sourcePath);
             const bool ok = sema->analyze(*mod->ast);
             if (ok) {
-                mod->exports = sema->extractExports();
+                // feature-24 批 4：测试 CodeGen 驱动不再 extractExports（CodeGen 走 summary）
                 auto summary = sema->buildSummary(*mod->ast);
                 if (summary) xmod.publish(std::move(summary));
             }
@@ -325,45 +326,12 @@ MultiMetaResult compileMultiModuleWithMeta(const std::string& entryPath,
         auto* mod = mgr.moduleAt(modPath);
         if (!mod || !mod->ast) continue;
 
-        // import 信息 + 跨模块默认参数/形参 SemType 表（main.cpp:420-464 同形）
-        std::vector<Aura::CodeGenImport> cgImports;
-        for (const auto& imp : mod->imports) {
-            Aura::CodeGenImport ci;
-            ci.path = imp.path; ci.alias = imp.alias; ci.isBuiltin = imp.isBuiltin;
-            if (!imp.isBuiltin) {
-                auto it = mgr.modules().find(imp.path);
-                if (it != mgr.modules().end()) {
-                    ci.nsName  = it->second.nsName;
-                    ci.modName = it->second.moduleName;
-                    // 跨模块缺陷族 145/146/147：与 main.cpp 的 runCgModule 同一填充点
-                    ci.exports = &it->second.exports;
-                }
-            } else {
-                ci.modName = imp.path;
-            }
-            cgImports.push_back(ci);
-        }
+        // feature-24 批 4：统一构造（不再填 exports；过渡表从 summary 构造）
+        std::vector<Aura::CodeGenImport> cgImports = aura_test::makeCgImports(mgr, *mod);
         Aura::CodeGenerator::CrossModuleDefaults crossDefaults;
         Aura::CodeGenerator::CrossModuleParamSemTypes crossParamSemTypes;
-        for (const auto& imp : mod->imports) {
-            if (imp.isBuiltin) continue;
-            auto it = mgr.modules().find(imp.path);
-            if (it == mgr.modules().end()) continue;
-            const std::string nsKey = imp.alias.empty() ? it->second.moduleName : imp.alias;
-            auto& modDefaults  = crossDefaults[nsKey];
-            auto& modSemTypes  = crossParamSemTypes[nsKey];
-            for (const auto& [fnName, f] : it->second.exports.funcs) {
-                std::vector<const Aura::ASTNode*> defaults(f.params.size(), nullptr);
-                std::vector<const Aura::SemType*> pts(f.params.size(), nullptr);
-                bool any = false;
-                for (size_t i = 0; i < f.params.size(); ++i) {
-                    if (f.params[i].defaultExpr) { defaults[i] = f.params[i].defaultExpr.get(); any = true; }
-                    pts[i] = f.params[i].type.get();
-                }
-                if (any) modDefaults[fnName] = std::move(defaults);
-                modSemTypes[fnName] = std::move(pts);
-            }
-        }
+        aura_test::fillCrossModuleDefaultsFromSummary(xmod, mgr, *mod,
+                                                      crossDefaults, crossParamSemTypes);
 
         // 🔴 O1：collector **在本模块的作用域内构造**（线程私有语义；此处单线程，形态与 main.cpp:471 同）
         collectors[modPath] = std::make_unique<Aura::MetaCollector>(
@@ -372,9 +340,18 @@ MultiMetaResult compileMultiModuleWithMeta(const std::string& entryPath,
         Aura::CodeGenerator cg(*moduleDiags[mod->sourcePath]);   // per-module diag（main.cpp:475 同）
         Aura::CodeGenConfig cfg;
         cfg.metaMode = Aura::CodeGenConfig::MetaMode::External;
-        out.units[modPath] = cg.generate(*mod->ast, mod->moduleName, cgImports, mod->nsName,
-                                         cfg, crossDefaults, crossParamSemTypes,
-                                         mod->sourcePath, Aura::MetadataSink::of(collectors[modPath].get()));
+        // feature-24 批 4：GenerateOptions（xmod = 全部 summary；过渡表从 summary 构造）
+        Aura::GenerateOptions gopts;
+        gopts.moduleName = mod->moduleName;
+        gopts.imports = cgImports;
+        gopts.nsName = mod->nsName;
+        gopts.config = cfg;
+        gopts.sourcePath = mod->sourcePath;
+        gopts.metaCollector = Aura::MetadataSink::of(collectors[modPath].get());
+        gopts.xmod = &xmod;
+        gopts.crossDefaults = crossDefaults;
+        gopts.crossModuleParamSemTypes = crossParamSemTypes;
+        out.units[modPath] = cg.generate(*mod->ast, gopts);
     }
 
     // ---- ⑤ 主线程合并 + 两段文本（main.cpp:557-569 同形；本 helper **不写盘**）----

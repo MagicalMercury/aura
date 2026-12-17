@@ -238,31 +238,8 @@ void CodeGenerator::genInterfaceDecl(std::ostream& h,
                                       const InterfaceDecl& decl) {
     std::string name = decl.name;
 
-    // G1：注册接口方法形参 C++ 类型名（键 = "接口名.methodName"，与 genMethodCall 的
-    // recvTypeKey 机制一致；接口视图调用 s.put(u) 时实参 Optional/Union 装箱）。
-    // 必须在生成视图结构体前注册（A 遍，调用点可能先于接口声明生成）。
-    for (auto& m : decl.methods) {
-        std::vector<std::string> ptys;
-        ptys.reserve(m.params.size());
-        for (auto& p : m.params)
-            ptys.push_back(p.type ? mapType(*p.type) : "");
-        methodParamCppTypes_[name + "." + m.name] = std::move(ptys);
-        // G3：注册接口方法接口参数（键 = "接口名.methodName"，同键机制；接口视图
-        // 调用 g.use(u) 的 record 实参直传接口视图形参 → genMethodCall 做
-        // record→view）。注册条件与 #8 一致（用户接口 + 内置接口）。
-        methodInterfaceParams_.erase(name + "." + m.name);
-        for (size_t i = 0; i < m.params.size(); ++i) {
-            auto* nt = m.params[i].type
-                ? dynamic_cast<const NamedType*>(m.params[i].type.get())
-                : nullptr;
-            if (!nt) continue;
-            bool builtinIface = false;
-            for (auto& ai : BuiltinRegistry::get().auraiInterfaces())
-                if (ai->name == nt->name) { builtinIface = true; break; }
-            if (interfaceNames_.contains(nt->name) || builtinIface)
-                methodInterfaceParams_[name + "." + m.name].emplace_back(i, nt->name);
-        }
-    }
+    // feature-24 批 4：接口方法形参表（methodParamCppTypes_ / methodInterfaceParams_）的
+    //   注册已收敛到 CgModuleEnv::initFromSummary（本地接口/内置接口/导入接口统一派生）。
 
     // 内置接口：C++ 形态来自 runtime 公共头，不在此生成视图
     //（避免与 runtime 的定义重复/冲突）。
@@ -672,17 +649,22 @@ bool CodeGenerator::ifaceMethodHasAdapterImpl(const std::string& ifaceName,
         return false;   // 接口命中但方法不在其方法表
     }
     // ② 导入接口（`genIfaceAdapterFromSemType` 的产物面）：跳过判据同源（hasDefault / hasCppImpl）。
+    //   feature-24 批 4：查导入 summary 的 Interface TypeFact + MethodFact（替代旧
+    //   `exports->types` 的 InterfaceSemType 条目）。
     for (const auto& imp : imports_) {
-        if (imp.isBuiltin || !imp.exports) continue;
-        const auto tIt = imp.exports->types.find(ifaceBare);
-        if (tIt == imp.exports->types.end() || !tIt->second) continue;
-        const auto* iface = dynamic_cast<const InterfaceSemType*>(tIt->second.get());
-        if (!iface) continue;
-        for (const auto& m : iface->methods) {
-            if (m.name != method) continue;
-            return !m.hasDefault && !m.hasCppImpl;
-        }
-        return false;
+        if (imp.isBuiltin) continue;
+        const meta::TypeFact* tf = env_.exportedTypeFromPath(imp.path, ifaceBare);
+        if (!tf) continue;
+        const bool ifaceFact = tf->kind == meta::TypeFact::Kind::Interface
+            || (tf->type
+                && dynamic_cast<const InterfaceSemType*>(tf->type.get()) != nullptr);
+        if (!ifaceFact) continue;
+        const meta::ModuleSummary* dm = env_.summaryOfPath(imp.path);
+        if (!dm) return false;
+        const meta::MethodFact* mf =
+            dm->method(meta::SymbolKey{dm->id.path, ifaceBare}, method);
+        if (!mf) return false;
+        return !mf->hasDefaultBody && !mf->hasCppImpl;
     }
     return false;
 }
@@ -787,7 +769,6 @@ void CodeGenerator::genIfaceAdapter(std::ostream& h,
         h << "  explicit " << adapterName << "(" << recCpp << "* o) : owner(o) {}\n";
         h << "  static aura_rt::Optional<" << elem << ">* nextImpl(" << recCpp
           << "* __owner);\n";
-        adapterImplDeclared_.insert(recordName + ".next");
         h << "  static aura_rt::Optional<" << elem << ">* nextFn(aura_rt::GcObject* self) {\n";
         h << "    return " << adapterName << "::nextImpl(static_cast<"
           << adapterName << "*>(self)->owner);\n";
@@ -831,7 +812,6 @@ void CodeGenerator::genIfaceAdapter(std::ostream& h,
             params += ", " + mapIfaceType(param.type.get()) + " " + safeName(param.name);
         h << "  static " << retType << " " << m.name << "Impl(" << recCpp << "* __owner"
           << params << ");\n";
-        adapterImplDeclared_.insert(recordName + "." + m.name);
         h << "  static " << retType << " " << m.name << "Fn(aura_rt::GcObject* self"
           << params << ") {\n";
         h << "    return " << adapterName << "::" << m.name << "Impl(static_cast<"
@@ -942,7 +922,6 @@ void CodeGenerator::genIfaceAdapterFromSemType(
         const std::string retCpp = mapSigType(m->returnType.get());
         h << "  static " << retCpp << " " << m->name << "Impl(" << recCpp << "* __owner"
           << params << ");\n";
-        adapterImplDeclared_.insert(recordName + "." + m->name);
         h << "  static " << retCpp << " " << m->name << "Fn(aura_rt::GcObject* self"
           << params << ") {\n";
         h << "    return " << adapterName << "::" << m->name << "Impl(static_cast<"

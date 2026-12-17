@@ -106,8 +106,9 @@ CgOut compileToCpp(const std::string& src, DiagnosticEngine& diag) {
 
     CodeGenConfig cfg;                            // 默认 Inline（metaImpl 内嵌）
     CodeGenerator cg(diag);
-    const CompileUnit unit = cg.generate(*prog, "main", {}, std::string(), cfg, {},
-                                         {}, "", NullMetadata);
+    // feature-24 批 4：GenerateOptions + 单文件 self summary（统一 helper）
+    const CompileUnit unit = generateSingleFile(sema, *prog, cg, diag, "main", {},
+                                                 std::string(), cfg, "", NullMetadata);
     out.cpp = unit.header + unit.metaImpl + unit.impl + unit.footer;
     out.ok = !diag.hasErrors();
     if (!out.ok) return out;

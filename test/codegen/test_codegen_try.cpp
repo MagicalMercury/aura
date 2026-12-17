@@ -238,7 +238,9 @@ TEST(CodeGenTry, EscapeStringLiteralIsUsedForFile) {
 
     const std::string winPath = "D:\\you\\Aura\\probe\\esc\\x.aura";
     Aura::CodeGenerator cg(diag);
-    auto unit = cg.generate(*prog, "main", {}, "", {}, {}, {}, winPath);
+    // feature-24 批 4：GenerateOptions + 单文件 self summary（统一 helper）
+    auto unit = generateSingleFile(sema, *prog, cg, diag, "main", {}, "", Aura::CodeGenConfig{},
+                                   winPath, Aura::NullMetadata);
     const std::string& impl = unit.impl;
 
     // 期望形态：字面量里每个 `\` 已翻倍

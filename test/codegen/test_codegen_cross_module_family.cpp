@@ -2,19 +2,18 @@
 // test_codegen_cross_module_family.cpp — 跨模块缺陷族 145 / 146 / 147
 //
 // 背景：三个缺陷是**同一条断掉的管道**的三个下游后果 ——
-//   Sema 早就把依赖模块的元信息装进 `ModuleExports`（types / funcs / ctors /
-//   impls / …），但 `CodeGenImport` 只带 path/alias/modName/nsName/artifactKey，
-//   CodeGen 拿不到符号表。本批给 `CodeGenImport::exports` 加了**只读指针**并在
-//   构造点填充 ⇒ 三个修复点都读它：
+//   Sema 早就把依赖模块的元信息写进模块摘要（types / funcs / ctors / impls / …），
+//   CodeGen 侧的导入项只带 path/alias/modName/nsName/artifactKey；批 1/2 用旧导出表
+//   打通管道，**feature-24 批 4 起改由 `ModuleView`/`ModuleSummary` 取数**
+//   （`GenerateOptions::xmod`；导入项不再携带旧导出表指针）⇒ 三个修复点都读 summary：
 //     · bug-147 非别名 import 的符号归属（裸名 `twice(3)` → `aura_mod_x::twice(3)`）
 //     · bug-146 跨模块构造（别名 `a.C(7)` → `a::C_ctor(7)`；非别名同理）
 //     · bug-145 跨模块显式 impl 可见（`str(p)` 走 Stringer 适配器而不是 `string_of`）
 //
-// 机制说明（与 test_codegen_enum_import.cpp 同口径，逐字对齐 src/main.cpp 的
-// `runCgModule`）：本文件自带最小多文件 CodeGen 驱动 —— 既有 `compileSource`
-// 只做单文件、`analyzeModuleGraph` 只做多文件 Sema，两者都不产出多模块产物。
-//   ⚠️ 驱动里**必须**填 `ci.exports = &it->second.exports;`：它是生产路径
-//   （main.cpp）的同一填充点；漏填 ⇒ 本文件的全部断言都会退化成「修复前」形态。
+// 机制说明（与 test_codegen_enum_import.cpp 同口径）：多模块 CodeGen 统一走
+// `framework/module_graph.h` 的 `aura_test::compileModuleGraph`（Sema 各模块
+// `setCrossModule` + buildSummary/publish + GenerateOptions{xmod}）；
+//   ⚠️ 驱动与 main.cpp 的 runCgModule 同构：xmod 必须包含全部模块 summary。
 // ============================================================
 #include "framework/test_framework.h"
 #include "framework/test_helpers.h"
@@ -55,81 +54,8 @@ std::string writeCmFile(const std::string& dir, const std::string& name,
     return path;
 }
 
-// 多文件 Sema（按拓扑层注入依赖 exports）+ 逐模块 CodeGen
-//   与 src/main.cpp 的 runCgModule 同口径（含 `CodeGenImport::exports` 填充）
-std::map<std::string, Aura::CompileUnit>
-compileModuleGraph(const std::string& entry, Aura::DiagnosticEngine& diag) {
-    std::map<std::string, Aura::CompileUnit> units;
-    Aura::ModuleManager mgr(diag);
-    mgr.loadBuiltinAurai();
-    if (!mgr.loadAll(entry)) return units;
-    if (mgr.hasCycle()) return units;
-    auto layers = mgr.topologicalLayers();
-    Aura::meta::CrossModuleContext xmod;
-    aura_test::initXmodForModules(mgr, xmod);
-
-    std::map<std::string, std::unique_ptr<Aura::DiagnosticEngine>> diags;
-    // 🔴 必须把每个模块的 SemAnalyzer **保活到 CodeGen 结束**：CodeGen 读的是
-    //   AST 节点上的 `SemType*`（`TypeExpr::inferredType` / `TypeDecl::inferredType`），
-    //   那些对象归 `SemAnalyzer::typeStore_` 所有 —— 循环内局部析构 ⇒ 指针悬垂 ⇒
-    //   generate() 里 `registerImportedEnumAnnotations` 的 `dynamic_cast` 直接崩
-    //   （实测：0xC0000005）。与 test_codegen_enum_import.cpp 的 `semas` 同口径。
-    std::map<std::string, std::unique_ptr<Aura::SemAnalyzer>> semas;
-    for (auto& layer : layers) {
-        std::vector<Aura::ModuleInfo*> tasks;
-        for (auto* mod : layer) {
-            if (mod->isBuiltin || !mod->ast) continue;
-            tasks.push_back(mod);
-            auto d = std::make_unique<Aura::DiagnosticEngine>();
-            d->setSourceView(Aura::readFile(mod->sourcePath));
-            d->setFileName(mod->sourcePath);
-            diags[mod->sourcePath] = std::move(d);
-        }
-        for (auto* mod : tasks) {
-            auto sema = std::make_unique<Aura::SemAnalyzer>(*diags[mod->sourcePath]);
-            // feature-24 批 3：导入由 analyze() 内 installImports() 从 xmod 投影
-            sema->setCrossModule(&xmod, mod->sourcePath);
-            const bool ok = sema->analyze(*mod->ast);
-            if (ok) {
-                mod->exports = sema->extractExports();
-                auto summary = sema->buildSummary(*mod->ast);
-                if (summary) xmod.publish(std::move(summary));
-            }
-            semas[mod->sourcePath] = std::move(sema);   // 保活（见上）
-        }
-        for (auto* mod : tasks) diag.mergeFrom(*diags[mod->sourcePath]);
-    }
-
-    for (auto& layer : layers) {
-        for (auto* mod : layer) {
-            if (mod->isBuiltin || !mod->ast) continue;
-            std::vector<Aura::CodeGenImport> cgImports;
-            for (auto& imp : mod->imports) {
-                Aura::CodeGenImport ci;
-                ci.path = imp.path;
-                ci.alias = imp.alias;
-                ci.isBuiltin = imp.isBuiltin;
-                if (!imp.isBuiltin) {
-                    auto it = mgr.modules().find(imp.path);
-                    if (it != mgr.modules().end()) {
-                        ci.nsName = it->second.nsName;
-                        ci.modName = it->second.moduleName;
-                        // 🔴 本批管道的填充点（与 main.cpp 的 runCgModule 一一对应）
-                        ci.exports = &it->second.exports;
-                    }
-                } else {
-                    ci.modName = imp.path;
-                }
-                cgImports.push_back(ci);
-            }
-            Aura::CodeGenerator cg(*diags[mod->sourcePath]);
-            units[mod->sourcePath] = cg.generate(*mod->ast, mod->moduleName, cgImports,
-                                                 mod->nsName, Aura::CodeGenConfig{},
-                                                 {}, {}, "", Aura::NullMetadata);
-        }
-    }
-    return units;
-}
+// feature-24 批 4：原本地 compileModuleGraph 副本已删除，统一调用
+//   framework/module_graph.h 的 aura_test::compileModuleGraph（导入项不再携带旧导出表）。
 
 const Aura::CompileUnit* unitOf(const std::map<std::string, Aura::CompileUnit>& units,
                                 const std::string& stem) {

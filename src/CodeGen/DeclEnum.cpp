@@ -96,7 +96,9 @@ static std::string codegenQualifiedAuraTypeName(const NamedType& n) {
 void CodeGenerator::registerImportedEnumAnnotation(const NamedType& n, const EnumSemType& en) {
     if (n.namespacePrefix.empty()) return;              // 本地/裸名：第一遍 TypeDecl 已登记
     const std::string qual = codegenQualifiedAuraTypeName(n);
-    importedEnumNames_.insert(qual);
+    // feature-24 批 4：`importedEnumNames_` 改由 CgModuleEnv::initFromSummary 从导入 summary
+    //   的 Enum TypeFact 派生（源码限定拼写）；本扫描只保留生成期状态（declaredEnumNames_/
+    //   enumTypes_）的装填。
     // `declaredEnumNames_` 的 R-1 判据只看 `decl.receiverType`（裸名，无 `.`）⇒ 限定名登记无副作用；
     // 用途 = 本单元里该标注已经**声明级**可认出「是 enum」（与本地 enum 同一形态进入两张表）。
     declaredEnumNames_.insert(qual);
