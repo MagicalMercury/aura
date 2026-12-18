@@ -185,9 +185,11 @@ std::string CodeGenerator::instantiateCtorParamCpp(
     const std::string& paramCpp,
     const std::vector<std::string>& targValues,
     const SemType* argTy) {
-    const auto it = ctorTemplateParams_.find(recvType);
-    if (it == ctorTemplateParams_.end() || it->second.empty()) return paramCpp;
-    const auto& tpNames = it->second;
+    // feature-24 批 5：ctor 模板参数名改从 summary MethodFact::receiverTypeArgs 取
+    //   （本地/导入统一；不再查旧表 ctorTemplateParams_）。
+    const meta::MethodFact* ctorFact = env_.view() ? env_.view()->ctor(recvType) : nullptr;
+    if (!ctorFact || ctorFact->receiverTypeArgs.empty()) return paramCpp;
+    const auto& tpNames = ctorFact->receiverTypeArgs;
     // 形参不含任何 ctor 模板参数名（纯具体类型，如 Optional<Point>）→ 无需实例化
     bool hasBare = false;
     for (auto& n : tpNames)
@@ -432,38 +434,21 @@ std::string CodeGenerator::genCallExpr(const CallExpr& e, bool isCoroutine,
             }
             if (auto* rt = dynamic_cast<const RecordSemType*>(e.args[0]->inferredType)) {
                 std::string recName = rt->canonicalName;
-                if (auto recIt = interfaceImplementations_.find(recName); recIt != interfaceImplementations_.end()
-                    && recIt->second.contains("Stringer")) {
-                    // bug-158：record 部分必须过 `recordCppName` 单源（bug-155 引入的唯一加工点）。
-                    //   别名 import：canonicalName 是 `lib.A` ⇒ safeName 得 `lib::A` ⇒ 含 `::`
-                    //     ⇒ recordCppName 原样返回 ⇒ 产物逐字节不变；
-                    //   非别名 import：canonicalName 是裸 `A` ⇒ 经 `importedRecordNs`
-                    //     （查 `imports_` 的真实 `nsName`，**不硬编码** `aura_mod_`）得
-                    //     `aura_mod_xxx::A` ⇒ 适配器名 `aura_mod_xxx::AStringer`（修前是裸
-                    //     `AStringer` ⇒ g++ `'AStringer' has not been declared`）；
-                    //   本模块 record：两条路径皆原样 ⇒ 产物不变。
-                    //   ⚠️ 接口名片段 `Stringer` 不受模块影响（内置接口，C++ 侧是
-                    //      `aura_rt::Stringer` 的视图族，命名不随模块走）。
-                    // 批 E（E2，2026-12-15）：适配器**归属模块**按 impl 声明所在模块判定
-                    //   （与 `genRecordToViewIIFE` 的 localImpl 口径逐字一致：
-                    //   `recordMethodIface_.contains(recBare) || contains(recName)` ⇒ 本模块
-                    //   命名空间裸名；否则 record 的模块 ⇒ recordCppName）。
-                    //   修前一律 `recordCppName` ⇒ imported record + **本地** Stringer impl
-                    //   生成 `aura_mod_x::Pt2Stringer` 但适配器由本单元生成（g++：has not
-                    //   been declared）；本地 record impl（既有一致）与非别名跨模块 impl
-                    //   （bug-145 原形态）产物逐字不变。别名 import 的跨模块 impl 仍走
-                    //   recordCppName（既有 `alias::Rec` 含 `::` 原样，`lib::PtStringer`）。
-                    const std::string recNs = importedRecordNs(recName);
+                // feature-24 批 5（A5）：record 实现 Stringer 的判据 + 适配器名统一走
+                //   `env_.adapterRef`（adapterOwner 唯一模块 + ModuleView::adapterCppName；
+                //   本地 record / 导入 record / 本地 impl 均按归属模块给名）。
+                //   旧 interfaceImplementations_/recordMethodIface_ 不再参与本分支。
+                const auto aref = env_.adapterRef(recName, "Stringer", "", /*wantImpl=*/false);
+                if (aref.hasOwner) {
+                    // 名字口径与既有产物一致（实测钉死）：本模块 impl ⇒ 裸 `<Rec>Stringer`；
+                    //   跨模块 impl ⇒ `recordCppName(safeName(canonicalName)) + "Stringer"`
+                    //   （别名 import 的 canonicalName 含 `::` ⇒ `a::PtStringer`）。
                     std::string recBare = recName;
-                    if (!recNs.empty()) {
-                        if (const auto sc = recName.find("::"); sc != std::string::npos)
-                            recBare = recName.substr(sc + 2);
-                    }
-                    const bool localImpl = recordMethodIface_.contains(recBare)
-                                        || recordMethodIface_.contains(recName);
-                    std::string adName = (localImpl ? safeName(recBare)
-                                                    : recordCppName(safeName(recName)))
-                                       + "Stringer";
+                    if (const auto sc = recBare.rfind("::"); sc != std::string::npos)
+                        recBare = recBare.substr(sc + 2);
+                    const std::string adName =
+                        (aref.ownedHere ? safeName(recBare)
+                                        : recordCppName(safeName(recName))) + "Stringer";
                     std::vector<std::pair<std::string, const SemType*>> stArgs;
                     stArgs.emplace_back(argExprs[0], e.args[0]->inferredType);
                     // P1 视图分派：同比较运算符，适配器由 gcConstruct 分配（{0} 已保护），
@@ -604,7 +589,8 @@ std::string CodeGenerator::genCallExpr(const CallExpr& e, bool isCoroutine,
         // closureTaskVars_ 为 needAwait 信号源。⚠️ 必须用 calleeName（裸标识符名，L267-269）
         // 而非 calleeExpr：根化变量的 calleeExpr == "c.get()"，与登记键
         // safeName(decl.name) == "c" 恒不命中（复审 P5）。
-        bool isCoroCall = coroutineFunctions_.contains(calleeExpr)
+        // feature-24 批 5（A1）：协程事实来自 summary（ModuleView；本地/导入统一）。
+        bool isCoroCall = env_.isCoroutineFn(calleeExpr)
                        || coroClosureNames_.contains(calleeExpr)
                        || (!calleeName.empty() && closureTaskVars_.contains(calleeName));
         if (isCoroutine) {
@@ -627,7 +613,10 @@ std::string CodeGenerator::genCallExpr(const CallExpr& e, bool isCoroutine,
     // 接口参数自动包装（双源：具体 record → 适配器；闭包 → IfaceFunc；接口变量 → 透传）
     // 透传判定完全基于 inferredType（InterfaceSemType），不用 arg 字符串 find 判断
     // ——record 名含接口名子串（如 GreetableUser）或 inferredType 缺失时都会误判
-    auto ipIt = fnInterfaceParams_.find(calleeName);
+    // feature-24 批 5（A4）：接口形参位置表由 env 统一查询（ifaceSpelling 优先 + 内置
+    //   泛型接口 typeAst 回退；本地/导入函数与构造器同一出口）。
+    const auto ifaceParams = calleeName.empty() ? std::vector<std::pair<size_t, std::string>>{}
+                                                : env_.funcIfaceParams(calleeName);
     auto cbIt = fnCallbackParams_.find(calleeName);
     std::vector<std::string> argExprs;
     // G3：被 record→view / XFunc 转换的实参 idx → 视图类型标记（genGcRootedArgs
@@ -646,51 +635,63 @@ std::string CodeGenerator::genCallExpr(const CallExpr& e, bool isCoroutine,
     std::map<std::string, std::string> fnCallMat;
     if (!isCtor && !calleeName.empty())
         collectDefaultArgGenericMap(calleeName, e.args, fnCallMat, c);
+    // feature-24 批 5（B8/A3）：形参 C++ 类型由 env 即时算（MethodFact/ctor 的 typeAst +
+    //   既有 mapType；未绑定泛型保留裸名，与批 4 旧表 6 逐字一致）。
+    const auto fnParamCppTypes = calleeName.empty() ? std::vector<std::string>{}
+        : (isCtor ? env_.ctorParamCppTypes(calleeName) : env_.funcParamCppTypes(calleeName));
     // 先收集实参（保持参数顺序：前面的实参 + 尾部的默认参数）
     for (size_t i = 0; i < e.args.size(); ++i) {
         std::string arg = genExpr(*e.args[i], isCoroutine, c);
-        if (ipIt != fnInterfaceParams_.end()) {
-            for (auto& [idx, ifaceName] : ipIt->second) {
-                if (idx == i) {
-                    if (const SemType* argTy = e.args[i]->inferredType; argTy && dynamic_cast<const InterfaceSemType*>(argTy)) {
-                        // 接口变量透传（已在传参处构造适配器）：不包装
-                    } else if (auto* rt = dynamic_cast<const RecordSemType*>(argTy)) {
-                        // 具体 record → 适配器构造（v1 仅非泛型 record）
-                        // 适配器已 GC 化（单继承 GcObject）：
-                        // 先 root record 指针（gcConstruct 内 alloc 可能触发 GC），
-                        // gcConstruct 分配适配器，view 返回视图传给接口参数
-                        std::string recName = rt->canonicalName;
-                        // bug-158：record 的 C++ 名与适配器名同样过 `recordCppName` 单源
-                        //   （与 str 分支 / for-in Iterator 分支同一加工点）。
-                        //   本模块 record 与别名形态都原样返回 ⇒ 产物逐字节不变。
-                        //   ⚠️ 当前**不可达**于跨模块函数：`fnInterfaceParams_` 只登记本模块
-                        //   函数的接口形参（实测：跨模块 `useShow(a)` 走不到本分支，生成裸
-                        //   实参 ⇒ 由另一条链负责）；此处统一是为了「同一语义一个出口」，
-                        //   避免将来 `fnInterfaceParams_` 扩到跨模块时这里再漏一次。
-                        const std::string recCpp = recordCppName(safeName(recName));
-                        std::string adName = (ifaceName == "Iterator")
-                            ? recCpp + "Iterator"
-                            : recCpp + ifaceName;
-                        // feature-15 S7-B4（G2 点 #8）：`_ah` 的根化改走帧槽（IIFE 自带 Scope，
-                        //   产物直线代码）；消费点（gcConstruct 实参）经 `ahUse` 收口。
-                        //   旧轨 g2=false ⇒ 原句柄 + `.get()` 逐字保留。
-                        const bool g2 = true;   // S9-C7: 旧轨已删，G2 恒生效
-                        const std::string ahUse = g2 ? std::string("_ar") : std::string("_ah.get()");
-                        arg = "[&]() -> auto {\n"
-                              + iifeScopeGuardStmt("    ")
-                              + "    " + recCpp + "* _ar = (" + arg + ");\n"
-                              + (g2 ? ("    _rf_" + std::to_string(currentFrameId_)
-                                       + ".add((aura_rt::GcObject**)&_ar);\n")
-                                    // ⚠️ 死分支（`g2` 恒 true，S9-C7 已删旧轨）：这里同样用
-                                    //   `recCpp` 而非裸 `recName` —— 否则旧轨复活时 `_ah` 与
-                                    //   `_ar` 的 record 名不一致（bug-158 的半修形态）。
-                                    : ("    aura_rt::GcRootHandle<" + recCpp + "*> _ah(_ar);\n"))
-                              + "    auto* _ad = aura_rt::gcConstruct<" + adName
-                              + ">(&" + adName + "::desc(), " + ahUse + ");\n"
-                              "    return " + adName + "::view(_ad);\n"
-                              "  }()";
-                        viewArgTypes[i] = makeIfaceViewMarker(ifaceName);
-                    } else if (dynamic_cast<const FuncSemType*>(argTy)) {
+        for (const auto& [idx, ifaceName] : ifaceParams) {
+            if (idx == i) {
+                if (const SemType* argTy = e.args[i]->inferredType; argTy && dynamic_cast<const InterfaceSemType*>(argTy)) {
+                    // 接口变量透传（已在传参处构造适配器）：不包装
+                } else if (auto* rt = dynamic_cast<const RecordSemType*>(argTy)) {
+                    // 具体 record → 适配器构造（v1 仅非泛型 record）
+                    // 适配器已 GC 化（单继承 GcObject）：
+                    // 先 root record 指针（gcConstruct 内 alloc 可能触发 GC），
+                    // gcConstruct 分配适配器，view 返回视图传给接口参数
+                    std::string recName = rt->canonicalName;
+                    // bug-158：record 的 C++ 名与适配器名同样过 `recordCppName` 单源
+                    //   （与 str 分支 / for-in Iterator 分支同一加工点）。
+                    //   本模块 record 与别名形态都原样返回 ⇒ 产物逐字节不变。
+                    // feature-24 批 5（A4/A5）：本分支现在也覆盖跨模块函数/方法形参
+                    //   （ifaceParams 来自 env；此前仅本模块）。适配器归属/命名统一走
+                    //   `env_.adapterRef`（adapterOwner 唯一模块）；0/多 owner 回退旧拼法。
+                    const std::string recCpp = recordCppName(safeName(recName));
+                    std::string ifaceBare = ifaceName;
+                    if (const size_t lt = ifaceBare.find('<'); lt != std::string::npos)
+                        ifaceBare = ifaceBare.substr(0, lt);
+                    if (const size_t sc = ifaceBare.rfind("::"); sc != std::string::npos)
+                        ifaceBare = ifaceBare.substr(sc + 2);
+                    if (const size_t dot = ifaceBare.rfind('.'); dot != std::string::npos)
+                        ifaceBare = ifaceBare.substr(dot + 1);
+                    std::string adName;
+                    if (const auto aref = env_.adapterRef(recName, ifaceName, "", false);
+                        aref.hasOwner && !aref.cppName.empty())
+                        adName = aref.cppName;
+                    else
+                        adName = recCpp + ifaceBare;
+                    // feature-15 S7-B4（G2 点 #8）：`_ah` 的根化改走帧槽（IIFE 自带 Scope，
+                    //   产物直线代码）；消费点（gcConstruct 实参）经 `ahUse` 收口。
+                    //   旧轨 g2=false ⇒ 原句柄 + `.get()` 逐字保留。
+                    const bool g2 = true;   // S9-C7: 旧轨已删，G2 恒生效
+                    const std::string ahUse = g2 ? std::string("_ar") : std::string("_ah.get()");
+                    arg = "[&]() -> auto {\n"
+                          + iifeScopeGuardStmt("    ")
+                          + "    " + recCpp + "* _ar = (" + arg + ");\n"
+                          + (g2 ? ("    _rf_" + std::to_string(currentFrameId_)
+                                   + ".add((aura_rt::GcObject**)&_ar);\n")
+                                // ⚠️ 死分支（`g2` 恒 true，S9-C7 已删旧轨）：这里同样用
+                                //   `recCpp` 而非裸 `recName` —— 否则旧轨复活时 `_ah` 与
+                                //   `_ar` 的 record 名不一致（bug-158 的半修形态）。
+                                : ("    aura_rt::GcRootHandle<" + recCpp + "*> _ah(_ar);\n"))
+                          + "    auto* _ad = aura_rt::gcConstruct<" + adName
+                          + ">(&" + adName + "::desc(), " + ahUse + ");\n"
+                          "    return " + adName + "::view(_ad);\n"
+                          "  }()";
+                    viewArgTypes[i] = makeIfaceViewMarker(ifaceName);
+                } else if (dynamic_cast<const FuncSemType*>(argTy)) {
                         // feature-06（B3c）：闭包实现接口（CallableObj 派生，捕获槽
                         // desc 追踪）→ <iface>Func::view() 基指针接线（fnAdapter 经
                         // invoke 槽转发；视图 self 即闭包对象，捕获 GC 可见）。旧
@@ -714,7 +715,6 @@ std::string CodeGenerator::genCallExpr(const CallExpr& e, bool isCoroutine,
                     break;
                 }
             }
-        }
         // feature-06（阶段 B）：回调形参（fnCallbackParams_ 消费点，B2d）——闭包实参
         // 已是 CallableObj 派生/基指针（genFunExpr 新路径产物，签名具体或含外层模板
         // 参数），形参为 CallableObj<T,T>* 时 g++ 从实参静态类型直接推导 T——
@@ -740,12 +740,11 @@ std::string CodeGenerator::genCallExpr(const CallExpr& e, bool isCoroutine,
         // "aura_rt::Optional<T>*"）时，调用点（非模板作用域）T 未定义 → 装箱前用
         // instantiateCtorParamCpp 将裸泛型名替换为调用点已知的具体类型实参，否则
         // make_optional<T> 泄漏坏 C++（repro_ctor_optional_explicit 形态）。
-        auto ppIt = fnParamCppTypes_.find(calleeName);
-        if (ppIt != fnParamCppTypes_.end() && i < ppIt->second.size()) {
+        if (i < fnParamCppTypes.size()) {
             std::string pCpp = isCtor
-                ? instantiateCtorParamCpp(calleeName, ppIt->second[i], targValues,
+                ? instantiateCtorParamCpp(calleeName, fnParamCppTypes[i], targValues,
                                           e.args[i]->inferredType)
-                : ppIt->second[i];
+                : fnParamCppTypes[i];
             // #48：非 ctor 泛型形参装箱前裸词物化替换（T → int32_t），否则
             // make_optional<T> 泄漏坏 C++（bug-18 ctor 分支已由上方实例化处理）。
             bool boxable = true;
@@ -838,62 +837,35 @@ std::string CodeGenerator::genCallExpr(const CallExpr& e, bool isCoroutine,
         }
         argExprs.push_back(arg);
     }
-    // 批 C（C4，2026-12-14）：跨模块**裸名**导入函数的默认参数表（非别名 import）。
-    //   导出表 `imports_[i].exports->funcs[name].params[k]` 是 SymParam（`defaultExpr`
-    //   为 clone 的 AST，类型已 qualify）；此前 genCallExpr 只查本模块 fnDefaultArgs_
-    //   ⇒ 导入函数少参调用 ⇒ g++ `too few arguments`。别名 import 的 `lib.fn(...)` 走
-    //   ExprMethodCall + crossDefaults_（已有）。只认归属经 importedSymbolNs 确认的模块
-    //   （与调用点 callee 限定的归属判定同源）。
-    // feature-24 批 4：改从 ModuleView/导入 summary 取默认值（旧 exports->funcs 的
-    //   params[k].defaultExpr）；仍只认归属经 importedSymbolNs 确认的非别名导入函数。
-    auto importedFnDefaults = [this, &calleeName]() -> std::vector<const ASTNode*> {
-        if (calleeName.empty()) return {};
-        if (importedSymbolNs(calleeName).empty()) return {};
-        return env_.defaultsOfFunc(calleeName);
-    };
-
-    // C5.1/C5.3: 同模块函数 / ctor 默认参数补齐（调用点补实参，支持任意表达式）
-    if (isCtor) {
-        if (auto ctIt = methodDefaultArgs_.find(calleeName); ctIt != methodDefaultArgs_.end())
-            for (size_t k = e.args.size(); k < ctIt->second.size(); ++k)
-                if (ctIt->second[k]) argExprs.push_back(genExpr(*ctIt->second[k], isCoroutine, c));
-    } else if (auto fit = fnDefaultArgs_.find(calleeName); fit != fnDefaultArgs_.end()) {
+    // feature-24 批 5（A3）：默认参数补齐统一走 env 查询 —— 构造器（本地/导入）、
+    //   本模块函数、跨模块裸名导入函数同一出口（`env_.defaultsOfCtor/defaultsOfFunc`）；
+    //   `fnDefaultArgs_` / `methodDefaultArgs_` / `crossDefaults_` 旧表退役。
+    const auto defaults = calleeName.empty() ? std::vector<const ASTNode*>{}
+        : (isCtor ? env_.defaultsOfCtor(calleeName) : env_.defaultsOfFunc(calleeName));
+    if (!defaults.empty() && e.args.size() < defaults.size()) {
         // M3：泛型函数默认参数闭包引用函数模板 T 时，调用点需将闭包参数/返回类型中
-        // 的 T 物化为调用点实参推导的具体类型（生成普通 lambda），并包装为显式
-        // std::function<具体类型> 实参——否则裸 lambda（即便普通 lambda）不参与函数
-        // 模板 std::function<T(T)> 的实参推导（g++ 'lambda' is not derived from
-        // 'std::function<T(T)>'），T 无法从实参推导。仅默认实参含闭包且闭包引用函数
-        // 模板泛型时设置映射；方法默认参数（methodDefaultArgs_ 分支）不设（P4-9 已靠
-        // receiver 具体类型让模板 lambda 隐式转换，设置会改变既有形态）。
+        // 的 T 物化为调用点实参推导的具体类型（生成普通 lambda）——否则裸 lambda
+        // 不参与函数模板 std::function<T(T)> 的实参推导。仅默认实参含闭包且闭包引用
+        // 函数模板泛型时设置映射；构造器/方法默认参数不设（receiver 具体类型已足够）。
         std::map<std::string, std::string> materialized;
         bool hasFunDefault = false;
-        for (size_t k = e.args.size(); k < fit->second.size(); ++k)
-            if (fit->second[k] && dynamic_cast<const FunExpr*>(fit->second[k])) {
+        for (size_t k = e.args.size(); k < defaults.size(); ++k)
+            if (defaults[k] && dynamic_cast<const FunExpr*>(defaults[k])) {
                 hasFunDefault = true; break;
             }
-        // feature-06（阶段 B）：默认实参闭包物化映射生效期间 genFunExpr 新路径直接
-        // 产出 CallableObj 基指针（具体签名），形参推导由 g++ 从实参类型完成——
-        // 旧 std::function<...>(lambda) 包装删除（B2d 单路径）。
         std::map<std::string, std::string> savedMat;
-        if (hasFunDefault) {
+        if (hasFunDefault && !isCtor) {
             collectDefaultArgGenericMap(calleeName, e.args, materialized, c);
             if (!materialized.empty()) {
                 savedMat = defaultArgMaterializedTypes_;
                 defaultArgMaterializedTypes_ = materialized;
             }
         }
-        for (size_t k = e.args.size(); k < fit->second.size(); ++k) {
-            if (!fit->second[k]) continue;
-            argExprs.push_back(genExpr(*fit->second[k], isCoroutine, c));
+        for (size_t k = e.args.size(); k < defaults.size(); ++k) {
+            if (!defaults[k]) continue;
+            argExprs.push_back(genExpr(*defaults[k], isCoroutine, c));
         }
         if (!materialized.empty()) defaultArgMaterializedTypes_ = savedMat;
-    } else if (const auto ip = importedFnDefaults(); !ip.empty()) {
-        // 批 C（C4，2026-12-14）：**跨模块导入函数默认参数**——从 summary 的
-        //   `params[k].defaultExpr` 生成补参。默认值里的名字（如 `= mk()`）由
-        //   genIdentifier/callee 的 importedSymbolNs 限定到依赖模块；字面量直接生成。
-        for (size_t k = e.args.size(); k < ip.size(); ++k)
-            if (ip[k])
-                argExprs.push_back(genExpr(*ip[k], isCoroutine, c));
     }
 
     // feature-06（B3a）：函数值调用判别——CallableObj 值须经 __invoke 槽接线
@@ -1106,18 +1078,12 @@ std::string CodeGenerator::genCallExpr(const CallExpr& e, bool isCoroutine,
                 ty = vit->second.get();   // G3：record→view 转换后的实参按视图类型
             } else if (i < e.args.size()) {
                 ty = e.args[i]->inferredType;
-            } else if (isCtor) {
-                if (auto ctIt = methodDefaultArgs_.find(calleeName); ctIt != methodDefaultArgs_.end() && ctIt->second[i])
-                    ty = ctIt->second[i]->inferredType;
-            } else {
-                if (auto fit = fnDefaultArgs_.find(calleeName); fit != fnDefaultArgs_.end() && fit->second[i])
-                    ty = fit->second[i]->inferredType;
-                else if (i >= e.args.size() && !importedFnDefaults().empty()) {
-                    // 批 C（C4，2026-12-14）：跨模块导入默认实参——clone 的 AST **不复制
-                    //   inferredType**（ASTNode::clone 手写、不设该字段）⇒ 取不到类型；
-                    //   保守按「堆」根化（isHeapSemType 的「未知一律判堆」口径）。
-                    //   字面量默认值（intern 常量）多包一层根无害；非字面量默认值
-                    //   （`= mk()` 返回堆）必须根化。
+            } else if (i < defaults.size() && defaults[i]) {
+                // feature-24 批 5（A3）：默认实参类型统一从 env 查询得到的 defaults 取。
+                //   跨模块默认值 AST（clone/依赖模块 AST）可能没有 inferredType ⇒ 保守
+                //   按「堆」根化（与既有一致；isHeapSemType 的未知一律判堆口径）。
+                ty = defaults[i]->inferredType;
+                if (!ty) {
                     static const GenericSemType kHeapUnknown;
                     ty = &kHeapUnknown;
                 }

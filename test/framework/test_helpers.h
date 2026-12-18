@@ -18,6 +18,14 @@
 #include "Diag/DiagnosticEngine.h"
 #include "Metadata/CrossModuleContext.h"   // feature-24 批 3：Sema 导入投影驱动
 #include "module_graph.h"                  // feature-24 批 4：统一多模块/单文件 CodeGen 驱动
+// feature-24 批 5：带元数据管线准备的编译 helper（compileSourceWithMeta）所需
+#include "CompileTime/AnnotatePass.h"
+#include "CompileTime/DeclIndex.h"
+#include "CompileTime/EvalPass.h"
+#include "CompileTime/MetaRegistry.h"
+#include "CompileTime/MountTable.h"
+#include "CompileTime/TypeIndex.h"
+#include "Module/CompilationDriver.h"
 
 #include <algorithm>
 #include <map>
@@ -132,7 +140,14 @@ inline Aura::CompileUnit compileSource(
     Aura::CompileUnit unit;
     if (!program) return unit;
     loadImportedBuiltins(mgr, *program);
+    // feature-24 批 5：先建 xmod 并在 analyze 前 setCrossModule（与 main.cpp 单文件同序）——
+    //   Sema 的本地身份键/ImplFact 键用 modulePath_，必须等于 CodeGen 的 xmod self 键
+    //   (`<single>`)，否则 adapterOwner 等 ImplFact 查询会失配。
+    Aura::meta::CrossModuleContext xmod;
+    const std::string selfPath = singleFileSelfPath("");
+    initSingleFileXmod(xmod, moduleName, "", {}, selfPath);
     Aura::SemAnalyzer sema(diag);
+    sema.setCrossModule(&xmod, selfPath);
     (void)sema.analyze(*program);
     if (diag.hasErrors()) return unit;
     Aura::CodeGenerator cg(diag);
@@ -142,8 +157,79 @@ inline Aura::CompileUnit compileSource(
     // ---- feature-15 S9-C7：组位（G1..G5）与旧轨均已删除，帧根表是**唯一**根载体 ----
     // feature-24 批 4：单文件也走 GenerateOptions + self summary（generateSingleFile helper）。
     Aura::CodeGenConfig effectiveCfg = cfg;
-    return generateSingleFile(sema, *program, cg, diag, moduleName, {}, "", effectiveCfg,
-                              /*sourcePath=*/"", Aura::NullMetadata);
+    return generateSingleFileInXmod(sema, *program, cg, diag, moduleName, {}, "", effectiveCfg,
+                                    /*sourcePath=*/"", Aura::NullMetadata, xmod);
+}
+
+// ============================================================
+// feature-24 批 5：带元数据管线准备的源码 → CompileUnit（`#Io{ sync = true }` 等）
+// ------------------------------------------------------------
+// 与 compileSource 的区别：完整走元数据管线（parse → #const 展开 → DeclIndex/TypeIndex/
+//   MetaRegistry → EvalPass(runMetadata) → AnnotatePass → EvalPass(runExpressions) →
+//   SemAnalyzer.setMetaContext + analyze → generateSingleFile）。
+//   compileSource **不跑**元数据管线（411 个既有用例依赖其默认行为）；本 helper 供
+//   需要 `#type` 挂载分析（如 `#Io{ sync = true }`）的用例使用。
+//   模块路径统一用 `<meta-test>`（MetaRegistry / EvalPass / setMetaContext 同键）。
+// ============================================================
+inline Aura::CompileUnit compileSourceWithMeta(
+    const std::string& src, Aura::DiagnosticEngine& diag,
+    const std::string& moduleName = "main",
+    const Aura::CodeGenConfig& cfg = {}) {
+    diag.setSourceView(src);
+    diag.reset();
+    Aura::ModuleManager mgr(diag);
+    mgr.loadBuiltinAurai();
+    Aura::Lexer lexer(src);
+    auto tokens = lexer.scanAll();
+    Aura::Parser parser(std::move(tokens), diag);
+    auto program = parser.parse();
+    Aura::CompileUnit unit;
+    if (!program) return unit;
+    loadImportedBuiltins(mgr, *program);
+
+    const std::string kModule = "<meta-test>";
+    {
+        Aura::CompilationDriver driver(diag);
+        if (!driver.expandSingleFile(*program, kModule, mgr)) return unit;
+    }
+    Aura::ct::DeclIndex index;
+    index.addModule(kModule, *program);
+    Aura::ct::TypeIndex typeIndex;
+    typeIndex.addModule(kModule, *program);
+    Aura::ct::MetaRegistry reg;
+    Aura::ct::MountTable mounts;
+    {
+        std::vector<std::string> errors;
+        reg.addModule(kModule, *program, errors);
+        for (const auto& e : errors) diag.error(0, 0, e);
+        if (!errors.empty()) return unit;
+    }
+    Aura::ct::EvalPass meta(diag, index, kModule);
+    meta.setMetaDeps(&reg, &mounts);
+    meta.setTypeIndex(&typeIndex);
+    if (!meta.runMetadata(*program)) return unit;
+
+    Aura::ct::AnnotatePass ann(diag, index, kModule, &reg, &mounts, &typeIndex);
+    if (!ann.run(*program)) return unit;
+
+    Aura::ct::EvalPass expr(diag, index, kModule);
+    expr.setMetaDeps(&reg, &mounts);
+    expr.setTypeIndex(&typeIndex);
+    if (!expr.runExpressions(*program)) return unit;
+
+    // feature-24 批 5：analyze 前绑定 xmod（self 键 = kModule，与 setMetaContext 的
+    //   modulePath 同串）——本地身份键/ImplFact 键一致（main.cpp 单文件同序）。
+    Aura::meta::CrossModuleContext xmod;
+    initSingleFileXmod(xmod, moduleName, "", {}, kModule);
+    Aura::SemAnalyzer sema(diag);
+    sema.setMetaContext(&reg, &mounts, kModule);
+    sema.setComptimeDeps(&index, &typeIndex, kModule);
+    sema.setCrossModule(&xmod, kModule);
+    (void)sema.analyze(*program);
+    if (diag.hasErrors()) return unit;
+    Aura::CodeGenerator cg(diag);
+    return generateSingleFileInXmod(sema, *program, cg, diag, moduleName, {}, "", cfg,
+                                    /*sourcePath=*/kModule, Aura::NullMetadata, xmod);
 }
 
 // ============================================================

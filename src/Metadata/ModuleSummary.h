@@ -56,6 +56,9 @@ struct CallableFact {
     std::unique_ptr<SemType> returnType;
     bool throws = false;
     bool isCoroutine = false;           // A1（CoroAnalysis 写入）
+    // feature-24 批 5：`#Io{ sync = true }` 函数级 io 同步事实（Sema 元数据挂载分析写入；
+    //   接口默认方法恒 false）。CoroAnalysis 按函数读本字段；CodeGen 生成时按声明读。
+    bool ioSync = false;
     const WhereClause* where = nullptr; // 函数/方法/构造器自己的 where（B13）
     bool isPublic = true;
     Origin origin;

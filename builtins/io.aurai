@@ -8,12 +8,18 @@
 //   每个 I/O 方法在 C++ 中有异步版（返回 task<T>）和同步版（_sync 后缀）。
 //   编译器根据上下文自动选择：
 //     - 协程函数中 → co_await io.xxx()（异步版）
-//     - 旧 `#io.sync = true` 指令已在 feature-21 Phase 1 移除；
-//       同步版选择待 `#io{ sync = true }` 元数据（Phase 5+）重新接线，当前恒走异步路径
+//     - 在 fun/method 声明前挂 `#Io{ sync = true }` 元数据 → 该函数内 io.* 视为
+//       非挂起、发射 _sync 版本（函数级；其他函数不受影响）。`#Io{}` 或
+//       `sync = false` 不改变行为。旧 `#io.sync = true` 指令已在 feature-21 Phase 1 移除。
 //   Aura 用户始终只看到一个方法签名。
 //
 // 声明中的 '...' = C++ 桥接标记：aura 层无实现，c++ 层有实现
 // ============================================================
+
+// feature-24 批 5：Io 能力对象的函数级元数据（`#Io{ sync = true }` 挂在 fun/method 前）。
+// 普通 `#type` 元数据：字段 sync 为 bool；#where 限定只能挂在 fun / method 上。
+// 内置 .aurai 声明，用户无需自行声明；用户自己声明同名 `#type Io` 时用户优先。
+#type Io #where { fun, method } = { sync: bool = false }
 
 type Io
 

@@ -98,11 +98,12 @@ struct CompileUnit {
 };
 
 // ============================================================
-// CodeGenConfig — 编译器配置（来自 SemAnalyzer 的 #config 指令）
+// CodeGenConfig — 编译器配置
+// feature-24 批 5：旧 `ioSync` 模块级开关已删除 —— io 同步改由函数级
+//   `#Io{ sync = true }` 元数据事实（CallableFact::ioSync）驱动，生成时按声明设置
+//   CodeGenerator::ioSync_（不再从配置读取）。
 // ============================================================
 struct CodeGenConfig {
-    bool ioSync = false;  // #io.sync = true → 同步模式
-
     // feature-18 P3：元数据表落地形态
     enum class MetaMode { Inline, External };
     MetaMode metaMode = MetaMode::Inline;   // 单文件 = Inline（内嵌 metaImpl）；多文件 = External（aura.meta.h/.cpp）
@@ -121,9 +122,6 @@ struct CodeGenConfig {
     //   本标志恒为 true。保留字段而不删的理由：它仍参与生成骨架的门控（emitRootFrame /
     //   genBlock 守卫）读值，删字段要连带改多处结构，风险远大于收益。
     bool     frameRoots = true;   // 恒为 true（S9-C7 起旧轨已删）
-
-    // 从 SemAnalyzer 中提取所有 #config 配置项（对外唯一入口）
-    void setConfig(const SemAnalyzer& sema);
 };
 
 // ============================================================
@@ -179,14 +177,12 @@ class CodeGenerator {
 public:
     // 跨模块函数默认参数：模块命名空间名 → (函数名 → 默认值表达式数组)（C5.4）
     // AST 指针来自依赖模块 ModuleInfo.exports（常驻内存，多文件 CodeGen 并行只读）
+    // feature-24 批 5：`crossDefaults_` / `crossModuleParamSemTypes_` 两个过渡表已删
+    //   （消费点改走 env_.defaultsOf*/funcFact；类型别名/旧签名参数保留到批 6 一起清）。
     using CrossModuleDefaults = std::map<std::string,
         std::map<std::string, std::vector<const ASTNode*>>>;
 
     // bug-06：跨模块函数形参 SemType：模块命名空间名 → (函数名 → 形参 SemType 指针数组)。
-    // 与 crossDefaults_ 同源（依赖模块 exports.funcs 的 SymParam.type），供 genMethodCall
-    // isNs 分支做 FunctionType 形参 std::function 包装 / 默认参数闭包物化收集。指针与
-    // crossDefaults_ 的 AST 指针同生命周期（依赖模块 exports 常驻内存，多文件 CodeGen
-    // 并行只读），跨模块函数不注册进 fnParamTypeExprs_/fnCallbackParams_（仅本模块）。
     using CrossModuleParamSemTypes = std::map<std::string,
         std::map<std::string, std::vector<const SemType*>>>;
 
@@ -241,10 +237,7 @@ public:
     [[nodiscard]] CoroDecision decideCoro(const MethodDecl& decl) const;
     // feature-12 批次 3 · 5.1b：接口默认方法体协程判定（体内含 sync/spawn → 须协程化）
     [[nodiscard]] bool decideCoro(const BlockStmt& body) const;
-    // feature-12 批次 3 · 5.1b：按方法名反查接口名（纯虚/默认方法）。
-    // 用于调用点判定「接口视图接收者的方法是否为协程」（inferredType 缺失时的
-    // 同源兜底；键格式 = "接口名.方法名"，与 coroutineFunctions_ 登记键一致）。
-    [[nodiscard]] std::string ifaceNameForMethod(const std::string& methodName) const;
+    // feature-24 批 5：`ifaceNameForMethod` 已删除（无调用者）。
     // bug-78：闭包体挂起点扫描入口——复用 CoroScanner（io.async / channel send|receive /
     // 协程函数与协程闭包调用 / 嵌套闭包穿透），替代原 IoDetector 的「仅 io.xxx 语句」
     // 启发式，消除「调用其它协程闭包」「纯挂起表达式（无 io.xxx）」两类漏判。
@@ -304,7 +297,8 @@ private:
     // feature-15 S1：函数体上下文 —— 嵌套 RAII Guard
     //   4 个入口（genFunDecl / genMethodDecl / genConstructor / 接口默认方法）
     //   在 genBlock 之前构造；构造=保存旧值+建立本次值，析构=恢复旧值。
-    //   不接管 ioInScope_（各入口已按形参名条件管理）与 ioSync_（全局配置）。
+    //   不接管 ioInScope_（各入口已按形参名条件管理）与 ioSync_（批 5 起为函数级，
+    //   由各函数入口的 IoSyncScope 按 summary fact 管理）。
     // ════════════════════════════════════════════════════════════════════
     // feature-15 S3a-1：返回族收编 —— 原 5 个 `current*` 成员已删除，全部落在这里。
     //   写入：入口由 fillReturnCtx（参数式 out.ret.*，Guard 之前）；闭包体由
@@ -742,6 +736,10 @@ private:
     //   `mapType` 的命名空间前缀分支据此**不补 `*`**（与 importedEnumTypeName 同款例外）。
     //   判据 = 该标注节点上 Sema 回填的 `InterfaceSemType`。
     [[nodiscard]] bool isImportedIfaceTypeName(const NamedType& n) const;
+
+    // feature-24 批 5（B7）：带命名空间前缀的**非 record** 导入类型（enum/interface/
+    //   类型别名）—— `using` 已含完整类型或值视图 ⇒ mapType 前缀分支不补 `*`。
+    [[nodiscard]] bool isImportedValueLikeTypeName(const NamedType& n) const;
 
     // --- TypeDescriptor 生成 (§4.2, §4.10) ---
     // feature-21 P8（D13）：anyFieldNames = record 中 `Any` 字段名（**字段起始**偏移），
@@ -1456,6 +1454,20 @@ private:
         CodeGenerator& cg_;
         const WhereClause* saved_;
     };
+
+    // feature-24 批 5：`#Io{ sync = true }` 函数级 io 同步的 RAII 进出
+    //   （genFunDecl / genMethodDecl 入口按声明 Fact 设置；所有早退路径自动恢复）。
+    //   generate 入口基础值 false；spawn/sync thread 的临时 true 语义不变。
+    class IoSyncScope {
+    public:
+        IoSyncScope(CodeGenerator& cg, bool v) : cg_(cg), saved_(cg.ioSync_) { cg_.ioSync_ = v; }
+        ~IoSyncScope() { cg_.ioSync_ = saved_; }
+        IoSyncScope(const IoSyncScope&) = delete;
+        IoSyncScope& operator=(const IoSyncScope&) = delete;
+    private:
+        CodeGenerator& cg_;
+        bool saved_;
+    };
     // 泛型接口适配器上下文的"接口泛型形参名 → 具体 C++ 类型"映射（tmap，如 T → "Point*"）。
     // 仅 genIfaceAdapter 期间非空（构造后设置、退出前恢复）；非空时 mapType / mapGenericRef
     // 对泛型形参名做代换——含容器/复合类型内嵌 T（Optional<T> / [T] / Iterator<T> /
@@ -1779,9 +1791,10 @@ private:
     //   ⇒ 「登记的匿名帧表序」与「注入的编号」**同源**，不可能错位。
     uint32_t anonFrameSeq_ = 0;
 
-    // 🔴 O5 修订：`config` 是**逐字段拷贝**的（`CodeGen.cpp:140 ioSync_ = config.ioSync;`），
-    //   CodeGenerator **不保存** CodeGenConfig 整体 ⇒ `config_.metaMode` 这样的写法**编不过**。
-    //   必须像 ioSync_ 一样落成单值成员：
+    // 🔴 O5 修订：`config` 是**逐字段拷贝**的，CodeGenerator **不保存** CodeGenConfig 整体
+    //   ⇒ `config_.metaMode` 这样的写法**编不过**；必须落成单值成员。
+    //   feature-24 批 5 起 `ioSync_` **不再**从 config 拷贝（改为函数级 `IoSyncScope`，按
+    //   summary 的 `CallableFact::ioSync` 设置）；`CodeGenConfig::ioSync` 字段已删除。
     CodeGenConfig::MetaMode metaMode_ = CodeGenConfig::MetaMode::Inline;
 
     // 🔵 feature-21 Phase 5（P5-6，change.md §10 / M13）：**运行期注解表 gate**（显式成员）
@@ -1917,7 +1930,10 @@ private:
     // feature-15 S3a-6：当前函数的模板参数列表已收编进 ctx().tParams
     //   （用于调用泛型构造函数时传递类型参数；入口在 DeclFun 的 fun/method/ctor 三处写入）。
     std::string              currentLetName_;    // 当前 let 声明的变量名
-    bool                     ioSync_ = false;    // 来自 CodeGenConfig
+    // feature-24 批 5：函数级 io 同步（`#Io{ sync = true }` → CallableFact::ioSync）。
+    //   generate 入口置 false；genFunDecl/genMethodDecl 按声明 fact RAII 设置/恢复；
+    //   spawn/sync thread 临时置 true 的既有语义不变。不再来自 CodeGenConfig。
+    bool                     ioSync_ = false;
 
     // ---- feature-15 S6：帧级根表（逐字段拷贝自 CodeGenConfig，同 ioSync_ 模式）----
     // feature-15 S9-C7：组位掩码与逐组判定函数都已删除（旧轨没有了，只剩一条路）。
@@ -2104,11 +2120,9 @@ private:
     //   ifaceAdapterCppName / genRecordToViewIIFE / 适配器生成守卫都靠它判「适配器在本模块」）。
     //   键归一与 interfaceImplementations_ 同构：`alias::recordKey` / 裸 `recordKey`。
     //   值 = 方法名 → 接口名（依赖模块 implInterface 原文；依赖模块自己的接口是裸名）。
-    std::map<std::string, std::map<std::string, std::string>> importedImplMethodIface_;
-    // bug-210：跨模块 impl 方法在**依赖模块适配器**里确实声明过 `Impl` 的键（`recKey + "." + method`）。
-    //   判据与模块 A 的适配器生成同源（ifaceMethodHasAdapterImpl）；不并进 adapterImplDeclared_
-    //   以免污染本模块的「适配器声明」查询面。
-    std::set<std::string> importedImplAdapters_;
+    // feature-24 批 5：`importedImplMethodIface_` / `importedImplAdapters_`（批 4 过渡表）
+    //   已删除 —— 消费点（ExprMethodCall impl 直调、ExprClosureArgs 方法值）改由
+    //   summary MethodFact::implIface + env_.adapterRef（adapterOwner/adapterCppName）查询。
     // bug-210：跨模块 impl 方法适配器的 C++ 全名（`<record 的模块 ns>::<Rec><Iface>`）。
     [[nodiscard]] std::string importedImplAdapterCppName(const std::string& recordKey,
                                                          const std::string& ifaceName) const;
@@ -2179,11 +2193,8 @@ private:
     // 方法键 "ReceiverType.methodName" / ctor 键 "ReceiverType" → 默认值表达式数组（C5.3）
     std::map<std::string, std::vector<const ASTNode*>> methodDefaultArgs_;
 
-    CrossModuleDefaults crossDefaults_;
-
-    // bug-06：跨模块函数形参 SemType 表（main.cpp 与 crossDefaults_ 同源构造，供
-    // genMethodCall isNs 分支 FunctionType 形参 std::function 包装 + 默认参数闭包物化）
-    CrossModuleParamSemTypes crossModuleParamSemTypes_;
+    // feature-24 批 5：`crossDefaults_` / `crossModuleParamSemTypes_` 已删除（消费点
+    //   改走 env_.defaultsOf*/funcFact；GeneratesOptions 的两个过渡字段同步删除）。
 
     // let/const 声明中类型标注的显式模板参数（如 math.Pair<float, bool> → {"float", "bool"}）
     // genLetStmt 设置，genMethodCall 的 ns-ctor 路径消费后清空
@@ -2219,10 +2230,7 @@ struct GenerateOptions {
     std::string sourcePath;               // 旧 generate 的 sourcePath（Error.file 真实来源）
     MetadataSink metaCollector = NullMetadata;
     const meta::CrossModuleContext* xmod = nullptr;   // 元数据上下文（必填）
-    // ---- 批 4 过渡字段（批 5 删）----
-    CodeGenerator::CrossModuleDefaults crossDefaults;
-    CodeGenerator::CrossModuleParamSemTypes crossModuleParamSemTypes;
-    // ---- 批 4 过渡辅助：xmod self 键（空 ⇒ 回落 sourcePath）----
+    // ---- 批 4 过渡辅助：xmod self 键（空 ⇒ 回落 sourcePath；保留到批 6）----
     std::string selfPath;
 };
 

@@ -326,12 +326,8 @@ MultiMetaResult compileMultiModuleWithMeta(const std::string& entryPath,
         auto* mod = mgr.moduleAt(modPath);
         if (!mod || !mod->ast) continue;
 
-        // feature-24 批 4：统一构造（不再填 exports；过渡表从 summary 构造）
+        // feature-24 批 4/5：统一构造（不再填 exports；过渡表已删）
         std::vector<Aura::CodeGenImport> cgImports = aura_test::makeCgImports(mgr, *mod);
-        Aura::CodeGenerator::CrossModuleDefaults crossDefaults;
-        Aura::CodeGenerator::CrossModuleParamSemTypes crossParamSemTypes;
-        aura_test::fillCrossModuleDefaultsFromSummary(xmod, mgr, *mod,
-                                                      crossDefaults, crossParamSemTypes);
 
         // 🔴 O1：collector **在本模块的作用域内构造**（线程私有语义；此处单线程，形态与 main.cpp:471 同）
         collectors[modPath] = std::make_unique<Aura::MetaCollector>(
@@ -349,8 +345,6 @@ MultiMetaResult compileMultiModuleWithMeta(const std::string& entryPath,
         gopts.sourcePath = mod->sourcePath;
         gopts.metaCollector = Aura::MetadataSink::of(collectors[modPath].get());
         gopts.xmod = &xmod;
-        gopts.crossDefaults = crossDefaults;
-        gopts.crossModuleParamSemTypes = crossParamSemTypes;
         out.units[modPath] = cg.generate(*mod->ast, gopts);
     }
 

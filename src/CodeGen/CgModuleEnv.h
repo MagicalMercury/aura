@@ -14,6 +14,7 @@
 #include "../Metadata/ModuleSummary.h"
 
 #include <string>
+#include <utility>
 #include <vector>
 
 namespace Aura {
@@ -51,6 +52,40 @@ public:
     const meta::ModuleSummary* summaryOfPath(const std::string& path) const;
     const meta::FuncFact* funcFact(const std::string& spelling) const;
     std::vector<const ASTNode*> defaultsOfFunc(const std::string& callee) const;
+    std::vector<const ASTNode*> defaultsOfCtor(const std::string& typeSpelling) const;
+
+    // ---- feature-24 批 5（A3/A4/B8）：形参事实 / 接口形参 / 方法构造器统一查询 ----
+    // 形参 C++ 类型列表（`ParamFact::typeAst` + 既有 mapType；未绑定泛型保留裸名 T，
+    //   与批 4 旧表 6/7 逐字同口径；不折叠成 auto）。
+    std::vector<std::string> paramCppTypesOf(const meta::CallableFact& sig) const;
+    // 方法/构造器/函数形参 C++ 类型（本地/导入统一；方法另回退内置接口 auraiInterfaces）
+    std::vector<std::string> methodParamCppTypes(const std::string& recvSpelling,
+                                                 const std::string& method) const;
+    std::vector<std::string> ctorParamCppTypes(const std::string& typeSpelling) const;
+    std::vector<std::string> funcParamCppTypes(const std::string& callee) const;
+    // 接口形参位置表：`ParamFact::ifaceSpelling` 优先；为空时回退 typeAst NamedType 判据
+    //   （内置泛型接口 Iterator/Comparable 的 SemType 是 GenericSemType ⇒ ifaceSpelling 空）
+    std::vector<std::pair<size_t, std::string>> ifaceParamsOf(const meta::CallableFact& sig) const;
+    std::vector<std::pair<size_t, std::string>> methodIfaceParams(const std::string& recvSpelling,
+                                                                  const std::string& method) const;
+    std::vector<std::pair<size_t, std::string>> funcIfaceParams(const std::string& callee) const;
+
+    // A2/A5：适配器身份查询（record/iface 源码拼写 → SymbolKey → adapterOwner）。
+    //   `resolved` = rec/iface 均解析到身份键；`hasOwner` = 恰有一个 impl 声明模块；
+    //   `ownedHere` = 该模块是本模块；`cppName` = `ModuleView::adapterCppName` 全名
+    //   （wantImpl 时带 `::methodImpl`；0/多 owner 为空串，由调用方按旧路径/内部错误处理）。
+    struct AdapterRef {
+        bool resolved = false;
+        bool hasOwner = false;
+        bool ownedHere = false;
+        std::string cppName;
+    };
+    AdapterRef adapterRef(const std::string& recSpelling, const std::string& ifaceSpelling,
+                          const std::string& method, bool wantImpl) const;
+    // impl 声明携带的接口类型实参（ImplFact.implDecl->implTypeArgs → C++ 串；泛型接口
+    //   适配器实例化用：`impl Comparable<Pt>` → {"Pt*"}；非泛型/未命中返回空）。
+    std::vector<std::string> implTypeArgsOf(const std::string& recSpelling,
+                                            const std::string& ifaceSpelling) const;
     // 导入模块导出的类型/函数/构造器/接口查询（等价旧 `exports->types/funcs/ctors` 口径）
     const meta::TypeFact* exportedTypeFromPath(const std::string& path,
                                                const std::string& local) const;

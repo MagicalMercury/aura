@@ -169,6 +169,8 @@ std::string ModuleView::adapterCppName(const SymbolKey& rec, const SymbolKey& if
     const ModuleSummary* owner = ctx_->adapterOwner(rec, iface);
     if (!owner) return {};                                // 0 或多个：调用方报内部错误
     const std::string bare = AuraNames::safeName(rec.name) + AuraNames::safeName(iface.name);
+    // 跨模块 owner：前缀用真实 nsName（`aura_mod_x::`，既有产物口径；别名 `a::` 形态
+    //   仅 str/Comparable 等旧路径用 `safeName(canonicalName)` 拼，见 ExprCall/ExprBinary）。
     const std::string full = owner->id.path == selfPath_
         ? bare : SymbolSpeller::cpp(owner->id.nsName, bare);
     return wantImpl ? (full + "::" + AuraNames::safeName(method) + "Impl") : full;

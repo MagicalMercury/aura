@@ -349,12 +349,8 @@ MultiOut genMulti(const std::string& entryPath, Aura::DiagnosticEngine& diag) {
         auto* mod = mgr.moduleAt(modPath);
         if (!mod || !mod->ast) continue;
 
-        // feature-24 批 4：统一构造（不再填 exports；过渡表从 summary 构造）
+        // feature-24 批 4/5：统一构造（不再填 exports；过渡表已删）
         std::vector<Aura::CodeGenImport> cgImports = aura_test::makeCgImports(mgr, *mod);
-        Aura::CodeGenerator::CrossModuleDefaults      crossDefaults;
-        Aura::CodeGenerator::CrossModuleParamSemTypes crossParamSemTypes;
-        aura_test::fillCrossModuleDefaultsFromSummary(xmod, mgr, *mod,
-                                                      crossDefaults, crossParamSemTypes);
 
         collectors[modPath] = std::make_unique<Aura::MetaCollector>(
             mod->sourcePath, Aura::ModuleManager::sanitizeId(Aura::stemOf(mod->sourcePath)));
@@ -373,8 +369,6 @@ MultiOut genMulti(const std::string& entryPath, Aura::DiagnosticEngine& diag) {
         gopts.sourcePath = mod->sourcePath;
         gopts.metaCollector = Aura::MetadataSink::of(collectors[modPath].get());
         gopts.xmod = &xmod;
-        gopts.crossDefaults = crossDefaults;
-        gopts.crossModuleParamSemTypes = crossParamSemTypes;
         out.units[modPath] = cg.generate(*mod->ast, gopts);
     }
 

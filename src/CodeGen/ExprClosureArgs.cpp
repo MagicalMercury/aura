@@ -519,18 +519,21 @@ std::string CodeGenerator::genCallableObjValueWrap(const ErasedWrapSpec& spec,
         // ============================================================
         std::string implTarget;
         {
-            std::string recvBare = spec.recvCppType;
-            if (!recvBare.empty() && recvBare.back() == '*') recvBare.pop_back();
-            if (const auto sc = recvBare.rfind("::"); sc != std::string::npos)
-                recvBare = recvBare.substr(sc + 2);
-            if (!recvBare.empty()) {
-                if (auto it = recordMethodIface_.find(recvBare); it != recordMethodIface_.end()) {
-                    // bug-171 最终门槛：适配器确实声明过 `Impl` 才走单轨（同 ExprMethodCall）
-                    if (auto mIt = it->second.find(spec.member);
-                        mIt != it->second.end()
-                        && adapterImplDeclared_.contains(recvBare + "." + spec.member))
-                        implTarget = ifaceAdapterCppName(recvBare, mIt->second).full()
-                                     + "::" + safeName(spec.member) + "Impl";
+            // feature-24 批 5（A2）：方法值物化走适配器 —— 判据/名字统一由 env 查询
+            //   （summary MethodFact::implIface + ifaceMethodHasAdapterImpl +
+            //   adapterOwner/adapterCppName；本地/导入同一出口）。
+            std::string recvSpelling = spec.recvCppType;
+            if (!recvSpelling.empty() && recvSpelling.back() == '*') recvSpelling.pop_back();
+            const meta::MethodFact* mf = env_.method(recvSpelling, spec.member);
+            if (!mf && recvSpelling.find('<') != std::string::npos)
+                mf = env_.method(recvSpelling.substr(0, recvSpelling.find('<')), spec.member);
+            if (mf && mf->implIface) {
+                const std::string ifaceSpelling = !mf->implIfaceSpelling.empty()
+                    ? mf->implIfaceSpelling : mf->implIface->name;
+                if (ifaceMethodHasAdapterImpl(ifaceSpelling, spec.member)) {
+                    const auto aref = env_.adapterRef(recvSpelling, ifaceSpelling, spec.member,
+                                                      /*wantImpl=*/true);
+                    if (aref.hasOwner && !aref.cppName.empty()) implTarget = aref.cppName;
                 }
             }
         }

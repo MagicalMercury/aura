@@ -1,13 +1,13 @@
 // ============================================================
 // test/codegen/test_codegen_b6.cpp — B6 批（bug-36 + bug-84）回归
 // ============================================================
-// bug-36：`#io.sync = true`（feature-21 Phase 1 已从语法移除，`ioSync_` 当前恒
-//         false）配置下，main 若含 channel send/receive 或调协程函数/方法，
-//         CoroDecide 不豁免 ioSync_ ⇒ main 仍判协程 ⇒ `aura_main` 返回
-//         `task<void>`；而 genMainEntry 的 ioSync_ 分支按「返回 void」假设直接
+// bug-36：io 同步配置下，main 若含 channel send/receive 或调协程函数/方法，
+//         CoroDecide 不豁免 ioSync ⇒ main 仍判协程 ⇒ `aura_main` 返回
+//         `task<void>`；而 genMainEntry 的 ioSync 分支按「返回 void」假设直接
 //         调用 ⇒ task 析构、懒启动协程体静默不执行。
-//         B6 修法 b：入口只看 mainIsCoro（不论 ioSync_），协程一律 run_event_loop。
-//         （`CodeGenConfig.ioSync` 是 public 字段 ⇒ 单测可确定性复现该分支。）
+//         B6 修法 b：入口只看 mainIsCoro（不论 ioSync），协程一律 run_event_loop。
+//         feature-24 批 5：io 同步改由函数级 `#Io{ sync = true }` 元数据驱动
+//         （`CodeGenConfig::ioSync` 旋钮已删除；用例走 compileSourceWithMeta 元数据管线）。
 // bug-84：接口默认方法分支（DeclGen.cpp）从不设置 ioInScope_ ⇒ 形参明明有 io，
 //         体内 spawn 仍报 "requires an 'io' variable"。B6 补齐并在作用域内复位。
 // ============================================================
@@ -23,16 +23,16 @@ using namespace aura_test;
 TEST(CodeGenB6, IoSyncCoroMainTaskIsDriven) {
     Aura::DiagnosticEngine diag;
     const std::string src =
+        "#Io{ sync = true }\n"
         "fun main(io: Io) {\n"
         "    let ch: channel<int> = channel(4)\n"
         "    ch.send(42)\n"
         "}\n";
-    Aura::CodeGenConfig cfg;
-    cfg.ioSync = true;                     // bug-36 前置开关（当前无语法入口，仅配置可设）
-    const auto unit = compileSource(src, diag, "main", cfg);
+    // feature-24 批 5：`#Io{ sync = true }` 函数级元数据（需元数据管线 helper）
+    const auto unit = compileSourceWithMeta(src, diag, "main");
     ASSERT_FALSE(diag.hasErrors());
 
-    // channel send 不豁免 ioSync_（CoroDecide.cpp:196-201）⇒ main 仍判协程
+    // channel send 不豁免 ioSync（CoroAnalysis 按函数 fact）⇒ main 仍判协程
     EXPECT_CONTAINS(unit.header, "task<void> aura_main");
     // ★ 承重点：协程 main 必须被驱动（修复前 = 直接调用丢弃）
     EXPECT_CONTAINS(unit.footer, "auto t = ::aura_main(io);");
@@ -45,12 +45,12 @@ TEST(CodeGenB6, IoSyncCoroMainTaskIsDriven) {
 TEST(CodeGenB6, IoSyncPlainMainStaysDirectCall) {
     Aura::DiagnosticEngine diag;
     const std::string src =
+        "#Io{ sync = true }\n"
         "fun main(io: Io) {\n"
         "    io.println(\"x\")\n"
         "}\n";
-    Aura::CodeGenConfig cfg;
-    cfg.ioSync = true;
-    const auto unit = compileSource(src, diag, "main", cfg);
+    // feature-24 批 5：函数级 `#Io{ sync = true }` ⇒ 该函数内 io.* 走 _sync、不判协程
+    const auto unit = compileSourceWithMeta(src, diag, "main");
     ASSERT_FALSE(diag.hasErrors());
 
     EXPECT_CONTAINS(unit.header, "void aura_main");

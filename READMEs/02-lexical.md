@@ -47,7 +47,7 @@ let snake_case_123 = 3.14
 - `#(表达式)` / `#{ ... }`：编译期求值——`#(...)` 等价于 `#{ return 表达式 }`；`#{...}` 是多语句块，**必须显式 `return`**（唯一例外是 `#(...)` 这个语法糖）。
 - `Aura { ... }`：引述，记录块内代码的 **AST**（可含多行语句与声明）供注解器使用；**不执行、不触发 import 解析**，引述内的 `import` 只是 AST 数据。
 
-旧的 `#ns.key = value` 指令已移除；原 `#io.sync = true` 的迁移写法是 `#io{ sync = true }`（运行期接线在后续 Phase）。
+旧的 `#ns.key = value` 指令已移除；原 `#io.sync = true` 的迁移写法是在 `fun`/`method` 声明前挂内置 `Io` 元数据 `#Io{ sync = true }`（声明于 `builtins/io.aurai`，字段 `sync: bool = false`）——它**函数级**生效：只让该函数内的 `io.*` 视为非挂起并发射同步版本，其他函数不受影响；`#Io{}` 或 `sync = false` 不改变行为。
 权威规范：`issues/features/feature-21-compile-time-metadata-system.md`（附录 A 为 v0.4.1 手稿）；
 使用手册见 [17. 编译期与元数据](17-compile-time.md)。
 

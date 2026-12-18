@@ -373,8 +373,8 @@ std::string CodeGenerator::genMethodCall(const MethodCallExpr& e, bool isCorouti
         if (auto* rs = dynamic_cast<const RecordSemType*>(e.object->inferredType)) {
             std::string recKey = rs->canonicalName;
             if (size_t lt = recKey.find('<'); lt != std::string::npos) recKey = recKey.substr(0, lt);
-            auto mIt = recordMethods_.find(recKey);
-            if (bool isRealMethod = mIt != recordMethods_.end() && mIt->second.contains(e.method); !isRealMethod) {
+            // feature-24 批 5：方法存在性查 ModuleView（本地/导入统一；不再只查本地 recordMethods_）。
+            if (bool isRealMethod = env_.method(recKey, e.method) != nullptr; !isRealMethod) {
                 for (const auto& [name, type] : rs->fields) {
                     if (name == e.method && type
                         && dynamic_cast<const FuncSemType*>(type.get())) {
@@ -522,8 +522,18 @@ std::string CodeGenerator::genMethodCall(const MethodCallExpr& e, bool isCorouti
                 recvKey = en->name;
             }
         }
-        if (!recvKey.empty() && coroutineFunctions_.contains(recvKey + "." + e.method))
+        // feature-24 批 5（A1）：协程方法事实来自 summary（ModuleView；本地/导入统一）。
+        if (!recvKey.empty() && env_.isCoroutineMethod(recvKey, e.method))
             needAwait = true;
+        // feature-24 批 5（A1）：跨模块命名空间函数（`lib.f()`）的协程事实 ——
+        //   ModuleView 的 resolve 支持 alias/moduleName 前缀；旧表只收本地函数 ⇒ A1 缺口。
+        if (!needAwait && recvKey.empty()) {
+            if (auto* nsId = dynamic_cast<const Identifier*>(e.object.get())) {
+                if (importNsNames_.contains(nsId->name)
+                    && env_.isCoroutineFn(nsId->name + "." + e.method))
+                    needAwait = true;
+            }
+        }
     }
 
     // feature-14 P2（§3.5 隐式 future）：**第二套独立 needAwait**（P2 Phase 0 §5.2
@@ -679,46 +689,40 @@ std::string CodeGenerator::genMethodCall(const MethodCallExpr& e, bool isCorouti
     // methodDefaultArgs_ 的 methodDefKey 先例同键归一化）。「原键未命中才 fallback」
     // 保留非泛型路径零改动。mpInstFallback 标记命中是否经 fallback（泛型路径），供
     // 下方装箱前对形参 C++ 类型做调用点实例化（形参含裸泛型名 T）。
-    auto mpIt = methodParamCppTypes_.find(recvTypeKey + "." + e.method);
-    bool mpInstFallback = false;
-    if (mpIt == methodParamCppTypes_.end()
-        && recvTypeKey.find('<') != std::string::npos) {
-        mpIt = methodParamCppTypes_.find(methodDefKey + "." + e.method);
-        if (mpIt != methodParamCppTypes_.end()) mpInstFallback = true;
+    // feature-24 批 5（B8）：方法/构造器形参 C++ 类型改由 env 即时算（MethodFact 的
+    //   typeAst + 既有 mapType，逐字同旧表；内置接口回退 BuiltinRegistry）。
+    //   泛型 receiver（recvTypeKey 含 '<'）时形参含裸泛型名，装箱前需实例化。
+    auto methodParamsCpp = env_.methodParamCppTypes(recvTypeKey, e.method);
+    bool mpInstFallback = recvTypeKey.find('<') != std::string::npos && !methodParamsCpp.empty();
+    if (methodParamsCpp.empty() && recvTypeKey.find('<') != std::string::npos) {
+        methodParamsCpp = env_.methodParamCppTypes(methodDefKey, e.method);
+        mpInstFallback = !methodParamsCpp.empty();
     }
     // G3：方法/接口方法接口参数（record 实参直传接口视图形参 → record→view）。
-    // bug-05（方案 3）：泛型 record 方法同键不匹配 → 同法 methodDefKey 归一化查询
-    // （接口名不含 T → 键归一化即够，record→view 转换本身与泛型无关）。
-    auto miIt = methodInterfaceParams_.find(recvTypeKey + "." + e.method);
-    if (miIt == methodInterfaceParams_.end()
+    // feature-24 批 5（A4）：改由 env 统一查询（ifaceSpelling 优先 + 内置泛型接口
+    //   typeAst 回退；本地/导入方法统一）；泛型 receiver 同法 methodDefKey 归一化查询。
+    auto methodIfaceParams = env_.methodIfaceParams(recvTypeKey, e.method);
+    if (methodIfaceParams.empty()
         && recvTypeKey.find('<') != std::string::npos)
-        miIt = methodInterfaceParams_.find(methodDefKey + "." + e.method);
+        methodIfaceParams = env_.methodIfaceParams(methodDefKey, e.method);
     // G3：被 record→view 转换的实参 idx → 视图类型标记（genGcRootedArgs 据此走
     // 视图值分支，不生成 GcRootHandle<视图> 坏根；见 makeIfaceViewMarker）。
     std::map<size_t, std::unique_ptr<SemType>> viewArgTypes;
     // bug-159（**别名形态**）：`lib.use_show(a)` 走本函数而不是 `genCallExpr`
-    //   （实测：`genCallExpr` 的 calleeName 只对裸 Identifier 赋值，别名调用的 callee 是
-    //   MemberAccessExpr ⇒ 那条链的 ``fnInterfaceParams_` 查表恒 miss）⇒ 跨模块函数的
-    //   接口形参在这里必须另行取到。**数据源仍是导出表**
-    //   （`ModuleExports::funcIfaceParams`），本处只做「按别名取条目」，不判断实参类型。
+    //   ⇒ 跨模块函数的接口形参在这里必须另行取到。feature-24 批 5：改查 ModuleView
+    //   的函数事实 + 同一 ifaceParamsOf 判据（ifaceSpelling + 内置泛型接口回退）。
     std::vector<std::pair<size_t, std::string>> nsFuncIfaceParams;
-    if (isNs && miIt == methodInterfaceParams_.end()) {
+    if (isNs && methodIfaceParams.empty()) {
         if (auto* nsId = dynamic_cast<const Identifier*>(e.object.get())) {
-            // feature-24 批 4：别名调用的跨模块函数接口形参表 —— 改查 ModuleView 的函数事实
-            //   （等价旧 exports->funcIfaceParams 的导出侧 ifaceSpelling）。
             const meta::FuncFact* ff = env_.funcFact(nsId->name + "." + e.method);
-            if (ff) {
-                for (size_t pi = 0; pi < ff->sig.params.size(); ++pi)
-                    if (!ff->sig.params[pi].ifaceSpelling.empty())
-                        nsFuncIfaceParams.emplace_back(pi, ff->sig.params[pi].ifaceSpelling);
-            }
+            if (ff) nsFuncIfaceParams = env_.ifaceParamsOf(ff->sig);
         }
     }
     // 统一消费面：方法表条目 与 跨模块函数导出条目 走**同一套**装箱逻辑
     const std::vector<std::pair<size_t, std::string>>* ifaceParams =
-        miIt != methodInterfaceParams_.end() ? &miIt->second
-      : (!nsFuncIfaceParams.empty()             ? &nsFuncIfaceParams
-                                                : nullptr);
+        !methodIfaceParams.empty()           ? &methodIfaceParams
+      : (!nsFuncIfaceParams.empty()          ? &nsFuncIfaceParams
+                                             : nullptr);
     // feature-21 P8 补批（s2-fix1 T1）：被 genAnyParamBoxing 装箱成 `aura_rt::reflect::Any`
     // **值**（非指针）的实参 idx —— mArgType 对这些位返回 nullptr（非堆），否则
     // genGcRootedArgs 会生成 GcRootHandle<Any>（ptr_ref_ 指向 Any::type_ ⇒ 坏根）。
@@ -730,11 +734,12 @@ std::string CodeGenerator::genMethodCall(const MethodCallExpr& e, bool isCorouti
     std::map<std::string, std::string> cmMat;
     if (isNs) {
         if (auto* id = dynamic_cast<const Identifier*>(e.object.get())) {
-            auto cmPIt = crossModuleParamSemTypes_.find(id->name);
-            if (cmPIt != crossModuleParamSemTypes_.end()) {
-                auto fnPIt = cmPIt->second.find(e.method);
-                if (fnPIt != cmPIt->second.end())
-                    collectDefaultArgGenericMapFromSemTypes(fnPIt->second, e.args, cmMat, c);
+            // feature-24 批 5（A4）：形参 SemType 改从 summary FuncFact 取。
+            if (const meta::FuncFact* ff = env_.funcFact(id->name + "." + e.method)) {
+                std::vector<const SemType*> psts;
+                psts.reserve(ff->sig.params.size());
+                for (const auto& p : ff->sig.params) psts.push_back(p.type.get());
+                collectDefaultArgGenericMapFromSemTypes(psts, e.args, cmMat, c);
             }
         }
     }
@@ -770,6 +775,38 @@ std::string CodeGenerator::genMethodCall(const MethodCallExpr& e, bool isCorouti
         if (!typeKey.empty())
             builtinMethodEntry = BuiltinRegistry::get().findMethod(
                 typeKey, e.method, static_cast<int>(e.args.size()));
+    }
+    // ============================================================
+    // feature-24 批 5（A3）：默认参数统一来源 + 声明事实（方法/构造器/跨模块函数）
+    //   · 方法：env_.method（本地/导入方法同一出口；泛型 receiver 直接 resolveTypeName 剥壳）
+    //   · 构造器：env_.view()->ctor（本地/导入构造器；`lib.Pt(3)` 的 isNsCtor 也支持）
+    //   · 跨模块函数（isNs 且非 ctor）：env_.funcFact
+    //   删除「跨模块 ctor v1 不支持」；`methodDefaultArgs_`/`crossDefaults_` 旧表退役。
+    // ============================================================
+    std::vector<const ASTNode*> defaults;
+    const meta::MethodFact* methodFact = nullptr;
+    const meta::FuncFact* nsFuncFact = nullptr;
+    auto collectDefaults = [&](const meta::CallableFact& sig) {
+        defaults.clear();
+        defaults.reserve(sig.params.size());
+        for (const auto& p : sig.params) defaults.push_back(p.defaultExpr);
+    };
+    if (isNs) {
+        if (auto* nsId = dynamic_cast<const Identifier*>(e.object.get())) {
+            const std::string nsKey = nsId->name + "." + e.method;
+            if (isNsCtor) {
+                methodFact = env_.view() ? env_.view()->ctor(nsKey) : nullptr;
+                if (methodFact) collectDefaults(methodFact->sig);
+            } else {
+                nsFuncFact = env_.funcFact(nsKey);
+                if (nsFuncFact) collectDefaults(nsFuncFact->sig);
+            }
+        }
+    } else {
+        methodFact = env_.method(recvTypeKey, e.method);
+        if (!methodFact && recvTypeKey.find('<') != std::string::npos)
+            methodFact = env_.method(methodDefKey, e.method);
+        if (methodFact) collectDefaults(methodFact->sig);
     }
     for (size_t i = 0; i < e.args.size(); ++i) {
         std::string marg = genExpr(*e.args[i], isCoroutine, c);
@@ -833,12 +870,10 @@ std::string CodeGenerator::genMethodCall(const MethodCallExpr& e, bool isCorouti
         // CallableObj<...>*）由 g++ 推导——旧 std::function 包装删除（mapSemTypeKeepGeneric
         // 现亦输出 CallableObj 形态，保持含外层模板参数原串直传即可）。
         if (isNs) {
-            if (auto* id = dynamic_cast<const Identifier*>(e.object.get())) {
-                auto cmPIt = crossModuleParamSemTypes_.find(id->name);
-                if (cmPIt != crossModuleParamSemTypes_.end()) {
-                    auto fnPIt = cmPIt->second.find(e.method);
-                    if (fnPIt != cmPIt->second.end() && i < fnPIt->second.size()) {
-                        const SemType* formal = fnPIt->second[i];
+            // feature-24 批 5（A4）：跨模块函数形参 SemType 改从 summary FuncFact 取
+            //   （不再查旧表 crossModuleParamSemTypes_；内置 .aurai 函数仍走下方注册表分支）。
+            if (nsFuncFact && i < nsFuncFact->sig.params.size()) {
+                        const SemType* formal = nsFuncFact->sig.params[i].type.get();
                         // A9（bugprone-branch-clone）：下面两支原本都是「只写注释、不动 marg」
                         // 的空体 ⇒ 合并为一次判定（声明侧语义仍各自保留在注释里）。
                         if (!formal || dynamic_cast<const FuncSemType*>(formal)) {
@@ -899,8 +934,6 @@ std::string CodeGenerator::genMethodCall(const MethodCallExpr& e, bool isCorouti
                                 if (!boxed.empty()) marg = boxed;
                             }
                         }
-                    }
-                }
             }
             // feature-21 P8 补批（s2-fix1 T1/T3）：**内置 .aurai 桥接函数**的 Any 形参位
             // （`import reflect` 后的 `reflect.type_of(5)` / `reflect.invoke(e, [1, 2])`）。
@@ -929,13 +962,12 @@ std::string CodeGenerator::genMethodCall(const MethodCallExpr& e, bool isCorouti
                 }
             }
         }
-        if (mpIt != methodParamCppTypes_.end() && i < mpIt->second.size()) {
-            // bug-05：fallback 命中（泛型 record 方法）→ 形参 C++ 类型含裸泛型名
-            // （Optional<T> 的 T），调用点非模板作用域须先实例化再装箱（否则
-            // make_optional<T> 泄漏坏 C++）。非 fallback（非泛型路径）零改动。
+        if (i < methodParamsCpp.size()) {
+            // bug-05：泛型 receiver 方法 → 形参 C++ 类型含裸泛型名（Optional<T> 的 T），
+            // 调用点非模板作用域须先实例化再装箱（否则 make_optional<T> 泄漏坏 C++）。
             std::string pCpp = mpInstFallback
-                ? instantiateMethodParamCpp(methodDefKey, mpIt->second[i], recvTypeKey)
-                : mpIt->second[i];
+                ? instantiateMethodParamCpp(methodDefKey, methodParamsCpp[i], recvTypeKey)
+                : methodParamsCpp[i];
             // feature-21 P8 补批（s2-fix1 T1/T2）：方法形参是标量 Any → 实参位装箱
             // （`type Box { … fun put(x: Any) }` / `b.put(5)`）。方法形参 C++ 类型表
             // methodParamCppTypes_ 已存在（DeclFun.cpp:431-440 在 A 遍注册）⇒ 直接复用。
@@ -993,114 +1025,85 @@ std::string CodeGenerator::genMethodCall(const MethodCallExpr& e, bool isCorouti
         }
         mArgExprs.push_back(marg);
     }
-    // C5.3: 方法默认参数补齐（跨模块 ctor（isNsCtor）默认参数 v1 不支持）
-    if (!isNs && !isNsCtor) {
-        if (auto mmIt = methodDefaultArgs_.find(methodDefKey + "." + e.method); mmIt != methodDefaultArgs_.end())
-            for (size_t k = e.args.size(); k < mmIt->second.size(); ++k)
-                if (mmIt->second[k]) {
-                    // feature-12 批次 2（__MonoWrap 桥，2026-09-15）：出口 B —— 方法
-                    // 默认参数闭包若走 F 路径（产物含 __GcUClosure_N），而形参期望类型
-                    // 是 CallableObj<U,T>*（单态槽契约）→ 无法直接装载（洞 B）→ 包桥。
-                    // 判据（实测钉死）：① 产物文本含 "__GcUClosure_"（F 产物信号；
-                    //   IIFE 文本以 "[&]() -> __GcUClosure_N* {" 开头，**不可用前缀判据**）；
-                    // ② 形参 C++ 类型（经 instantiateMethodParamCpp 在调用点实例化后）
-                    //   以 "aura_rt::CallableObj<" 开头。二者同时满足才包。
-                    // U/T 从该形参类型串剥出（"CallableObj<U, T>*" → "U"/"T"）。
-                    std::string de = genExpr(*mmIt->second[k], isCoroutine, c);
-                    // A2（unused-but-set-variable）：isFProd 仅作判据，不落变量名。
-                    if (de.find("__GcUClosure_") != std::string::npos) {
-                        // 形参 C++ 类型（键与装箱同源：原键优先，fallback 声明件）
-                        auto kIt = methodParamCppTypes_.find(recvTypeKey + "." + e.method);
-                        bool kFb = false;
-                        if (kIt == methodParamCppTypes_.end()) {
-                            kIt = methodParamCppTypes_.find(methodDefKey + "." + e.method);
-                            if (kIt != methodParamCppTypes_.end()) kFb = true;
-                        }
-                        if (kIt != methodParamCppTypes_.end() && k < kIt->second.size()) {
-                            std::string pCpp;
-                            pCpp = kFb ? instantiateMethodParamCpp(methodDefKey, kIt->second[k], recvTypeKey)
-                                       : kIt->second[k];
-                            static const std::string kCb = "aura_rt::CallableObj<";
-                            if (pCpp.rfind(kCb, 0) == 0 && pCpp.size() > kCb.size() + 1
-                                && pCpp.back() == '*') {
-                                // 深度感知分割 "U, T"（逗号在 <...> 内时不切）
-                                std::string inner = pCpp.substr(kCb.size(),
-                                    pCpp.size() - kCb.size() - 2);
-                                std::vector<std::string> cargs;
-                                {
-                                    std::string cur;
-                                    int depth = 0;
-                                    for (char c : inner) {
-                                        if (c == '<') ++depth;
-                                        else if (c == '>') --depth;
-                                        if (c == ',' && depth == 0) { cargs.push_back(cur); cur.clear(); }
-                                        else cur += c;
-                                    }
-                                    cargs.push_back(cur);
-                                    for (auto& a : cargs) {
-                                        while (!a.empty() && a.front() == ' ') a.erase(a.begin());
-                                        while (!a.empty() && a.back() == ' ') a.pop_back();
-                                    }
-                                }
-                                if (cargs.size() == 2 && !cargs[0].empty() && !cargs[1].empty()) {
-                                    std::string w = genMonoWrap(de, cargs[0], cargs[1]);
-                                    if (!w.empty()) de = w;
-                                }
-                            }
-                        }
-                    }
-                    mArgExprs.push_back(de);
-                }
-    }
-    // C5.4: 跨模块函数默认参数补齐（math.foo(...) 缺参时）
-    if (isNs) {
-        if (auto* id = dynamic_cast<const Identifier*>(e.object.get())) {
-            auto cmIt = crossDefaults_.find(id->name);
-            if (cmIt != crossDefaults_.end()) {
-                auto fnIt = cmIt->second.find(e.method);
-                if (fnIt != cmIt->second.end()) {
-                    // bug-06：跨模块默认参数补全仿同模块 M3（ExprCall.cpp:493-536）：
-                    //  1) hasFunDefault 检测（默认实参含 FunExpr）；
-                    //  2) 从已传实参 + 形参 SemType 收集泛型物化映射，并 save-restore
-                    //     作用域化设置 defaultArgMaterializedTypes_——物化查询全局生效，
-                    //     若不作用域化，泛型函数体内调用跨模块函数时外层模板参数名（U）
-                    //     若与物化表键同名会被 mapSemType/mapType 误物化；
-                    //  3) 默认实参闭包按物化后的形参 FuncSemType 包装 std::function
-                    //     （mapSemType 递归物化形参中的裸泛型名 T → std::function<int32_t(int32_t)>）。
-                    // 跨模块函数形参信息经 crossModuleParamSemTypes_（依赖模块 exports 的
-                    // SymParam.type）取得，fnParamTypeExprs_/fnCallbackParams_ 仅本模块不可用。
-                    std::vector<const SemType*>* psts = nullptr;
-                    if (auto pIt = crossModuleParamSemTypes_.find(id->name);
-                        pIt != crossModuleParamSemTypes_.end()) {
-                        auto fIt = pIt->second.find(e.method);
-                        if (fIt != pIt->second.end()) psts = &fIt->second;
-                    }
-                    std::map<std::string, std::string> materialized;
-                    bool hasFunDefault = false;
-                    for (size_t k = e.args.size(); k < fnIt->second.size(); ++k)
-                        if (fnIt->second[k] && dynamic_cast<const FunExpr*>(fnIt->second[k])) {
-                            hasFunDefault = true; break;
-                        }
-                    std::map<std::string, std::string> savedMat;
-                    if (hasFunDefault && psts) {
-                        collectDefaultArgGenericMapFromSemTypes(*psts, e.args, materialized, c);
-                        if (!materialized.empty()) {
-                            savedMat = defaultArgMaterializedTypes_;
-                            defaultArgMaterializedTypes_ = materialized;
-                        }
-                    }
-                    for (size_t k = e.args.size(); k < fnIt->second.size(); ++k) {
-                        if (!fnIt->second[k]) continue;
-                        std::string marg = genExpr(*fnIt->second[k], isCoroutine, c);
-                        if (!materialized.empty() && psts && k < psts->size()
-                            && dynamic_cast<const FuncSemType*>((*psts)[k]))
-                            marg = mapSemType(*(*psts)[k]) + "(" + marg + ")";
-                        mArgExprs.push_back(marg);
-                    }
-                    if (!materialized.empty()) defaultArgMaterializedTypes_ = savedMat;
-                }
+    // ============================================================
+    // feature-24 批 5（A3）：方法/构造器/跨模块函数默认参数统一补齐
+    //   （`defaults` 已在参数循环前由 env 查询得到；删「跨模块 ctor v1 不支持」；
+    //    `methodDefaultArgs_` / `crossDefaults_` 旧表退役）。
+    // ============================================================
+    if (!defaults.empty() && e.args.size() < defaults.size()) {
+        // bug-06（跨模块函数默认参数闭包物化，保留）：从形参 SemType + 调用点实参推导
+        //   泛型绑定，作用域化设置 defaultArgMaterializedTypes_。
+        std::map<std::string, std::string> materialized;
+        std::map<std::string, std::string> savedMat;
+        bool hasFunDefault = false;
+        for (size_t k = e.args.size(); k < defaults.size(); ++k)
+            if (defaults[k] && dynamic_cast<const FunExpr*>(defaults[k])) {
+                hasFunDefault = true; break;
+            }
+        if (hasFunDefault && nsFuncFact) {
+            std::vector<const SemType*> psts;
+            psts.reserve(nsFuncFact->sig.params.size());
+            for (const auto& p : nsFuncFact->sig.params) psts.push_back(p.type.get());
+            collectDefaultArgGenericMapFromSemTypes(psts, e.args, materialized, c);
+            if (!materialized.empty()) {
+                savedMat = defaultArgMaterializedTypes_;
+                defaultArgMaterializedTypes_ = materialized;
             }
         }
+        for (size_t k = e.args.size(); k < defaults.size(); ++k) {
+            if (!defaults[k]) continue;
+            // feature-12 批次 2（__MonoWrap 桥，2026-09-15）：出口 B —— 方法/构造器
+            // 默认参数闭包若走 F 路径（产物含 __GcUClosure_N），而形参期望类型是
+            // CallableObj<U,T>*（单态槽契约）→ 无法直接装载（洞 B）→ 包桥。
+            // 判据：① 产物文本含 "__GcUClosure_"；② 形参 C++ 类型（经
+            // instantiateMethodParamCpp 在调用点实例化后）以 "aura_rt::CallableObj<" 开头。
+            std::string de = genExpr(*defaults[k], isCoroutine, c);
+            // bug-06（跨模块函数默认值）：形参 FuncSemType + 物化映射非空 ⇒ 包 CallableObj
+            //   基指针转型（与批 4 前行为逐字一致；局部方法不走此分支）。
+            if (!materialized.empty() && nsFuncFact && k < nsFuncFact->sig.params.size()
+                && dynamic_cast<const FuncSemType*>(nsFuncFact->sig.params[k].type.get()))
+                de = mapSemType(*nsFuncFact->sig.params[k].type.get()) + "(" + de + ")";
+            if (de.find("__GcUClosure_") != std::string::npos) {
+                std::string pCpp;
+                if (methodFact && k < methodFact->sig.params.size()) {
+                    const auto& p = methodFact->sig.params[k];
+                    if (p.typeAst) pCpp = mapType(*p.typeAst);
+                    if (!pCpp.empty() && !isNs && !isNsCtor
+                        && recvTypeKey.find('<') != std::string::npos
+                        && methodFact->sig.name == e.method)
+                        pCpp = instantiateMethodParamCpp(methodDefKey, pCpp, recvTypeKey);
+                }
+                static const std::string kCb = "aura_rt::CallableObj<";
+                if (pCpp.rfind(kCb, 0) == 0 && pCpp.size() > kCb.size() + 1
+                    && pCpp.back() == '*') {
+                    // 深度感知分割 "U, T"（逗号在 <...> 内时不切）
+                    std::string inner = pCpp.substr(kCb.size(),
+                        pCpp.size() - kCb.size() - 2);
+                    std::vector<std::string> cargs;
+                    {
+                        std::string cur;
+                        int depth = 0;
+                        for (char c : inner) {
+                            if (c == '<') ++depth;
+                            else if (c == '>') --depth;
+                            if (c == ',' && depth == 0) { cargs.push_back(cur); cur.clear(); }
+                            else cur += c;
+                        }
+                        cargs.push_back(cur);
+                        for (auto& a : cargs) {
+                            while (!a.empty() && a.front() == ' ') a.erase(a.begin());
+                            while (!a.empty() && a.back() == ' ') a.pop_back();
+                        }
+                    }
+                    if (cargs.size() == 2 && !cargs[0].empty() && !cargs[1].empty()) {
+                        std::string w = genMonoWrap(de, cargs[0], cargs[1]);
+                        if (!w.empty()) de = w;
+                    }
+                }
+            }
+            mArgExprs.push_back(de);
+        }
+        if (!materialized.empty()) defaultArgMaterializedTypes_ = savedMat;
     }
     // 第 i 个参数的 inferredType（实参 → 方法默认 → 跨模块默认），供 GC 保护判断
     // G3：record→view 转换后的实参返回视图类型标记（isIfaceView 判定用）
@@ -1111,18 +1114,8 @@ std::string CodeGenerator::genMethodCall(const MethodCallExpr& e, bool isCorouti
         if (anyValueArgs.contains(i)) return nullptr;
         if (const auto vit = viewArgTypes.find(i); vit != viewArgTypes.end()) return vit->second.get();
         if (i < e.args.size()) return e.args[i]->inferredType;
-        if (const auto mmIt = methodDefaultArgs_.find(methodDefKey + "." + e.method);
-            mmIt != methodDefaultArgs_.end() && i < mmIt->second.size() && mmIt->second[i])
-            return mmIt->second[i]->inferredType;
-        if (isNs) {
-            if (auto* id = dynamic_cast<const Identifier*>(e.object.get())) {
-                if (const auto cmIt = crossDefaults_.find(id->name); cmIt != crossDefaults_.end()) {
-                    if (const auto fnIt = cmIt->second.find(e.method); fnIt != cmIt->second.end() &&
-                        i < fnIt->second.size() && fnIt->second[i])
-                        return fnIt->second[i]->inferredType;
-                }
-            }
-        }
+        // feature-24 批 5（A3）：默认实参类型统一从 env 查询得到的 defaults 取。
+        if (i < defaults.size() && defaults[i]) return defaults[i]->inferredType;
         return nullptr;
     };
     for (size_t i = 0; i < mArgExprs.size(); ++i) {
@@ -1176,25 +1169,24 @@ std::string CodeGenerator::genMethodCall(const MethodCallExpr& e, bool isCorouti
         if (auto* r = dynamic_cast<const RecordSemType*>(e.object->inferredType))
             recvKey = r->canonicalName;
         if (!recvKey.empty()) {
-            if (auto it = recordMethodIface_.find(recvKey); it != recordMethodIface_.end()) {
-                if (auto mIt = it->second.find(e.method); mIt != it->second.end()) {
-                    // bug-171 最终门槛：只有适配器**确实声明过** `Impl` 的方法才走单轨
-                    //   （默认方法 / CppBridge / 含自由泛型的方法被 adapter 跳过 ⇒ 走旧路径）。
-                    if (adapterImplDeclared_.contains(recvKey + "." + e.method))
-                        implAdapterFull = ifaceAdapterCppName(recvKey, mIt->second).full();
-                }
-            }
-            // bug-210（批 G）：跨模块 impl 方法（impl 声明在 record 的模块里、方法体在
-            //   依赖模块的适配器 `Adapter::methodImpl`）——本模块 `recordMethodIface_`
-            //   只收本模块 AST，查不到 ⇒ 修前退化为 `p->method()`（成员只有声明）⇒ 链接
-            //   undefined。补查 `importedImplMethodIface_`；适配器归依赖模块的命名空间
-            //   （`importedImplAdapterCppName` = importedRecordNs + `<Rec><Iface>`）。
-            if (implAdapterFull.empty()) {
-                if (auto it = importedImplMethodIface_.find(recvKey);
-                    it != importedImplMethodIface_.end()) {
-                    if (auto mIt = it->second.find(e.method); mIt != it->second.end()
-                        && importedImplAdapters_.contains(recvKey + "." + e.method))
-                        implAdapterFull = importedImplAdapterCppName(recvKey, mIt->second);
+            // feature-24 批 5（A2/A5）：impl 方法直调适配器的唯一判据 = summary
+            //   MethodFact::implIface + ifaceMethodHasAdapterImpl（过滤默认方法/CppBridge/
+            //   自由泛型）+ adapterOwner（env_.adapterRef）；名字由 ModuleView::adapterCppName
+            //   统一给出（本模块 owner ⇒ 裸名；依赖模块 owner ⇒ ns::Adapter::methodImpl）。
+            //   旧表 recordMethodIface_/adapterImplDeclared_/importedImplMethodIface_/
+            //   importedImplAdapters_ 不再参与。
+            const meta::MethodFact* mf = env_.method(recvKey, e.method);
+            if (!mf && recvKey.find('<') != std::string::npos)
+                mf = env_.method(recvKey.substr(0, recvKey.find('<')), e.method);
+            if (mf && mf->implIface) {
+                const std::string ifaceSpelling = !mf->implIfaceSpelling.empty()
+                    ? mf->implIfaceSpelling : mf->implIface->name;
+                if (ifaceMethodHasAdapterImpl(ifaceSpelling, e.method)) {
+                    // 注意：这里要的是适配器全名（不含 `::methodImpl`；调用串由下方
+                    //   buildRawCall 统一追加 `::<method>Impl`）。
+                    const auto aref = env_.adapterRef(recvKey, ifaceSpelling, e.method,
+                                                      /*wantImpl=*/false);
+                    if (aref.hasOwner && !aref.cppName.empty()) implAdapterFull = aref.cppName;
                 }
             }
         }

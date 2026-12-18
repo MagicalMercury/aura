@@ -58,7 +58,8 @@ bool CodeGenerator::isCallableObjReturningCall(const ASTNode& init) const {
             rtIt != declaredFunRetTypes_.end()
             && rtIt->second.rfind(kObjPfx, 0) == 0)
             return true;
-        return aliasRetTransparentFns_.contains(cid->name);
+        // feature-24 批 5（B6）：F 家族事实来自 summary（ModuleView；本地/导入统一）。
+        return env_.isAliasRetTransparent(cid->name);
     }
     if (auto* mc = dynamic_cast<const MethodCallExpr*>(&init)) {
         auto* ro = mc->object && mc->object->inferredType
@@ -513,7 +514,7 @@ void CodeGenerator::genLetStmt(std::ostream& cpp, const LetDecl& decl, FunctionG
             // 填充，零顺序依赖）。
             if (auto* ce = dynamic_cast<const CallExpr*>(decl.initializer.get()))
                 if (auto* cid = dynamic_cast<const Identifier*>(ce->callee.get()))
-                    if (gcUClosureReturningFns_.contains(cid->name)) {
+                    if (env_.isGcUClosureReturning(cid->name)) {   // 批 5（B6）：summary 事实
                         uClosureVars_.insert(safeName(decl.name));
                         gcULetVarNames_.insert(safeName(decl.name));
                     }
@@ -540,7 +541,7 @@ void CodeGenerator::genLetStmt(std::ostream& cpp, const LetDecl& decl, FunctionG
             if (auto* cid = dynamic_cast<const Identifier*>(ce->callee.get()))
                 cName = cid->name;
             if (std::string cExpr = cName; !cName.empty()
-                && (coroutineFunctions_.contains(cExpr)
+                && (env_.isCoroutineFn(cExpr)   // feature-24 批 5（A1）：summary 事实
                     || coroClosureNames_.contains(cExpr)
                     || closureTaskVars_.contains(cName)))
                 initIsCoroCall = true;
@@ -566,7 +567,7 @@ void CodeGenerator::genLetStmt(std::ostream& cpp, const LetDecl& decl, FunctionG
                     recvKey = en->name;
                 }
                 if (!recvKey.empty()
-                    && coroutineFunctions_.contains(recvKey + "." + mc->method))
+                    && env_.isCoroutineMethod(recvKey, mc->method))   // 批 5（A1）
                     initIsCoroCall = true;
             }
         }
@@ -783,8 +784,8 @@ void CodeGenerator::genLetStmt(std::ostream& cpp, const LetDecl& decl, FunctionG
                 std::string recKey = ro->canonicalName;
                 size_t lt = recKey.find('<');
                 if (lt != std::string::npos) recKey = recKey.substr(0, lt);
-                auto mIt = recordMethods_.find(recKey);
-                if (mIt == recordMethods_.end() || !mIt->second.contains(ma->member))
+                // feature-24 批 5：方法存在性查 ModuleView（本地/导入统一；替代本地表 recordMethods_）
+                if (!env_.method(recKey, ma->member))
                     initIsFunFieldRead = true;
             }
         }

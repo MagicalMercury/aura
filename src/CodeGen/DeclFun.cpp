@@ -64,7 +64,15 @@ void CodeGenerator::registerRawParamTracking(const Param& p) {
 
 void CodeGenerator::genFunDecl(std::ostream& h, std::ostream& cpp,
                                 const FunDecl& decl, const bool declarationsOnly) {
-    const bool isCoro = coroutineFunctions_.contains(decl.name);
+    // feature-24 批 5（A1）：协程事实来自 summary（ModuleView），不再查旧 coroutineFunctions_。
+    const bool isCoro = env_.isCoroutineFn(decl.name);
+    // feature-24 批 5：`#Io{ sync = true }` 函数级 io 同步（summary FuncFact::sig.ioSync；
+    //   查不到 false）。RAII：declarationsOnly/早退路径自动恢复。
+    const bool fnIoSync = [this, &decl]() {
+        if (const meta::FuncFact* f = env_.funcFact(decl.name)) return f->sig.ioSync;
+        return false;
+    }();
+    IoSyncScope ioSyncScope(*this, fnIoSync);
 
     // bug-184：函数层 C++ 名作用域（= 形参层）。
     //   Aura：形参属 `checkFunBody` 的 Function 层，函数体 `checkBlock` 再开一层（两层）；
@@ -375,7 +383,7 @@ void CodeGenerator::fillReturnCtx(const TypeExpr* retType, const std::string& re
 std::string CodeGenerator::funSignature(const FunDecl& decl,
                                          const std::vector<std::string>& tparams,
                                          FunctionGenContext& outCtx) {
-    bool isCoro = coroutineFunctions_.contains(decl.name);
+    bool isCoro = env_.isCoroutineFn(decl.name);
     std::ostringstream sig;
 
     // bug-173：返回类型走 A1 返回位特化的唯一入口（`-> Any` 且可推断 ⇒ inner 的 C++ 类型）
@@ -456,6 +464,19 @@ void CodeGenerator::genMethodDecl(std::ostream& h, std::ostream& cpp,
     // A2（bug 5.1）：方法体同样可能引用泛型 where（`fun (self Foo) f<U>(...) where { U impl I }`）；
     //   与 genFunDecl 同一机制（RAII）。构造器没有 where 约束 ⇒ 一致地设为 nullptr。
     DeclWhereScope whereScope(*this, decl.where.get());
+    // feature-24 批 5：`#Io{ sync = true }` 函数级 io 同步（summary MethodFact::sig.ioSync；
+    //   构造器同理，查不到 false）。genConstructor 分支同样覆盖 —— 入口 RAII。
+    const bool methIoSync = [this, &decl]() {
+        if (decl.isConstructor) {
+            if (const meta::MethodFact* c = env_.view() ? env_.view()->ctor(decl.receiverType) : nullptr)
+                return c->sig.ioSync;
+            return false;
+        }
+        if (const meta::MethodFact* mf = env_.method(decl.receiverType, decl.name))
+            return mf->sig.ioSync;
+        return false;
+    }();
+    IoSyncScope ioSyncScope(*this, methIoSync);
 
     // feature-24 批 4：methodDefaultArgs_ / fnParamCppTypes_（构造器）/
     //   methodParamCppTypes_ / ctorTemplateParams_ / fnInterfaceParams_ / methodInterfaceParams_
@@ -571,7 +592,7 @@ void CodeGenerator::genMethodDecl(std::ostream& h, std::ostream& cpp,
     }
     if (declarationsOnly) return;  // 方法声明已在 struct 内部，无需重复
 
-    bool isCoro = coroutineFunctions_.contains(decl.receiverType + "." + decl.name);
+    bool isCoro = env_.isCoroutineMethod(decl.receiverType, decl.name);
     // feature-15 终态 A：方法入口的协程标记 / 闭包协程标记 / future 表清空，以及返回上下文，
     //   统一由本函数栈上的 FunctionGenContext c（= mctx）承担 —— 出作用域即天然隔离。
 
@@ -764,8 +785,18 @@ void CodeGenerator::genMethodDecl(std::ostream& h, std::ostream& cpp,
     };
     std::string sig;
     if (adapterTrack) {
-        const AdapterName an = ifaceAdapterCppName(decl.receiverType, decl.implInterface);
-        sig = sigRet + " " + an.full() + "::" + safeName(decl.name) + "Impl("
+        // feature-24 批 5（A5）：适配器全名走 env_.adapterRef（adapterOwner 唯一模块 +
+        //   ModuleView::adapterCppName）；失败回退旧 ifaceAdapterCppName。
+        std::string adapterFull;
+        if (const auto aref = env_.adapterRef(decl.receiverType, decl.implInterface,
+                                              decl.name, /*wantImpl=*/true);
+            aref.hasOwner && !aref.cppName.empty())
+            adapterFull = aref.cppName;
+        else {
+            const AdapterName an = ifaceAdapterCppName(decl.receiverType, decl.implInterface);
+            adapterFull = an.full() + "::" + safeName(decl.name) + "Impl";
+        }
+        sig = sigRet + " " + adapterFull + "("
             + recvFullType + "* __owner";
         // ⚠️ `appendParams` 只在 i>0 时加 ", " ⇒ 这里有前置参数 `__owner`，
         //    必须**先补逗号**，否则粘连成 `__ownerPoint* other_raw`（实测 used/6 红：
@@ -1064,18 +1095,15 @@ void CodeGenerator::genMainEntry(std::ostream& cpp, const FunDecl& mainDecl,
     // 分派键 = main 函数名（与 funSignature:228 同一查表 coroutineFunctions_）：
     // main 含挂起点（io 异步 / sync / spawn / channel / 调协程函数）→ 协程 → task<void>；
     // 否则非协程 → aura_main 返回 void，直接调用（无挂起点，不需事件循环）。
-    const bool mainIsCoro = coroutineFunctions_.contains(mainDecl.name);
-    // bug-36（B6）：判据只看 mainIsCoro，**不再**按 ioSync_ 直接调用。
-    //   `#io.sync = true` 指令已在 feature-21 Phase 1 移除（`ioSync_` 当前恒 false），
-    //   但 CoroDecide 对 channel send/receive（CoroDecide.cpp:196-201）与协程函数/
-    //   方法传播（:203-225）**不豁免 ioSync_** —— 因此 ioSync_ 一旦重新接线
-    //   （feature-21 Phase 5+ 的 `#io{ sync = true }`），「ioSync_ + main 含
-    //   channel/协程调用」仍会判协程（`aura_main` 返回 task<void>）；旧 ioSync_ 分支
-    //   按「返回 void」假设直接调用 ⇒ task 析构、懒启动协程体**静默不执行**。
-    //   修法 b：协程 main 一律由 run_event_loop 驱动（与 ioSync_ 无关）。
-    //   修法 a（isSuspending 在 ioSync_ 下豁免 channel/协程传播）**未采用**：
-    //   异步 channel 无同步版本、协程调用必须 co_await，豁免只会产出非协程函数里的
-    //   `co_await` ⇒ 坏 C++。
+    const bool mainIsCoro = env_.isCoroutineFn(mainDecl.name);
+    // bug-36（B6）：判据只看 mainIsCoro（env_.isCoroutineFn ← summary/CoroAnalysis 的
+    //   按函数 fact），**不再**按 ioSync_ 直接调用。
+    //   feature-24 批 5：`#Io{ sync = true }` 已按函数落地（旧 `#io.sync = true` 指令在
+    //   feature-21 Phase 1 移除）。`ioSync` 只豁免 main 内的 io 挂起；channel send/receive
+    //   与协程函数/方法调用仍判协程（异步 channel 无同步版本、协程调用必须 co_await）⇒
+    //   「ioSync + main 含 channel/协程调用」仍判 Coroutine（`aura_main` 返回 task<void>）。
+    //   协程 main 一律由 run_event_loop 驱动（修法 b，与 ioSync 无关）；旧「按 ioSync
+    //   返回 void 直接调用」的修法会让 task 析构、懒启动协程体静默不执行，故不采用。
     if (!mainIsCoro) {
         // main 非协程：aura_main 返回 void，直接调用（无挂起点，不需事件循环）
         cpp << "  " << callPrefix << "(io);\n";

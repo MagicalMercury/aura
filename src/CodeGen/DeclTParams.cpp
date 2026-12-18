@@ -58,18 +58,11 @@ void CodeGenerator::collectTParams(const TypeExpr& type, std::set<std::string>& 
             || n->name == "string" || n->name == "None")
             return;
 
-        // 无 typeArgs + 非注册类型 → 是泛型参数（如 Pair<A,B> 中的 A/B）
-        // P1-2：内置接口（interfaces.aurai 的 Stringer/Comparable 等）不在
-        // interfaceNames_（仅 program.decls 收集用户接口）且 findType 查不到
-        // （接口不在 BuiltinRegistry types_）→ 此前被误判为泛型形参，使
-        // `-> Stringer | None` 生成 template 函数。此处显式排除内置接口名。
-        bool isBuiltinIface = false;
-        for (auto& ai : BuiltinRegistry::get().auraiInterfaces())
-            if (ai->name == n->name) { isBuiltinIface = true; break; }
-        if (n->typeArgs.empty() && !registeredTypes_.contains(n->name)
-            && !interfaceNames_.contains(n->name)
-            && !isBuiltinIface
-            && !BuiltinRegistry::get().findType(n->name))
+        // 无 typeArgs + 非已知类型名 → 是泛型参数（如 Pair<A,B> 中的 A/B）
+        // feature-24 批 5（A6）：已知性统一走 `env_.isKnownTypeName`（self types +
+        //   visible imported types + 内置类型 + 内置接口），替代 registeredTypes_/
+        //   interfaceNames_/BuiltinRegistry 的手写组合；导入 record/interface 不再成为伪模板。
+        if (n->typeArgs.empty() && !env_.isKnownTypeName(n->name))
             out.insert(n->name);
         return;
     }
@@ -154,9 +147,17 @@ bool CodeGenerator::isFuncAliasRet(const TypeExpr* retType) const {
     if (!retType) return false;
     auto* nt = dynamic_cast<const NamedType*>(retType);
     if (!nt) return false;
-    const auto it = registeredTypes_.find(nt->name);
-    return typeAliasTemplateParams_.contains(nt->name) > 0
-        && it != registeredTypes_.end() && !it->second; // 函数式别名 registered non-heap
+    // feature-24 批 5（B7）：函数式别名种类读 `TypeFact::aliasIsFunc`（本地/导入统一；
+    //   别名限定名按 `ns.Name` 拼回再经 ModuleView 解析）。不再靠本地表
+    //   `registeredTypes_` + `typeAliasTemplateParams_` 的「非堆模板别名」组合。
+    std::string fullName = nt->name;
+    if (!nt->namespacePrefix.empty()) {
+        std::string prefix;
+        for (const auto& ns : nt->namespacePrefix) prefix += ns + ".";
+        fullName = prefix + nt->name;
+    }
+    const meta::TypeFact* tf = env_.typeFact(fullName);
+    return tf && tf->aliasIsFunc;
 }
 
 bool CodeGenerator::isFunctionTypedParam(const Param& p) const {

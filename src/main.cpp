@@ -354,7 +354,8 @@ int compileSingleFile(const CliOptions& opts, Aura::DiagnosticEngine& diag) {
         }
         Aura::CodeGenerator cg(diag);
         Aura::CodeGenConfig cfg;
-        cfg.setConfig(sema);
+        // feature-24 批 5：旧 `setConfig(sema)`（只赋 ioSync）已删除；io 同步由函数级
+        //   `#Io{ sync = true }` 事实（summary）驱动。
         // feature-15 S9-C7：双轨开关已删除，帧根表恒开（cfg.frameRoots 默认即 true）。
         // ---- 🔵 feature-21 Phase 5（P5-6，change.md §10）：注解通道 + 运行期表 gate ----
         // M8：`serializeMounts(mounts, modulePath)` 是**唯一签名**：单文件传 `opts.inputPath`
@@ -881,41 +882,8 @@ int compileMultiFile(const CliOptions& opts, bool keepIntermediate, Aura::Diagno
             cgImports.push_back(ci);
         }
 
-        // C5.4: 收集跨模块函数默认参数（导出表携带默认值表达式 AST，常驻内存只读）
-        // 键 = 导入命名空间在 Aura 源码中的访问名（alias 优先，与 CodeGen importNsNames_ 一致）
-        Aura::CodeGenerator::CrossModuleDefaults crossDefaults;
-        // bug-06: 跨模块函数形参 SemType 表（与 crossDefaults_ 同源构造，供 genMethodCall
-        // isNs 分支 FunctionType 形参 std::function 包装 / 默认参数闭包物化。SymParam.type
-        // 指针与 defaultExpr 的 AST 指针同生命周期（依赖模块 exports 常驻内存，只读安全））
-        Aura::CodeGenerator::CrossModuleParamSemTypes crossParamSemTypes;
-        // feature-24 批 4：过渡表 crossDefaults / crossParamSemTypes 改从 summary 构造
-        //   （替换旧 `ModuleExports::funcs`；只导出的函数；键 = 导入访问名 nsKey）。
-        for (auto& imp : mod->imports) {
-            if (imp.isBuiltin) continue;
-            auto it = mgr.modules().find(imp.path);
-            if (it == mgr.modules().end()) continue;
-            const Aura::meta::ModuleSummary* depSum = xmod.summary(imp.path);
-            if (!depSum) continue;   // 依赖 summary 未发布（Sema 已失败路径不会进 CodeGen）
-            std::string nsKey = imp.alias.empty() ? it->second.moduleName : imp.alias;
-            auto& modDefaults = crossDefaults[nsKey];
-            auto& modSemTypes = crossParamSemTypes[nsKey];
-            for (auto& [fnName, f] : depSum->funcs) {
-                if (!depSum->isExported(f.isPublic)) continue;
-                std::vector<const Aura::ASTNode*> defaults(f.sig.params.size(), nullptr);
-                std::vector<const Aura::SemType*> pts(f.sig.params.size(), nullptr);
-                bool any = false;
-                for (size_t i = 0; i < f.sig.params.size(); ++i) {
-                    if (f.sig.params[i].defaultExpr) {
-                        defaults[i] = f.sig.params[i].defaultExpr;
-                        any = true;
-                    }
-                    pts[i] = f.sig.params[i].type.get();
-                }
-                if (any) modDefaults[fnName] = std::move(defaults);
-                modSemTypes[fnName] = std::move(pts);
-            }
-        }
-
+        // feature-24 批 5：`crossDefaults` / `crossParamSemTypes` 过渡表已删除 ——
+        //   跨模块函数默认值/形参类型由 CodeGen 经 env_（ModuleView）从 summary 查询。
         // ---- feature-18 P3 §3.6(b)：per-module 本地 collector（**在本模块线程内构造**）----
         //  🔴 O1 关键：**零共享** —— 每模块一个实例、随 `CgResult` move 回主线程；
         //     汇总合并只在主线程（下方 cgResults 回收之后）。判据：`main.cpp` 的既有明文原则
@@ -943,8 +911,7 @@ int compileMultiFile(const CliOptions& opts, bool keepIntermediate, Aura::Diagno
         // `mounts` 在 Sema 之后已只读 ⇒ 并行任务里并发读安全（无写者）。
         cfg.annotations = Aura::serializeMounts(mounts, mod->sourcePath);
         cfg.reflectUsed = reflectUsed;
-        // feature-24 批 4：改走 GenerateOptions（xmod = 全部模块 summary；过渡字段
-        //   crossDefaults/crossParamSemTypes 仍由 summary 构造供旧查询点用）
+        // feature-24 批 4/5：改走 GenerateOptions（xmod = 全部模块 summary；过渡字段已删）
         Aura::GenerateOptions gopts;
         gopts.moduleName = mod->moduleName;
         gopts.imports = cgImports;
@@ -953,8 +920,6 @@ int compileMultiFile(const CliOptions& opts, bool keepIntermediate, Aura::Diagno
         gopts.sourcePath = mod->sourcePath;
         gopts.metaCollector = Aura::MetadataSink::collect(localMeta);
         gopts.xmod = &xmod;
-        gopts.crossDefaults = crossDefaults;
-        gopts.crossModuleParamSemTypes = crossParamSemTypes;
         auto unit = cg.generate(*mod->ast, gopts);
 
         // 写出头文件（feature-13 C4：文件名用源文件 stem——同 module 多文件产物互不覆盖；

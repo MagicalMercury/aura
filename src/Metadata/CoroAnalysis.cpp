@@ -283,12 +283,13 @@ struct PendingFact {
     CallableFact* fact = nullptr;
     const BlockStmt* body = nullptr;
     bool skipClosureBody = false;
+    bool ioSync = false;   // 批 5：每函数取 fact->ioSync（#Io{ sync = true }）
 };
 
 } // namespace
 
 void CoroAnalysis::run(ModuleSummary& self, const Program& program,
-                       const CrossModuleContext& ctx, bool ioSync) {
+                       const CrossModuleContext& ctx) {
     const std::string selfPath = self.id.path;
 
     // 类型拼写 → SymbolKey：本模块 summary 尚未 publish，本地类型优先用 self.types
@@ -312,6 +313,7 @@ void CoroAnalysis::run(ModuleSummary& self, const Program& program,
             p.body = f->body.get();
             p.skipClosureBody = f->returnType
                 && dynamic_cast<const FunctionType*>(f->returnType.get()) != nullptr;
+            p.ioSync = p.fact->ioSync;
             pending.push_back(p);
             continue;
         }
@@ -336,6 +338,7 @@ void CoroAnalysis::run(ModuleSummary& self, const Program& program,
             p.body = m->body.get();
             p.skipClosureBody = m->returnType
                 && dynamic_cast<const FunctionType*>(m->returnType.get()) != nullptr;
+            p.ioSync = p.fact->ioSync;
             pending.push_back(p);
             continue;
         }
@@ -355,6 +358,7 @@ void CoroAnalysis::run(ModuleSummary& self, const Program& program,
                 p.body = im.defaultBody.get();
                 p.skipClosureBody = im.returnType
                     && dynamic_cast<const FunctionType*>(im.returnType.get()) != nullptr;
+                p.ioSync = p.fact->ioSync;   // 接口默认方法恒 false（builder 不填）
                 pending.push_back(p);
             }
             continue;
@@ -402,7 +406,7 @@ void CoroAnalysis::run(ModuleSummary& self, const Program& program,
         };
         for (auto& p : pending) {
             if (!p.fact || p.fact->isCoroutine) continue;
-            CoroScanner scanner(lookup, ioSync, p.skipClosureBody);
+            CoroScanner scanner(lookup, p.ioSync, p.skipClosureBody);
             if (scanner.scan(*p.body)) {
                 p.fact->isCoroutine = true;
                 changed = true;

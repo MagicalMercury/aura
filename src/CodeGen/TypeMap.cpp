@@ -249,8 +249,10 @@ std::string CodeGenerator::mapType(const TypeExpr& type) {
                 // bug-147 遗留（接口类型名·L3）**同款例外**：跨模块**接口**也是值视图
                 //   （`ns::Shape` = { 方法Fn..., GcObject* self }），补 `*` 会生成
                 //   `Shape* s_raw = p.get();`（g++ `cannot convert 'Pt*' to 'Shape*'`）。
+                // feature-24 批 5（B7）：非 record 导入类型（enum/interface/类型别名：
+                //   `using` 已含完整类型或值视图）不补 `*`；record 仍为堆指针。
                 if (!base.empty() && base.back() != '*' && !isImportedEnumTypeName(*n)
-                    && !isImportedIfaceTypeName(*n))
+                    && !isImportedIfaceTypeName(*n) && !isImportedValueLikeTypeName(*n))
                     base += '*';
                 if (base.find("aura_rt::") == 0) {
                     base.insert(std::string("aura_rt::").size(), prefix);

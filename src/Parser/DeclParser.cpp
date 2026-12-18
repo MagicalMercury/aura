@@ -272,7 +272,12 @@ std::unique_ptr<ASTNode> Parser::parseMetaConstructAfterHash() {
     if (!check(TokType::RBrace)) {
         do {
             RecordField f;
-            f.name = consume(TokType::Identifier, "expected field name in metadata construct").lexeme;
+            // feature-24 批 5：字段名位置通用放行关键字标识符（与 consumeMemberName 同口径；
+            //   `#Io{ sync = true }` 的 `sync` 是硬关键字 TokType::Sync）——不为 `#Io` 加特判。
+            Token& fieldNameTok = (check(TokType::Identifier) || isKeywordIdent(peek().type))
+                ? advance()
+                : consume(TokType::Identifier, "expected field name in metadata construct");
+            f.name = fieldNameTok.lexeme;
             consume(TokType::Assign, "expected '=' in metadata field");
             f.value = parseExpr();
             n->fields.push_back(std::move(f));
@@ -413,7 +418,12 @@ std::unique_ptr<MetaTypeDecl> Parser::parseMetaTypeDecl() {
     if (!check(TokType::RBrace)) {
         do {
             Param f;
-            f.name = consume(TokType::Identifier, "expected field name in '#type'").lexeme;
+            // feature-24 批 5：字段名位置通用放行关键字标识符（`sync` 等硬关键字可作字段名；
+            //   与 consumeMemberName 同口径；`#Io{ sync = true }` 的声明侧 `sync: bool`）。
+            Token& fieldNameTok = (check(TokType::Identifier) || isKeywordIdent(peek().type))
+                ? advance()
+                : consume(TokType::Identifier, "expected field name in '#type'");
+            f.name = fieldNameTok.lexeme;
             consume(TokType::Colon, "expected ':' after field name in '#type'");
             f.type = parseType();
             if (match(TokType::Assign)) f.defaultExpr = parseExpr();

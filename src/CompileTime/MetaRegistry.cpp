@@ -7,6 +7,7 @@
 
 #include "MetaRegistry.h"
 #include "AST/Stmt.h"
+#include "../Sema/BuiltinRegistry.h"
 
 namespace Aura::ct {
 
@@ -32,7 +33,18 @@ const MetaTypeInfo* MetaRegistry::find(const std::string& name,
                                        bool* ambiguous) const {
     if (ambiguous) *ambiguous = false;
     const auto it = byName_.find(name);
-    if (it == byName_.end()) return nullptr;
+    if (it == byName_.end()) {
+        // feature-24 批 5：用户模块（本地/直接 pub）均无同名 `#type` ⇒ 回退内置 `.aurai`
+        //   的 `#type`（如 io.aurai 的 `Io`）。用户一旦定义了同名 `#type`（无论可见性/
+        //   是否 pub），名字就在 byName_ 里 ⇒ 不回退 —— 内置只作缺省，用户定义优先。
+        if (const MetaTypeDecl* b = BuiltinRegistry::get().auraiMetaType(name)) {
+            auto [cit, inserted] = builtinInfos_.try_emplace(
+                name, MetaTypeInfo{b, std::string("builtin:aurai"), true});
+            (void)inserted;
+            return &cit->second;
+        }
+        return nullptr;
+    }
 
     for (const auto& info : it->second)
         if (info.modulePath == fromModule) return &info;

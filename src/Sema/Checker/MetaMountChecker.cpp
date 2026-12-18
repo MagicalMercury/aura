@@ -15,6 +15,7 @@
 // ============================================================
 
 #include "Sema/SemAnalyzer.h"
+#include "Sema/BuiltinRegistry.h"     // feature-24 批 5：内置 Io MetaTypeDecl（同一指针识别）
 #include "CompileTime/MountTable.h"   // ct::MountRecord
 #include "CompileTime/MountTarget.h"  // feature-21 P5c（F10）：四界目标单一来源
 #include "CompileTime/Value.h"        // ct::Value
@@ -454,6 +455,15 @@ void SemAnalyzer::checkMetaMounts() {
                 lastMountFail_.clear();
                 continue;
             }
+        }
+        // feature-24 批 5：内置 Io 元数据（`#Io{ sync = true }`）—— 函数级 io 同步事实。
+        //   唯一识别点：`rec.meta` 与 BuiltinRegistry 的 Io MetaTypeDecl **同一指针**
+        //   （用户同名 `#type Io` 的 MetaTypeDecl 不同址 ⇒ 不当作内置配置）。之后只走
+        //   ModuleSummary 的 `CallableFact::ioSync`；CoroAnalysis/CodeGen 不读挂载表。
+        //   位置在 `#where` 目标校验之后：挂到非 fun/method 的目标已被上面拒掉并 continue。
+        if (rec.meta && rec.meta == BuiltinRegistry::get().auraiMetaType("Io")) {
+            if (const Value* v = rec.field("sync"); v && v->kind == Value::Kind::Bool && v->b)
+                ioSyncDecls_.insert(rec.decl);
         }
         // bug-190（批 14）：`#type` 的**泛型** `where`（继承自 `Decl` 的 AND 约束）实例化校验。
         //   与上面 `#where`（`mountWhere`，OR）是**两个不同子句**：前者约束类型参数，后者约束挂载点。

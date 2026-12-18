@@ -17,7 +17,7 @@
 namespace Aura {
 struct ASTNode;
 struct Program;
-class SemType;
+struct SemType;
 }
 
 namespace Aura::meta {
@@ -56,8 +56,10 @@ class CoroAnalysis {
 public:
     // 固定点：只增不减，直到一轮无新增。写回 self.funcs/methods 的 sig.isCoroutine。
     // 前提：self.methodsByReceiver 已建好（finalizeIndexes 之后调用）。
+    // feature-24 批 5：io 同步按**函数**取 `sig.ioSync`（`#Io{ sync = true }` 事实），
+    //   不再有模块级 ioSync 参数。
     static void run(ModuleSummary& self, const Program& program,
-                    const CrossModuleContext& ctx, bool ioSync);
+                    const CrossModuleContext& ctx);
 };
 
 } // namespace Aura::meta

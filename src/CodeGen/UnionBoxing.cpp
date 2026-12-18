@@ -174,11 +174,19 @@ std::string CodeGenerator::genRecordToViewIIFE(const std::string& expr,
     //      `m->receiverType`（可能是 `Pt` 或 `alias.Pt`），而这里的 `recName` 是 Sema
     //      canonicalName（别名 import 形如 `alias::Pt`）⇒ 只查一种会漏（实测：漏了会让
     //      `aura_mod_modA::AShow` 丢掉前缀，3 条既有 CodeGen 测试红）。
-    const bool localImpl = recordMethodIface_.contains(recBare)
-                        || recordMethodIface_.contains(recName);
-    const std::string adNs = localImpl ? std::string() : importedRecordNs(recName);
-    const std::string adName = (adNs.empty() ? std::string() : (adNs + "::"))
-                             + safeName(recBare) + ifaceBaseName;
+    // feature-24 批 5（A5）：适配器归属/命名统一走 env_.adapterRef（adapterOwner 唯一
+    //   模块 + ModuleView::adapterCppName）；解析失败时回退旧判据/旧拼法。
+    std::string adName;
+    if (const auto aref = env_.adapterRef(recName, viewCppType, "", false);
+        aref.hasOwner && !aref.cppName.empty()) {
+        adName = aref.cppName;
+    } else {
+        const bool localImpl = recordMethodIface_.contains(recBare)
+                            || recordMethodIface_.contains(recName);
+        const std::string adNs = localImpl ? std::string() : importedRecordNs(recName);
+        adName = (adNs.empty() ? std::string() : (adNs + "::"))
+               + safeName(recBare) + ifaceBaseName;
+    }
     // feature-15 S7-B4（G2 点 #42）：`_ah` 的根化改走帧槽（IIFE 自带 Scope，退出即清槽；
     //   产物直线代码，运行期只 add 一次）。旧轨 g2=false ⇒ 原句柄 + `.get()` 逐字保留。
     const bool g2 = true;   // S9-C7: 旧轨已删，G2 恒生效

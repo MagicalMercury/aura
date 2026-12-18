@@ -7,7 +7,7 @@
 //   · 拓扑层序 × 层内路径字典序 的 CrossModuleContext entries；
 //   · A15 尽力模式 Sema + 成功模块 buildSummary/publish；
 //   · CodeGen 走 `GenerateOptions` + xmod（CodeGenImport 不再带 exports）；
-//   · 过渡表 crossDefaults / crossParamSemTypes 从 summary 构造（main.cpp 同口径）。
+//   · feature-24 批 5：过渡表 crossDefaults / crossParamSemTypes 已删（CodeGen 经 env_ 查询）。
 // 单文件 helper `generateSingleFile`：从已 analyze 的 Sema 构建/发布 self summary，
 // 再以 GenerateOptions 调 generate（保持旧 NullMetadata / sourcePath 语义）。
 // ============================================================
@@ -178,40 +178,8 @@ inline std::vector<Aura::CodeGenImport> makeCgImports(const Aura::ModuleManager&
     return cgImports;
 }
 
-// 过渡表构造（main.cpp runCgModule 同口径）：依赖 summary 的导出函数 params →
-//   crossDefaults / crossParamSemTypes（键 = 导入访问名 nsKey）。
-inline void fillCrossModuleDefaultsFromSummary(
-    const Aura::meta::CrossModuleContext& xmod,
-    const Aura::ModuleManager& mgr,
-    const Aura::ModuleInfo& mod,
-    Aura::CodeGenerator::CrossModuleDefaults& crossDefaults,
-    Aura::CodeGenerator::CrossModuleParamSemTypes& crossParamSemTypes) {
-    for (const auto& imp : mod.imports) {
-        if (imp.isBuiltin) continue;
-        auto it = mgr.modules().find(imp.path);
-        if (it == mgr.modules().end()) continue;
-        const Aura::meta::ModuleSummary* depSum = xmod.summary(imp.path);
-        if (!depSum) continue;
-        const std::string nsKey = imp.alias.empty() ? it->second.moduleName : imp.alias;
-        auto& modDefaults = crossDefaults[nsKey];
-        auto& modSemTypes = crossParamSemTypes[nsKey];
-        for (const auto& [fnName, f] : depSum->funcs) {
-            if (!depSum->isExported(f.isPublic)) continue;
-            std::vector<const Aura::ASTNode*> defaults(f.sig.params.size(), nullptr);
-            std::vector<const Aura::SemType*> pts(f.sig.params.size(), nullptr);
-            bool any = false;
-            for (size_t i = 0; i < f.sig.params.size(); ++i) {
-                if (f.sig.params[i].defaultExpr) {
-                    defaults[i] = f.sig.params[i].defaultExpr;
-                    any = true;
-                }
-                pts[i] = f.sig.params[i].type.get();
-            }
-            if (any) modDefaults[fnName] = std::move(defaults);
-            modSemTypes[fnName] = std::move(pts);
-        }
-    }
-}
+// feature-24 批 5：`fillCrossModuleDefaultsFromSummary` 已删除（过渡表退役；CodeGen 经
+//   CgModuleEnv/ModuleView 从 summary 查询默认值/形参类型）。
 
 // ============================================================
 // ModuleGraph — plan §10.1 的公共测试驱动（mgr/diags/semas/xmod/units）
@@ -349,10 +317,41 @@ inline std::string singleFileSelfPath(const std::string& sourcePath) {
     return sourcePath.empty() ? std::string("<single>") : sourcePath;
 }
 
-// 从已 analyze 的 Sema 构造/发布 self summary，再以 GenerateOptions 调 generate。
-//   保持旧参数语义：moduleName/imports/nsName/cfg/sourcePath/metaCollector 原样进 Options；
-//   sourcePath 为空时 xmod self 键用 `<single>`（sourceFile_ 仍为空 ⇒ 产物注入不变）。
-inline Aura::CompileUnit generateSingleFile(
+// 构造单文件 xmod（self entry；imports 按 CodeGenImport 列表填 ImportEdge）。
+//   selfPath 必须与 Sema analyze 时的 modulePath_ 同串（本地身份键/ImplFact 键依赖它；
+//   main.cpp 单文件在 analyze 前 setCrossModule，测试 helper 同序）。
+inline void initSingleFileXmod(Aura::meta::CrossModuleContext& xmod,
+                               const std::string& moduleName,
+                               const std::string& nsName,
+                               const std::vector<Aura::CodeGenImport>& imports,
+                               const std::string& selfPath) {
+    Aura::meta::ModuleEntry e;
+    e.id.path = selfPath;
+    e.id.moduleName = moduleName;
+    e.id.nsName = nsName;
+    e.id.order = 0;
+    for (const auto& ci : imports) {
+        Aura::meta::ImportEdge ie;
+        ie.alias = ci.alias;
+        ie.isBuiltin = ci.isBuiltin;
+        if (ci.isBuiltin) {
+            ie.builtinName = ci.path;
+        } else {
+            ie.targetPath = ci.path;
+            ie.nsName = ci.nsName;
+            ie.moduleName = ci.modName;
+        }
+        e.imports.push_back(std::move(ie));
+    }
+    std::vector<Aura::meta::ModuleEntry> es;
+    es.push_back(std::move(e));
+    xmod.buildDecls(std::move(es));
+}
+
+// 向已建好的 xmod（self 路径 = singleFileSelfPath(sourcePath)）发布 self summary，
+// 再以 GenerateOptions 调 generate。调用方须保证 `sema.setCrossModule(&xmod, selfPath)`
+// 已在 analyze 之前完成（modulePath_ 与 xmod self 键同串）。
+inline Aura::CompileUnit generateSingleFileInXmod(
     Aura::SemAnalyzer& sema, const Aura::Program& program, Aura::CodeGenerator& cg,
     Aura::DiagnosticEngine& diag,
     const std::string& moduleName,
@@ -360,34 +359,9 @@ inline Aura::CompileUnit generateSingleFile(
     const std::string& nsName,
     const Aura::CodeGenConfig& cfg,
     const std::string& sourcePath,
-    Aura::MetadataSink metaCollector) {
-    Aura::meta::CrossModuleContext xmod;
+    Aura::MetadataSink metaCollector,
+    Aura::meta::CrossModuleContext& xmod) {
     const std::string selfPath = singleFileSelfPath(sourcePath);
-    {
-        Aura::meta::ModuleEntry e;
-        e.id.path = selfPath;
-        e.id.moduleName = moduleName;
-        e.id.nsName = nsName;
-        e.id.order = 0;
-        for (const auto& ci : imports) {
-            Aura::meta::ImportEdge ie;
-            ie.alias = ci.alias;
-            ie.isBuiltin = ci.isBuiltin;
-            if (ci.isBuiltin) {
-                ie.builtinName = ci.path;
-            } else {
-                ie.targetPath = ci.path;
-                ie.nsName = ci.nsName;
-                ie.moduleName = ci.modName;
-            }
-            e.imports.push_back(std::move(ie));
-        }
-        std::vector<Aura::meta::ModuleEntry> es;
-        es.push_back(std::move(e));
-        xmod.buildDecls(std::move(es));
-    }
-    // 单文件测试只含 builtin import（analyze 无需 xmod 投影）；此处绑定 xmod 以构建 self summary。
-    sema.setCrossModule(&xmod, selfPath);
     auto summary = sema.buildSummary(program);
     if (!summary || !xmod.publish(std::move(summary))) {
         diag.error(0, 0, "internal error: failed to publish module summary for single-file CodeGen");
@@ -403,6 +377,27 @@ inline Aura::CompileUnit generateSingleFile(
     opts.xmod = &xmod;
     opts.selfPath = selfPath;
     return cg.generate(program, opts);
+}
+
+// 从已 analyze 的 Sema 构造/发布 self summary，再以 GenerateOptions 调 generate。
+//   保持旧参数语义：moduleName/imports/nsName/cfg/sourcePath/metaCollector 原样进 Options；
+//   sourcePath 为空时 xmod self 键用 `<single>`（sourceFile_ 仍为空 ⇒ 产物注入不变）。
+inline Aura::CompileUnit generateSingleFile(
+    Aura::SemAnalyzer& sema, const Aura::Program& program, Aura::CodeGenerator& cg,
+    Aura::DiagnosticEngine& diag,
+    const std::string& moduleName,
+    const std::vector<Aura::CodeGenImport>& imports,
+    const std::string& nsName,
+    const Aura::CodeGenConfig& cfg,
+    const std::string& sourcePath,
+    Aura::MetadataSink metaCollector) {
+    Aura::meta::CrossModuleContext xmod;
+    const std::string selfPath = singleFileSelfPath(sourcePath);
+    initSingleFileXmod(xmod, moduleName, nsName, imports, selfPath);
+    // 单文件测试只含 builtin import（analyze 无需 xmod 投影）；此处绑定 xmod 以构建 self summary。
+    sema.setCrossModule(&xmod, selfPath);
+    return generateSingleFileInXmod(sema, program, cg, diag, moduleName, imports, nsName,
+                                    cfg, sourcePath, metaCollector, xmod);
 }
 
 } // namespace aura_test

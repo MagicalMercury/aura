@@ -72,24 +72,8 @@ CoroDecision CodeGenerator::decideCoro(const MethodDecl& decl) const {
     return CoroDecision::Plain;
 }
 
-// feature-12 批次 3 · 5.1b（2026-09-16）：接口默认方法体协程判定。
-// 接口默认方法在视图 struct 内是普通成员函数（非协程），但体内若含 sync/spawn
-// （其生成产物含 `co_await`）→ 必须协程化（返回 aura_rt::task<R>），否则生成坏 C++。
-// 复用与具名函数/方法同源的 CoroScanner 判据。
-// feature-12 批次 3 · 5.1b（2026-09-16）：按方法名反查接口名。
-// 调用点（ExprMethodCall 的协程判定）在 receiver 的 inferredType 缺失时，
-// 无法从 SemType 推出接口名；此处改从 program 的 InterfaceDecl 表
-// 反查（与 allIfaces_ 同源，含内置接口）。方法名在同一接口集内唯一；
-// 若多个接口同名方法，只需其一已登记协程即可（coroutineFunctions_ 按键查）。
-std::string CodeGenerator::ifaceNameForMethod(const std::string& methodName) const {
-    for (auto* iface : allIfaces_) {
-        if (!iface) continue;
-        for (auto& m : iface->methods) {
-            if (m.name == methodName) return iface->name;
-        }
-    }
-    return {};
-}
+// feature-24 批 5：`ifaceNameForMethod` 已删除（全仓无调用；接口默认方法协程判定
+//   改由 `env_.isCoroutineMethod` 从 summary 查询）。
 
 bool CodeGenerator::decideCoro(const BlockStmt& body) const {
     meta::CoroScanner scanner(legacyCoroLookup(coroutineFunctions_), ioSync_, /*skipClosureBody=*/false);
@@ -104,7 +88,26 @@ bool CodeGenerator::decideCoro(const BlockStmt& body) const {
 //     （CoroScanner::visit(FunExpr) 已递归扫描闭包体）
 // 与旧 IoDetector（仅识别语句级 io.xxx MethodCallExpr）相比，消除全部漏判面。
 bool CodeGenerator::closureBodyIsCoro(const BlockStmt& body) const {
-    meta::CoroScanner scanner(legacyCoroLookup(coroutineFunctions_), ioSync_, /*skipClosureBody=*/false,
+    // feature-24 批 5：闭包体协程扫描改从 summary 查询（本地/导入统一；不再依赖
+    //   coroutineFunctions_ 旧集合）。方法与旧 legacyCoroLookup 同口径：RecordSemType
+    //   （canonicalName 截 '<' 前）/ EnumSemType（name）；其它 false。
+    meta::CoroLookup lk;
+    lk.fnIsCoro = [this](const std::string& n) -> bool {
+        return env_.isCoroutineFn(n);
+    };
+    lk.methodIsCoro = [this](const SemType* rt, const std::string& m) -> bool {
+        if (!rt) return false;
+        if (auto* r = dynamic_cast<const RecordSemType*>(rt)) {
+            std::string recvKey = r->canonicalName;
+            size_t lt = recvKey.find('<');
+            if (lt != std::string::npos) recvKey = recvKey.substr(0, lt);
+            return !recvKey.empty() && env_.isCoroutineMethod(recvKey, m);
+        }
+        if (auto* en = dynamic_cast<const EnumSemType*>(rt))
+            return !en->name.empty() && env_.isCoroutineMethod(en->name, m);
+        return false;
+    };
+    meta::CoroScanner scanner(std::move(lk), ioSync_, /*skipClosureBody=*/false,
                               &closureTaskVars_, &coroClosureNames_);
     return scanner.scan(body);
 }

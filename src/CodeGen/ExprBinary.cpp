@@ -120,13 +120,16 @@ std::string CodeGenerator::genBinaryExpr(const BinaryExpr& e, bool isCoroutine,
         auto* rt = dynamic_cast<const RecordSemType*>(e.right->inferredType);
         if (lt && rt && !lt->canonicalName.empty()
             && lt->canonicalName == rt->canonicalName) {
-            auto recIt = interfaceImplementations_.find(lt->canonicalName);
-            if (recIt != interfaceImplementations_.end()
-                && recIt->second.contains("Comparable")) {
+            // feature-24 批 5（A5）：record 实现 Comparable 的判据 + 适配器名统一走
+            //   `env_.adapterRef`（adapterOwner 唯一模块 + ModuleView::adapterCppName）。
+            const auto aref = env_.adapterRef(lt->canonicalName, "Comparable", "",
+                                              /*wantImpl=*/false);
+            if (aref.hasOwner && !aref.cppName.empty()) {
                 static const std::map<std::string, std::string> kOpToMethod = {
                     {"<",  "less"}, {"<=", "le"}, {">", "greater"}, {">=", "ge"},
                     {"==", "equal"}, {"!=", "ne"},
                 };
+                // 名字口径与既有产物一致：`safeName(canonicalName) + "Comparable"`。
                 std::string adapter = safeName(lt->canonicalName) + "Comparable";
                 const std::string& method = kOpToMethod.at(e.op);
                 std::vector<std::pair<std::string, const SemType*>> cmpArgs;

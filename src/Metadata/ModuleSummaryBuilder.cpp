@@ -177,11 +177,17 @@ std::unique_ptr<ModuleSummary> ModuleSummaryBuilder::build(const SemAnalyzer& se
 
     // 本模块类型拼写 → SymbolKey：本模块 summary 尚未 publish，ctx.resolveTypeName
     // 拿不到本模块 summary ⇒ 本地类型先直接构造 {modPath, 本地名}，否则走 ctx。
+    // feature-24 批 5：内置接口（interfaces.aurai：Stringer/Comparable/Iterator）统一键
+    //   {"builtin:interfaces", name}（与 Sema resolveTypeKey 同口径）——否则
+    //   `MethodFact::implIface` 对内置接口 impl 恒空（A2/A5 的 adapterOwner 依赖它）。
     auto resolveTypeKey = [&](const std::string& spelling) -> std::optional<SymbolKey> {
         if (spelling.empty()) return std::nullopt;
         const std::string base(stripTypeArgsAndPtr(spelling));
         if (!base.empty() && out->types.contains(base))
             return SymbolKey{modPath, base};
+        for (const auto& ai : BuiltinRegistry::get().auraiInterfaces())
+            if (ai && ai->name == base)
+                return SymbolKey{"builtin:interfaces", base};
         return ctx.resolveTypeName(modPath, spelling);
     };
 
@@ -267,6 +273,8 @@ std::unique_ptr<ModuleSummary> ModuleSummaryBuilder::build(const SemAnalyzer& se
         ff.sig.where = sym.where;
         ff.sig.isPublic = sym.isPublic;
         ff.sig.isCoroutine = false;
+        // feature-24 批 5：`#Io{ sync = true }` 函数级事实（Sema 元数据挂载分析写入的声明集合）
+        ff.sig.ioSync = fd && sema.ioSyncDecls_.contains(fd);
         ff.sig.origin = Origin{modPath, fd ? fd->line : 0, fd ? fd->col : 0};
         ff.isPublic = sym.isPublic;
         out->funcs.emplace(name, std::move(ff));
@@ -325,6 +333,7 @@ std::unique_ptr<ModuleSummary> ModuleSummaryBuilder::build(const SemAnalyzer& se
         mf.sig.where = md ? md->where.get() : nullptr;   // B13：MethodDecl 自己的 where
         mf.sig.isPublic = sym.isPublic;
         mf.sig.isCoroutine = false;
+        mf.sig.ioSync = md && sema.ioSyncDecls_.contains(md);   // 批 5：#Io{ sync = true }
         mf.sig.origin = Origin{modPath, md ? md->line : 0, md ? md->col : 0};
         mf.isConstructor = true;
         mf.hasDefaultBody = false;
@@ -382,6 +391,7 @@ std::unique_ptr<ModuleSummary> ModuleSummaryBuilder::build(const SemAnalyzer& se
         mf.sig.where = m->where ? m->where.get() : (sig ? sig->where : nullptr);
         mf.sig.isPublic = m->isPublic;
         mf.sig.isCoroutine = false;
+        mf.sig.ioSync = sema.ioSyncDecls_.contains(m);          // 批 5：#Io{ sync = true }
         mf.sig.origin = Origin{modPath, m->line, m->col};
         mf.isConstructor = false;
         mf.hasDefaultBody = false;
@@ -487,7 +497,7 @@ std::unique_ptr<ModuleSummary> ModuleSummaryBuilder::build(const SemAnalyzer& se
     // 再跑模块内协程固定点（只写 sig.isCoroutine）。
     // ------------------------------------------------------------
     out->finalizeIndexes();
-    CoroAnalysis::run(*out, program, ctx, sema.ioSync_);
+    CoroAnalysis::run(*out, program, ctx);   // 批 5：每函数读 sig.ioSync（不再传模块级开关）
     return out;
 }
 

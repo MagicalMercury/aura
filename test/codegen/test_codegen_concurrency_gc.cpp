@@ -533,12 +533,8 @@ Aura::CompileUnit compileMultiModuleCg(const std::string& entryPath,
     if (!entry) return unit;
     diag.setSourceView(Aura::readFile(entry->sourcePath));
     diag.setFileName(entry->sourcePath);
-    // feature-24 批 4：统一构造（不再填 exports；过渡表从 summary 构造）
-    Aura::CodeGenerator::CrossModuleDefaults crossDefaults;
-    Aura::CodeGenerator::CrossModuleParamSemTypes crossParamSemTypes;
+    // feature-24 批 4/5：统一构造（不再填 exports；过渡表已删）
     std::vector<Aura::CodeGenImport> cgImports = aura_test::makeCgImports(mgr, *entry);
-    aura_test::fillCrossModuleDefaultsFromSummary(xmod, mgr, *entry,
-                                                  crossDefaults, crossParamSemTypes);
     Aura::CodeGenerator cg(diag);
     // moduleSemas / mgr / moduleDiags 均存活至 generate 返回（AST inferredType 指针安全）
     // feature-24 批 4：GenerateOptions（xmod = 全部 summary；selfPath 显式给 source 路径）
@@ -551,8 +547,6 @@ Aura::CompileUnit compileMultiModuleCg(const std::string& entryPath,
     gopts.selfPath = entry->sourcePath;       // xmod self 键
     gopts.metaCollector = Aura::NullMetadata;
     gopts.xmod = &xmod;
-    gopts.crossDefaults = crossDefaults;
-    gopts.crossModuleParamSemTypes = crossParamSemTypes;
     return cg.generate(*entry->ast, gopts);
 }
 } // namespace

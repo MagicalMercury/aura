@@ -388,10 +388,12 @@ void CodeGenerator::collectDefaultArgGenericMap(
     const std::vector<std::unique_ptr<ASTNode>>& args,
     std::map<std::string, std::string>& out, FunctionGenContext& c)
 {
-    const auto pIt = fnParamTypeExprs_.find(calleeName);
-    if (pIt == fnParamTypeExprs_.end()) return;
-    for (size_t i = 0; i < args.size() && i < pIt->second.size(); ++i) {
-        const TypeExpr* ft = pIt->second[i];
+    // feature-24 批 5（A3）：形参 TypeExpr 改从 summary Fact 取（本地/导入函数统一；
+    //   不再查旧表 fnParamTypeExprs_）。
+    const meta::FuncFact* f = env_.funcFact(calleeName);
+    if (!f) return;
+    for (size_t i = 0; i < args.size() && i < f->sig.params.size(); ++i) {
+        const TypeExpr* ft = f->sig.params[i].typeAst;
         if (!ft || !args[i] || !args[i]->inferredType) continue;
         collectMaterializedFromType(*ft, *args[i]->inferredType, out, c);
     }

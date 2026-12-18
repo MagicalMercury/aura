@@ -421,7 +421,8 @@ bool CodeGenerator::spawnCallTargetIsCoroutine(const ASTNode& callExpr) const {
     if (auto* call = dynamic_cast<const CallExpr*>(&callExpr)) {
         auto* id = dynamic_cast<const Identifier*>(call->callee.get());
         if (!id) return false;
-        return coroutineFunctions_.contains(id->name)
+        // feature-24 批 5（A1）：协程事实来自 summary（ModuleView；本地/导入统一）。
+        return env_.isCoroutineFn(id->name)
             || coroClosureNames_.contains(id->name);
     }
     if (auto* mc = dynamic_cast<const MethodCallExpr*>(&callExpr)) {
@@ -431,7 +432,7 @@ bool CodeGenerator::spawnCallTargetIsCoroutine(const ASTNode& callExpr) const {
         std::string recvKey = rec->canonicalName;
         size_t lt = recvKey.find('<');
         if (lt != std::string::npos) recvKey = recvKey.substr(0, lt);
-        return coroutineFunctions_.contains(recvKey + "." + mc->method);
+        return env_.isCoroutineMethod(recvKey, mc->method);   // 批 5（A1）
     }
     return false;
 }

@@ -424,7 +424,7 @@ fun main(io: Io) throws {
 ## 17.6 `#type` 与元数据挂载（Phase 4 已实现）
 
 > ✅ **Phase 4/5a 已落地**：`#type` 会登记（含 `pub` 可见性）、`#where` 做**五界校验**（`throws` / `impl I` / `Self impl I` / `{...}` 集合）、挂载的字段值按声明类型校验；
-> Phase 5b 起，`import reflect` + `reflect.collect("注解名")` 可在**运行期**读出挂载**条目**（`Entry.name()` / `Entry.kind()`）；挂载字段经 `Entry.metadata()` 读（`[Field]`：字段名 + `type()` 恒为 `string`，Phase 8 补齐）——字段**值**暂无运行期读取面（原值文本只在编译期可读）。挂载本身**不改变**被挂载声明的行为（元数据只被 `reflect` 消费）。
+> Phase 5b 起，`import reflect` + `reflect.collect("注解名")` 可在**运行期**读出挂载**条目**（`Entry.name()` / `Entry.kind()`）；挂载字段经 `Entry.metadata()` 读（`[Field]`：字段名 + `type()` 恒为 `string`，Phase 8 补齐）——字段**值**暂无运行期读取面（原值文本只在编译期可读）。挂载本身**不改变**被挂载声明的行为（元数据只被 `reflect` 消费）。**特例**：内置元数据 `Io`（声明于 `builtins/io.aurai`，`#where { fun, method }`，字段 `sync: bool = false`）被编译器按函数消费——`#Io{ sync = true }` 只让该 `fun`/`method` 内的 `io.*` 视为非挂起并发射同步版本（函数级，其他函数不受影响；`#Io{}` / `sync = false` 不改变行为）。
 
 ### 17.6.1 声明一个元数据类型
 

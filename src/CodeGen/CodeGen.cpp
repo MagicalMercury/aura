@@ -12,14 +12,6 @@
 namespace Aura {
 
 // ============================================================
-// CodeGenConfig
-// ============================================================
-
-void CodeGenConfig::setConfig(const SemAnalyzer& sema) {
-    ioSync = sema.getIoSync();
-}
-
-// ============================================================
 // 构造 & 主入口
 // ============================================================
 
@@ -209,15 +201,14 @@ std::string CodeGenerator::importedTypeCppName(const std::string& name) const {
         if (imp.isBuiltin || !imp.alias.empty()) continue;
         const meta::TypeFact* tf = env_.exportedTypeFromPath(imp.path, name);
         if (!tf) continue;
-        // 「值语义」导出类型：enum（壳 struct）与 **interface**（视图/基类 struct）都不补 `*`。
-        //   bug-147 遗留（接口类型名·L3）：接口的 C++ 形态是 `namespace ns { struct Shape {…} }`
-        //   的**值视图** `{ 方法Fn..., GcObject* self }`（与本地 `interfaceNames_` 走同一条
-        //   mapNamedType 路径、不补 `*`），只有 record 是堆指针。
-        const bool isValueLike = (tf->kind == meta::TypeFact::Kind::Enum
-                                  || tf->kind == meta::TypeFact::Kind::Interface)
-            || (tf->type
-                && (dynamic_cast<const EnumSemType*>(tf->type.get()) != nullptr
-                    || dynamic_cast<const InterfaceSemType*>(tf->type.get()) != nullptr));
+        // 「值语义」导出类型：enum（壳 struct）、**interface**（视图/基类 struct）与
+        //   **类型别名**（`using` 已含完整类型：函数别名 CallableObj<...>* / 联合别名等）
+        //   都不补 `*`；只有 record（堆对象）补 `*`。
+        //   feature-24 批 5（B7）：按 `TypeFact::kind`（+ 底层 RecordSemType 识别别名到
+        //   record）判定——不再只认 Enum/Interface（别名导入曾被误补 `*`）。
+        const bool isValueLike = tf->kind != meta::TypeFact::Kind::Record
+            && !(tf->type && dynamic_cast<const RecordSemType*>(tf->type.get()) != nullptr);
+        (void)tf->aliasIsFunc;   // 别名种类事实（函数别名见 DeclTParams::isFuncAliasRet）
         return imp.nsName + "::" + name + (isValueLike ? "" : "*");
     }
     return {};
@@ -344,10 +335,9 @@ bool CodeGenerator::isRecordMethodValue(const RecordSemType& rec,
                                         const std::string& member) const {
     std::string recKey = rec.canonicalName;
     if (const size_t lt = recKey.find('<'); lt != std::string::npos) recKey = recKey.substr(0, lt);
-    // ① 本模块声明的方法：保持既有优先序（字段与方法同名时也按方法处理，与改动前一致）
-    if (const auto mIt = recordMethods_.find(recKey);
-        mIt != recordMethods_.end() && mIt->second.contains(member))
-        return true;
+    // ① 方法存在性（feature-24 批 5：本地/导入统一查 ModuleView，替代只收本地方法的
+    //   recordMethods_；字段与方法同名时仍按方法处理，与改动前一致）
+    if (env_.method(recKey, member)) return true;
     // ② 字段优先（镜像 Sema `inferMemberAccess` 的 record 分支：先查字段再查方法表）——
     //    函数类型的**字段**（闭包槽）绝不能按方法包装，否则生成 `cap_recv->f(...)` 坏 C++。
     for (const auto& f : rec.fields)
@@ -405,6 +395,33 @@ bool CodeGenerator::isImportedIfaceTypeName(const NamedType& n) const {
         if (auraFull != (imp.alias + "." + n.name) && cppFull != (imp.nsName + "::" + n.name))
             continue;
         return env_.isExportedIfaceFromPath(imp.path, n.name);
+    }
+    return false;
+}
+
+// feature-24 批 5（B7）：带命名空间前缀的**非 record** 导入类型（enum / interface /
+//   类型别名 —— `using` 已含完整类型或值视图）标注：`mapType` 的命名空间前缀分支
+//   不补 `*`（别名 import 的函数别名曾生成 `lib::Mapper*` → g++ cannot convert）。
+//   record（含别名到 record，TypeFact::kind==Record 或底层 RecordSemType）仍是堆指针。
+bool CodeGenerator::isImportedValueLikeTypeName(const NamedType& n) const {
+    if (n.namespacePrefix.empty()) return false;
+    std::string auraFull, cppFull;
+    for (const auto& ns : n.namespacePrefix) {
+        auraFull += ns + ".";
+        cppFull += ns + "::";
+    }
+    auraFull += n.name;
+    cppFull += n.name;
+    for (const auto& imp : imports_) {
+        if (imp.isBuiltin) continue;
+        if (auraFull != (imp.alias + "." + n.name)
+            && cppFull != (imp.nsName + "::" + n.name))
+            continue;
+        const meta::TypeFact* tf = env_.exportedTypeFromPath(imp.path, n.name);
+        if (!tf) continue;
+        const bool isRecord = tf->kind == meta::TypeFact::Kind::Record
+            || (tf->type && dynamic_cast<const RecordSemType*>(tf->type.get()) != nullptr);
+        return !isRecord;
     }
     return false;
 }
@@ -482,8 +499,8 @@ CompileUnit CodeGenerator::generate(const Program& program,
     opts.config = config;
     opts.sourcePath = sourcePath;
     opts.metaCollector = metaCollector;
-    opts.crossDefaults = crossDefaults;
-    opts.crossModuleParamSemTypes = crossParamSemTypes;
+    (void)crossDefaults;          // feature-24 批 5：过渡表已删（参数保留到批 6 删重载）
+    (void)crossParamSemTypes;
     opts.xmod = nullptr;
     return generate(program, opts);
 }
@@ -493,8 +510,6 @@ CompileUnit CodeGenerator::generate(const Program& program, const GenerateOption
     const std::vector<CodeGenImport>& imports = opts.imports;
     const std::string& nsName = opts.nsName;
     const CodeGenConfig& config = opts.config;
-    const CrossModuleDefaults& crossDefaults = opts.crossDefaults;
-    const CrossModuleParamSemTypes& crossParamSemTypes = opts.crossModuleParamSemTypes;
     const std::string& sourcePath = opts.sourcePath;
     MetadataSink metaCollector = opts.metaCollector;
     xmod_ = opts.xmod;
@@ -520,12 +535,12 @@ CompileUnit CodeGenerator::generate(const Program& program, const GenerateOption
     metaCollector_   = metaCollector;  // per-module 收集目标（线程私有）；NullMetadata = 本趟不收集 ⇒ 不注入帧/行号（§11.11 门控）
     metaMode_        = config.metaMode;  // 🔴 O5：CodeGenerator 逐字段拷贝配置，**没有** config_ 成员
     reflectUsed_     = config.reflectUsed;   // 🔵 feature-21 P5-6（§10）：运行期注解表 gate（显式成员，M13）
-    ioSync_ = config.ioSync;
-    // feature-15 S6：帧级根表（逐字段拷贝，同 ioSync_；O5：无 config_ 成员）
+    // feature-24 批 5：io 同步由函数级 `#Io{ sync = true }` 事实驱动（genFunDecl /
+    //   genMethodDecl 按声明 RAII 设置）；配置不再有 ioSync 旋钮。
+    ioSync_ = false;
+    // feature-15 S6：帧级根表（逐字段拷贝；O5：无 config_ 成员）
     //   S9-C7：组位掩码已删，只剩恒真的总开关。
     frameRoots_ = config.frameRoots;
-    crossDefaults_ = crossDefaults;   // C5.4: 跨模块函数默认参数表
-    crossModuleParamSemTypes_ = crossParamSemTypes;  // bug-06: 跨模块函数形参 SemType 表
     // 跨模块缺陷族 145/146/147：缓存本单元的 import 表（含 `exports` 只读指针）。
     //   `imports` 是形参，A 遍之后不再可达；三处修复点（ExprCall 的裸名归属、
     //   ExprMethodCall 的别名构造、本文件末尾的跨模块 impl 合入）都要查它。
@@ -787,50 +802,9 @@ CompileUnit CodeGenerator::generate(const Program& program, const GenerateOption
     // ============================================================
     env_.initFromSummary(moduleView, *this);
 
-    // feature-24 批 4 过渡兼容（仅 ioSync 分支）：summary 的协程固定点由 Sema 构建，
-    //   而 `#io.sync` 语法已移除、`sema.ioSync_` 恒 false（summary 不含 ioSync 维度）。
-    //   仅当调用方经 `CodeGenConfig::ioSync=true` 覆盖（单测旋钮）时，沿用旧行为：
-    //   以 `ioSync_=true` 重算协程集合（否则 `io.*` 异步调用会把 main 误标协程）。
-    //   ioSync=false（生产全部路径）严格使用 summary 的 sig.isCoroutine。
-    if (ioSync_) {
-        coroutineFunctions_.clear();
-        constexpr int kMaxCoroPasses = 16;
-        bool changed = true;
-        for (int pass = 0; pass < kMaxCoroPasses && changed; ++pass) {
-            changed = false;
-            for (auto& d : program.decls) {
-                if (!d) continue;
-                if (isComptimeDecl(*d)) continue;
-                if (auto* f = dynamic_cast<const FunDecl*>(d.get())) {
-                    if (coroutineFunctions_.contains(f->name)) continue;
-                    if (decideCoro(*f) == CoroDecision::Coroutine) {
-                        coroutineFunctions_.insert(f->name);
-                        changed = true;
-                    }
-                }
-                if (auto* m = dynamic_cast<const MethodDecl*>(d.get())) {
-                    std::string key = m->receiverType + "." + m->name;
-                    if (coroutineFunctions_.contains(key)) continue;
-                    if (decideCoro(*m) == CoroDecision::Coroutine) {
-                        coroutineFunctions_.insert(key);
-                        changed = true;
-                    }
-                }
-            }
-            for (auto* iface : allIfaces_) {
-                if (!iface) continue;
-                for (auto& im : iface->methods) {
-                    if (!im.defaultBody) continue;
-                    std::string key = iface->name + "." + im.name;
-                    if (coroutineFunctions_.contains(key)) continue;
-                    if (decideCoro(*im.defaultBody)) {
-                        coroutineFunctions_.insert(key);
-                        changed = true;
-                    }
-                }
-            }
-        }
-    }
+    // feature-24 批 5：旧 ioSync/decideCoro 固定点整块删除 —— 协程判定由 Sema 侧
+    //   CoroAnalysis（按每函数 `sig.ioSync` 事实）写进 summary；CodeGen 只读
+    //   `env_.isCoroutineFn/Method`。
 
     // 先收集方法信息（供 genRecordStruct 嵌入声明）
     pendingMethods_.clear();
@@ -874,7 +848,7 @@ CompileUnit CodeGenerator::generate(const Program& program, const GenerateOption
                 // 方法协程化：体内含异步操作（sync/spawn/io/channel）的方法 → struct 内
                 // 声明包 aura_rt::task<ret>（与定义侧 genMethodDecl 对称）。auto 返回
                 // （泛型闭包）保持 auto（无法表达 task<auto>，声明/定义两侧一致）。
-                if (coroutineFunctions_.contains(m->receiverType + "." + m->name)
+                if (env_.isCoroutineMethod(m->receiverType, m->name)
                     && pm.returnTypeStr != "auto") {
                     pm.returnTypeStr = "aura_rt::task<" + pm.returnTypeStr + ">";
                 }
@@ -941,13 +915,13 @@ CompileUnit CodeGenerator::generate(const Program& program, const GenerateOption
     for (auto* i : allIfaces_) {
         for (auto& [rec, ifaces] : interfaceImplementations_) {
             if (!ifaces.contains(i->name)) continue;
-            // bug-171（2026-12-13）：归属守卫必须把「记录在**本模块**的 impl」也算进来。
-            //   改前只认 `registeredTypes_`（本模块**声明**的类型）⇒ 171 场景
-            //   （导入 record `Pt` + 本模块 impl `LocalShape`）被误跳过 ⇒ 适配器从未生成
-            //   ⇒ g++ `'PtLocalShape' has not been declared`（171 的 ③ 号损坏的后半）。
-            //   判据：本模块有该 record 的 impl **方法体**（`recordMethodIface_` 有键）
-            //   ⇒ 适配器由本单元生成（out.md「适配器归属 = impl 声明所在模块」）。
-            if (!registeredTypes_.contains(rec) && !recordMethodIface_.contains(rec)) continue;
+            // feature-24 批 5（A5）：适配器归属统一由 `env_.adapterRef`（adapterOwner =
+            //   impl 声明所在模块）判定；解析失败时回退旧判据（只影响无法解析的旧表键）。
+            const auto aref = env_.adapterRef(rec, i->name, "", false);
+            const bool ownedHere = aref.resolved
+                ? aref.ownedHere
+                : (registeredTypes_.contains(rec) || recordMethodIface_.contains(rec));
+            if (!ownedHere) continue;
             std::string key = rec + i->name;
             if (ifaceAdapterCache_.contains(key)) continue;
             ifaceAdapterCache_.insert(key);
@@ -966,8 +940,16 @@ CompileUnit CodeGenerator::generate(const Program& program, const GenerateOption
     //      `struct lib::PtShape`（而 `.h` 里没有 `namespace lib = …`）⇒ g++ 直接崩。
     //   ⚠️ 重复生成由 `ifaceAdapterCache_` 挡住：本地同名接口在上面那圈已占键。
     for (auto& [rec, ifaces] : interfaceImplementations_) {
-        if (!registeredTypes_.contains(rec)) continue;      // 导入 record：归它自己的模块
+        // feature-24 批 5（A5）：归属 = impl 声明所在模块（adapterOwner）。这里补的是
+        //   「导入接口」适配器：本地 record + 导入接口（bug-170）与 **导入 record +
+        //   本地 impl + 导入接口**（A5 缺口）都由本模块生成；导入 record 的跨模块 impl
+        //   仍归它自己的模块。解析失败时回退旧判据。
         for (auto& [ifaceName, ifaceArgs] : ifaces) {
+            const auto aref = env_.adapterRef(rec, ifaceName, "", false);
+            const bool ownedHere = aref.resolved
+                ? aref.ownedHere
+                : (registeredTypes_.contains(rec) || recordMethodIface_.contains(rec));
+            if (!ownedHere) continue;
             // bug-209（批 G）：别名 import 的接口在本表里是源码限定名 `lib.Shape`
             //   （Parser 保留点号链 / recordMethodIface_ 同值），而 summary 的键是裸名 `Shape`。
             //   拆出模块段与裸名再查表；非别名（无点）逐字回到原形态。
@@ -979,6 +961,8 @@ CompileUnit CodeGenerator::generate(const Program& program, const GenerateOption
             if (ifaceAdapterCache_.contains(rec + ifaceBare)) continue;
             for (const auto& imp : imports_) {
                 if (imp.isBuiltin) continue;
+                // 非限定拼写（无点）只匹配非别名导入（别名 import 的接口源码拼写必带别名前缀）
+                if (ifaceMod.empty() && !imp.alias.empty()) continue;
                 if (!ifaceMod.empty() && imp.alias != ifaceMod) continue;
                 // feature-24 批 4：从导入 summary 合成 InterfaceSemType（替代旧
                 //   `exports->types` 的 InterfaceSemType 条目；方法事实走 summary.methodsOf）。
@@ -1511,7 +1495,7 @@ void CodeGenerator::genDecl(std::ostream& h, std::ostream& cpp,
             //   **从不 include runtime 头**（全仓零命中）⇒ 照抄**编不过**。故此处写等值字面量
             //   （bit0 = throws、bit1 = coroutine，与 runtime/meta.h 的 SymbolFlags 对齐）。
             rec.flags   = (f->throws ? (1u << 0) : 0u)
-                        | (coroutineFunctions_.contains(f->name) ? (1u << 1) : 0u);
+                        | (env_.isCoroutineFn(f->name) ? (1u << 1) : 0u);
             rec.ownerName = "";                                 // 函数无 owner
             rec.nsName    = nsName_;                            // 🔴 O26-①：genDecl 内 `unit` 被注释掉（B9）
             rec.isFrame   = true;                               // §3.2.2：函数/方法恒进帧表
@@ -1549,7 +1533,7 @@ void CodeGenerator::genDecl(std::ostream& h, std::ostream& cpp,
             rec.defLine = static_cast<uint32_t>(decl.line);
             rec.kind    = 1;                                    // SymbolKind::Method
             rec.flags   = (m->throws ? (1u << 0) : 0u)
-                        | (coroutineFunctions_.contains(m->receiverType + "." + m->name)
+                        | (env_.isCoroutineMethod(m->receiverType, m->name)
                                ? (1u << 1) : 0u);
             rec.ownerName = m->receiverType;
             rec.nsName    = nsName_;

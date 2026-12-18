@@ -51,7 +51,7 @@ TEST(CodeGenArtifactKey, DependencyIncludeUsesArtifactKey) {
     ci.artifactKey = "a_util";
 
     Aura::CodeGenerator cg(diag);
-    Aura::CodeGenConfig cfg; cfg.setConfig(sema);
+    Aura::CodeGenConfig cfg;   // feature-24 批 5：setConfig(ioSync) 已删除
     // feature-24 批 4：GenerateOptions + 单文件 self summary（统一 helper）
     auto unit = generateSingleFile(sema, *program, cg, diag, "main", {ci}, std::string(),
                                    cfg, "", Aura::NullMetadata);

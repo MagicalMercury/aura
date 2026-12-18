@@ -68,6 +68,7 @@ bool SemAnalyzer::analyze(const Program& program) {
             localTypeDeclNames_.insert(t->name);
     }
     enumImplIfaceRejected_.clear();   // E5：enum impl 拒绝去重表（每模块 analyze 一次）
+    ioSyncDecls_.clear();             // feature-24 批 5：`#Io{ sync = true }` 函数级事实
     // feature-24 批 3（T3）：从 CrossModuleContext 的 ModuleSummary 投影导入
     //   （替换旧的 importExports；旧接口已删除）。导入先于 declareTopLevel，与旧顺序一致。
     if (xmod_) installImports();

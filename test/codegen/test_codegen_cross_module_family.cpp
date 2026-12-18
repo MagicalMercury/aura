@@ -21,6 +21,7 @@
 #include "Sema/SemAnalyzer.h"
 #include "CodeGen/CodeGen.h"
 
+#include <cstdlib>
 #include <filesystem>
 #include <fstream>
 #include <map>
@@ -1213,6 +1214,451 @@ TEST(CodeGenCrossModule, NonAliasedImportedImplMethodDirectCallUsesModuleAdapter
     if (b) {
         EXPECT_TRUE(has(b->impl, "aura_mod_modA::PtStringer::to_stringImpl("));
         EXPECT_FALSE(has(b->impl, "->to_string()"));
+    }
+    std::filesystem::remove_all(dir);
+}
+
+// ============================================================
+// feature-24 批 5（A1–A6 / B6–B8）：跨模块事实消费端到端
+//   端到端驱动与 test_codegen_b35_fixes.cpp 同模式：真 aurac.exe -S 生成 →
+//   g++ 链接 build/runtime/libaura_rt.a → 真运行（cwd=仓库根以读 builtins）。
+//   每例先经 compileModuleGraph 断言产物（内存生成），再 CLI 端到端验证可编译运行。
+// ============================================================
+namespace {
+
+const std::string kCmfRepo = AURA_PROJECT_ROOT;
+
+std::string cmfToSlash(std::string p) {
+    for (char& c : p) if (c == '\\') c = '/';
+    return p;
+}
+
+std::string cmfOutDir(const std::string& dir, const std::string& tag) {
+    std::string outDir = cmfToSlash(dir + "/" + tag);
+    std::error_code ec;
+    std::filesystem::create_directories(outDir, ec);
+    return outDir;
+}
+
+int cmfAurac(const std::string& entry, const std::string& outDir) {
+    const std::string exe = kCmfRepo + "/build/aurac.exe";
+    std::string cmd = "cd /d \"" + kCmfRepo + "\" && \"" + exe + "\" \"" + entry +
+                      "\" --cpp \"" + outDir + "\" -S > \"" + outDir + "/gen.log\" 2>&1";
+    return std::system(cmd.c_str());
+}
+
+std::string cmfCompileAndRun(const std::string& outDir, int& buildRc, int& runRc) {
+    std::vector<std::string> cpps;
+    std::error_code ec;
+    for (const auto& ent : std::filesystem::directory_iterator(outDir, ec)) {
+        if (!ent.is_regular_file()) continue;
+        if (ent.path().extension() == ".cpp") cpps.push_back(cmfToSlash(ent.path().string()));
+    }
+    buildRc = -2;
+    runRc = -1;
+    if (cpps.empty()) return {};
+    const std::string exe = outDir + "/prog.exe";
+    std::string cmd = "g++ -std=gnu++20 -fcoroutines -g -O0 -w -I \"" + outDir +
+                      "\" -I \"" + kCmfRepo + "/runtime\"";
+    for (const auto& c : cpps) cmd += " \"" + c + "\"";
+    cmd += " \"" + kCmfRepo + "/build/runtime/libaura_rt.a\" -o \"" + exe + "\" 2>&1";
+    buildRc = std::system(cmd.c_str());
+    if (buildRc != 0) return {};
+    cmd = "cd /d \"" + outDir + "\" && prog.exe > prog.out 2>&1";
+    runRc = std::system(cmd.c_str());
+    return Aura::readFile(outDir + "/prog.out");
+}
+
+} // namespace
+
+// ============================================================
+// A1：跨模块协程函数 / 方法 / 接口默认方法
+//   旧版协程判定只查本地 `coroutineFunctions_`（跨模块函数/方法缺项）⇒ 产物缺
+//   co_await，把 task<T> 直接赋给 int / 调用未等待 ⇒ g++ 编译错。
+//   新版经 env_/summary 事实判定：产物含 co_await，真运行输出 libc/mc/dc/15。
+// ============================================================
+TEST(CodeGenCrossModule, CrossModuleCoroFnMethodIfaceDefaultRun) {
+    auto dir = cmfTempDir();
+    writeCmFile(dir, "modA.aura",
+        "pub fun libCoro(io: Io) -> int {\n"
+        "    io.println(\"libc\")\n"
+        "    return 7\n"
+        "}\n"
+        "pub type LibR = { v: int }\n"
+        "pub fun (self LibR) mCoro(io: Io) -> int {\n"
+        "    io.println(\"mc\")\n"
+        "    return self.v\n"
+        "}\n"
+        "pub interface LibIface {\n"
+        "    tag() -> string\n"
+        "    run(io: Io) -> int {\n"
+        "        io.println(\"dc\")\n"
+        "        return 3\n"
+        "    }\n"
+        "}\n"
+        "pub type LibD = { z: int }\n"
+        "pub fun (self LibD impl LibIface) tag() -> string { return \"D\" }\n");
+    std::string entry = writeCmFile(dir, "modB.aura",
+        "import \"modA.aura\" as a\n"
+        "fun main(io: Io) {\n"
+        "    let x = a.libCoro(io)\n"
+        "    let r: a.LibR = { v = 5 }\n"
+        "    let y = r.mCoro(io)\n"
+        "    let d: a.LibD = { z = 1 }\n"
+        "    let v: a.LibIface = d\n"
+        "    let z = v.run(io)\n"
+        "    io.println(str(x + y + z))\n"
+        "}\n");
+    Aura::DiagnosticEngine diag;
+    auto units = compileModuleGraph(entry, diag);
+    EXPECT_FALSE(diag.hasErrors());
+    const Aura::CompileUnit* b = unitOf(units, "modB");
+    EXPECT_TRUE(b != nullptr);
+    if (b) {
+        // 产物形态实测：`co_await [&]() -> auto {` 包住调用体（co_await 前缀 + lambda 内 return）
+        EXPECT_TRUE(has(b->impl, "co_await [&]() -> auto {"));
+        EXPECT_TRUE(has(b->impl, "a::libCoro(_a0_0)"));
+        EXPECT_TRUE(has(b->impl, "->mCoro(_a1_1)"));
+    }
+    const std::string outDir = cmfOutDir(dir, "cli");
+    const int genRc = cmfAurac(entry, outDir);
+    EXPECT_EQ(genRc, 0);
+    if (genRc == 0) {
+        int buildRc = -1, runRc = -1;
+        const std::string output = cmfCompileAndRun(outDir, buildRc, runRc);
+        if (buildRc != 0) {
+            aura_test::fail(__FILE__, __LINE__, "A1 g++ build failed; modB.cpp:\n"
+                + Aura::readFile(outDir + "/modB.aura.cpp"));
+        } else {
+            EXPECT_EQ(runRc, 0);
+            EXPECT_TRUE(has(output, "libc"));
+            EXPECT_TRUE(has(output, "mc"));
+            EXPECT_TRUE(has(output, "dc"));
+            EXPECT_TRUE(has(output, "15"));
+        }
+    }
+    std::filesystem::remove_all(dir);
+}
+
+// ============================================================
+// A2：跨模块 impl 方法值 `let f = p.to_string; f()`
+//   旧版方法值物化查本地 `recordMethodIface_`/本地适配器表 ⇒ 无适配器名 ⇒ 链接失败。
+//   新版用 MethodFact::implIface + env_.adapterRef(wantImpl=true)：产物发
+//   `aura_mod_modA::PtStringer::to_stringImpl(__c->cap_recv)`，链接运行输出 Pt(7)。
+// ============================================================
+TEST(CodeGenCrossModule, CrossModuleImplMethodValueRuns) {
+    auto dir = cmfTempDir();
+    writeCmFile(dir, "modA.aura", kLibStringer);
+    std::string entry = writeCmFile(dir, "modB.aura",
+        "import \"modA.aura\" as a\n"
+        "fun main(io: Io) {\n"
+        "    let p: a.Pt = { x = 7 }\n"
+        "    let f = p.to_string\n"
+        "    io.println(f())\n"
+        "}\n");
+    Aura::DiagnosticEngine diag;
+    auto units = compileModuleGraph(entry, diag);
+    EXPECT_FALSE(diag.hasErrors());
+    const Aura::CompileUnit* b = unitOf(units, "modB");
+    EXPECT_TRUE(b != nullptr);
+    if (b) {
+        EXPECT_TRUE(has(b->impl, "aura_mod_modA::PtStringer::to_stringImpl("));
+        EXPECT_TRUE(has(b->impl, "__c->cap_recv"));
+    }
+    const std::string outDir = cmfOutDir(dir, "cli");
+    const int genRc = cmfAurac(entry, outDir);
+    EXPECT_EQ(genRc, 0);
+    if (genRc == 0) {
+        int buildRc = -1, runRc = -1;
+        const std::string output = cmfCompileAndRun(outDir, buildRc, runRc);
+        if (buildRc != 0) {
+            aura_test::fail(__FILE__, __LINE__, "A2 g++ build failed; modB.cpp:\n"
+                + Aura::readFile(outDir + "/modB.aura.cpp"));
+        } else {
+            EXPECT_EQ(runRc, 0);
+            EXPECT_TRUE(has(output, "Pt(7)"));
+        }
+    }
+    std::filesystem::remove_all(dir);
+}
+
+// ============================================================
+// A3：跨模块方法 / 构造器默认参数 + 方法默认闭包
+//   旧版默认参数取自过渡表 crossDefaults_（summary 派生缺失项/未按方法归一）⇒
+//   产物调用少实参（`Pt_ctor(1)` / `add()`）⇒ g++ 编译错。
+//   新版 env_.defaultsOfCtor/defaultsOfFunc/method 即时查询：`a::Pt_ctor(1, 4)`、
+//   `add(_a0_1)`（=3）、`apply(_a1_1)`（默认闭包），运行输出 4,5,2。
+// ============================================================
+TEST(CodeGenCrossModule, CrossModuleMethodAndCtorDefaultsRun) {
+    auto dir = cmfTempDir();
+    writeCmFile(dir, "modA.aura",
+        "pub type Pt = { x: int }\n"
+        "pub fun (self Pt) Pt(x: int, y: int = 4) { self.x = x + y }\n"
+        "pub fun (self Pt) add(k: int = 3) -> int { return self.x + k }\n"
+        "pub fun (self Pt) apply(f: fun(int) -> int = fun(x: int) -> int { return x + 1 }) -> int {\n"
+        "    return f(self.x)\n"
+        "}\n");
+    std::string entry = writeCmFile(dir, "modB.aura",
+        "import \"modA.aura\" as a\n"
+        "fun main(io: Io) {\n"
+        "    let p: a.Pt = { x = 1 }\n"
+        "    let q = p.add()\n"
+        "    let r = a.Pt(1)\n"
+        "    let w = p.apply()\n"
+        "    io.println(str(q) + \",\" + str(r.x) + \",\" + str(w))\n"
+        "}\n");
+    Aura::DiagnosticEngine diag;
+    auto units = compileModuleGraph(entry, diag);
+    EXPECT_FALSE(diag.hasErrors());
+    const Aura::CompileUnit* b = unitOf(units, "modB");
+    EXPECT_TRUE(b != nullptr);
+    if (b) {
+        EXPECT_TRUE(has(b->impl, "a::Pt_ctor(1, 4)"));
+        EXPECT_TRUE(has(b->impl, "->add("));
+        EXPECT_TRUE(has(b->impl, "->apply("));
+    }
+    const std::string outDir = cmfOutDir(dir, "cli");
+    const int genRc = cmfAurac(entry, outDir);
+    EXPECT_EQ(genRc, 0);
+    if (genRc == 0) {
+        int buildRc = -1, runRc = -1;
+        const std::string output = cmfCompileAndRun(outDir, buildRc, runRc);
+        if (buildRc != 0) {
+            aura_test::fail(__FILE__, __LINE__, "A3 g++ build failed; modB.cpp:\n"
+                + Aura::readFile(outDir + "/modB.aura.cpp"));
+        } else {
+            EXPECT_EQ(runRc, 0);
+            EXPECT_TRUE(has(output, "4,5,2"));
+        }
+    }
+    std::filesystem::remove_all(dir);
+}
+
+// ============================================================
+// A4/A5：非别名 import 的导入接口作形参 + 导入 record 传接口 + 本地 impl on 导入接口
+//   旧版：接口形参装箱判据读本地表（缺导入接口）/适配器归属本地表（缺跨模块适配器）
+//   ⇒ 产物 `BShow` 未声明、实参缺 view 转换 ⇒ g++ 编译错。
+//   新版 env_.funcIfaceParams/methodIfaceParams + adapterRef：本地 B 适配器
+//   `BShow::showImpl` 生成、`aura_mod_modA::AShow::view` 用于 A 传 Show，运行 A3,A3,L4。
+// ============================================================
+TEST(CodeGenCrossModule, CrossModuleLocalImplImportInterfaceRun) {
+    auto dir = cmfTempDir();
+    writeCmFile(dir, "modA.aura",
+        "pub interface Show { show() -> string }\n"
+        "pub type A = { v: int }\n"
+        "pub type B = { w: int }\n"
+        "pub fun (self A impl Show) show() -> string { return \"A\" + str(self.v) }\n"
+        "pub fun use_show(s: Show) -> string { return s.show() }\n");
+    std::string entry = writeCmFile(dir, "modB.aura",
+        "import \"modA.aura\"\n"
+        "fun (self B impl Show) show() -> string { return \"L\" + str(self.w) }\n"
+        "fun localUse(s: Show) -> string { return s.show() }\n"
+        "fun main(io: Io) {\n"
+        "    let a: A = { v = 3 }\n"
+        "    let b: B = { w = 4 }\n"
+        "    io.println(use_show(a) + \",\" + localUse(a) + \",\" + b.show())\n"
+        "}\n");
+    Aura::DiagnosticEngine diag;
+    auto units = compileModuleGraph(entry, diag);
+    EXPECT_FALSE(diag.hasErrors());
+    const Aura::CompileUnit* b = unitOf(units, "modB");
+    EXPECT_TRUE(b != nullptr);
+    if (b) {
+        EXPECT_TRUE(has(b->impl, "BShow::showImpl("));
+        EXPECT_TRUE(has(b->impl, "aura_mod_modA::AShow::view("));
+    }
+    const std::string outDir = cmfOutDir(dir, "cli");
+    const int genRc = cmfAurac(entry, outDir);
+    EXPECT_EQ(genRc, 0);
+    if (genRc == 0) {
+        int buildRc = -1, runRc = -1;
+        const std::string output = cmfCompileAndRun(outDir, buildRc, runRc);
+        if (buildRc != 0) {
+            aura_test::fail(__FILE__, __LINE__, "A4/A5 g++ build failed; modB.cpp:\n"
+                + Aura::readFile(outDir + "/modB.aura.cpp"));
+        } else {
+            EXPECT_EQ(runRc, 0);
+            EXPECT_TRUE(has(output, "A3,A3,L4"));
+        }
+    }
+    std::filesystem::remove_all(dir);
+}
+
+// ============================================================
+// B7：别名 import 的值类型别名（函数别名）/ enum / interface
+//   旧版 importedTypeCppName 的值/指针判定只按「声明名为 record」 ⇒ 函数别名
+//   `lib.Mapper` 被当堆类型补 `*` ⇒ `lib::Mapper* m` 编译错（函数式别名是
+//   CallableObj 值）。
+//   新版按 TypeFact::kind（非 record ⇒ 值）：产物 `lib::Mapper m`，运行 5,Red。
+// ============================================================
+TEST(CodeGenCrossModule, CrossModuleAliasedValueTypeAliasRun) {
+    auto dir = cmfTempDir();
+    writeCmFile(dir, "modA.aura",
+        "pub enum type Color = { Red, Green }\n"
+        "pub type Mapper = fun(int) -> int\n"
+        "pub interface Shape { area() -> int }\n"
+        "pub type Pt = { x: int }\n"
+        "pub fun (self Pt impl Shape) area() -> int { return self.x }\n");
+    std::string entry = writeCmFile(dir, "modB.aura",
+        "import \"modA.aura\" as lib\n"
+        "fun main(io: Io) {\n"
+        "    let m: lib.Mapper = fun(x: int) -> int { return x + 1 }\n"
+        "    let p: lib.Pt = { x = 5 }\n"
+        "    let s: lib.Shape = p\n"
+        "    let c: lib.Color = lib.Color.Red\n"
+        "    io.println(str(s.area()) + \",\" + str(c))\n"
+        "}\n");
+    Aura::DiagnosticEngine diag;
+    auto units = compileModuleGraph(entry, diag);
+    EXPECT_FALSE(diag.hasErrors());
+    const Aura::CompileUnit* b = unitOf(units, "modB");
+    EXPECT_TRUE(b != nullptr);
+    if (b) {
+        EXPECT_TRUE(has(b->impl, "lib::Mapper m"));
+        EXPECT_FALSE(has(b->impl, "lib::Mapper* m"));
+    }
+    const std::string outDir = cmfOutDir(dir, "cli");
+    const int genRc = cmfAurac(entry, outDir);
+    EXPECT_EQ(genRc, 0);
+    if (genRc == 0) {
+        int buildRc = -1, runRc = -1;
+        const std::string output = cmfCompileAndRun(outDir, buildRc, runRc);
+        if (buildRc != 0) {
+            aura_test::fail(__FILE__, __LINE__, "B7 g++ build failed; modB.cpp:\n"
+                + Aura::readFile(outDir + "/modB.aura.cpp"));
+        } else {
+            EXPECT_EQ(runRc, 0);
+            EXPECT_TRUE(has(output, "5,Red"));
+        }
+    }
+    std::filesystem::remove_all(dir);
+}
+
+// ============================================================
+// B6：F 家族（返回泛型闭包的函数）事实来自 summary
+//   `let g = lib.makeU()` 的 F 家族判据旧版查本地旧表（跨模块条目按裸名派生，
+//   别名调用不命中）⇒ 产物缺 `__GcUClosure_*` 判据路径。
+//   新版 env_.isGcUClosureReturning / isAliasRetTransparent 查 FuncFact::closureReturn。
+//   ⚠️ 跨模块 F 家族头文件内 `auto makeU()` 非 inline 定义有既有 ODR 问题（批 4
+//   基线同样存在，旧/新 aurac 链接都 `multiple definition`），故 B6 只断产物。
+// ============================================================
+TEST(CodeGenCrossModule, CrossModuleGcUClosureReturningProduct) {
+    auto dir = cmfTempDir();
+    writeCmFile(dir, "modA.aura",
+        "pub fun makeU() -> fun(U) -> U {\n"
+        "    return fun(x: U) -> U { return x }\n"
+        "}\n");
+    std::string entry = writeCmFile(dir, "modB.aura",
+        "import \"modA.aura\" as lib\n"
+        "fun main(io: Io) {\n"
+        "    let g = lib.makeU()\n"
+        "    io.println(str(g(5)))\n"
+        "}\n");
+    Aura::DiagnosticEngine diag;
+    auto units = compileModuleGraph(entry, diag);
+    EXPECT_FALSE(diag.hasErrors());
+    const Aura::CompileUnit* a = unitOf(units, "modA");
+    const Aura::CompileUnit* b = unitOf(units, "modB");
+    EXPECT_TRUE(a != nullptr);
+    EXPECT_TRUE(b != nullptr);
+    if (a) EXPECT_TRUE(has(a->header, "struct __GcUClosure_0"));
+    if (b) EXPECT_TRUE(has(b->impl, "FrameSlot<decltype(g_raw)> g("));
+    std::filesystem::remove_all(dir);
+}
+
+// ============================================================
+// A6：导入 record / interface 作形参不产生伪模板
+//   旧版 collectTParams 的已知类型判定只认本模块 registeredTypes_/interfaceNames_
+//   + 内置类型（导入 record/interface 不在）⇒ 签名被当泛型形参补
+//   `template<class A, class Show>`（伪模板）⇒ 调用点无法推导/编译错。
+//   新版 env_.isKnownTypeName（summary 可见类型）⇒ header 无 template，签名合法，
+//   运行输出 A。
+// ============================================================
+TEST(CodeGenCrossModule, CrossModuleImportedParamsNoPhantomTemplate) {
+    auto dir = cmfTempDir();
+    writeCmFile(dir, "modA.aura",
+        "pub interface Show { show() -> string }\n"
+        "pub type A = { v: int }\n"
+        "pub fun (self A impl Show) show() -> string { return \"A\" }\n");
+    std::string entry = writeCmFile(dir, "modB.aura",
+        "import \"modA.aura\" as lib\n"
+        "fun idA(x: lib.A) -> lib.A { return x }\n"
+        "fun idS(s: lib.Show) -> lib.Show { return s }\n"
+        "fun main(io: Io) {\n"
+        "    let a: lib.A = { v = 2 }\n"
+        "    let a2 = idA(a)\n"
+        "    let s: lib.Show = a\n"
+        "    io.println(idS(s).show())\n"
+        "}\n");
+    Aura::DiagnosticEngine diag;
+    auto units = compileModuleGraph(entry, diag);
+    EXPECT_FALSE(diag.hasErrors());
+    const Aura::CompileUnit* b = unitOf(units, "modB");
+    EXPECT_TRUE(b != nullptr);
+    if (b) {
+        EXPECT_TRUE(has(b->header, "lib::A* idA(lib::A* x_raw)"));
+        EXPECT_TRUE(has(b->header, "lib::Show idS(lib::Show s_raw)"));
+        EXPECT_FALSE(has(b->header, "template<"));
+    }
+    const std::string outDir = cmfOutDir(dir, "cli");
+    const int genRc = cmfAurac(entry, outDir);
+    EXPECT_EQ(genRc, 0);
+    if (genRc == 0) {
+        int buildRc = -1, runRc = -1;
+        const std::string output = cmfCompileAndRun(outDir, buildRc, runRc);
+        if (buildRc != 0) {
+            aura_test::fail(__FILE__, __LINE__, "A6 g++ build failed; modB.cpp:\n"
+                + Aura::readFile(outDir + "/modB.aura.cpp"));
+        } else {
+            EXPECT_EQ(runRc, 0);
+            EXPECT_TRUE(has(output, "A"));
+        }
+    }
+    std::filesystem::remove_all(dir);
+}
+
+// ============================================================
+// B8：跨模块方法容器形参（`sum(xs: [int])`）
+//   方法形参 C++ 类型改由 env_.methodParamCppTypes 从 MethodFact 的 typeAst 即时算
+//   （拼写与声明逐字一致，不用 mapSemType 折叠）；旧版查跨模块旧表在别名
+//   receiver 下不命中 ⇒ 缺形参类型/装箱错。产物 `int32_t Bag::sum(aura_rt::Array<int32_t>* xs_raw)`，
+//   调用实参物化 `_a0_0->sum(_a0_1)`，运行输出 `4`。
+// ============================================================
+TEST(CodeGenCrossModule, CrossModuleMethodContainerParamTypeRun) {
+    auto dir = cmfTempDir();
+    writeCmFile(dir, "modA.aura",
+        "pub type Bag = { total: int }\n"
+        "pub fun (self Bag) sum(xs: [int]) -> int {\n"
+        "    return self.total + xs.len()\n"
+        "}\n");
+    std::string entry = writeCmFile(dir, "modB.aura",
+        "import \"modA.aura\" as a\n"
+        "fun main(io: Io) {\n"
+        "    let b: a.Bag = { total = 1 }\n"
+        "    io.println(str(b.sum([1, 2, 3])))\n"
+        "}\n");
+    Aura::DiagnosticEngine diag;
+    auto units = compileModuleGraph(entry, diag);
+    EXPECT_FALSE(diag.hasErrors());
+    const Aura::CompileUnit* a = unitOf(units, "modA");
+    const Aura::CompileUnit* b = unitOf(units, "modB");
+    EXPECT_TRUE(a != nullptr);
+    EXPECT_TRUE(b != nullptr);
+    if (a) EXPECT_TRUE(has(a->impl, "int32_t Bag::sum(aura_rt::Array<int32_t>* xs_raw)"));
+    if (b) EXPECT_TRUE(has(b->impl, "_a0_0->sum(_a0_1)"));
+    const std::string outDir = cmfOutDir(dir, "cli");
+    const int genRc = cmfAurac(entry, outDir);
+    EXPECT_EQ(genRc, 0);
+    if (genRc == 0) {
+        int buildRc = -1, runRc = -1;
+        const std::string output = cmfCompileAndRun(outDir, buildRc, runRc);
+        if (buildRc != 0) {
+            aura_test::fail(__FILE__, __LINE__, "B8 g++ build failed; modB.cpp:\n"
+                + Aura::readFile(outDir + "/modB.aura.cpp"));
+        } else {
+            EXPECT_EQ(runRc, 0);
+            EXPECT_TRUE(has(output, "4"));
+        }
     }
     std::filesystem::remove_all(dir);
 }

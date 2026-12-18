@@ -68,10 +68,11 @@ public:
     // 主入口：分析整个程序，返回是否有错误
     [[nodiscard]] bool analyze(const Program& program);
 
-    // feature-21 Phase 1：`#io.sync = true` 指令已废弃（A-02=c）；
-    // 该开关当前恒为 false，待 `#io{ sync = true }` 元数据（Phase 5+）重新接线。
-    // #io.sync 配置
-    [[nodiscard]] bool getIoSync() const { return ioSync_; }
+    // feature-24 批 5：`#Io{ sync = true }` 函数级 io 同步事实（`#type Io` 是普通元数据，
+    //   在 `checkMetaMounts` 中按「与 BuiltinRegistry 内置 Io MetaTypeDecl 同一指针」识别；
+    //   ModuleSummaryBuilder 读取本集合填 `CallableFact::ioSync`；CoroAnalysis/CodeGen
+    //   只读 summary 事实，不再读挂载表）。每次 analyze 入口清空。
+    //   （旧 `#io.sync = true` 指令与 `ioSync_` 模块级开关已在 feature-24 批 5 删除。）
 
     // feature-21 Phase 4a §5.1：元数据上下文注入（main / 测试 driver 在 EvalPass 之后调用）。
     // `checkMetaMounts` 只消费本模块的挂载记录（多文件下每模块一个 SemAnalyzer）。
@@ -726,8 +727,11 @@ private:
     // 与 p0ReportedVariants_ 同款去重（否则实测报 2 条相同位置的错误）。
     std::unordered_set<const TypeExpr*> reportedBuiltinTypeArgs_;
 
-    // ============ #config 配置 ============
-    bool ioSync_ = false;       // #io.sync = true → 同步模式
+    // ============ feature-24 批 5：`#Io{ sync = true }` 函数级事实 ============
+    // 由 `checkMetaMounts` 识别内置 Io 元数据并记录被挂声明（FunDecl/MethodDecl）；
+    // ModuleSummaryBuilder（friend）读取填 CallableFact::ioSync。
+    std::unordered_set<const Decl*> ioSyncDecls_;
+    // ============ 模块级 pub 策略 ============
     bool hasAnyPub_ = false;    // 模块级 pub 策略：文件中出现任一 pub 声明 → 仅导出带 pub 的
 
     // ============ 表达式类型存储 ============

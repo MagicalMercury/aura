@@ -119,6 +119,114 @@ std::vector<const ASTNode*> CgModuleEnv::defaultsOfFunc(const std::string& calle
     return view_ ? view_->defaultsOfFunc(callee) : std::vector<const ASTNode*>{};
 }
 
+std::vector<const ASTNode*> CgModuleEnv::defaultsOfCtor(const std::string& typeSpelling) const {
+    return view_ ? view_->defaultsOfCtor(typeSpelling) : std::vector<const ASTNode*>{};
+}
+
+// ---- feature-24 批 5（A3/A4/B8）：形参事实统一查询 ----
+
+std::vector<std::string> CgModuleEnv::paramCppTypesOf(const CallableFact& sig) const {
+    std::vector<std::string> out;
+    out.reserve(sig.params.size());
+    for (const auto& p : sig.params)
+        out.push_back(p.typeAst && cg_ ? cg_->mapType(*p.typeAst) : std::string());
+    return out;
+}
+
+std::vector<std::string> CgModuleEnv::funcParamCppTypes(const std::string& callee) const {
+    if (!view_) return {};
+    if (const FuncFact* f = view_->funcFact(callee)) return paramCppTypesOf(f->sig);
+    if (const MethodFact* c = view_->ctor(callee)) return paramCppTypesOf(c->sig);
+    return {};
+}
+
+std::vector<std::string> CgModuleEnv::ctorParamCppTypes(const std::string& typeSpelling) const {
+    if (!view_) return {};
+    if (const MethodFact* c = view_->ctor(typeSpelling)) return paramCppTypesOf(c->sig);
+    return {};
+}
+
+std::vector<std::string> CgModuleEnv::methodParamCppTypes(const std::string& recvSpelling,
+                                                          const std::string& method) const {
+    if (!view_) return {};
+    if (const MethodFact* mf = view_->method(recvSpelling, method))
+        return paramCppTypesOf(mf->sig);
+    // 内置接口（interfaces.aurai：Iterator/Stringer/Comparable）不在 summary（批 5 仍
+    //   从 BuiltinRegistry 补；与批 4 旧表派生同口径）。
+    for (const auto& ai : BuiltinRegistry::get().auraiInterfaces()) {
+        if (!ai || ai->name != recvSpelling) continue;
+        for (const auto& m : ai->methods) {
+            if (m.name != method) continue;
+            std::vector<std::string> ptys;
+            ptys.reserve(m.params.size());
+            for (const auto& p : m.params)
+                ptys.push_back(p.type && cg_ ? cg_->mapType(*p.type) : std::string());
+            return ptys;
+        }
+    }
+    return {};
+}
+
+std::vector<std::pair<size_t, std::string>>
+CgModuleEnv::ifaceParamsOf(const CallableFact& sig) const {
+    std::vector<std::pair<size_t, std::string>> out;
+    for (size_t i = 0; i < sig.params.size(); ++i) {
+        const ParamFact& p = sig.params[i];
+        // ① 正常接口形参：ParamFact::ifaceSpelling（本地/导入接口的 InterfaceSemType 投影）
+        if (!p.ifaceSpelling.empty()) {
+            out.emplace_back(i, p.ifaceSpelling);
+            continue;
+        }
+        // ② 回退（批 4 教训）：内置泛型接口（Iterator<int>/Comparable<T>）的 SemType 是
+        //   GenericSemType ⇒ ifaceSpelling 为空；按旧 AST 判据（typeAst NamedType 名 ∈
+        //   本地接口 / 内置接口）记 (idx, 裸名)，维持既有装箱/视图转换行为。
+        const auto* nt = p.typeAst ? dynamic_cast<const NamedType*>(p.typeAst) : nullptr;
+        if (!nt) continue;
+        bool builtinIface = false;
+        for (const auto& ai : BuiltinRegistry::get().auraiInterfaces())
+            if (ai && ai->name == nt->name) { builtinIface = true; break; }
+        if ((cg_ && cg_->interfaceNames_.contains(nt->name)) || builtinIface)
+            out.emplace_back(i, nt->name);
+    }
+    return out;
+}
+
+std::vector<std::pair<size_t, std::string>>
+CgModuleEnv::funcIfaceParams(const std::string& callee) const {
+    if (!view_) return {};
+    if (const FuncFact* f = view_->funcFact(callee)) return ifaceParamsOf(f->sig);
+    if (const MethodFact* c = view_->ctor(callee)) return ifaceParamsOf(c->sig);
+    return {};
+}
+
+std::vector<std::pair<size_t, std::string>>
+CgModuleEnv::methodIfaceParams(const std::string& recvSpelling,
+                               const std::string& method) const {
+    if (!view_) return {};
+    if (const MethodFact* mf = view_->method(recvSpelling, method))
+        return ifaceParamsOf(mf->sig);
+    // 内置接口方法（同 methodParamCppTypes 的 BuiltinRegistry 回退）
+    for (const auto& ai : BuiltinRegistry::get().auraiInterfaces()) {
+        if (!ai || ai->name != recvSpelling) continue;
+        for (const auto& m : ai->methods) {
+            if (m.name != method) continue;
+            std::vector<std::pair<size_t, std::string>> out;
+            for (size_t i = 0; i < m.params.size(); ++i) {
+                const auto* nt = m.params[i].type
+                    ? dynamic_cast<const NamedType*>(m.params[i].type.get()) : nullptr;
+                if (!nt) continue;
+                bool builtinIface = false;
+                for (const auto& ai2 : BuiltinRegistry::get().auraiInterfaces())
+                    if (ai2 && ai2->name == nt->name) { builtinIface = true; break; }
+                if ((cg_ && cg_->interfaceNames_.contains(nt->name)) || builtinIface)
+                    out.emplace_back(i, nt->name);
+            }
+            return out;
+        }
+    }
+    return {};
+}
+
 const TypeFact* CgModuleEnv::exportedTypeFromPath(const std::string& path,
                                                   const std::string& local) const {
     const ModuleSummary* m = summaryOfPath(path);
@@ -153,6 +261,63 @@ bool CgModuleEnv::isExportedIfaceFromPath(const std::string& path,
     return tf && isInterfaceFact(*tf);
 }
 
+CgModuleEnv::AdapterRef CgModuleEnv::adapterRef(const std::string& recSpelling,
+                                                const std::string& ifaceSpelling,
+                                                const std::string& method,
+                                                bool wantImpl) const {
+    AdapterRef out;
+    if (!view_ || !xmod_) return out;
+    const std::optional<SymbolKey> recKey = view_->resolveTypeName(recSpelling);
+    if (!recKey) return out;
+    std::optional<SymbolKey> ifaceKey = view_->resolveTypeName(ifaceSpelling);
+    if (!ifaceKey) {
+        // 内置接口（interfaces.aurai）不在 summary；身份键约定 {"builtin:interfaces", name}
+        std::string bare = ifaceSpelling;
+        if (const size_t lt = bare.find('<'); lt != std::string::npos) bare = bare.substr(0, lt);
+        if (const size_t sc = bare.rfind("::"); sc != std::string::npos) bare = bare.substr(sc + 2);
+        if (const size_t dot = bare.rfind('.'); dot != std::string::npos) bare = bare.substr(dot + 1);
+        for (const auto& ai : BuiltinRegistry::get().auraiInterfaces())
+            if (ai && ai->name == bare) {
+                ifaceKey = SymbolKey{"builtin:interfaces", bare};
+                break;
+            }
+    }
+    if (!ifaceKey) return out;
+    out.resolved = true;
+    const ModuleSummary* owner = xmod_->adapterOwner(*recKey, *ifaceKey);
+    out.hasOwner = owner != nullptr;
+    out.ownedHere = owner && owner->id.path == view_->selfPath();
+    if (owner) out.cppName = view_->adapterCppName(*recKey, *ifaceKey, method, wantImpl);
+    return out;
+}
+
+std::vector<std::string> CgModuleEnv::implTypeArgsOf(const std::string& recSpelling,
+                                                     const std::string& ifaceSpelling) const {
+    std::vector<std::string> out;
+    if (!view_ || !xmod_) return out;
+    const std::optional<SymbolKey> recKey = view_->resolveTypeName(recSpelling);
+    if (!recKey) return out;
+    std::optional<SymbolKey> ifaceKey = view_->resolveTypeName(ifaceSpelling);
+    if (!ifaceKey) {
+        std::string bare = ifaceSpelling;
+        if (const size_t lt = bare.find('<'); lt != std::string::npos) bare = bare.substr(0, lt);
+        if (const size_t sc = bare.rfind("::"); sc != std::string::npos) bare = bare.substr(sc + 2);
+        if (const size_t dot = bare.rfind('.'); dot != std::string::npos) bare = bare.substr(dot + 1);
+        for (const auto& ai : BuiltinRegistry::get().auraiInterfaces())
+            if (ai && ai->name == bare) { ifaceKey = SymbolKey{"builtin:interfaces", bare}; break; }
+    }
+    if (!ifaceKey) return out;
+    const ModuleSummary* owner = xmod_->adapterOwner(*recKey, *ifaceKey);
+    if (!owner) return out;
+    for (const ImplFact& im : owner->impls) {
+        if (!(im.record == *recKey) || !(im.iface == *ifaceKey) || !im.implDecl) continue;
+        for (auto& ta : im.implDecl->implTypeArgs)
+            out.push_back(ta && cg_ ? cg_->mapType(*ta) : "???");
+        return out;
+    }
+    return out;
+}
+
 // ============================================================
 // 唯一派生点：ModuleView → 旧表 1–19（change.md §5.1.1）
 // ============================================================
@@ -182,8 +347,6 @@ void CgModuleEnv::initFromSummary(const ModuleView& view, CodeGenerator& cg) {
     cg.declaredFunNames_.clear();
     cg.fnParamTypeExprs_.clear();
     cg.importedEnumNames_.clear();
-    cg.importedImplMethodIface_.clear();
-    cg.importedImplAdapters_.clear();
 
     const ModuleSummary& self = view.self();
     const std::string& selfPath = self.id.path;
@@ -486,13 +649,8 @@ void CgModuleEnv::initFromSummary(const ModuleView& view, CodeGenerator& cg) {
             for (const std::string& rs : recSpellings) {
                 const std::string recKey = prefix + rs;
                 cg.interfaceImplementations_[recKey][ifaceSpelling] = argCpp;
-                const std::string& method = im.implDecl->name;
-                // 与依赖模块生成适配器的判据同源（ifaceMethodHasAdapterImpl）；不在本表
-                //   插入 importedImplMethodIface_/importedImplAdapters_
-                if (cg.ifaceMethodHasAdapterImpl(ifaceSpelling, method)) {
-                    cg.importedImplMethodIface_[recKey][method] = ifaceSpelling;
-                    cg.importedImplAdapters_.insert(recKey + "." + method);
-                }
+                // feature-24 批 5：importedImplMethodIface_/importedImplAdapters_ 已删除
+                //   （消费点改走 summary MethodFact::implIface + env_.adapterRef）。
             }
         }
     }

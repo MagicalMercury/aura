@@ -42,6 +42,9 @@ public:
 
 private:
     std::unordered_map<std::string, std::vector<MetaTypeInfo>> byName_;
+    // feature-24 批 5：内置 `.aurai` 的 `#type`（如 `Io`）回退信息的稳定缓存
+    //   （decl 指针来自 BuiltinRegistry 的进程级克隆；用户同名 `#type` 优先，不回退）。
+    mutable std::unordered_map<std::string, MetaTypeInfo> builtinInfos_;
 };
 
 } // namespace Aura::ct

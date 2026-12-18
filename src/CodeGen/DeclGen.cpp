@@ -315,7 +315,9 @@ void CodeGenerator::genInterfaceDecl(std::ostream& h,
             // promise type"）。故按与具名函数/方法**同源**的 CoroScanner 判据决定是否
             // 协程化：含 sync/spawn 挂起点 → 签名改 `aura_rt::task<R>`，体内 return 变
             // co_return，调用点 co_await 解包（登记见 CodeGen.cpp 的固定点迭代）。
-            bool ifaceCoro = decideCoro(*m.defaultBody);
+            // feature-24 批 5（A1/§2）：接口默认方法协程事实来自 summary（CoroAnalysis 写）；
+            //   不再用旧 decideCoro 固定点重算。
+            bool ifaceCoro = env_.isCoroutineMethod(decl.name, m.name);
             std::string retTypeActual = ifaceCoro ? ("aura_rt::task<" + retType + ">") : retType;
             h << "  " << retTypeActual << " " << m.name << "(";
             for (size_t i = 0; i < m.params.size(); ++i) {
@@ -693,7 +695,14 @@ void CodeGenerator::collectAdapterRefNeeded(const Decl& decl) {
 void CodeGenerator::genIfaceAdapter(std::ostream& h,
                                     const std::string& recordName,
                                     const InterfaceDecl& iface) {
-    std::string adapterName = ifaceAdapterCppName(recordName, iface.name).bare;
+    // feature-24 批 5（A5）：适配器名统一由 env_.adapterRef（adapterOwner + 裸名拼接）
+    //   给出；解析失败回退旧 `ifaceAdapterCppName`。
+    std::string adapterName;
+    if (const auto aref = env_.adapterRef(recordName, iface.name, "", false);
+        aref.ownedHere && !aref.cppName.empty())
+        adapterName = aref.cppName;
+    else
+        adapterName = ifaceAdapterCppName(recordName, iface.name).bare;
     // bug-171（2026-12-13）：record 的 C++ 名一律过 `recordCppName`（单源）。
     //   · 本模块 record ⇒ 原样返回（产物逐字不变）；
     //   · 导入 record（171 场景）⇒ `aura_mod_x::Pt`。
@@ -715,17 +724,19 @@ void CodeGenerator::genIfaceAdapter(std::ostream& h,
         (iface.name == "Iterator" || iface.name == "Stringer" || iface.name == "Comparable")
             ? ("aura_rt::" + iface.name) : iface.name;
     if (!iface.typeParams.empty()) {
-        if (const auto recIt = interfaceImplementations_.find(recordName); recIt != interfaceImplementations_.end()) {
-            if (const auto ifIt = recIt->second.find(iface.name); ifIt != recIt->second.end() && !ifIt->second.empty()) {
-                baseType += '<';
-                for (size_t i = 0; i < ifIt->second.size(); ++i) {
-                    if (i > 0) baseType += ", ";
-                    baseType += ifIt->second[i];
-                    if (i < iface.typeParams.size())
-                        tmap[iface.typeParams[i]] = ifIt->second[i];
-                }
-                baseType += '>';
+        // feature-24 批 5（A5）：泛型接口实参改从 ImplFact.implDecl->implTypeArgs 取
+        //   （env_.implTypeArgsOf；adapterOwner 唯一定位声明模块），不再查旧表
+        //   interfaceImplementations_。
+        const std::vector<std::string> ifaceArgs = env_.implTypeArgsOf(recordName, iface.name);
+        if (!ifaceArgs.empty()) {
+            baseType += '<';
+            for (size_t i = 0; i < ifaceArgs.size(); ++i) {
+                if (i > 0) baseType += ", ";
+                baseType += ifaceArgs[i];
+                if (i < iface.typeParams.size())
+                    tmap[iface.typeParams[i]] = ifaceArgs[i];
             }
+            baseType += '>';
         }
     }
     // 接口方法签名类型映射：泛型引用（T）→ 具体实参类型；其余走 mapType
@@ -758,12 +769,9 @@ void CodeGenerator::genIfaceAdapter(std::ostream& h,
     //      `CodeGen.ImplIteratorRecordElemNextCodegen` + 链接期 undefined）。
     if (iface.name == "Iterator") {
         std::string elem = "int32_t";
-        auto recIt = interfaceImplementations_.find(recordName);
-        if (recIt != interfaceImplementations_.end()) {
-            auto ifIt = recIt->second.find(iface.name);
-            if (ifIt != recIt->second.end() && !ifIt->second.empty())
-                elem = ifIt->second[0];
-        }
+        // feature-24 批 5（A5）：Iterator 元素实参取 ImplFact（不再查 interfaceImplementations_）
+        if (const auto args = env_.implTypeArgsOf(recordName, iface.name); !args.empty())
+            elem = args[0];
         h << "struct " << adapterName << " final : aura_rt::GcObject {\n";
         h << "  " << recCpp << "* owner;\n";
         h << "  explicit " << adapterName << "(" << recCpp << "* o) : owner(o) {}\n";
@@ -866,20 +874,21 @@ void CodeGenerator::genIfaceAdapterFromSemType(
     // （BuiltinRegistry::auraiInterfaces 装填）⇒ 本入口不重复处理。
     if (iface.name == "Iterator" || iface.name == "Stringer" || iface.name == "Comparable")
         return;
-    const std::string adapterName = ifaceAdapterCppName(recordName, iface.name).bare;
+    // feature-24 批 5（A5）：适配器名统一由 env_.adapterRef 给出（失败回退旧拼法）。
+    std::string adapterName;
+    if (const auto aref = env_.adapterRef(recordName, iface.name, "", false);
+        aref.ownedHere && !aref.cppName.empty())
+        adapterName = aref.cppName;
+    else
+        adapterName = ifaceAdapterCppName(recordName, iface.name).bare;
     // bug-171：record C++ 名过 `recordCppName`（本模块原样；导入 record ⇒ `aura_mod_x::Pt`）。
     //   前向声明只对本模块 record 合法（`struct ns::Type;` 非法）。
     const std::string recCpp = recordCppName(safeName(recordName));
     if (recCpp == safeName(recordName))
         h << "struct " << recCpp << ";\n";
 
-    // ① 泛型形参名 → 实例 C++ 类型（实参串来自 interfaceImplementations_，Sema 物化过）
-    std::vector<std::string> ifaceArgs;
-    if (auto recIt = interfaceImplementations_.find(recordName);
-        recIt != interfaceImplementations_.end()) {
-        if (auto ifIt = recIt->second.find(iface.name); ifIt != recIt->second.end())
-            ifaceArgs = ifIt->second;
-    }
+    // ① 泛型形参名 → 实例 C++ 类型（实参串来自 ImplFact.implDecl->implTypeArgs；批 5）
+    const std::vector<std::string> ifaceArgs = env_.implTypeArgsOf(recordName, iface.name);
     std::map<std::string, std::string> tmap;
     for (size_t i = 0; i < ifaceTypeParams.size() && i < ifaceArgs.size(); ++i)
         tmap[ifaceTypeParams[i]] = ifaceArgs[i];

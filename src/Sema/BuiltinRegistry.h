@@ -247,10 +247,26 @@ public:
         return auraiInterfaces_;
     }
 
+    // feature-24 批 5：内置 `.aurai` 的 `#type` 声明（如 io.aurai 的 `#type Io`）。
+    //   克隆保存（生命周期到进程结束）；`MetaRegistry::find` 在用户模块无同名 `#type`
+    //   时回退；Sema 只认「同一指针」为内置 Io（防用户同名 `#type Io` 误判）。
+    const MetaTypeDecl* auraiMetaType(const std::string& name) const {
+        for (const auto& mt : auraiMetaTypes_)
+            if (mt && mt->name == name) return mt.get();
+        return nullptr;
+    }
+
 private:
     void doLoadAurai(const Program& ast) {
         for (auto& d : ast.decls) {
             if (!d) continue;
+            // feature-24 批 5：内置 `#type`（编译期声明）——克隆保存后继续跳过
+            //   （必须先于 isComptimeDecl 跳过；用户模块的 `#type` 不进本注册表）。
+            if (auto* md = dynamic_cast<const MetaTypeDecl*>(d.get())) {
+                auraiMetaTypes_.emplace_back(
+                    static_cast<MetaTypeDecl*>(md->clone().release()));
+                continue;
+            }
             if (isComptimeDecl(*d)) continue;   // feature-21：编译期声明不进内置注册表
             if (auto* td = dynamic_cast<const TypeDecl*>(d.get())) {
                 // .aurai 中的 type Name 是前向声明 — 不覆盖已有类型
@@ -443,6 +459,8 @@ private:
     std::set<std::string>                            loadedAurai_;  // 已加载的 .aurai 文件名
     // 内置接口声明（interfaces.aurai），由 SemAnalyzer 注册为符号表 Interface 条目
     std::vector<std::unique_ptr<InterfaceDecl>>      auraiInterfaces_;
+    // feature-24 批 5：内置 `.aurai` 的 `#type` 声明（MetaTypeDecl 克隆，按加载序）
+    std::vector<std::unique_ptr<MetaTypeDecl>>       auraiMetaTypes_;
 
     // ============================================================
     // AuraiLoader 辅助
