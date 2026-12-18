@@ -37,6 +37,41 @@ if(CMAKE_SOURCE_DIR STREQUAL CMAKE_CURRENT_SOURCE_DIR)
 endif()
 
 # ============================================================
+# 覆盖率构建（gcov/gcovr）
+#   AUTO = 仅当构建目录名为 build-cov 时自动启用（test/build-cov）；
+#          ON/OFF = 命令行 -DAURA_COVERAGE=ON/OFF 强制。
+#   必须在目标定义前以目录作用域加入：编译 --coverage + -fprofile-abs-path，
+#   链接 --coverage（否则链接不到 gcov 运行时）。先 cmake 配置一次，
+#   之后即可直接 cmake --build test/build-cov。
+# ============================================================
+set(AURA_COVERAGE "AUTO" CACHE STRING "Coverage instrumented build (AUTO/ON/OFF)")
+set_property(CACHE AURA_COVERAGE PROPERTY STRINGS AUTO ON OFF)
+get_filename_component(_aura_build_dir_name "${CMAKE_BINARY_DIR}" NAME)
+if(AURA_COVERAGE STREQUAL "AUTO")
+    if(_aura_build_dir_name STREQUAL "build-cov")
+        set(_aura_coverage_enabled ON)
+    else()
+        set(_aura_coverage_enabled OFF)
+    endif()
+elseif(AURA_COVERAGE)
+    set(_aura_coverage_enabled ON)
+else()
+    set(_aura_coverage_enabled OFF)
+endif()
+
+if(_aura_coverage_enabled)
+    add_compile_options(--coverage)
+    if(CMAKE_CXX_COMPILER_ID STREQUAL "GNU")
+        # 构建目录在 test/ 下时让 .gcno/.gcda 记录绝对源路径（旧手动配置同款）
+        add_compile_options(-fprofile-abs-path)
+    endif()
+    add_link_options(--coverage)
+    message(STATUS ">>> coverage: ON（--coverage -fprofile-abs-path，目录 ${_aura_build_dir_name}）")
+else()
+    message(STATUS ">>> coverage: OFF（目录 ${_aura_build_dir_name}；需要时 -DAURA_COVERAGE=ON）")
+endif()
+
+# ============================================================
 # 源文件（递归收集，不再手动维护列表）
 #   CONFIGURE_DEPENDS：新增/删除 .cpp/.h 时自动触发重新配置；无变化不重配。
 #   · AURA_LIB_*  编译器核心（排除 main.cpp：测试自带 framework/test_main.cpp 入口）
@@ -97,6 +132,17 @@ target_compile_definitions(aura_test_core PRIVATE
 )
 
 # ============================================================
+# CLion Google Test 集成识别标记（2026-12-16）
+#   CLion 的 CMake 测试框架探测（CMakeTestBuildSystemSupport.isTargetWithLibs）检查
+#   可执行目标的链接参数里是否有 libgtest.a / gtest.lib。这里编一个空静态库并设
+#   OUTPUT_NAME=gtest（MSYS2 产物 = libgtest.a），链接到所有 aura_tests* 测试 exe，
+#   只作识别标记；测试列举/过滤/输出由 framework/test_main.cpp 的 --gtest_list_tests
+#   / --gtest_filter 兼容层实现，不依赖真实 GoogleTest。
+# ============================================================
+add_library(aura_gtest_marker STATIC framework/gtest_marker.cpp)
+set_target_properties(aura_gtest_marker PROPERTIES OUTPUT_NAME gtest)
+
+# ============================================================
 # 测试按类别拆分；测试源用 OBJECT 库只编一次。
 #   aura_tests_<cat>  : 单类别 exe（只编/链接该类）
 #   aura_tests        : 兼容总入口（链接全部 OBJECT，不重复编译测试源）
@@ -116,7 +162,7 @@ function(aura_add_test_exe name)
     target_compile_definitions(${name} PRIVATE
         AURA_PROJECT_ROOT="${CMAKE_CURRENT_SOURCE_DIR}/.."
     )
-    target_link_libraries(${name} PRIVATE Threads::Threads)
+    target_link_libraries(${name} PRIVATE Threads::Threads aura_gtest_marker)
 endfunction()
 
 enable_testing()

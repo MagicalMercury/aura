@@ -1,136 +1,91 @@
-# Plan 审查报告：`plan/leftover-batches-2026-12-13.md`
+# 审查报告：feature-24 + `plan/cross-module-metadata-refactor-plan.md`（二审终稿）
 
-> 审查方式：逐条源码抽验（`文件:行号`），不采信记忆。
-> **裁决：需修改（Changes Requested）——0 项 P0 + 5 项 P1 + 5 项 P2。** 批次划分与大部分事实成立；核心问题集中在 L1 的方案推导（前提表述、a/b 两方案的可行性）与 L1 和 bug-171 单轨的顺序依赖。
-
----
-
-## 一、检索摘要（抽验结果）
-
-| # | 引用 | 实测 | 结论 |
-| :-: | :-- | :-- | :-: |
-| 1 | `ExprClosureArgs.cpp:33-37` `erasedIsPtrCpp` 兜底 | :33-37，末行「其余一律 GC 指针」✓ | ✅ |
-| 2 | `callable.h:127-162` `CallArg` 的 16B 内联槽 | `buf[16]`（:134）、`inlineAs` 的 `static_assert(sizeof(T) <= sizeof(a.v.buf))`（:158-159）；**`sizeof(CallArg)` 已因 ValueVariant 由 16 变 24**（:125-126 注释） | ✅（plan 未提「24」但无碍） |
-| 3 | 多签名守卫 4 处 | `ExprAccess.cpp:358`、`ExprCall.cpp:301`、`StmtLet.cpp:677/1023` **全部准确** | ✅ |
-| 4 | 接口视图 struct 字段顺序 | `DeclGen.cpp:310`（`(*nameFn)(GcObject* self, ...)`）在前、`:316`（`GcObject* self = nullptr;`）在**最后** | ❌ plan §1.5 说「self 第一字段」 |
-| 5 | 探针 `scripts/_tmp/t7/b171_iface_direct.aura` | 内容为**本模块** `NodeRec` + `Node`（非跨模块）；注释「bug-171 验证 B：单轨后发 Adapter::applyImpl」 | ⚠️ 场景是「单轨后」验证件，非既有 171 跨模块复现 |
-| 6 | 元组无字面量（`READMEs/03-types.md:308-330`） | 采信（与既有认知一致） | ✅ |
-| 7 | `Box<Any>` 已工作（`ct_x5`） | 采信（plan 标注实测） | ✅ |
-| 8 | `methodSignature`（L5 引用） | **该函数不存在**（此前 Phase 7 审查已确认；方法签名段在 `DeclFun.cpp:693-734` 的 `genMethodDecl` 内） | ❌ P2 |
+> 审查对象：`issues/features/feature-24-cross-module-metadata-refactor.md`（登记）与 `plan/cross-module-metadata-refactor-plan.md`（详案，含 §13 修订对照）。
+> 方式：逐节源码抽验（Shell/Grep/Read）+ 上轮审查问题逐项复核。
+> **裁决：Approve——可转 `change.md` 并进入 P0/P1。** 上轮 2 P0 + 8 P1 + 6 P2 全部闭合；本轮新增 1 项 P1（P0 基线前置）与 3 项 P2，另有 2 处语义待业主确认（不阻塞 P0/P1）。
 
 ---
 
-## 二、逐条比对
+## 一、结论
 
-### L1（接口视图过 erased thunk）
-
-**成立的部分** ✅
-- 现象与根因准确：视图 struct 不继承 `GcObject`、`static_cast<GcObject*>` 非法；`erasedIsPtrCpp` 兜底判据把视图当指针（:36）；尺寸 = 方法数×8 + 8（self），超过 16B 内联槽（`DeclGen.cpp:310-316` 的字段布局证实）。
-- 「bug-172 的 `Optional<Any>` 装箱不能直接套用」成立（视图无 `Any` 构造面）✅。
-- c（Sema 拒绝）的「砍能力」评估正确 ✅。
-
-**问题** ❌
-1. **因果表述错误（P1）**：plan §1.2 说「接口视图是 C++ 值类型结构体，**由 bug-171 的适配器单轨产出**」——视图 struct 是**既有机制**（`DeclGen.cpp:310-316` 一直在生成，与 171 单轨无关）；171 单轨尚未实施（当前 HEAD 只有旧成员形态）。探针注释「单轨后」也说明它验证的是**未来形态**。L1 的现象在 171 单轨之前同样存在（旧 `Rec::next()` 返回视图也走 thunk）——**L1 不是 171 的产物**。
-2. **L1-a 的施工方向不可行（P1）**：`IfaceViewBox<View>` 的 `View` 是 **CodeGen 生成的接口 struct**（每个接口一个用户 TU 类型），runtime **无法预知**；因此 `GcPtrLayout<IfaceViewBox<View>>` 的 `runtime/builtin/reflect.h:160` 式特化**写不出来**。正确做法：由 **CodeGen 为每个接口生成** `IfaceViewBox<Node>` 的 `desc`（或 `GcPtrLayout` 特化），放在该接口的适配器/视图附近（类似 `desc()` 的生成模式），而不是 runtime 模板特化。
-3. **L1-b 覆盖不了任意方法数（P1）**：视图尺寸 = 方法数×8 + self 8B。3 方法 = **32B**（plan 写「24+」漏了 self 的 8B）；4 方法 = 40B > 32B。把 `buf` 扩到 32 只能覆盖 ≤3 个方法的接口，**固定槽位方案在方法数上不封闭**（plan 只评估了 ABI/对齐风险，漏了这条硬伤）。
-4. **与 bug-171 单轨的顺序依赖（P1）**：L1 的视图/`self` 形态与 171 S2（方法体进适配器、视图 `fn` 指向 `sideFn`）直接相关。若在**旧形态**上修 L1，171 S2 落地后需重做/返工。建议：**L1 排在 171 S2 之后**，或至少把 L1-a 的 `IfaceViewBox` 生成并入 171 S2 的适配器生成批次（一次生成 `desc`/box）。
-5. **§1.5 字段位置错误（P2）**：视图的 `self` 在**最后**（`DeclGen.cpp:316`），不是「第一字段」；`offsetof(View, self)` 可用（字段名 `self`）。
-
-### L2（多签名 Callable 不传 calleeSig）
-
-- 4 处守卫行号**全部准确** ✅；「只在多签名 + 形参含 Any 的交叉暴露」判断合理 ✅。
-- **L2-b 的诊断条件需精确（P1）**：若按「任一 origin 的形参含 `Any`」就报错，会误伤「多签名但实际调用的 origin 不含 Any」的合法场景。应把检查放在**调用点**：实参匹配到哪个 origin，仅当该 origin 的形参含 `Any` 且实参类型无法按该形参打包时才报「ambiguous callable with Any parameters; narrow the callable explicitly」。赋值/收窄点只做信息性提示（或不做）。
-- L2-a 的成本评估正确 ✅。
-
-### L3（方法位同层重声明）
-
-- plan 已如实标注「待本人复核后再采信」（附录末行）+ §3.2 的施工前验证清单 ✅（符合本项目「不自证」纪律）。
-- 补充：§3.2 第 3 点（`Scope::define` 的 `unordered_map<string, Symbol>` 键可改为 `"P.m"`）需同时确认**裸名 lookup**（`Scope::lookup("m")`、方法值/反射/`recordMethods_` 的登记）不依赖旧键——plan 已列「要确认没有别处依赖裸名 `m` 的 lookups」✅。
-- 「不同 receiver 同名合法」的验收用例 ✅。
-
-### L4（三条探明）
-
-- 4.1 元组由多值返回产生（`return 5, 1`）的探针改写正确 ✅（`(5,1)` 不是构造）。
-- 4.2 `Box<Any>` 已工作、`Box<[Any]>` 待探 ✅。
-- 4.3 涉及 171 单轨 + bug-183 ✅。
-- 「只查不改、发现缺口登记新缺陷」的边界 ✅。
-
-### L5 / L6
-
-- 搁置建议合理 ✅；**`methodSignature` 函数不存在（P2）**——应写「`genMethodDecl` 的签名段（`DeclFun.cpp:693-734`）」。
-- L6「闭包返回位需配 feature-06」判断合理 ✅。
-
-### 批次划分与验收
-
-- 批 7（B+K）/ 批 8（L1+L2+L3+L4）划分合理 ✅；顺序「L4 → L2 → L3 → L1」按小到大合理，**但需插入「L1 在 171 S2 之后」的前提（P1，见上）**。
-- 验收判据（`aura_tests`、md5 pass=22、used 1..6、`test.aura` md5 `5f1760…`、修前红修后绿）与项目约定一致 ✅。
-- `python scripts/_tmp/lead_md5_verify.py` 的脚本存在性未核（P2，施工前确认路径）。
+- 架构方向正确：换骨架（`src/Metadata/` 单一元数据层：`SymbolKey` 身份 + `ModuleSummary` 事实 + `CrossModuleContext` 解析/可见性/拼写/typeId）而非补字段；`CodeGenerator` 门面 + 6 子系统拆分合理。
+- 31 项缺口（A1–A15 / B6–B15 / C1–C4 / D1 / E1）逐项有落点（§8 对照表），阶段闸门 P0–P6 与 feature 同步。
+- 上轮问题全部有修订落点（§13 逐项记录）；本轮仅追加「实施前必须处理」的基线前置与三处小项。
 
 ---
 
-## 三、全链路风险
+## 二、两份文件一致性
 
-| 维度 | 结论 |
-| :-- | :-- |
-| **构建依赖** | L1-a 若在 runtime 加 `IfaceViewBox` 模板本身没问题；但 **desc/特化必须由 CodeGen 生成**（P1-2），否则 runtime 无法预知 `View` |
-| **Runtime 兼容** | L1-b 会改 `CallArg` 布局（已 24B，扩 32 后 40B）——所有 thunk/函数值/跨模块边界重编，`static_assert` 同步；plan 已列 ABI/对齐，漏「任意方法数」 |
-| **测试覆盖** | L1 只有 1 个探针（3 方法视图）；需补「1 方法 / 4 方法 / 空接口」视图的边界探针（若选 a）；L2 的验收探针设计合理 |
-| **顺序/依赖** | **L1 ↔ 171 S2 的依赖缺失**（P1-4）；L3 依赖符号表复核；L4 依赖探针 |
-
----
-
-## 四、裁决
-
-**Changes Requested**——修完 5 项 P1 后可进入批次施工：
-
-| 编号 | 问题 | 建议 |
-| :-: | :-- | :-- |
-| **P1-1** | L1 把视图说成「171 单轨产出」 | 改为「视图是既有机制（`DeclGen.cpp:310-316`）；171 单轨会改变 `fn` 的实现来源，但视图形态不变」 |
-| **P1-2** | L1-a 的 `GcPtrLayout` 特化位置不可行 | 改为「CodeGen 为每个接口生成 `IfaceViewBox<View>::desc`（含 `offsetof(View, self)`）」，runtime 只放模板 |
-| **P1-3** | L1-b 固定 32B 覆盖不了任意方法数 | 补「视图尺寸随方法数线性增长」的硬伤；b 只能作为「≤3 方法」的受限方案或直接排除 |
-| **P1-4** | L1 与 171 S2 的顺序依赖 | 明确 L1 排在 171 S2 之后（或并入 S2 的适配器生成批次） |
-| **P1-5** | L2-b 的误伤风险 | 诊断条件改为「调用点匹配到含 `Any` 形参的 origin 且无法按该形参打包」 |
-| **P2-1** | `self` 是视图最后字段（`DeclGen.cpp:316`），非第一 | 修正 §1.5 |
-| **P2-2** | `methodSignature` 不存在 | 改为 `genMethodDecl` 签名段（`DeclFun.cpp:693-734`） |
-| **P2-3** | 探针 `b171_iface_direct.aura` 是本模块场景 | 描述改为「171 单轨后的验证件（本模块形态）」 |
-| **P2-4** | L1 尺寸计算漏 self 8B（3 方法 = 32B） | 修正 §1.2 |
-| **P2-5** | `lead_md5_verify.py` 存在性未核 | 施工前确认路径 |
-
-**通过项**：L1 现象/根因、L2 守卫与影响面、L3 待验标注与验证清单、L4 三条探针设计、批 7/批 8 划分、L5/L6 搁置理由、验收判据。
+| 项 | plan | feature | 判定 |
+| :-- | :-- | :-- | :-: |
+| 31 项缺口 | §8 对照表 = 31 | 同 | ✅ |
+| 阶段 | P0–P6（§9） | P0–P6（§5） | ✅ |
+| CodeGen 规模 | 2376 行 / `CodeGenerator` 208–2343 / 139 函数 / 114 成员 / 30 cpp | 同 | ✅（抽验：`CodeGen.h` 实为 **2376 行**、`class CodeGenerator` 在 **:208**） |
+| 探针 | §10.3 共 12 组 | 12 组 | ✅ |
+| 平行表口径 | 13 张 + `imports_[].exports` 指针（§1.3 含计数核对） | 13 张（已同步） | ✅ |
+| 基线 | 2173 total / 2159 passed / 14 failed；md5 4/18；记录 12-14→12-16 差异来源 | 同 | ✅（但见 N1） |
+| 技能引用 | `aura-cross-module-metadata-pipeline` 经复核本机技能库存在（§13） | 保留引用 | ✅（上轮 P2 不成立，已自证） |
 
 ---
 
-## 五、裁定（审查者代裁）
+## 三、上轮审查问题闭合核对（全部闭合）
 
-> 依据：本报告已完成的源码抽验 + 语言语义（Sema 已允许 `interfaceMethod -> Interface`、`Callable` 联合签名等写法）。4 个裁定点均可代裁，无遗留业主项。
+| 上轮项 | 修订落点 | 判定 |
+| :-- | :-- | :-: |
+| **P0-1** `MethodFact::decl` 装不下接口默认方法 | §3.3 增 `ifaceDefaultDecl`（`const InterfaceMethodSig*`，`:350`）；§3.5 `buildMethods` 分开填（`:713`）；与 `MethodDecl` 无继承关系写明（`:425`） | ✅ |
+| **P0-2** 默认值在调用方上下文生成 | `ParamFact::portableDefault`（`:318`）+ §4.4.1 可移植规则（`:1098-1125`）+ Sema `checkExportedDefaults` + `TypeFacts::isPortableDefault` + 测试 `test_exported_defaults.cpp`（`:1847`）；闭包 carve-out 记 §11.3 | ✅（carve-out 待确认） |
+| **P1-1** `ModuleView` 无定义 | §3.7 完整定义与实现骨架（`:773-914`） | ✅ |
+| **P1-2** `CgMetaEmitter` 不一致 | 删除（`:1395`/`:1590`/`:1631`/`:1942`）；MetaCollect/MetaEmit 保持自由函数 | ✅ |
+| **P1-3** decideCoro 表述 | §3.6 列 4 处类内调用（`CodeGen.cpp:806/814/836`、`DeclGen.cpp:341`）+ §6.2 措辞改正（`:1943`） | ✅ |
+| **P1-4** 基线冲突 | §10.4 实测记录 + 12-14→12-16 差异来源（`:1881`/`:1944`） | ✅（但见 N1） |
+| **P1-5** `adapterOwner` 冲突 | §4.4.2 `duplicate impl of 'I' for 'R'` 构建期报错；同模块多方法合法（`:512`/`:629`/`:1130`/`:1849`/`:1870`） | ✅ |
+| **P1-6** `#mod` 前瞻依赖 import | §7.4 复核 import 位置不限，改「形状识别 + 求值期消歧」并写死顺序（`:1716-1718`）；§11.3 请确认 | ✅（待确认） |
+| **P1-7** 旧表→summary 映射 | §5.1.1 逐表派生映射（`:1158`，代裁 E 已落实） | ✅ |
+| **P1-8** `visible` 线性扫描 | `methodsByReceiver` + `finalizeIndexes()`（`:721`）+ `visibleMethod`（`:842`）+ 性能回归（`:1948`） | ✅ |
+| **P2-1** 表数量口径 | 统一 13 张 + 计数核对（`:70-89`），feature 同步 | ✅ |
+| **P2-2** 重复字段/省略号 | `declaredReturnOnlyGenerics_` 唯一归 `CgFuncState`（`:1483`/`:1538`）；`cgNameScopes_` 归 `CgNameState` | ✅ |
+| **P2-3** 技能不存在 | 经复核存在（本机技能库，§13），引用保留 | ✅（上轮误判） |
+| **P2-4** `MetadataSink`/`NullMetadata` | 实际在 `CodeGen.h:179/203`（抽验），搬入 `CgTypes.h` 保持强类型 | ✅ |
+| **P2-5** `Origin` 的 sourceView | `ModuleEntry::source`（driver 填）→ `CrossModuleContext::sourceOf` → `reportOrigin`（`:1094`/`:1923`） | ✅ |
 
-| 编号 | 事项 | 裁定 | 理由 |
+---
+
+## 四、本轮新发现
+
+| # | 问题 | 判定 | 处置 |
 | :-: | :-- | :-: | :-- |
-| **①** | L1 接口视图过 erased thunk | **a（装箱），按修正路径实施：CodeGen 为每个接口生成 `IfaceViewBox<View>::desc`；runtime 只放模板；L1 排在 171 S2 之后** | 视图是 CodeGen 生成类型，runtime 无法特化（P1-2）；b 的固定 32B 对 4+ 方法不封闭且动全局 ABI；c 砍掉 `next() -> Node` 这类自然写法。**语义上接受「视图经 thunk 时堆装箱」**——它是内部表示，不改变语言的静态类型语义（语言本来就允许接口方法返回接口） |
-| **②** | L2 多签名 `Callable` + Any 形参 | **b（编译期诊断），但条件收窄为：调用点实参匹配到的 origin 形参含 `Any` 且无法按该形参打包时才报** | 符合 `READMEs/03`「收窄赋值 = 编译期报错」的既有设计；a 的运行期分支成本高、覆盖率低。按「任一 origin 含 Any」统一报会误伤，故收窄条件 |
-| **③** | L3 方法位同层重声明 | **做，但优先用「独立登记表」而非改 `Scope` 键**：在 `DeclChecker` 维护 `recordMethodNames_[receiver].insert(method)`，声明时查重；`Scope` 的符号键保持裸名不动 | 重名检查不需要改符号键——改键会波及裸名 lookup/方法值/反射；独立表只增一处检查，风险最小。仍按 §3.2 先复核「同 receiver 重复方法当前行为」再落地 |
-| **④** | L5/L6 | **搁置** | L5 需 `genMethodDecl` + 适配器 + 方法位签名三处同步；L6 需与 feature-06（函数值）一起评估。登记到对应 feature 的待办，不在缺陷批次做 |
+| **N1** | **P0 基线是在脏工作区上实测的**：`git status` 显示 `M runtime/gc/gc.h`、`M runtime/gc/roots.cpp`、`M src/CodeGen/CodeGen.h` 等未提交；plan 自述 14 failed 由「未提交 gc.h vs 旧 `libaura_rt.a`」引发 ⇒ 基线不可复现 | **P1（阻断 P0 冻结）** | P0 第一步：提交/暂存当前改动并明确归属 → 重建 `build` 与 `runtime/build` → 重跑 `aura_tests`/md5，以**干净、重建后的数字**冻结基线；若 14 failed 仍在，单独登记缺陷 |
+| **N2** | `src/CodeGen/CodeGen.h` 已有未提交改动（2376 行/成员行号基于它）；若被回退或另提交，P5 拆分清单会漂移 | **P2** | P0 冻结时记录 `git rev-parse HEAD` + 工作区 diff 摘要；P5 实施前重跑一次成员清单核对（以冻结提交为准） |
+| **N3** | `isPortableDefault` 依赖 `IdCollector`/`DeclaredCollector`「提升到公共 AST 收集器」（§4.4.1）；二者当前是 `CodeGenerator` 嵌套类（`CodeGen.h:310/363`） | **P2** | 提升到 `src/AST/AstWalk.h`（纯 AST、无 CodeGen 依赖）+ 单测；若有依赖，Sema 侧独立实现同款并在 plan 注明 |
+| **N4** | §4.4.1「导出可调用对象」判定依据未写死：`checkExportedDefaults` 需与 `ModuleSummary::isExported`（`isPublic \|\| !anyPublic`）同源；Sema 分析期是否知道模块级 `anyPublic` 未说明 | **P2** | §4.4.1 写明「导出判定 = `isPublic \|\| !anyPublic`，与 `ModuleSummary::isExported` 同源」；若 Sema 拿不到 `anyPublic`，改由 builder 阶段补检 |
 
-### 裁定后的批次顺序
+---
 
-```
-批 7（已定：B + K）
-→ 批 8a：L4（只读探明，不改；发现缺口登记新缺陷）
-→ 批 8b：L2（诊断，含收窄条件 + 探针）
-→ 批 8c：L3（独立登记表 + 复核 + 两个验收用例）
-→ 171 S2（单轨切换，改接口方法发射/调用形态）
-→ 批 8d：L1（装箱，CodeGen 生成 desc；补 1/3/4 方法视图探针）
-→ 验收：aura_tests / md5（L1 后重建，逐条说明）/ used 1..6 / test.aura md5
-```
+## 五、待业主确认（plan §11.3，不阻塞 P0/P1）
 
-### 各裁定的实施要点（施工简报必含）
+1. **闭包默认值 carve-out**：导出符号默认值为 `FunExpr` 时，允许「自由标识符 = 自身形参/局部 + enclosing 类型参数」（依赖 bug-06 既有物化路径）。请确认跨模块泛型默认闭包的物化路径已被 `CrossModuleGenericDefaultClosureMaterialized` 覆盖。
+2. **`#mod` 消歧顺序**：形状识别（`#` + `Ident (Dot Ident)+` + `{`/`(`/`<`）→ 求值期先查 import 别名（命中 ⇒ 限定名）→ 否则回旧 `MetaMemberExpr`。请确认「别名优先」语义（含 `#CFG.priority(...)` 与别名 `CFG` 冲突场景）。
 
-1. **L1-a**：
-   - runtime 新增 `template <typename View> struct IfaceViewBox final : GcObject { View v; };`（只放模板，不写特化）；
-   - **CodeGen 在接口视图/适配器生成处**为每个接口输出 `desc`（`GcPtrLayout`/`TypeDescriptor`：`offsetof(View, self)`，`self` 是视图**最后**字段，`DeclGen.cpp:316`）；
-   - `erasedIsPtrCpp` 的判定旁加「接口视图」识别（数据源：接口视图 C++ 名集合，CodeGen 已有接口注册），走装箱/拆箱；
-   - 探针补 1 方法 / 4 方法 / 空接口视图（空视图只有 `self`）。
-2. **L2-b**：诊断文案 `ambiguous callable with 'Any' parameters; narrow the callable explicitly`；探针：`cond ? inc : inc2`（一个 origin 形参 `Any`）+ 单签名回归 `ct172_any_param_callable`。
-3. **L3**：`duplicate method 'm' on type 'P'`；验收两例（同 receiver 报错、不同 receiver 合法）；施工前完成 §3.2 三项复核并记录。
-4. **L5/L6**：在 `issues/features/` 或 feature-06 文档登记「待做」，注明触发条件（L5 三处同步 + 探针；L6 擦除层签名）。
+---
 
+## 六、已确认正确的关键事实（抽验）
+
+| 事实 | 抽验结果 |
+| :-- | :-: |
+| `CodeGen.h` 2376 行、`class CodeGenerator` :208 | ✅ |
+| `CoroDecide.cpp` 存在（`decideCoro` :260/:273/:302、`ifaceNameForMethod` :292） | ✅ |
+| `SemAnalyzer.cpp` `qualifyRecordTypes:88`、`importExports:326`、`extractExports:489` | ✅ |
+| `CallInfer.cpp:1067-1072` 的 `canonicalName.substr(0, recLt)` 查符号表（A8 实例） | ✅ |
+| `ExprParser.cpp:542-548` `#` 后只取一个 Identifier（A11 现状） | ✅ |
+| `compileModuleGraph` 在 test/src 命中 41 处（测试各复制一份成立） | ✅ |
+| `MetadataSink`/`NullMetadata` 在 `CodeGen.h:179/203` | ✅ |
+| `feature-15` 笔记存在；`aura-cross-module-metadata-pipeline` 技能经复核存在 | ✅ |
+| 31 项编号/分类/阶段映射（§8）自洽；六条设计规则与 E1 并发边界与审计结论一致 | ✅ |
+
+---
+
+## 七、进入 P0 的前置与后续
+
+1. **P0 前置（N1）**：干净工作区 + 重建 `build`/`runtime/build` → 实测冻结基线 → 记录 12-14→12-16 差异来源。
+2. **P0/P1 期间顺带**：N2（记录 HEAD + diff 摘要）、N3（收集器归属）、N4（导出判定写死）。
+3. **转 change.md 时**：带入 §4.4.1 导出判定、N3 收集器归属、§11.3 两处「待确认」；P2 前必须完成 §5.1.1 映射表的逐表核对记录。

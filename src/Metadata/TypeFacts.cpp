@@ -67,8 +67,8 @@ bool isPortableTypeExpr(const TypeExpr* t, const std::set<std::string>& allowed)
     if (auto* l = dynamic_cast<const ListType*>(t))
         return isPortableTypeExpr(l->elementType.get(), allowed);
     if (auto* r = dynamic_cast<const RecordType*>(t)) {
-        for (auto& f : r->fields)
-            if (!isPortableTypeExpr(f.type.get(), allowed)) return false;
+        for (const auto& [name, type] : r->fields)
+            if (!isPortableTypeExpr(type.get(), allowed)) return false;
         return true;
     }
     if (auto* u = dynamic_cast<const UnionType*>(t)) {

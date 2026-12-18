@@ -132,17 +132,19 @@ target_precompile_headers(aurac PRIVATE
 #   cmake -S runtime -B runtime/build   （ASAN_Test.ps1 走这条路径）
 add_subdirectory(runtime)
 
-# ---- 单元测试（可选，默认关）----
-# 打开后 test/ 作为子模块进入根构建，CLion 的 CMake 面板就能看到
-# `aura_tests` / `aura_tests_<category>` 目标并直接右键运行。
-#   · 命令行：cmake -S . -B build -DAURA_BUILD_TESTS=ON
-#   · CLion ：Settings → Build, Execution, Deployment → CMake → Debug
-#             → CMake options 追加 -DAURA_BUILD_TESTS=ON → Reload CMake Project
-# 关着的时候 test/build 仍可独立构建（`cmake -S test -B test/build`）。
-option(AURA_BUILD_TESTS "把 test/ 作为子模块一起构建（CLion 可见测试目标）" OFF)
+# ---- 单元测试 ----
+# test/ **始终**作为子模块加入根工程，这样 CLion 的 CMake / CTest / Google Test
+# 面板能看到 aura_tests* 测试目标与测试列表（2026-12-16：配合 test/framework 的
+# Google Test 兼容层使用）。默认用 EXCLUDE_FROM_ALL：
+#   · OFF（默认）：目标/测试注册可见，但 `cmake --build build` 不会顺带编译测试 exe；
+#   · ON          ：测试 exe 纳入默认 ALL（等价于旧行为 -DAURA_BUILD_TESTS=ON）；
+#   · test/build 仍可独立构建（`cmake -S test -B test/build`）。
+option(AURA_BUILD_TESTS "把 test/ 纳入默认 ALL（OFF 时仍注册目标/测试，但不默认编译）" OFF)
+enable_testing()
 if(AURA_BUILD_TESTS)
-    enable_testing()
     add_subdirectory(test)
+else()
+    add_subdirectory(test EXCLUDE_FROM_ALL)
 endif()
 
 # ASAN 模式下：编译后将 ASAN 动态运行时 DLL 复制到 aurac 输出目录

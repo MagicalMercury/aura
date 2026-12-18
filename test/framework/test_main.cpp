@@ -3,24 +3,249 @@
 //
 // 运行所有 TEST() 用例，输出汇总结果，失败时返回非零退出码（供 CTest 使用）。
 // 启动时切换到项目根目录（builtins/ 所在目录），保证内置模块可被加载。
+//
+// CLion 集成（2026-12-16）：
+//   CLion 的 Google Test 集成用 --gtest_list_tests 列举、--gtest_filter 执行
+//   （Windows 下也可能把过滤条件放进 GTEST_FILTER 环境变量）。
+//   本入口检测到 gtest 风格参数/环境变量时输出 gtest 兼容格式；普通运行
+//   （含旧的 --filter=Suite 路径）保持原有输出不变。
+//   配合 test/CMakeLists.txt 的 aura_gtest_marker（libgtest.a）标记库，CLion 会把
+//   aura_tests* 识别成 Google Test 目标，可直接在测试树/行内调试单条用例。
+//
+// 临时目录回退：
+//   受限环境里本机进程可能无法在系统 TEMP 建子目录（测试报 Error: cannot write）。
+//   入口先探测系统临时目录是否可写；不可写时改用 <项目根>/scripts/_tmp
+//   （项目的既有测试域临时目录），并同步 TEMP/TMP 给本进程及子进程。
 // ============================================================
 #include "test_framework.h"
 
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <filesystem>
+#include <fstream>
+#include <map>
 #include <string>
+#include <vector>
 
 #ifdef _WIN32
 #include <direct.h>
+#include <process.h>
+#include <windows.h>
 #define chdir _chdir
+#define aura_getpid _getpid
 #else
 #include <unistd.h>
+#include <sys/types.h>
 #endif
 
 #ifndef AURA_PROJECT_ROOT
 #define AURA_PROJECT_ROOT "."
 #endif
+
+namespace {
+
+// ============================================================
+// 临时目录可写性探测与回退
+// ============================================================
+bool canCreateTempUnder(const std::filesystem::path& base) {
+    std::error_code ec;
+    const auto probe = base / ("aura_test_probe_" + std::to_string(aura_getpid()));
+    std::filesystem::remove_all(probe, ec);
+    ec.clear();
+    if (!std::filesystem::create_directories(probe, ec) || ec) return false;
+    bool writable = false;
+    {
+        std::ofstream f(probe / "probe.txt", std::ios::binary | std::ios::trunc);
+        if (f) {
+            f << "ok";
+            f.close();
+            writable = !f.fail();
+        }
+    }
+    std::error_code rmec;
+    std::filesystem::remove_all(probe, rmec);
+    return writable;
+}
+
+void ensureWritableTemp() {
+    std::error_code ec;
+    const auto current = std::filesystem::temp_directory_path(ec);
+    if (!ec && !current.empty() && canCreateTempUnder(current)) return;
+
+    const std::filesystem::path fallback =
+        std::filesystem::path(AURA_PROJECT_ROOT) / "scripts" / "_tmp";
+    std::error_code mkec;
+    std::filesystem::create_directories(fallback, mkec);
+    if (mkec) return;   // 回退也建不了就交给测试自身报错
+#ifdef _WIN32
+    _putenv_s("TEMP", fallback.string().c_str());
+    _putenv_s("TMP", fallback.string().c_str());
+    SetEnvironmentVariableW(L"TEMP", fallback.wstring().c_str());
+    SetEnvironmentVariableW(L"TMP", fallback.wstring().c_str());
+#else
+    setenv("TEMP", fallback.string().c_str(), 1);
+    setenv("TMP", fallback.string().c_str(), 1);
+#endif
+}
+
+// ============================================================
+// gtest 风格过滤（Suite.Case；支持 * ? 与 :、- 组合，够 CLion 使用）
+// ============================================================
+std::string getEnv(const char* name) {
+    const char* v = std::getenv(name);
+    return v ? std::string(v) : std::string();
+}
+
+bool globMatch(const std::string& pattern, const std::string& text) {
+    size_t p = 0, t = 0;
+    size_t star = std::string::npos;
+    size_t mark = 0;
+    while (t < text.size()) {
+        if (p < pattern.size() && (pattern[p] == '?' || pattern[p] == text[t])) {
+            ++p;
+            ++t;
+        } else if (p < pattern.size() && pattern[p] == '*') {
+            star = p++;
+            mark = t;
+        } else if (star != std::string::npos) {
+            p = star + 1;
+            t = ++mark;
+        } else {
+            return false;
+        }
+    }
+    while (p < pattern.size() && pattern[p] == '*') ++p;
+    return p == pattern.size();
+}
+
+bool gtestFilterMatches(const std::string& filter, const std::string& fullName) {
+    if (filter.empty()) return true;
+    std::string positive = filter;
+    std::string negative;
+    const size_t dash = filter.find('-');
+    if (dash != std::string::npos) {
+        positive = filter.substr(0, dash);
+        negative = filter.substr(dash + 1);
+    }
+    auto matchesList = [&](const std::string& list) {
+        size_t start = 0;
+        while (start <= list.size()) {
+            const size_t colon = list.find(':', start);
+            const std::string part = list.substr(
+                start, colon == std::string::npos ? std::string::npos : colon - start);
+            if (!part.empty() && globMatch(part, fullName)) return true;
+            if (colon == std::string::npos) break;
+            start = colon + 1;
+        }
+        return false;
+    };
+    if (!positive.empty() && !matchesList(positive)) return false;
+    if (!negative.empty() && matchesList(negative)) return false;
+    return true;
+}
+
+std::string plural(int n, const char* one, const char* many) {
+    return std::string(n == 1 ? one : many);
+}
+
+void printGtestList(const std::string& filter) {
+    std::vector<std::string> suiteOrder;
+    std::map<std::string, std::vector<std::string>> cases;
+    for (const auto& t : aura_test::registry()) {
+        const std::string full = t.suite + "." + t.name;
+        if (!gtestFilterMatches(filter, full)) continue;
+        if (cases.find(t.suite) == cases.end()) suiteOrder.push_back(t.suite);
+        cases[t.suite].push_back(t.name);
+    }
+    for (const auto& suite : suiteOrder) {
+        std::printf("%s.\n", suite.c_str());
+        for (const auto& name : cases[suite]) std::printf("  %s\n", name.c_str());
+    }
+    std::fflush(stdout);
+}
+
+// ============================================================
+// 运行一条用例（普通模式与 gtest 模式共用）
+// ============================================================
+void runOneCase(const aura_test::TestCase& t) {
+    aura_test::failures().clear();
+    try {
+        t.fn();
+    } catch (const std::exception& e) {
+        aura_test::fail(__FILE__, __LINE__,
+            std::string("uncaught exception: ") + e.what());
+    } catch (...) {
+        aura_test::fail(__FILE__, __LINE__, "uncaught unknown exception");
+    }
+}
+
+int runGtest(const std::string& filter) {
+    std::vector<std::string> suiteOrder;
+    std::map<std::string, std::vector<const aura_test::TestCase*>> groups;
+    int total = 0;
+    for (const auto& t : aura_test::registry()) {
+        const std::string full = t.suite + "." + t.name;
+        if (!gtestFilterMatches(filter, full)) continue;
+        if (groups.find(t.suite) == groups.end()) suiteOrder.push_back(t.suite);
+        groups[t.suite].push_back(&t);
+        ++total;
+    }
+    const int suiteCount = static_cast<int>(suiteOrder.size());
+    std::printf("[==========] Running %d %s from %d %s.\n", total,
+                plural(total, "test", "tests").c_str(), suiteCount,
+                plural(suiteCount, "test suite", "test suites").c_str());
+    std::printf("[----------] Global test environment set-up.\n");
+
+    int passed = 0;
+    int failed = 0;
+    std::vector<std::string> failedNames;
+    for (const auto& suite : suiteOrder) {
+        auto& tests = groups[suite];
+        const int n = static_cast<int>(tests.size());
+        std::printf("[----------] %d %s from %s\n", n,
+                    plural(n, "test", "tests").c_str(), suite.c_str());
+        for (const auto* t : tests) {
+            const std::string full = t->suite + "." + t->name;
+            std::printf("[ RUN      ] %s\n", full.c_str());
+            std::fflush(stdout);
+            runOneCase(*t);
+            if (aura_test::failures().empty()) {
+                ++passed;
+                std::printf("[       OK ] %s (0 ms)\n", full.c_str());
+            } else {
+                ++failed;
+                failedNames.push_back(full);
+                for (auto& f : aura_test::failures()) {
+                    std::printf("%s:%d: Failure\n%s\n", f.file.c_str(), f.line,
+                                f.msg.c_str());
+                }
+                std::printf("[  FAILED  ] %s (0 ms)\n", full.c_str());
+            }
+            std::fflush(stdout);
+        }
+        std::printf("[----------] %d %s from %s (0 ms total)\n", n,
+                    plural(n, "test", "tests").c_str(), suite.c_str());
+    }
+    std::printf("[----------] Global test environment tear-down\n");
+    std::printf("[==========] %d %s from %d %s ran. (0 ms total)\n", total,
+                plural(total, "test", "tests").c_str(), suiteCount,
+                plural(suiteCount, "test suite", "test suites").c_str());
+    std::printf("[  PASSED  ] %d %s.\n", passed,
+                plural(passed, "test", "tests").c_str());
+    if (failed > 0) {
+        std::printf("[  FAILED  ] %d %s, listed below:\n", failed,
+                    plural(failed, "test", "tests").c_str());
+        for (const auto& name : failedNames)
+            std::printf("[  FAILED  ] %s\n", name.c_str());
+        std::printf("\n %d FAILED %s\n", failed,
+                    plural(failed, "TEST", "TESTS").c_str());
+    }
+    std::fflush(stdout);
+    return failed == 0 ? 0 : 1;
+}
+
+} // namespace
 
 int main(int argc, char* argv[]) {
     // 切换到项目根目录，使 ModuleManager 能找到 builtins/*.aurai
@@ -28,12 +253,43 @@ int main(int argc, char* argv[]) {
         std::fprintf(stderr, "[test] WARNING: cannot chdir to %s\n",
                      AURA_PROJECT_ROOT);
     }
+    ensureWritableTemp();
 
-    // 支持 --filter=SuiteName 过滤
+    // 普通参数（兼容既有用法）：--filter=SuiteName 过滤套件
+    // CLion Google Test 集成：--gtest_list_tests / --gtest_filter=... / --gtest_color=no
     std::string filter;
+    std::string gtestFilter;
+    bool gtestMode = false;
+    bool gtestList = false;
     for (int i = 1; i < argc; ++i) {
         std::string a = argv[i];
-        if (a.rfind("--filter=", 0) == 0) filter = a.substr(9);
+        if (a == "--gtest_list_tests") {
+            gtestList = true;
+            gtestMode = true;
+        } else if (a.rfind("--gtest_filter=", 0) == 0) {
+            gtestFilter = a.substr(std::strlen("--gtest_filter="));
+            gtestMode = true;
+        } else if (a.rfind("--gtest_", 0) == 0) {
+            gtestMode = true;
+        } else if (a.rfind("--filter=", 0) == 0) {
+            filter = a.substr(9);
+        }
+    }
+    if (!gtestMode) {
+        const std::string envFilter = getEnv("GTEST_FILTER");
+        if (!envFilter.empty()) {
+            gtestMode = true;
+            gtestFilter = envFilter;
+        }
+    }
+    if (gtestMode) {
+        if (gtestFilter.empty()) gtestFilter = getEnv("GTEST_FILTER");
+        if (gtestFilter.empty()) gtestFilter = "*";
+        if (gtestList) {
+            printGtestList(gtestFilter);
+            return 0;
+        }
+        return runGtest(gtestFilter);
     }
 
     auto& tests = aura_test::registry();
@@ -43,15 +299,7 @@ int main(int argc, char* argv[]) {
 
     for (auto& t : tests) {
         if (!filter.empty() && t.suite != filter) continue;
-        aura_test::failures().clear();
-        try {
-            t.fn();
-        } catch (const std::exception& e) {
-            aura_test::fail(__FILE__, __LINE__,
-                std::string("uncaught exception: ") + e.what());
-        } catch (...) {
-            aura_test::fail(__FILE__, __LINE__, "uncaught unknown exception");
-        }
+        runOneCase(t);
         if (aura_test::failures().empty()) {
             ++passed;
             if (t.suite != currentSuite) {

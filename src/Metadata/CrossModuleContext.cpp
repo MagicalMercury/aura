@@ -121,7 +121,7 @@ bool CrossModuleContext::visibleMethod(const std::string& fromPath,
     return found->implIface.has_value() && owner->isExported(found->sig.isPublic);
 }
 
-bool CrossModuleContext::isLocal(const std::string& fromPath, const SymbolKey& key) const {
+bool CrossModuleContext::isLocal(const std::string& fromPath, const SymbolKey& key) {
     return key.modulePath == fromPath;
 }
 

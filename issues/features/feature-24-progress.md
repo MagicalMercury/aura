@@ -1,0 +1,100 @@
+# feature-24 进度锚点（feature-24 跨模块元数据统一 + CodeGenerator 拆分）
+
+> 断点续传唯一权威。更新于 2026-12-17（Lead）。分支 `bug-fix`（主人裁定：不开本地分支）。
+> 计划：`plan/cross-module-metadata-refactor-plan.md`；实施批次：`change.md`。
+
+## 1. 状态总览
+
+| 批 | 名称 | 状态 | 提交 | 复验 |
+| :-: | :-- | :-- | :-- | :-- |
+| 0 | 基线冻结（N1 三文件提交 + 重建三套构建） | ✅ | `7334873` | aura_tests 2173/2173/0；md5 pass=4 fail=18 |
+| 1 | Metadata 地基 + N3 | ✅ | `49c3d70` | 2196/2196/0；used 6/6；md5 无新漂移 |
+| 2 | Summary 影子生产（Builder/CoroAnalysis/TypeFacts + main publish） | ✅ | `b08825c` | 2207/2207/0；used 6/6；md5 无新漂移 |
+| 3 | Sema 换 Context + 身份键 + A15/D1 + 默认值/重复 impl | ✅ | `a33391b` | 2243/2243/0（旧 2207 断言 0 删除，+36）；used 6/6；md5 无新漂移；src/CodeGen diff 空 |
+| 3.5 | 主人裁定落实：限定 where 接口名 + 导入泛型构造器物化 + A15 尽力模式 + hint 英文（另 `79ebe06` 测试链接路径） | ✅ | `432f588` | 2259/2259/0（+16，既有断言 0 改）；used 6/6；md5 pass=4 fail=18 无新漂移；CodeGen 仅 3 文件（①② 所需） |
+| 3.6 | 主人点名：泛型 where-bound 接口方法返回类型推断（`return v.area()`） | ✅ | `555a284` | 2267/2267/0（+8，既有断言 0 改）；used 6/6；md5 pass=4 fail=18 无新漂移；CodeGen diff 空 |
+| 4 | CodeGen 换 summary（过渡派生：CgModuleEnv + GenerateOptions + module_graph 统一驱动） | ✅ | `82316c8` | 2267/2267/0；used 6/6；非注释 exports 命中 0；旧产物字节对照 7 文件 identical（新基线 = 本状态，见 §2） |
+| 5 | 消费新事实 A1–A6/B6–B8 + `#Io{ sync = true }` 函数级 io 同步 | ✅ | `0ab5763` | `aura_tests` 2284/2284/0（2267+17：CodeGenIoSync 9、CodeGenCrossModule 8）；used 6/6；探针 A/B 1–9 通过；`#Io` CLI 单/多文件冒烟通过；非注释 exports 0 |
+| 6 | 删除收口（ModuleExports/旧表/API） | ⏳ | — | — |
+| 7 | CT 统一（可见性/身份/编号/builtin/确定序） | ⏳ | — | — |
+| 8 | `#mod` 限定名 + C2 + D1 收尾 | ⏳ | — | — |
+| 9 | CodeGen 拆分 S1–S2 | ⏳ | — | — |
+| 10 | CodeGen 拆分 S3 | ⏳ | — | — |
+| 11 | S4 + 最终验收 | ⏳ | — | — |
+
+> 注：表中 md5 列为旧基线历史记录；2026-12-18 起旧 md5 基线已由主人删除，按当时 HEAD 状态为基线（批 4 `82316c8`；批 5 后为 `0ab5763`，见 §2）。
+
+## 2. 基线与环境（Lead 实测）
+
+- 构建：`cmake --build build`、`cmake --build test/build`。
+  - 测试驱动的 `buildAndRun` 已于 `79ebe06` 统一链接 `build/runtime/libaura_rt.a`（与 main.cpp 一致）；改 `runtime/` 后只需 `cmake --build build`（root 会重建 runtime）。批 0 的 14 假红根因（旧 `runtime/build/libaura_rt.a`）不再复现。
+- 运行：`PATH` 前置 `/c/msys64/ucrt64/bin`，`TEMP=TMP=D:/you/Aura/scripts/_tmp`，`./test/build/aura_tests.exe`。
+- **md5 基线（2026-12-18 主人裁定更新）**：旧的 md5 产物基线已由主人删除（体积过大；历史 `pass=4 fail=18` 不再作为验收闸门）。**以当前 HEAD 状态为新基线**：现 HEAD `0ab5763`（批 5）；`aura_tests` 2284/2284/0；`used 1..6` 6/6；`example/test.aura` md5 保持 `5f1760a5a360f4139d176434775abddd`。后续批验收 = 既有全量单测不红 + used 6/6 + 新增探针/断言；需要行为 A/B 时用 `git worktree` 在对应基线 HEAD（批 4 为 `82316c8`、批 5 为 `0ab5763`）临时重建旧编译器，不落大体积产物基线。
+- `example/test.aura` md5 `5f1760a5a360f4139d176434775abddd`（禁止改变）。
+- used 1..6：`powershell -ExecutionPolicy Bypass -File scripts/f15_used_regression.ps1` → 6/6（批 4 实测 OK）。
+- 基线记录：`scripts/feature24_baseline.md`（含 2026-12-18 新基线段）；批测试输出：`scripts/_tmp/feature24_batch{0,1,2,3,35,36,4}_tests.txt`（历史 md5 记录仅作历史，旧基线已弃用）。
+
+## 3. 已锁定契约
+
+- 新元数据层（`src/Metadata/`，批 1/2 已建）：
+  - `SymbolKey{modulePath,name}` 唯一身份；`ModuleSummary` 事实（`methodsByReceiver` 静态索引，`finalizeIndexes()` 一次建成；P0-1 `decl`/`ifaceDefaultDecl` 两指针）；`CrossModuleContext`（buildDecls/publish/resolve/resolveTypeName/visible/visibleMethod/cppName/adapterOwner/findImplConflicts/typeId/sourceOf）；`ModuleView` 固定视角；`AuraNames`。
+  - `typeId`：publish 后按 entries 顺序 + types 字典序重建，从 1 起，0=未知。
+  - builder 收尾顺序：填事实 → `finalizeIndexes()` → `CoroAnalysis::run` → 发布（Lead 已接受批 2 偏差）。
+- 批 2 保持旧管线：`ModuleExports`/`importExports`/`extractExports`/`CodeGenImport.exports`/`crossDefaults` 全部保留；main 只对无错模块 buildSummary+publish；summary 在主线程按层任务序构建。
+- 批 3 约定（实施中）：本地键直接 `{modulePath_, name}`（Sema 期间本模块未发布）；内置接口统一 `{"builtin:interfaces", name}`；`recordImplIfaces_` → `map<SymbolKey, vector<ImplRef>>`；`importedMethods_` → `map<SymbolKey, vector<MethodSig>>`；`importedImplKeys_` → `set<SymbolKey>`；`extractExports` 保留并转回旧字符串形状给旧 CodeGen；裁定 ① 文案 `'X' is imported from both 'a' and 'b' in the same scope`；A15 下游 Skipped 每模块一条诊断；重复 impl `duplicate impl of '<iface>' for '<record>'`。
+- 分支/提交：`bug-fix` 串联；每批路径限定提交，不扫主人文件（`AGENTS.md`/`Res.md`/`change.md`/`out.md`/`newIssue.txt`/`issues/bugs/bug-218...md`/staged `gh_issue_sync.py` 重命名）。
+- **批 4 契约（批 5 起消费，必读）**：
+  - CodeGen 唯一事实源 = `xmod` 的 self/dep `ModuleSummary`：`generate(program, GenerateOptions)`（`src/CodeGen/CodeGen.h:237`、`CodeGen.cpp:491`）入口校验 `opts.xmod` 与 self summary（缺则内部错误、返回空 `CompileUnit`）；旧 9 参重载（`CodeGen.h:223`）保留并转 Options，但 `xmod=nullptr` ⇒ 报错（仓库内调用点已全部迁移；批 5/6 删重载）。
+  - `GenerateOptions`（`CodeGen.h:2214`）：`moduleName/imports/nsName/config/sourcePath/metaCollector/xmod` + 过渡字段 `crossDefaults`/`crossModuleParamSemTypes`/`selfPath`（`selfPath` = xmod self 键，空则回落 sourcePath；`crossDefaults`/`crossModuleParamSemTypes` 仍由 main/测试从 summary 构造传入、对应旧表行 20）。批 5 删过渡字段。
+  - `CgModuleEnv`（`src/CodeGen/CgModuleEnv.{h,cpp}`）：查询门面转发 `ModuleView`；`initFromSummary(const ModuleView&, CodeGenerator&)`（`CgModuleEnv.cpp:160`）是旧表 1–19 的**唯一派生点**（清空并重建，键格式沿用旧口径），调用点 `CodeGen.cpp:788`（第一遍注册之后、`pendingMethods_` 之前）；`ioSync_==true` 时 `CodeGen.cpp:795` 用旧 `decideCoro` 固定点重算 `coroutineFunctions_`（仅 `CodeGenConfig` 测试旋钮；生产 ioSync 恒 false，严格用 summary）。
+  - `CgTypes.h` 承接 `MetadataSink`/`NullMetadata`；`CodeGenImport` 删 `exports`（`CodeGen.h:132`）；`collectImportedImpls/ImportedImplAdapters/ImportedFnIfaceParams/ImportedMethodIfaceParams` 已删；`src/CodeGen` 非注释 `exports` 命中 0。
+  - 测试统一驱动：`test/framework/module_graph.h`（`initXmodForModules:31` / `analyzeModuleGraph:80` / `ModuleGraph` / `makeCgImports` / `fillCrossModuleDefaultsFromSummary` / `compileModuleGraph:337` / `generateSingleFile:355`）；`test/framework/test_helpers.h` 的 `compileSource` 走 `generateSingleFile`。
+  - 批 4 偏差/遗留（批 5 必看）：表 6/7 用 `ParamFact::typeAst`+`mapType`（非 `mapSemType`，保裸泛型拼写）；表 9/10 本地部分按 `typeAst` NamedType 旧判据（内置泛型接口 `Iterator`/`Comparable` 的 SemType 是 GenericSemType、`ifaceSpelling` 为空），导入行仍用 `ifaceSpelling`；内置接口方法表仍从 `BuiltinRegistry` 补（builtin 未进 summary，批 7 收敛）；行 19 `importedImplMethodIface_`/`importedImplAdapters_` 保留并派生；行 20 由 Options 传入；`ifaceMethodHasAdapterImpl` 的本地 AST 首分支仍在。
+- 批 3.6 已修 `return v.area()` 泛型 where-bound 接口方法返回类型缺口（原批 3.5 遗留）：
+  - `SemAnalyzer.h` 新增 `currentDeclWhere_`；`checkFunBody`/`checkMethodBody` 用 `ScopedValue<const WhereClause*>` RAII 设置/恢复（闭包体不重置 ⇒ 继承外层，与 CodeGen `DeclWhereScope` 同语义）。
+  - `inferMethodCall` 末尾：接收者未绑定 `GenericSemType`（resolvedName 空、不在 BuiltinRegistry）且 `currentDeclWhere_` 非空 ⇒ 按 `items` 顺序找 `target == T` 的 bound（Impl / Pack 递归），用 `resolveNamedType(b.name)` 找接口方法；接口形参按 `symtab_.lookupGlobal(hitBound->name)->typeParams` + `implArgs` 代入；`checkThrowsContext` + 实参期望推断/`isAssignable` 校验（同接口分支文案）+ record 字面量期望传播 + 返回 clone/代入/`attachWhere`；未命中任何界仍走原兜底（不新增诊断）。
+  - 边界：`inferMethodCallOnVariant`（联合接收者）未接本逻辑；接口方法自由泛型（接口 typeParams 之外的泛型）保持现有行为未扩。
+  - 测试：Sema `WhereBoundMethod*` +7；CodeGen `WhereBoundInterfaceMethodReturnRuns` +1（单独 `--cpp` 须给文件路径）。
+  - 实证：aura_tests 2267/2267/0；used 6/6；md5 pass=4 fail=18；探针 `scripts/_tmp/lead_b36_probe/`。
+- 批 3.5 新约定（后续批次须知）：
+  - `where { T impl lib.Shape }`：Parser `parseBound` 接受 `Identifier(.Identifier)*`（自 impl 与普通 impl 两处）；Sema `isInterfaceName` 走 `resolveTypeKey` 身份；CodeGen 用 `adapterRefIfaceBare` 把 bound 名归一为裸名（`adapterRefNeededIfaces_`/`adapterRefIfaceEmitted_`/`ifaceMethodHasAdapterImpl`/`emitIfaceAdapterRefTrait`/`ExprMethodCall` 调用点）。
+  - 泛型构造器物化：`materializeCtorRecordType`（canonicalName 补 `<...>`）+ `expectedIsCtorRecordInstance`；本地/非别名/别名导入共用；`inferMethodCall` 增 `expected` 形参（仅 import 命名空间 TypeAlias ctor 分支消费）；`let b = Box(7)`（本地/导入无标注）现在生成显式 `Box<int32_t>*`。
+  - A15 = **尽力模式**：只有直接依赖 Failed/Skipped 的模块跳过（一条 `dependency '<x>' failed to analyze`），其它模块照常 Sema；不再全局层短路；任何错误在 Sema 后 return 1 不进 CodeGen。
+  - 导出默认值 hint 英文：`cross-module default values cannot reference names local to the declaring module; pass the argument explicitly at the call site`。
+  - ~~已知既有缺口：泛型 `T` + `where { T impl I }` 的接口方法返回类型不解析~~ → **批 3.6（`555a284`）已修**。
+- 批 3 约定（仍有效）：本地键 `{modulePath_, name}`；内置接口键 `{"builtin:interfaces", name}`；`ImplRef` 在 `SemAnalyzer.h:48`；`Symbol::ctorWhere`；`importExports` 已从 src/test 代码删除；`extractExports` 保留给旧 CodeGen。
+- `scripts/` 为忽略目录（基线/brief/测试输出/worker notes 留档）。
+
+- **批 5 契约（2026-12-18，`0ab5763`）**：
+  - io 同步：`#Io{ sync = true }` 是**函数级**普通 `#type` 元数据（`builtins/io.aurai` 声明 `#type Io #where { fun, method } = { sync: bool = false }`），挂在 `fun`/`method` 声明前。解析器通用放行关键字字段名（`sync` 是 `TokType::Sync`）；`BuiltinRegistry` 克隆保存内置 `.aurai` `#type`（`Io`），`MetaRegistry::find` 在用户无同名 `#type` 时回退；Sema `checkMetaMounts` 以「与内置 Io MetaTypeDecl 同一指针」识别并写 `ioSyncDecls_` → builder 填 `CallableFact::ioSync` → `CoroAnalysis::run(self, program, ctx)` 按函数 fact（去模块级 ioSync 参数）→ CodeGen `IoSyncScope` 在 `genFunDecl`/`genMethodDecl` 按 fact 设置 `ioSync_`（基础 false）；**后续阶段不读挂载表**。`CodeGenConfig::ioSync`/`setConfig`/`SemAnalyzer::ioSync_`/`getIoSync` 已删；`CodeGen.cpp` 的 ioSync/`decideCoro` 固定点整块删除；`DeclGen.cpp` 接口默认方法协程改 `env_.isCoroutineMethod`；`ifaceNameForMethod` 删；`decideCoro` 3 重载保留但无调用点（批 6 删）。
+  - 消费点切换：`importedImplMethodIface_`/`importedImplAdapters_`、`crossDefaults_`/`crossModuleParamSemTypes_` 与 `GenerateOptions` 两字段已删；`CgModuleEnv` 新增 `defaultsOfCtor`/`paramCppTypesOf`/`methodParamCppTypes`/`ctorParamCppTypes`/`funcParamCppTypes`/`ifaceParamsOf`/`methodIfaceParams`/`funcIfaceParams`/`adapterRef`/`implTypeArgsOf`；`adapterRef` 封装 record/iface 解析 + 内置接口键 `builtin:interfaces` + `adapterOwner`/`adapterCppName`（`wantImpl` 拼 `::methodImpl`）；`ModuleSummaryBuilder::resolveTypeKey` 加内置接口回退（Stringer/Comparable/Iterator）。
+  - 测试驱动：`compileSource` 改「先 `initSingleFileXmod`+`setCrossModule` 再 analyze」（Sema modulePath_ 与 xmod self 键 `<single>` 一致）；新增 `generateSingleFileInXmod`、`compileSourceWithMeta`（完整元数据管线，模块键 `<meta-test>`）；`fillCrossModuleDefaultsFromSummary` 删。测试数 2267 → **2284**（+17：`test/codegen/test_codegen_io_sync.cpp` 9、`test_codegen_cross_module_family.cpp` +8；`test_codegen_b6.cpp` 两 ioSync 用例改 `#Io{ sync = true }` 源 + `compileSourceWithMeta`）。
+  - 偏差：`CoroAnalysis.h` 既有未提交 `class SemType`→`struct SemType` 小改随本批一并提交；`src/Metadata/CrossModuleContext.*`/`TypeFacts.cpp` 既有小改仍未提交；`ModuleView.cpp` 仅注释；`IoSyncScope`/`isImportedValueLikeTypeName` 为新增辅助；`ModuleSummaryBuilder` 内置接口键为 A2/A5 必需修正。
+  - 验收（Lead 独立复跑 2026-12-18）：`cmake --build build`/`test/build` no work；`aura_tests` **2284/2284/0** rc=0；`used 1..6` **6/6**；探针记录 `scripts/_tmp/feature24_batch5_probes.txt`（A1–A5/B6/B7 旧错新过、B6 ODR 既有仅产物断言）；Lead 复跑 `io_sync.aura`（输出 sync/async/3）与多文件 p9（输出 A/1）；`src/CodeGen` 非注释 `exports`=0；`example/test.aura` md5 未变。
+
+## 4. 当前未提交/待提交
+
+- 批 4 已提交 `82316c8`（31 文件：新增 `src/CodeGen/CgModuleEnv.h`/`CgModuleEnv.cpp`/`CgTypes.h`、`test/framework/module_graph.h`；改 `src/CodeGen/{CodeGen.h,CodeGen.cpp,DeclEnum.cpp,DeclFun.cpp,DeclGen.cpp,ExprCall.cpp,ExprClosureArgs.cpp,ExprMethodCall.cpp}`、`src/main.cpp`、`test/framework/test_helpers.h`、13 个 codegen 测试驱动、4 个 compile_time 测试驱动）。未夹带 `gh_issue_sync.py` 重命名（仍在 index）。
+- 批 4 复核（2026-12-17 Lead 独立复跑）：`cmake --build build` / `cmake --build test/build` 成功（no work）；`aura_tests.exe` **2267/2267/0**；used 1..6 **6/6**；`src/CodeGen` 非注释 `exports` 命中 **0**（`CodeGenImport`+`exports` 源码 0）；`example/test.aura` md5 未变；旧产物字节对照：`box_local.cpp` md5 一致、`where2` 6 个产物全部 identical（`scripts/_tmp/b4smoke` vs `scripts/_tmp/b35probe`）。
+- GitHub 同步（2026-12-17）：feature 主文件 `status` 由 `implementing` 改为 `in_progress`（原值不在 `gh_issue_sync.py` 的 LIVE 集合，会被直接跳过）；`python gh_issue_sync.py --only feature-24 --apply` 更新 #78 正文与标签（`status:designing` → `status:in_progress`，新建该 label）；并贴进度评论 https://github.com/MagicalMercury/aura/issues/78#issuecomment-7807574422 。`-progress.md` 不被脚本同步（脚本明确跳过），进度摘要通过评论同步。
+- 仍未提交（非批 4/5，勿混入提交）：`CMakeLists.txt`（根：无条件 `enable_testing()` + `add_subdirectory(test)`）、`test/CMakeLists.txt`（覆盖率 AUTO + gtest marker 链接）、`test/framework/test_main.cpp`（gtest 兼容 CLI + TEMP 回落）、未跟踪 `test/framework/gtest_marker.cpp`；3 个既有 `src/Metadata` 小改动（`CrossModuleContext.h/.cpp` `isLocal` 改 static、`TypeFacts.cpp` structured binding；`CoroAnalysis.h` 的 `class→struct SemType` 已随批 5 提交）；主人文件与 staged `gh_issue_sync.py` 重命名；未跟踪的 plan/feature/progress。
+- 批 5 已提交 `0ab5763`（42 文件；含新增 `test/codegen/test_codegen_io_sync.cpp`、`READMEs/02-lexical.md`、`READMEs/17-compile-time.md`、`builtins/io.aurai`；未夹带 `gh_issue_sync.py` 重命名与既有未提交文件）。`CoroAnalysis.h` 中既有 `class SemType`→`struct SemType` 小改随本批提交。
+- 批 3.6 已修 **`return v.area()` 泛型 where-bound 接口方法返回类型缺口**（原批 3.5 遗留）：见 §3 批 3.6 段；实证：aura_tests 2267/2267/0；used 6/6；md5 `pass=4 fail=18`；探针 `scripts/_tmp/lead_b36_probe/`。
+
+## 5. 下一步（按序）
+
+1. **批 4 已完成并提交 `82316c8`；主人指示「先把批4做好就停下来我看看」——批 5 待主人审阅放行后再派发（禁止自行开工）。**
+   - 批 5 实施草稿：`scripts/f24_b5_codegen_facts_draft.md`（2026-12-18 Lead；含 A1–A6/B6–B8 逐项落点、删除清单、测试/探针、三个待主人拍板点：ioSync 与 decideCoro、A4 内置泛型接口回退、selfPath 保留）。拍板后转正式简报再派 `f15-impl`。
+2. **批 5 已完成并提交 `0ab5763`**（`#Io{ sync = true }` 函数级 io 同步 + A1–A6/B6–B8；见 §3 批 5 契约）。下一步批 6（删除收口）待主人放行后再派发；`decideCoro` 3 重载（无调用点）留批 6 删。
+3. 批 6：删除收口（`ModuleExports`/旧表/旧 generate 重载/API）。
+4. 批 7/8：CT 统一 + `#mod`；批 9–11：CodeGen 拆分与最终验收。
+
+## 6. 关键文件索引（行号 2026-12-16/17）
+
+- 元数据：`src/Metadata/{SymbolKey.h,ModuleSummary.h,CrossModuleContext.h/.cpp,ModuleView.h/.cpp,AuraNames.h/.cpp,TypeFacts.h/.cpp,CoroAnalysis.h/.cpp,ModuleSummaryBuilder.h/.cpp}`
+- Sema 入口：`src/Sema/SemAnalyzer.h`（`setCrossModule`/`buildSummary`/`xmod_`/friend）、`SemAnalyzer.cpp:34`（analyze）、`:295-570`（导入导出，批 3 迁移）
+- 批 4：`src/CodeGen/CgModuleEnv.{h,cpp}`（`initFromSummary` :160）、`src/CodeGen/CgTypes.h`、`CodeGen.h:2214`（`GenerateOptions`）、`CodeGen.h:223/237`（generate 重载）、`CodeGen.cpp:469/491/788/795`、`src/main.cpp:288-380`（单文件 xmod/summary/gopts）、`:872-952`（多文件）、`test/framework/module_graph.h`（`:31/:80/:337/:355`）、`test/framework/test_helpers.h:119`（compileSource）
+- 批 5：`builtins/io.aurai`（`#type Io` 声明）、`src/Sema/Checker/MetaMountChecker.cpp:464`（内置 Io 识别 → `ioSyncDecls_`）、`src/Metadata/ModuleSummary.h:61`（`CallableFact::ioSync`）、`src/Metadata/CoroAnalysis.cpp:286`（按函数 ioSync）、`src/CodeGen/CodeGen.h:1461`（`IoSyncScope`）、`src/CodeGen/DeclFun.cpp:69/467`（按声明 fact 设 ioSync_）、`src/CodeGen/CgModuleEnv.{h,cpp}`（`adapterRef` 等新 helper）、`src/CompileTime/MetaRegistry.cpp:40`（内置回退）、`test/codegen/test_codegen_io_sync.cpp`（9 用例）、`test/framework/test_helpers.h:174`（`compileSourceWithMeta`）
+- 批 5 简报：`scripts/f24_b5_codegen_facts_brief.md`；批 5 worker notes：`scripts/f24_b5_worker_notes.md`；批 5 探针记录：`scripts/_tmp/feature24_batch5_probes.txt`（源 `scripts/_tmp/b5probe/`）
+- 批 3.6 简报：`scripts/f24_b36_where_bound_method_return_brief.md`；批 4 简报：`scripts/f24_b4_codegen_summary_brief.md`；批 4 worker notes：`scripts/f24_b4_worker_notes.md`；批 4 独立 md5 记录：`scripts/_tmp/feature24_batch4_md5.txt`；批 3.6 探针：`scripts/_tmp/lead_b36_probe/`；批 3 简报：`scripts/f24_b3_sema_brief.md`；批 1/2 简报：`scripts/f24_b1_metadata_brief.md`、`scripts/f24_b2_summary_brief.md`
+- 批 0 基线：`scripts/feature24_baseline.md`

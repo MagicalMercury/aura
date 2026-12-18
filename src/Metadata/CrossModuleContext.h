@@ -66,7 +66,7 @@ public:
     bool visibleMethod(const std::string& fromPath, const std::string& ownerPath,
                        const SymbolKey& receiver, const std::string& method) const;
     // 直接 import 的 target 路径集合 / 是否为本模块
-    bool isLocal(const std::string& fromPath, const SymbolKey& key) const;
+    static bool isLocal(const std::string& fromPath, const SymbolKey& key);
 
     // 源码名解析：支持 "lib.Pt" / "lib::Pt" / 裸名（泛型实参后缀会被剥掉返回基名的 key）
     struct Resolved {
