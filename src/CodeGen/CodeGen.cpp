@@ -1110,7 +1110,7 @@ CompileUnit CodeGenerator::generate(const Program& program, const GenerateOption
     if (metaMode_ == CodeGenConfig::MetaMode::Inline && metaCollector_) {
         MetaMerger single;
         single.addModule(*metaCollector_);
-        single.finalize();
+        single.finalize(xmod_);   // feature-24 批 7（D5）：typeId 取统一 context（与 CT Type.id() 同源）
         // 🔵 P5-6（M13）：`reflectUsed_` 下传（本模块的 gate；多文件走 main.cpp 的 emitMetaImpl）
         unit.metaImpl = MetaEmit::emitTablesInline(single, reflectUsed_);   // 表定义段（自含 include + thunk 前置声明）
     }

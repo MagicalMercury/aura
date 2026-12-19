@@ -82,6 +82,16 @@ void addFunc(ModuleSummary& s, const std::string& name, bool isPublic = true) {
     s.funcs.emplace(name, std::move(ff));
 }
 
+// feature-24 批 7（D1/D5）：声明级符号（comptime 可见性 / typeId 的数据源）
+DeclSymbol mkDeclSym(const std::string& path, const std::string& name,
+                     DeclKind kind, bool isPublic = true) {
+    DeclSymbol s;
+    s.key = SymbolKey{path, name};
+    s.kind = kind;
+    s.isPublic = isPublic;
+    return s;
+}
+
 } // namespace
 
 // ============================================================
@@ -215,7 +225,8 @@ TEST(MetadataContext, VisibleLocalDirectTransitiveAndAnyPublic) {
 }
 
 // ============================================================
-// visible：comptime 只认 ctFacts 的 pub（与 anyPublic 无关）
+// visible：comptime 只认 DeclSymbol 的 pub（与 anyPublic 无关；feature-24 批 7 / D2：
+//   数据源由旧 ctFacts 改为统一 DeclSymbols / visibleDecls）
 // ============================================================
 TEST(MetadataContext, VisibleComptimeOnlyPublicCtFacts) {
     const std::string aPath = "/mod/a.aura";
@@ -227,7 +238,15 @@ TEST(MetadataContext, VisibleComptimeOnlyPublicCtFacts) {
         {mkImport("", bPath, "b", "aura_mod_b")}));
     entries.push_back(makeEntry(bPath, "b", "aura_mod_b",
         {mkImport("", cPath, "c", "aura_mod_c")}));
+    entries.back().decls = {
+        mkDeclSym(bPath, "cff", DeclKind::CtFun, true),     // 直接 import + pub
+        mkDeclSym(bPath, "ctp", DeclKind::CtType, false),   // 非 pub
+        mkDeclSym(bPath, "ccc", DeclKind::CtConst, true),   // 直接 import + pub
+    };
     entries.push_back(makeEntry(cPath, "c", "aura_mod_c"));
+    entries.back().decls = {
+        mkDeclSym(cPath, "c_cf", DeclKind::CtFun, true),    // pub，但 A 只传递依赖 C
+    };
 
     CrossModuleContext ctx;
     ctx.buildDecls(std::move(entries));
@@ -679,18 +698,28 @@ TEST(MetadataContext, TypeIdDeterministicAndPublishOrderIndependent) {
     const std::string bPath = "/mod/b.aura";
 
     auto buildIds = [&](int mode) {
+        // feature-24 批 7（D5）：typeId 由 entries 序 × DeclSymbol 声明序分配（不再依赖
+        //   summary 的 map 字典序 / publish 顺序）；entries 序 = a 再 b，模块内声明序固定。
         std::vector<ModuleEntry> entries;
         entries.push_back(makeEntry(aPath, "a", "aura_mod_a"));
+        entries[0].decls = {
+            mkDeclSym(aPath, "T1", DeclKind::Type, false),
+            mkDeclSym(aPath, "T2", DeclKind::Type, true),
+        };
         entries.push_back(makeEntry(bPath, "b", "aura_mod_b"));
+        entries[1].decls = {
+            mkDeclSym(bPath, "A", DeclKind::Type, false),
+            mkDeclSym(bPath, "Z", DeclKind::Type, true),
+        };
         CrossModuleContext ctx;
         ctx.buildDecls(std::move(entries));
 
         auto sa = makeSummary(aPath, "a", "aura_mod_a");
         addType(*sa, "T2", true);
-        addType(*sa, "T1", false);   // map 字典序：T1, T2
+        addType(*sa, "T1", false);
         auto sb = makeSummary(bPath, "b", "aura_mod_b");
         addType(*sb, "Z", true);
-        addType(*sb, "A", false);    // map 字典序：A, Z
+        addType(*sb, "A", false);
 
         if (mode == 0) {             // a 再 b
             ctx.publish(std::move(sa));

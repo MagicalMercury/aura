@@ -424,7 +424,7 @@ fun main(io: Io) throws {
 ## 17.6 `#type` 与元数据挂载（Phase 4 已实现）
 
 > ✅ **Phase 4/5a 已落地**：`#type` 会登记（含 `pub` 可见性）、`#where` 做**五界校验**（`throws` / `impl I` / `Self impl I` / `{...}` 集合）、挂载的字段值按声明类型校验；
-> Phase 5b 起，`import reflect` + `reflect.collect("注解名")` 可在**运行期**读出挂载**条目**（`Entry.name()` / `Entry.kind()`）；挂载字段经 `Entry.metadata()` 读（`[Field]`：字段名 + `type()` 恒为 `string`，Phase 8 补齐）——字段**值**暂无运行期读取面（原值文本只在编译期可读）。挂载本身**不改变**被挂载声明的行为（元数据只被 `reflect` 消费）。**特例**：内置元数据 `Io`（声明于 `builtins/io.aurai`，`#where { fun, method }`，字段 `sync: bool = false`）被编译器按函数消费——`#Io{ sync = true }` 只让该 `fun`/`method` 内的 `io.*` 视为非挂起并发射同步版本（函数级，其他函数不受影响；`#Io{}` / `sync = false` 不改变行为）。
+> Phase 5b 起，`import reflect` + `reflect.collect("注解名")` 可在**运行期**读出挂载**条目**（`Entry.name()` / `Entry.kind()`）；挂载字段经 `Entry.metadata()` 读（`[Field]`：字段名 + `type()` 恒为 `string`，Phase 8 补齐）——字段**值**暂无运行期读取面（原值文本只在编译期可读）。挂载本身**不改变**被挂载声明的行为（元数据只被 `reflect` 消费）。**特例**：内置元数据 `Io`（声明于 `builtins/io.aurai`，`#where { fun, method }`，字段 `sync: bool = false`）被编译器按函数消费——`#Io{ sync = true }` 只让该 `fun`/`method` 内的 `io.*` 视为非挂起并发射同步版本（函数级，其他函数不受影响；`#Io{}` / `sync = false` 不改变行为）。`Io` 元数据类型来自内置 `io` 模块，使用 `#Io{...}` 需直接 `import io`。
 
 ### 17.6.1 声明一个元数据类型
 
@@ -539,7 +539,7 @@ fun main(io: Io) {
 ```
 
 - 类型名**非限定**（`Type` / `Field` / `Method` / `Entry` / `Any` / `Config`），与 `Io` / `Path` 同风格；
-- 类型可见性：**同模块优先 → 跨模块 `pub` → 多 `pub` 报歧义**；
+- 类型可见性：**同模块优先 → 跨模块 `pub` → 多 `pub` 报歧义**（跨模块仅限直接 `import` 的模块，import 不透传；`#fun`/`#const` 同口径）；内置接口 `Stringer`/`Comparable`/`Iterator` 全局可见，`Io` 等内置 `io` 模块成员需直接 `import io`；
 - `Any` 是运行期值（不是视图），Phase 8 起承载**四类**：`int` / `bool`（`I64`）、`float`（`F64`）、`string`（`Ptr` + `type == string`）、record / list 等 GC 指针（`Ptr`）；读取面 `as_int()` / `as_float()` / `as_string()` 按 kind 取值，**不做跨 kind 转换 —— 跨 kind 读取抛 `TypeError`**（不静默返回 `0` / 空串；record 指针在 Aura 侧暂只经 `type().kind()` / `type().name()` 判类）；
 - **零成本**：不 `import reflect` 时不发射任何注解表（`kAnnotTable`）。
 

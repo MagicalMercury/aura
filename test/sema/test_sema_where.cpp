@@ -321,9 +321,14 @@ constexpr const char* kComptimeModule = "a.aura";
 bool runComptimeWherePipeline(const std::string& src, DiagnosticEngine& diag) {
     auto prog = parseSource(src, diag);
     if (!prog) return false;
+    // feature-24 批 7（D3）：统一 context（builtin 伪模块 + self decls）+ 索引接线。
+    meta::CrossModuleContext xmod;
+    initCtXmodSingle(xmod, kComptimeModule, *prog);
     ct::DeclIndex index;
-    index.addModule(kComptimeModule, *prog);
     ct::TypeIndex typeIndex;
+    index.setContext(&xmod);
+    typeIndex.setContext(&xmod);
+    index.addModule(kComptimeModule, *prog);
     typeIndex.addModule(kComptimeModule, *prog);
     SemAnalyzer sema(diag);
     sema.setComptimeDeps(&index, &typeIndex, kComptimeModule);

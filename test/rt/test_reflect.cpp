@@ -88,8 +88,8 @@ namespace {
 // 5b 的 Any 只承载 int；这里给 invoke 结果一个可比较的静态类型身份
 const meta::TypeInfo kFakeInt = {
     "int", static_cast<uint32_t>(meta::TypeKindBits::Prim),
-    nullptr, nullptr, 0u, nullptr, 0u, nullptr, 0u, nullptr
-};
+    nullptr, nullptr, 0u, nullptr, 0u, nullptr, 0u, nullptr, 0u
+};   // 11 字段（feature-24 批 7 / D5 末位 index）
 
 // 捕获 TypeError 文案；非 TypeError（或其他异常）⇒ 返回 false
 template <typename F>

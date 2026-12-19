@@ -17,6 +17,8 @@
 #include "Diag/DiagnosticEngine.h"
 #include "Metadata/CrossModuleContext.h"
 #include "Metadata/ModuleView.h"
+#include "Metadata/BuiltinModules.h"   // feature-24 批 7（D4）：builtin 伪模块条目
+#include "Metadata/DeclSymbols.h"      // feature-24 批 7（D1）：ModuleEntry.decls
 
 #include <algorithm>
 #include <map>
@@ -63,10 +65,13 @@ inline void initXmodForModules(Aura::ModuleManager& mgr,
                 }
                 e.imports.push_back(std::move(ie));
             }
+            e.decls = Aura::meta::collectDeclSymbols(e.id, *mod->ast);   // feature-24 批 7（D1）
             e.source = Aura::readFile(mod->sourcePath);
             entries.push_back(std::move(e));
         }
     }
+    // feature-24 批 7（D4）：builtin 伪模块（固定序）排最前。
+    Aura::meta::prependBuiltinModuleEntries(entries);
     xmod.buildDecls(std::move(entries));
 }
 
@@ -324,7 +329,8 @@ inline void initSingleFileXmod(Aura::meta::CrossModuleContext& xmod,
                                const std::string& moduleName,
                                const std::string& nsName,
                                const std::vector<Aura::CodeGenImport>& imports,
-                               const std::string& selfPath) {
+                               const std::string& selfPath,
+                               const Aura::Program* program = nullptr) {
     Aura::meta::ModuleEntry e;
     e.id.path = selfPath;
     e.id.moduleName = moduleName;
@@ -343,8 +349,10 @@ inline void initSingleFileXmod(Aura::meta::CrossModuleContext& xmod,
         }
         e.imports.push_back(std::move(ie));
     }
+    if (program) e.decls = Aura::meta::collectDeclSymbols(e.id, *program);   // feature-24 批 7（D1）
     std::vector<Aura::meta::ModuleEntry> es;
     es.push_back(std::move(e));
+    Aura::meta::prependBuiltinModuleEntries(es);   // feature-24 批 7（D4）
     xmod.buildDecls(std::move(es));
 }
 
@@ -393,7 +401,7 @@ inline Aura::CompileUnit generateSingleFile(
     Aura::MetadataSink metaCollector) {
     Aura::meta::CrossModuleContext xmod;
     const std::string selfPath = singleFileSelfPath(sourcePath);
-    initSingleFileXmod(xmod, moduleName, nsName, imports, selfPath);
+    initSingleFileXmod(xmod, moduleName, nsName, imports, selfPath, &program);
     // 单文件测试只含 builtin import（analyze 无需 xmod 投影）；此处绑定 xmod 以构建 self summary。
     sema.setCrossModule(&xmod, selfPath);
     return generateSingleFileInXmod(sema, program, cg, diag, moduleName, imports, nsName,

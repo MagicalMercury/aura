@@ -7,19 +7,26 @@
 // 职责：登记每个模块的 `#type` 声明（`MetaTypeDecl`），供
 //   `Evaluator::evalMetaConstruct`（编译期构造）与
 //   `EvalPass::collectMounts`（挂载表）按名字解析。
-// 可见性口径与 `DeclIndex` 一致：同模块优先（含私有）→ 跨模块仅 `pub`
-//   → 多个 `pub` ⇒ ambiguous。
+// 可见性（feature-24 批 7 / D2 起）：**唯一实现** = CrossModuleContext::resolveAll
+//   （同模块优先（含私有）→ 直接 import 的 public `#type` / builtin 按 D4；多候选 ⇒ ambiguous）。
+//   feature-24 批 5 的 `auraiMetaType` 回退已删除（由 builtin:io 伪模块取代）。
 // ============================================================
 
 #pragma once
+#include "../Metadata/DeclSymbols.h"
+#include "../Metadata/SymbolKey.h"
+#include <memory>
 #include <string>
 #include <unordered_map>
+#include <unordered_set>
 #include <vector>
 
 namespace Aura {
 struct Program;
 struct MetaTypeDecl;
 } // namespace Aura
+
+namespace Aura::meta { class CrossModuleContext; }
 
 namespace Aura::ct {
 
@@ -35,16 +42,23 @@ public:
     void addModule(const std::string& modulePath, const Program& prog,
                    std::vector<std::string>& errors);
 
-    // 可见性：同模块优先（含私有）→ 跨模块仅 pub → 多 pub ⇒ ambiguous。
+    // feature-24 批 7（D3）：统一可见性/身份上下文（必须接线；未接时 find 一律 nullptr）。
+    void setContext(const meta::CrossModuleContext* ctx);
+
+    // 可见性：同模块优先（含私有）→ 跨模块按统一可见性 → 多候选 ⇒ ambiguous。
     const MetaTypeInfo* find(const std::string& name,
                              const std::string& fromModule,
                              bool* ambiguous = nullptr) const;
+    // 按 key（modulePath + name）精确查找，**不经过可见性**。
+    const MetaTypeInfo* findByKey(const meta::SymbolKey& key) const;
 
 private:
-    std::unordered_map<std::string, std::vector<MetaTypeInfo>> byName_;
-    // feature-24 批 5：内置 `.aurai` 的 `#type`（如 `Io`）回退信息的稳定缓存
-    //   （decl 指针来自 BuiltinRegistry 的进程级克隆；用户同名 `#type` 优先，不回退）。
-    mutable std::unordered_map<std::string, MetaTypeInfo> builtinInfos_;
+    const meta::CrossModuleContext* ctx_ = nullptr;
+    std::vector<std::unique_ptr<MetaTypeInfo>> infos_;
+    std::unordered_map<std::string, std::vector<const MetaTypeInfo*>> byName_;
+    std::unordered_map<const Decl*, const MetaTypeInfo*> byDecl_;
+    // addModule 登记过的声明（同模块重名诊断只看它们；setContext 同步的不参与）
+    std::unordered_set<const Decl*> addRegistered_;
 };
 
 } // namespace Aura::ct

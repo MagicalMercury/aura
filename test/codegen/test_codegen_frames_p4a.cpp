@@ -378,7 +378,7 @@ MultiOut genMulti(const std::string& entryPath, Aura::DiagnosticEngine& diag) {
         if (it == collectors.end() || !it->second) continue;
         merger.addModule(*it->second);
     }
-    merger.finalize();
+    merger.finalize(&xmod);   // feature-24 批 7（D5）：typeId 取统一 context
     out.metaHeader = Aura::MetaEmit::emitMetaHeader(merger);
     out.metaImpl   = Aura::MetaEmit::emitMetaImpl(merger);
     return out;

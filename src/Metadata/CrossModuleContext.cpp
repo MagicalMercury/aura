@@ -15,17 +15,22 @@ void CrossModuleContext::buildDecls(std::vector<ModuleEntry> entries) {
     entries_ = std::move(entries);
     index_.clear();
     for (size_t i = 0; i < entries_.size(); ++i) index_[entries_[i].id.path] = i;
+    // feature-24 批 7（D5）：typeId 单一分配点 —— entries_ 序（builtin 固定序在前 → 用户
+    //   orderedModules 序）× 模块内 program.decls 声明序；覆盖 Type/Enum/Interface/CtType。
     typeIds_.clear();
-}
-
-void CrossModuleContext::rebuildTypeIds() {
-    typeIds_.clear();
-    uint32_t id = 1;
+    typeIdsByKind_.clear();
+    uint32_t nextId = 1;
     for (const auto& e : entries_) {
-        if (!e.summary) continue;
-        for (const auto& [name, tf] : e.summary->types) {
-            (void)tf;
-            typeIds_[e.id.path + "\x1f" + name] = id++;
+        for (const auto& sym : e.decls) {
+            const bool isTypeKind = sym.kind == DeclKind::Type || sym.kind == DeclKind::Enum
+                || sym.kind == DeclKind::Interface || sym.kind == DeclKind::CtType;
+            if (!isTypeKind) continue;
+            const std::string base = e.id.path + "\x1f" + sym.key.name;
+            const std::string byKind =
+                base + "\x1f" + (sym.kind == DeclKind::CtType ? "ct" : "rt");
+            typeIdsByKind_[byKind] = nextId;
+            if (!typeIds_.count(base)) typeIds_[base] = nextId;
+            ++nextId;
         }
     }
 }
@@ -35,7 +40,6 @@ const ModuleSummary* CrossModuleContext::publish(std::unique_ptr<ModuleSummary> 
     const auto it = index_.find(summary->id.path);
     if (it == index_.end()) return nullptr;
     entries_[it->second].summary = std::move(summary);
-    rebuildTypeIds();
     return entries_[it->second].summary.get();
 }
 
@@ -64,31 +68,116 @@ const std::string* CrossModuleContext::sourceOf(const std::string& path) const {
     return e ? &e->source : nullptr;
 }
 
+const std::vector<DeclSymbol>& CrossModuleContext::declsOf(const std::string& path) const {
+    static const std::vector<DeclSymbol> kEmpty;
+    const ModuleEntry* e = entry(path);
+    return e ? e->decls : kEmpty;
+}
+
+const DeclSymbol* CrossModuleContext::findDecl(const std::string& path, const std::string& name,
+                                               std::initializer_list<DeclKind> kinds) const {
+    const std::vector<DeclSymbol>& decls = declsOf(path);
+    for (const auto& sym : decls) {
+        if (sym.key.name != name) continue;
+        for (const DeclKind k : kinds)
+            if (sym.kind == k) return &sym;
+    }
+    return nullptr;
+}
+
 // ============================================================
 // 可见性
 // ============================================================
 
+bool CrossModuleContext::isBuiltinPath(const std::string& path) const {
+    return path == "builtin:interfaces" || path == "builtin:builtin" || path == "builtin:io";
+}
+
+bool CrossModuleContext::builtinAccessible(const std::string& fromPath,
+                                           const std::string& modulePath) const {
+    if (modulePath == "builtin:interfaces" || modulePath == "builtin:builtin") return true;
+    if (modulePath != "builtin:io") return false;
+    if (fromPath == modulePath) return true;
+    const ModuleEntry* from = entry(fromPath);
+    if (!from) return false;
+    for (const auto& e : from->imports)
+        if (e.isBuiltin && e.builtinName == "io") return true;
+    return false;
+}
+
+bool CrossModuleContext::declAccessible(const std::string& fromPath, const ModuleEntry& e,
+                                        const DeclSymbol& sym, bool comptime,
+                                        bool runtimePolicy) const {
+    if (sym.key.modulePath == fromPath) return true;                 // 本模块（含私有）
+    if (isBuiltinPath(sym.key.modulePath))
+        return builtinAccessible(fromPath, sym.key.modulePath);     // D4 builtin 规则
+    const ModuleEntry* from = entry(fromPath);
+    if (!from) return false;
+    bool direct = false;
+    for (const auto& imp : from->imports) {
+        if (!imp.isBuiltin && imp.targetPath == sym.key.modulePath) { direct = true; break; }
+    }
+    if (!direct) return false;                                       // import 不透传
+    if (comptime) return sym.isPublic;                               // # 家族：直接 import + pub
+    if (runtimePolicy) {
+        if (sym.isPublic) return true;
+        const ModuleSummary* m = e.summary.get();
+        return m && !m->anyPublic;                                   // 无 pub 模块整体导出
+    }
+    return sym.isPublic;
+}
+
 bool CrossModuleContext::visible(const std::string& fromPath,
                                  const SymbolKey& key, bool comptime) const {
     if (key.modulePath == fromPath) return true;          // 本模块（含私有）
+    if (comptime) {
+        // D2：comptime 可见性 = 本模块全部 DeclSymbol ∪ 直接 import 的 public DeclSymbol
+        //   （builtin 按 D4 规则；传递依赖不可见）。唯一实现。
+        const ModuleEntry* target = entry(key.modulePath);
+        if (!target) return false;
+        for (const auto& sym : target->decls) {
+            if (sym.key.name != key.name) continue;
+            if (declAccessible(fromPath, *target, sym, true, false)) return true;
+        }
+        return false;
+    }
+    // runtime：保留旧语义（summary 类型/函数导出策略；方法走 visibleMethod）
     const ModuleEntry* from = entry(fromPath);
     if (!from) return false;
     bool directImport = false;
     for (const auto& e : from->imports) {
         if (!e.isBuiltin && e.targetPath == key.modulePath) { directImport = true; break; }
     }
-    if (!directImport) return false;                      // import 不透传（README §12.5）
+    if (!directImport) return false;
     const ModuleSummary* m = summary(key.modulePath);
     if (!m) return false;
-    if (comptime) {
-        const auto it = std::find_if(m->ctFacts.begin(), m->ctFacts.end(),
-                                     [&](const CtFact& c) { return c.name == key.name; });
-        return it != m->ctFacts.end() && it->isPublic;    // # 家族：直接 import + pub
-    }
-    // runtime：类型/函数/构造器按 map 查（O(log n)）；方法不走这里（见 visibleMethod）
     if (const TypeFact* t = m->type(key.name)) return m->isExported(t->isPublic);
     if (const FuncFact* f = m->func(key.name)) return m->isExported(f->isPublic);
     return false;
+}
+
+std::vector<const DeclSymbol*> CrossModuleContext::visibleDecls(
+        const std::string& fromPath, std::initializer_list<DeclKind> kinds, bool comptime) const {
+    std::vector<const DeclSymbol*> out;
+    for (const auto& e : entries_) {
+        for (const auto& sym : e.decls) {
+            bool kindOk = false;
+            for (const DeclKind k : kinds)
+                if (sym.kind == k) { kindOk = true; break; }
+            if (!kindOk) continue;
+            if (declAccessible(fromPath, e, sym, comptime, !comptime)) out.push_back(&sym);
+        }
+    }
+    return out;
+}
+
+std::vector<const DeclSymbol*> CrossModuleContext::resolveAll(
+        const std::string& fromPath, const std::string& name,
+        std::initializer_list<DeclKind> kinds, bool comptime) const {
+    std::vector<const DeclSymbol*> out;
+    for (const DeclSymbol* sym : visibleDecls(fromPath, kinds, comptime))
+        if (sym->key.name == name) out.push_back(sym);
+    return out;
 }
 
 bool CrossModuleContext::visibleMethod(const std::string& fromPath,
@@ -320,6 +409,16 @@ CrossModuleContext::findImplConflicts() const {
 uint32_t CrossModuleContext::typeId(const SymbolKey& key) const {
     const auto it = typeIds_.find(key.modulePath + "\x1f" + key.name);
     return it != typeIds_.end() ? it->second : 0;
+}
+
+uint32_t CrossModuleContext::typeId(const SymbolKey& key, DeclKind kind) const {
+    const std::string base = key.modulePath + "\x1f" + key.name;
+    const std::string byKind =
+        base + "\x1f" + (kind == DeclKind::CtType ? "ct" : "rt");
+    const auto it = typeIdsByKind_.find(byKind);
+    if (it != typeIdsByKind_.end()) return it->second;
+    const auto itBase = typeIds_.find(base);
+    return itBase != typeIds_.end() ? itBase->second : 0;
 }
 
 } // namespace Aura::meta

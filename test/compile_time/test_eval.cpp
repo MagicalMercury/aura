@@ -65,7 +65,11 @@ std::unique_ptr<Program> runEvalPass(const std::string& src,
                                      Aura::ct::EvalPassResult* out) {
     auto prog = parseSource(src, diag);
     if (!prog) return nullptr;
+    // feature-24 批 7（D3）：统一 context（builtin 伪模块 + self decls）+ 索引接线。
+    Aura::meta::CrossModuleContext xmod;
+    initCtXmodSingle(xmod, modulePath, *prog);
     Aura::ct::DeclIndex index;
+    index.setContext(&xmod);
     index.addModule(modulePath, *prog);
     Aura::ct::EvalPass pass(diag, index, modulePath);
     const Aura::ct::EvalPassResult r = pass.run(*prog);
@@ -180,7 +184,11 @@ TEST(CompileTimeDeclIndex, RegistersPlainAndComptimeFun) {
     ASSERT_TRUE(prog != nullptr);
 
     const std::string mod = "a.aura";
+    // feature-24 批 7（D3）：DeclIndex 必须接统一 context（含 builtin 伪模块 + self decls）。
+    Aura::meta::CrossModuleContext xmod;
+    initCtXmodSingle(xmod, mod, *prog);
     Aura::ct::DeclIndex index;
+    index.setContext(&xmod);
     index.addModule(mod, *prog);
 
     const Aura::ct::FunInfo* plain = index.fun("plain", mod);
@@ -210,9 +218,16 @@ TEST(CompileTimeDeclIndex, SameModuleWins) {
 
     const std::string mA = "a.aura";
     const std::string mB = "b.aura";
+    // feature-24 批 7（D2）：跨模块可见 = 直接 import 的 public DeclSymbol ⇒ c 必须 import b。
+    auto cMod = parseOk("import \"b.aura\"\n", diag);
+    ASSERT_TRUE(cMod != nullptr);
+    Aura::meta::CrossModuleContext xmod;
+    initCtXmod(xmod, {{mA, local.get()}, {mB, pubMod.get()}, {"c.aura", cMod.get()}});
     Aura::ct::DeclIndex index;
+    index.setContext(&xmod);
     index.addModule(mA, *local);
     index.addModule(mB, *pubMod);
+    index.addModule("c.aura", *cMod);
 
     bool ambiguous = true;
     const Aura::ct::FunInfo* fromA = index.fun("pick", mA, &ambiguous);
@@ -241,9 +256,16 @@ TEST(CompileTimeDeclIndex, CrossModuleAmbiguous) {
     auto m2 = parseOk("pub #fun dup() -> int { return 2 }\n", diag);
     ASSERT_TRUE(m2 != nullptr);
 
+    // feature-24 批 7（D2）：f 直接 import d、e 两个 pub 同名 `#fun` ⇒ ambiguous。
+    auto fMod = parseOk("import \"d.aura\"\nimport \"e.aura\"\n", diag);
+    ASSERT_TRUE(fMod != nullptr);
+    Aura::meta::CrossModuleContext xmod;
+    initCtXmod(xmod, {{"d.aura", m1.get()}, {"e.aura", m2.get()}, {"f.aura", fMod.get()}});
     Aura::ct::DeclIndex index;
+    index.setContext(&xmod);
     index.addModule("d.aura", *m1);
     index.addModule("e.aura", *m2);
+    index.addModule("f.aura", *fMod);
 
     bool ambiguous = false;
     const Aura::ct::FunInfo* none = index.fun("dup", "f.aura", &ambiguous);
@@ -276,7 +298,11 @@ TEST(CompileTimeDeclIndex, SkipsConstructorAndComptimeMethod) {
     ASSERT_TRUE(prog != nullptr);
 
     const std::string mod = "a.aura";
+    // feature-24 批 7（D3）：DeclIndex 必须接统一 context。
+    Aura::meta::CrossModuleContext xmod;
+    initCtXmodSingle(xmod, mod, *prog);
     Aura::ct::DeclIndex index;
+    index.setContext(&xmod);
     index.addModule(mod, *prog);
 
     // 普通方法可见
@@ -932,10 +958,16 @@ std::unique_ptr<Program> runMetaEvalPass(const std::string& src,
         if (!driver.expandSingleFile(*prog, modulePath, mgr)) return prog;
     }
 
+    // feature-24 批 7（D3）：统一 context（builtin 伪模块 + self decls）+ 索引接线。
+    meta::CrossModuleContext xmod;
+    initCtXmodSingle(xmod, modulePath, *prog);
     ct::DeclIndex index;
-    index.addModule(modulePath, *prog);
-
+    ct::TypeIndex typeIndex;
     ct::MetaRegistry reg;
+    bindCtIndexes(xmod, index, typeIndex, reg);
+    index.addModule(modulePath, *prog);
+    typeIndex.addModule(modulePath, *prog);
+
     ct::MountTable mounts;
     std::vector<std::string> errors;
     reg.addModule(modulePath, *prog, errors);

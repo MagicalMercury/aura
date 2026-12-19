@@ -11,6 +11,7 @@
 #include "../AST/Stmt.h"
 #include "../AST/Type.h"
 #include <cstdint>
+#include <map>
 #include <set>
 #include <string>
 #include <string_view>
@@ -210,8 +211,21 @@ public:
         // 防重复：同一 .aurai 只加载一次
         if (loadedAurai_.count(baseName)) return false;
         loadedAurai_.insert(baseName);
-        doLoadAurai(ast);
+        doLoadAurai(baseName, ast);
         return true;
+    }
+
+    // feature-24 批 7（D4）：按 .aurai 模块名（"io"/"builtin"/"interfaces"）保留原始声明的
+    //   指针序列（按 AST 声明序）。接口与 `#type` 指向 auraiInterfaces_/auraiMetaTypes_ 的
+    //   **同一对象**（MetaMountChecker 的 Io 指针身份契约；Sema 接口身份同源），其余声明
+    //   由本结构持有克隆。
+    struct AuraiModuleDecls {
+        std::vector<const Decl*> ordered;
+        std::vector<std::unique_ptr<Decl>> owned;
+    };
+    const AuraiModuleDecls* auraiModuleDecls(const std::string& moduleName) const {
+        const auto it = auraiModules_.find(moduleName);
+        return it != auraiModules_.end() ? &it->second : nullptr;
     }
 
     // 列出已加载的 .aurai 文件（用于调试）
@@ -257,7 +271,16 @@ public:
     }
 
 private:
-    void doLoadAurai(const Program& ast) {
+    static std::string auraiModuleKey(const std::string& baseName) {
+        const std::string suf = ".aurai";
+        if (baseName.size() > suf.size()
+            && baseName.compare(baseName.size() - suf.size(), suf.size(), suf) == 0)
+            return baseName.substr(0, baseName.size() - suf.size());
+        return baseName;
+    }
+
+    void doLoadAurai(const std::string& baseName, const Program& ast) {
+        AuraiModuleDecls& mod = auraiModules_[auraiModuleKey(baseName)];
         for (auto& d : ast.decls) {
             if (!d) continue;
             // feature-24 批 5：内置 `#type`（编译期声明）——克隆保存后继续跳过
@@ -265,10 +288,19 @@ private:
             if (auto* md = dynamic_cast<const MetaTypeDecl*>(d.get())) {
                 auraiMetaTypes_.emplace_back(
                     static_cast<MetaTypeDecl*>(md->clone().release()));
+                mod.ordered.push_back(auraiMetaTypes_.back().get());   // 同对象（指针身份）
                 continue;
             }
             if (isComptimeDecl(*d)) continue;   // feature-21：编译期声明不进内置注册表
+            // feature-24 批 7（D4）：其余声明克隆一份由本模块持有（`clone()` 返回
+            //   `unique_ptr<ASTNode>` ⇒ 转回 `unique_ptr<Decl>`），并按 AST 声明序进 ordered。
+            auto ownDecl = [&mod](const Decl* d) -> void {
+                std::unique_ptr<Decl> p(static_cast<Decl*>(d->clone().release()));
+                mod.ordered.push_back(p.get());
+                mod.owned.push_back(std::move(p));
+            };
             if (auto* td = dynamic_cast<const TypeDecl*>(d.get())) {
+                ownDecl(td);
                 // .aurai 中的 type Name 是前向声明 — 不覆盖已有类型
                 if (types_.count(td->name)) continue;
                 BuiltinTypeInfo ti;
@@ -279,6 +311,7 @@ private:
                 ti.cppType   = "";
                 types_[td->name] = ti;
             } else if (auto* md = dynamic_cast<const MethodDecl*>(d.get())) {
+                ownDecl(md);
                 BuiltinMethod bm;
                 bm.typeName  = md->receiverType;
                 bm.methodName = md->name;
@@ -292,6 +325,7 @@ private:
                     bm.hasAsync = true;
                 methods_.push_back(std::move(bm));
             } else if (auto* fn = dynamic_cast<const FunDecl*>(d.get())) {
+                ownDecl(fn);
                 BuiltinGlobalFn gf;
                 gf.name   = fn->name;
                 gf.throws = fn->throws;
@@ -309,6 +343,7 @@ private:
                 auraiInterfaces_.push_back(
                     std::unique_ptr<InterfaceDecl>(
                         static_cast<InterfaceDecl*>(i->clone().release())));
+                mod.ordered.push_back(auraiInterfaces_.back().get());   // 同对象（指针身份）
             }
         }
     }
@@ -461,6 +496,8 @@ private:
     std::vector<std::unique_ptr<InterfaceDecl>>      auraiInterfaces_;
     // feature-24 批 5：内置 `.aurai` 的 `#type` 声明（MetaTypeDecl 克隆，按加载序）
     std::vector<std::unique_ptr<MetaTypeDecl>>       auraiMetaTypes_;
+    // feature-24 批 7（D4）：按 .aurai 模块保留声明序列（供 builtin 伪模块 decls/summary）
+    std::map<std::string, AuraiModuleDecls>          auraiModules_;
 
     // ============================================================
     // AuraiLoader 辅助

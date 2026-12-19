@@ -16,7 +16,7 @@
 //   `SymbolInfo{name,file,defLine,kind,owner,params,paramCount,returnType,flags,materialize}` = 10、
 //   `ParamInfo{name,type,is_gc,has_default}` = 4、
 //   `FieldInfo{name,type,offset,is_gc_pointer}` = 4、
-//   `TypeInfo{name,kind,desc,fields,fieldCount,methods,methodCount,typeParams,typeParamCount,auraName}` = 10、
+//   `TypeInfo{name,kind,desc,fields,fieldCount,methods,methodCount,typeParams,typeParamCount,auraName,index}` = 11、
 //   `AnnotEntry{indexKind,index,annotator,fieldNames,fieldValues,fieldCount}` = 6、
 //   `VariantInfo{enumName,name,tag,valueKind,scalar,getter,valueTypeName}` = 7。
 // ============================================================
@@ -32,17 +32,18 @@ namespace aura_rt::meta {
 // ParamInfo.type 只能填 nullptr（违反「禁止降级」）。搬到本 TU 并声明在 meta.h ⇒ 可被
 // 生成表裸名引用（`&kBuiltinInt`），且与 kTypeTable 等表同一 TU，无 ordering 问题。
 //
-// 字段序 = TypeInfo 的 10 字段（meta.h:77-89）；auraName（D11 末位追加）= nullptr
+// 字段序 = TypeInfo 的 11 字段（meta.h:77-92）；auraName（D11）= nullptr，
+// index（feature-24 批 7 / D5 末位追加）= 0u（内置标量无统一 typeId：id 空间只覆盖声明级类型）。
 // —— 裸名匹配对内置标量足够（P2-6 裁定）。
 // ============================================================
 const TypeInfo kBuiltinInt = { "int", static_cast<uint32_t>(TypeKindBits::Prim),
-                               nullptr, nullptr, 0u, nullptr, 0u, nullptr, 0u, nullptr };
+                               nullptr, nullptr, 0u, nullptr, 0u, nullptr, 0u, nullptr, 0u };
 const TypeInfo kBuiltinFloat = { "float", static_cast<uint32_t>(TypeKindBits::Prim),
-                                 nullptr, nullptr, 0u, nullptr, 0u, nullptr, 0u, nullptr };
+                                 nullptr, nullptr, 0u, nullptr, 0u, nullptr, 0u, nullptr, 0u };
 const TypeInfo kBuiltinBool = { "bool", static_cast<uint32_t>(TypeKindBits::Prim),
-                                nullptr, nullptr, 0u, nullptr, 0u, nullptr, 0u, nullptr };
+                                nullptr, nullptr, 0u, nullptr, 0u, nullptr, 0u, nullptr, 0u };
 const TypeInfo kBuiltinString = { "string", static_cast<uint32_t>(TypeKindBits::Str),
-                                  nullptr, nullptr, 0u, nullptr, 0u, nullptr, 0u, nullptr };
+                                  nullptr, nullptr, 0u, nullptr, 0u, nullptr, 0u, nullptr, 0u };
 
 // 生成程序：CodeGen 的强定义同名覆盖（零成本不变）；测试 exe：weak 空表兜底。
 // ⚠️ 每行都写 `extern`：GCC 对 **C++ 命名空间作用域 `const` 变量**按「无 extern ⇒ internal
@@ -57,7 +58,7 @@ AURA_META_WEAK const SymbolInfo kSymbolTable[] = {
 };
 AURA_META_WEAK const uint32_t   kSymbolCount = 0;
 AURA_META_WEAK const TypeInfo   kTypeTable[] = {
-    { nullptr, 0u, nullptr, nullptr, 0u, nullptr, 0u, nullptr, 0u, nullptr }
+    { nullptr, 0u, nullptr, nullptr, 0u, nullptr, 0u, nullptr, 0u, nullptr, 0u }
 };
 AURA_META_WEAK const uint32_t   kTypeCount = 0;
 AURA_META_WEAK const AnnotEntry kAnnotTable[] = { { 0u, 0u, nullptr, nullptr, nullptr, 0u } };
@@ -75,7 +76,7 @@ AURA_META_WEAK const SymbolInfo kMethodTable[] = {
 };
 AURA_META_WEAK const uint32_t   kMethodCount = 0;
 AURA_META_WEAK const TypeInfo   kContainerTypeTable[] = {
-    { nullptr, 0u, nullptr, nullptr, 0u, nullptr, 0u, nullptr, 0u, nullptr }
+    { nullptr, 0u, nullptr, nullptr, 0u, nullptr, 0u, nullptr, 0u, nullptr, 0u }
 };
 AURA_META_WEAK const uint32_t   kContainerTypeCount = 0;
 // feature-21 P8 阶段 3（D3/D5）：enum 变体表的 weak 兜底 —— 生成程序由 CodeGen 发强定义覆盖

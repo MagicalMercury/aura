@@ -41,11 +41,15 @@ bool collectMountsForSrc(const std::string& src, Aura::DiagnosticEngine& diag,
         Aura::CompilationDriver driver(diag);
         if (!driver.expandSingleFile(*program, kMetaModule, mgr)) return false;
     }
+    // feature-24 批 7（D3）：统一 context（builtin 伪模块 + self decls）+ 索引接线。
+    Aura::meta::CrossModuleContext xmod;
+    initCtXmodSingle(xmod, kMetaModule, *program);
     Aura::ct::DeclIndex index;
-    index.addModule(kMetaModule, *program);
     Aura::ct::TypeIndex typeIndex;
-    typeIndex.addModule(kMetaModule, *program);
     Aura::ct::MetaRegistry reg;
+    bindCtIndexes(xmod, index, typeIndex, reg);
+    index.addModule(kMetaModule, *program);
+    typeIndex.addModule(kMetaModule, *program);
     {
         std::vector<std::string> errors;
         reg.addModule(kMetaModule, *program, errors);
@@ -66,6 +70,7 @@ bool collectMountsForSrc(const std::string& src, Aura::DiagnosticEngine& diag,
 TEST(CodeGenIoSync, FunctionLevelIsolation) {
     Aura::DiagnosticEngine diag;
     const std::string src =
+        "import io\n"   // feature-24 批 7（D4）：builtin:io 的 `#type Io` 仅直接 import io 可见
         "#Io{ sync = true }\n"
         "fun quick(io: Io) -> int {\n"
         "    io.println(\"sync\")\n"
@@ -103,6 +108,7 @@ TEST(CodeGenIoSync, FunctionLevelIsolation) {
 TEST(CodeGenIoSync, MethodLevelIsolation) {
     Aura::DiagnosticEngine diag;
     const std::string src =
+        "import io\n"   // feature-24 批 7（D4）
         "type P = { v: int }\n"
         "#Io{ sync = true }\n"
         "fun (self P) log(io: Io) -> int {\n"
@@ -138,6 +144,7 @@ TEST(CodeGenIoSync, SyncFalseAndEmptyKeepAsyncBehavior) {
     {
         Aura::DiagnosticEngine diag;
         const std::string src =
+            "import io\n"   // feature-24 批 7（D4）
             "#Io{ sync = false }\n"
             "fun main(io: Io) {\n"
             "    io.println(\"x\")\n"
@@ -152,6 +159,7 @@ TEST(CodeGenIoSync, SyncFalseAndEmptyKeepAsyncBehavior) {
     {
         Aura::DiagnosticEngine diag;
         const std::string src =
+            "import io\n"   // feature-24 批 7（D4）
             "#Io{}\n"
             "fun main(io: Io) {\n"
             "    io.println(\"x\")\n"
@@ -169,6 +177,7 @@ TEST(CodeGenIoSync, SyncFalseAndEmptyKeepAsyncBehavior) {
 TEST(CodeGenIoSync, MountOnTypeRejectedByWhere) {
     Aura::DiagnosticEngine diag;
     const std::string src =
+        "import io\n"   // feature-24 批 7（D4）
         "#Io{ sync = true }\n"
         "type T = { x: int }\n"
         "fun main() { }\n";
@@ -181,6 +190,7 @@ TEST(CodeGenIoSync, MountOnTypeRejectedByWhere) {
 TEST(CodeGenIoSync, MountOnInterfaceRejectedByWhere) {
     Aura::DiagnosticEngine diag;
     const std::string src =
+        "import io\n"   // feature-24 批 7（D4）
         "#Io{ sync = true }\n"
         "interface I { m() -> int }\n"
         "fun main() { }\n";
@@ -196,6 +206,7 @@ TEST(CodeGenIoSync, MountOnInterfaceRejectedByWhere) {
 TEST(CodeGenIoSync, UnknownFieldRejected) {
     Aura::DiagnosticEngine diag;
     const std::string src =
+        "import io\n"   // feature-24 批 7（D4）
         "#Io{ sync = true, bogus = 1 }\n"
         "fun main(io: Io) { }\n";
     const auto unit = compileSourceWithMeta(src, diag, "main");
@@ -207,6 +218,7 @@ TEST(CodeGenIoSync, UnknownFieldRejected) {
 TEST(CodeGenIoSync, NonBoolFieldRejected) {
     Aura::DiagnosticEngine diag;
     const std::string src =
+        "import io\n"   // feature-24 批 7（D4）
         "#Io{ sync = 1 }\n"
         "fun main(io: Io) { }\n";
     const auto unit = compileSourceWithMeta(src, diag, "main");
@@ -223,6 +235,7 @@ TEST(CodeGenIoSync, MountRecordCarriesSyncFlag) {
         Aura::DiagnosticEngine diag;
         Aura::ct::MountTable mounts;
         const std::string src =
+            "import io\n"   // feature-24 批 7（D4）
             "#Io{ sync = true }\n"
             "fun f(io: Io) { io.println(\"x\") }\n";
         ASSERT_TRUE(collectMountsForSrc(src, diag, mounts));
@@ -238,6 +251,7 @@ TEST(CodeGenIoSync, MountRecordCarriesSyncFlag) {
         Aura::DiagnosticEngine diag;
         Aura::ct::MountTable mounts;
         const std::string src =
+            "import io\n"   // feature-24 批 7（D4）
             "#Io{ sync = false }\n"
             "fun f(io: Io) { io.println(\"x\") }\n";
         ASSERT_TRUE(collectMountsForSrc(src, diag, mounts));

@@ -73,12 +73,16 @@ bool runFromProgram(const std::unique_ptr<Program>& prog, DiagnosticEngine& diag
                     const PipelineOptions& opt = {}) {
     if (!prog) return false;
 
-    ct::DeclIndex index;
-    index.addModule(kModule, *prog);
-    ct::TypeIndex typeIndex;
-    typeIndex.addModule(kModule, *prog);
+    // feature-24 批 7（D3）：统一 context（builtin 伪模块 + self decls），三索引 setContext。
+    meta::CrossModuleContext xmod;
+    initCtXmodSingle(xmod, kModule, *prog);
 
+    ct::DeclIndex index;
+    ct::TypeIndex typeIndex;
     ct::MetaRegistry reg;
+    bindCtIndexes(xmod, index, typeIndex, reg);
+    index.addModule(kModule, *prog);
+    typeIndex.addModule(kModule, *prog);
     ct::MountTable mounts;
     {
         std::vector<std::string> errors;

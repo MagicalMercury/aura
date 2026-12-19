@@ -28,6 +28,7 @@
 #include "CodeGen/MetaEmit.h"      // feature-18 P3：emitMetaHeader / emitMetaImpl
 #include "Module/ModuleManager.h"
 #include "Metadata/CrossModuleContext.h"   // feature-24 批 2（P2-1）：跨模块元数据（影子）
+#include "Metadata/BuiltinModules.h"      // feature-24 批 7（D4）：builtin 伪模块条目
 #include "Metadata/MetadataDiag.h"          // feature-24 批 3（D1）：reportOrigin（重复 impl 诊断）
 #include "Module/CompilationDriver.h"   // feature-21 Phase 2 S5：`#const` 展开驱动
 #include "CompileTime/EvalPass.h"      // feature-21 Phase 3 S5：`#(...)` / `#{...}` 求值回写
@@ -220,21 +221,57 @@ int compileSingleFile(const CliOptions& opts, Aura::DiagnosticEngine& diag) {
         }
     }
 
+    // ---- feature-24 批 7（P4-1）：单文件 xmod 提前到 `#const` 展开之后、CT **之前** ----
+    //   builtin 伪模块（builtin:interfaces / builtin:builtin / builtin:io，固定序在前）+
+    //   self 声明级符号（DeclSymbols）与 imports；CT 索引的可见性/typeId 与 Sema/CodeGen 共用
+    //   同一 context。self path = opts.inputPath（与 CT 索引/挂载表同键）。
+    Aura::meta::CrossModuleContext xmod;
+    {
+        std::vector<Aura::meta::ModuleEntry> entries;
+        Aura::meta::ModuleEntry e;
+        e.id.path = opts.inputPath;
+        e.id.moduleName = moduleName;
+        e.id.nsName = "";
+        e.id.order = 0;
+        for (auto& d : program->decls) {
+            auto* imp = dynamic_cast<Aura::ImportDecl*>(d.get());
+            if (!imp) continue;
+            Aura::meta::ImportEdge ie;
+            ie.alias = imp->alias;
+            ie.isBuiltin = imp->isBuiltin;
+            if (imp->isBuiltin) ie.builtinName = imp->path;
+            else {
+                ie.targetPath = imp->path;
+                ie.moduleName = imp->path;
+            }
+            e.imports.push_back(std::move(ie));
+        }
+        e.decls = Aura::meta::collectDeclSymbols(e.id, *program);
+        e.source = source;
+        entries.push_back(std::move(e));
+        Aura::meta::prependBuiltinModuleEntries(entries);
+        xmod.buildDecls(std::move(entries));
+    }
+
     // ---- feature-21 Phase 5（P5-8a，change.md §10）：类型索引（`#reflect.type(#T)`）----
     // 位置语义：`#const` 展开之后（`#type` 声明在展开后仍在）、EvalPass **之前** ——
     //   Evaluator 按 (name, modulePath) 查条目 id（`Evaluator.cpp:874/:1059`）。
     // modulePath 与下方 `DeclIndex::addModule` / `EvalPass(diag, ctIndex, …)` /
     //   `MetaRegistry::addModule` / `serializeMounts` **同一个字符串** `opts.inputPath`。
     Aura::ct::TypeIndex typeIndex;
+    typeIndex.setContext(&xmod);                 // feature-24 批 7（D3）：统一可见性/typeId
     typeIndex.addModule(opts.inputPath, *program);
     // feature-21 Phase 7（S3）：`DeclIndex` 提到函数级（Sema 的 `by #f` 查询要用；
     // 原先只在下面的求值块内，Sema 阶段已析构）。
     Aura::ct::DeclIndex ctIndex;
+    ctIndex.setContext(&xmod);                   // feature-24 批 7（D3）：统一可见性
+    ctIndex.addModule(opts.inputPath, *program);
 
     // ---- feature-21 Phase 4a §5.2：`#type` 登记 + 挂载表（单文件）----
     // 位置语义：`#const` 展开之后、EvalPass 之前（`evalMetaConstruct` 需要 registry）。
     // `metaReg` / `mounts` 必须活到 Sema 之后（Sema 只读消费挂载表）⇒ 块外持有。
     Aura::ct::MetaRegistry metaReg;
+    metaReg.setContext(&xmod);                   // feature-24 批 7（D3）：统一可见性
     Aura::ct::MountTable mounts;
     {
         std::vector<std::string> metaErrors;
@@ -256,8 +293,6 @@ int compileSingleFile(const CliOptions& opts, Aura::DiagnosticEngine& diag) {
             diag.print(std::cerr);
             return 1;
         };
-        ctIndex.addModule(opts.inputPath, *program);
-
         // A+B：元数据求值 + 挂载表（`#X{...}` 与 `by #f` 谓词）。
         Aura::ct::EvalPass evalA(diag, ctIndex, opts.inputPath);
         evalA.setMetaDeps(&metaReg, &mounts);
@@ -286,35 +321,6 @@ int compileSingleFile(const CliOptions& opts, Aura::DiagnosticEngine& diag) {
                 mgr.loadAuraiFile(imp->path + ".aurai");
             }
         }
-    }
-
-    // feature-24 批 4：单文件也要有 self summary + xmod（CodeGen 从 summary/ModuleView 取数）。
-    //   单文件语义：self path = opts.inputPath；moduleName/nsName 与既有生成一致（nsName 恒空）；
-    //   builtin import 按既有 ImportEdge 填（其它 import 在单文件路径无依赖 summary，按原语义占位）。
-    Aura::meta::CrossModuleContext xmod;
-    {
-        std::vector<Aura::meta::ModuleEntry> entries;
-        Aura::meta::ModuleEntry e;
-        e.id.path = opts.inputPath;
-        e.id.moduleName = moduleName;
-        e.id.nsName = "";
-        e.id.order = 0;
-        for (auto& d : program->decls) {
-            auto* imp = dynamic_cast<Aura::ImportDecl*>(d.get());
-            if (!imp) continue;
-            Aura::meta::ImportEdge ie;
-            ie.alias = imp->alias;
-            ie.isBuiltin = imp->isBuiltin;
-            if (imp->isBuiltin) ie.builtinName = imp->path;
-            else {
-                ie.targetPath = imp->path;
-                ie.moduleName = imp->path;
-            }
-            e.imports.push_back(std::move(ie));
-        }
-        e.source = source;
-        entries.push_back(std::move(e));
-        xmod.buildDecls(std::move(entries));
     }
 
     // 语义分析（尽力模式：Parser 有非致命错误也继续）
@@ -498,104 +504,23 @@ int compileMultiFile(const CliOptions& opts, bool keepIntermediate, Aura::Diagno
         }
     }
 
-    // ---- feature-21 Phase 4a §5.2：`#type` 登记 + 挂载表（多文件两遍）----
-    // 两遍的必要性（plan §4.3）：C 阶段的 `#reflect.collect` 读全局挂载表 —— 若每个模块的
-    // C 紧跟自己的 B，模块 1 的 collect 会早于模块 2 的 B，结果依赖模块顺序。
-    //   第一遍：全模块登记 + A+B（元数据求值 + 挂载表追加）；
-    //   第二遍：全模块 C（普通表达式 / collect，此时全局表完整）。
-    // `metaReg` / `mounts` 必须活到 Sema 之后（Sema 只读消费）⇒ 块外持有。
-    Aura::ct::MetaRegistry metaReg;
-    Aura::ct::MountTable mounts;
-    // ---- feature-21 Phase 5（P5-8a，change.md §10）：类型索引（多文件全局构建）----
-    // 两遍 EvalPass（A+B / C）共用同一索引；必须在任一 `EvalPass` 运行之前填满。
-    // modulePath 与 `DeclIndex` / `MetaRegistry` / `EvalPass` 构造用的 `path` **完全同一字符串**
-    //   （`modules_` 的键 == `mod->sourcePath`，见 `ModuleManager::scanAll:784-798` +
-    //   `parseModule:449`）。
-    Aura::ct::TypeIndex typeIndex;
-    // feature-21 Phase 7（S3）：`DeclIndex` 提到函数级（Sema 的 `by #f` 查询要用；
-    // 原先只在下面的求值块内，Sema 阶段已析构）。
-    Aura::ct::DeclIndex ctIndex;
-    {
-        for (auto& [path, mod] : mgr.modulesInternal())
-            if (!mod.isBuiltin && mod.ast) ctIndex.addModule(path, *mod.ast);
-
-        // P5-8a：类型索引按模块累积（内置模块无用户类型，跳过 —— 与上两行同口径）
-        for (auto& [path, mod] : mgr.modulesInternal())
-            if (!mod.isBuiltin && mod.ast) typeIndex.addModule(path, *mod.ast);
-
-        std::vector<std::string> metaErrors;
-        for (auto& [path, mod] : mgr.modulesInternal()) {
-            if (mod.isBuiltin || !mod.ast) continue;
-            metaReg.addModule(path, *mod.ast, metaErrors);
-        }
-        for (const auto& e : metaErrors) {
-            std::cerr << "error: " << e << "\n";
-            return 1;
-        }
-
-        // 第一遍：A+B（元数据求值 + 挂载表）
-        for (auto& [path, mod] : mgr.modulesInternal()) {
-            if (mod.isBuiltin || !mod.ast) continue;
-            Aura::ct::EvalPass ev(diag, ctIndex, path);
-            ev.setMetaDeps(&metaReg, &mounts);
-            ev.setTypeIndex(&typeIndex);   // P5-8a：同一 `path` 键
-            if (!ev.runMetadata(*mod.ast)) {
-                std::cerr << "Compilation failed with " << diag.errorCount() << " error(s):\n";
-                diag.print(std::cerr);
-                return 1;
-            }
-        }
-        // ---- feature-21 Phase 6（B2）：注解器应用 + 织入（A+B 之后、C 之前）----
-        for (auto& [path, mod] : mgr.modulesInternal()) {
-            if (mod.isBuiltin || !mod.ast) continue;
-            Aura::ct::AnnotatePass ann(diag, ctIndex, path, &metaReg, &mounts, &typeIndex);
-            if (!ann.run(*mod.ast)) {
-                std::cerr << "Compilation failed with " << diag.errorCount() << " error(s):\n";
-                diag.print(std::cerr);
-                return 1;
-            }
-        }
-        // 第二遍：C（普通表达式 / collect）
-        for (auto& [path, mod] : mgr.modulesInternal()) {
-            if (mod.isBuiltin || !mod.ast) continue;
-            Aura::ct::EvalPass ev(diag, ctIndex, path);
-            ev.setMetaDeps(&metaReg, &mounts);
-            ev.setTypeIndex(&typeIndex);   // P5-8a：同一 `path` 键
-            if (!ev.runExpressions(*mod.ast)) {
-                std::cerr << "Compilation failed with " << diag.errorCount() << " error(s):\n";
-                diag.print(std::cerr);
-                return 1;
-            }
-        }
-    }
-
-    // 拓扑分层（基于扫描表，path 分组）——供 Sema/CodeGen 按层调度
-    auto layers = mgr.topologicalLayersOn();
-
-    // ---- feature-18 P3 §3.6(b)（O19）：确定性模块序 + moduleIdx 表 ----
-    //  ⚠️ 此处**只做**「不依赖任何收集」的准备工作（M1：此刻各模块的 generate() 还没跑）。
+    // ---- feature-24 批 7（D6/C1）：拓扑分层 + 确定性模块序提到 CT 之前 ----
+    //  CT 段（索引登记/求值/注解）从批 7 起即需要确定序与统一的 xmod（可见性/typeId）。
     //  · `orderedModules`：层序 × 同层路径字典序 —— 红线②（索引统一分配）的确定性来源，
     //    同时是 `MetaMerger::addModule` 的调用序。
     //  · `moduleIdxOf`：throwSite 的 `moduleIdx`（🔴 O25：此刻即可定，**不依赖收集**；
     //    取值**不看 merger**，与 merger 的序一致是因为两者用**同一个 orderedModules**）。
+    auto layers = mgr.topologicalLayersOn();
     std::vector<std::string> orderedModules = flattenLayersDeterministic(layers);
     std::unordered_map<std::string, uint32_t> moduleIdxOf;   // path → orderedModules 下标
     for (uint32_t i = 0; i < orderedModules.size(); ++i)
         moduleIdxOf[orderedModules[i]] = i;
 
-    // ---- bug-94：per-source-file 身份键（产物名 + thunk 前缀 + 依赖 include 名）----
-    //  默认 = 裸 stem；仅 stem 撞车组改「相对入口目录 slug」⇒ 非撞车工程零变化。
-    std::unordered_map<std::string, std::string> moduleKeyOf =
-        mgr.computeModuleKeys(opts.inputPath);
-    auto moduleKeyOfPath = [&](const std::string& p) -> std::string {
-        auto it = moduleKeyOf.find(p);
-        return it != moduleKeyOf.end() ? it->second : Aura::stemOf(p);
-    };
-
     // ============================================================
-    // feature-24 批 2（P2-1）：跨模块元数据上下文（影子）
-    //   拓扑后按 orderedModules 顺序建 decls（ModuleId/ImportEdge/source）；本批只用于
-    //   「Sema 后构建并发布 ModuleSummary」，不改旧 ModuleExports/CodeGen 管线。
+    // feature-24 批 7（D1/D3/D4）：跨模块元数据上下文（xmod）——
+    //   `driver.run` 之后、CT **之前**按 orderedModules 建 entries（builtin 伪模块固定序在前 +
+    //   用户模块 decls/imports/source）；CT 索引的可见性/typeId 与 Sema/CodeGen 共用同一 context。
+    //   Sema 成功后仍向同一 xmod publish `ModuleSummary`（见下方）。
     // ============================================================
     Aura::meta::CrossModuleContext xmod;
     {
@@ -626,11 +551,107 @@ int compileMultiFile(const CliOptions& opts, bool keepIntermediate, Aura::Diagno
                 }
                 e.imports.push_back(std::move(ie));
             }
+            e.decls = Aura::meta::collectDeclSymbols(e.id, *mod->ast);
             e.source = Aura::readFile(mod->sourcePath);
             entries.push_back(std::move(e));
         }
+        Aura::meta::prependBuiltinModuleEntries(entries);
         xmod.buildDecls(std::move(entries));
     }
+
+    // ---- feature-21 Phase 4a §5.2：`#type` 登记 + 挂载表（多文件两遍）----
+    // 两遍的必要性（plan §4.3）：C 阶段的 `#reflect.collect` 读全局挂载表 —— 若每个模块的
+    // C 紧跟自己的 B，模块 1 的 collect 会早于模块 2 的 B，结果依赖模块顺序。
+    //   第一遍：全模块登记 + A+B（元数据求值 + 挂载表追加）；
+    //   第二遍：全模块 C（普通表达式 / collect，此时全局表完整）。
+    // `metaReg` / `mounts` 必须活到 Sema 之后（Sema 只读消费）⇒ 块外持有。
+    Aura::ct::MetaRegistry metaReg;
+    metaReg.setContext(&xmod);                   // feature-24 批 7（D3）：统一可见性
+    Aura::ct::MountTable mounts;
+    // ---- feature-21 Phase 5（P5-8a，change.md §10）：类型索引（多文件全局构建）----
+    // 两遍 EvalPass（A+B / C）共用同一索引；必须在任一 `EvalPass` 运行之前填满。
+    // modulePath 与 `DeclIndex` / `MetaRegistry` / `EvalPass` 构造用的 `path` **完全同一字符串**
+    //   （`modules_` 的键 == `mod->sourcePath`，见 `ModuleManager::scanAll:784-798` +
+    //   `parseModule:449`）。
+    Aura::ct::TypeIndex typeIndex;
+    typeIndex.setContext(&xmod);                 // feature-24 批 7（D3）：统一可见性/typeId
+    // feature-21 Phase 7（S3）：`DeclIndex` 提到函数级（Sema 的 `by #f` 查询要用；
+    // 原先只在下面的求值块内，Sema 阶段已析构）。
+    Aura::ct::DeclIndex ctIndex;
+    ctIndex.setContext(&xmod);                   // feature-24 批 7（D3）：统一可见性
+    {
+        // feature-24 批 7（D6/C1）：CT 段所有遍历一律按 orderedModules 确定序（原 modulesInternal 无序）。
+        for (const std::string& path : orderedModules) {
+            auto* mod = mgr.moduleAt(path);
+            if (!mod || mod->isBuiltin || !mod->ast) continue;
+            ctIndex.addModule(path, *mod->ast);
+        }
+
+        // P5-8a：类型索引按模块累积（内置模块无用户类型，跳过 —— 与上两行同口径）
+        for (const std::string& path : orderedModules) {
+            auto* mod = mgr.moduleAt(path);
+            if (!mod || mod->isBuiltin || !mod->ast) continue;
+            typeIndex.addModule(path, *mod->ast);
+        }
+
+        std::vector<std::string> metaErrors;
+        for (const std::string& path : orderedModules) {
+            auto* mod = mgr.moduleAt(path);
+            if (!mod || mod->isBuiltin || !mod->ast) continue;
+            metaReg.addModule(path, *mod->ast, metaErrors);
+        }
+        for (const auto& e : metaErrors) {
+            std::cerr << "error: " << e << "\n";
+            return 1;
+        }
+
+        // 第一遍：A+B（元数据求值 + 挂载表）
+        for (const std::string& path : orderedModules) {
+            auto* mod = mgr.moduleAt(path);
+            if (!mod || mod->isBuiltin || !mod->ast) continue;
+            Aura::ct::EvalPass ev(diag, ctIndex, path);
+            ev.setMetaDeps(&metaReg, &mounts);
+            ev.setTypeIndex(&typeIndex);   // P5-8a：同一 `path` 键
+            if (!ev.runMetadata(*mod->ast)) {
+                std::cerr << "Compilation failed with " << diag.errorCount() << " error(s):\n";
+                diag.print(std::cerr);
+                return 1;
+            }
+        }
+        // ---- feature-21 Phase 6（B2）：注解器应用 + 织入（A+B 之后、C 之前）----
+        for (const std::string& path : orderedModules) {
+            auto* mod = mgr.moduleAt(path);
+            if (!mod || mod->isBuiltin || !mod->ast) continue;
+            Aura::ct::AnnotatePass ann(diag, ctIndex, path, &metaReg, &mounts, &typeIndex);
+            if (!ann.run(*mod->ast)) {
+                std::cerr << "Compilation failed with " << diag.errorCount() << " error(s):\n";
+                diag.print(std::cerr);
+                return 1;
+            }
+        }
+        // 第二遍：C（普通表达式 / collect）
+        for (const std::string& path : orderedModules) {
+            auto* mod = mgr.moduleAt(path);
+            if (!mod || mod->isBuiltin || !mod->ast) continue;
+            Aura::ct::EvalPass ev(diag, ctIndex, path);
+            ev.setMetaDeps(&metaReg, &mounts);
+            ev.setTypeIndex(&typeIndex);   // P5-8a：同一 `path` 键
+            if (!ev.runExpressions(*mod->ast)) {
+                std::cerr << "Compilation failed with " << diag.errorCount() << " error(s):\n";
+                diag.print(std::cerr);
+                return 1;
+            }
+        }
+    }
+
+    // ---- bug-94：per-source-file 身份键（产物名 + thunk 前缀 + 依赖 include 名）----
+    //  默认 = 裸 stem；仅 stem 撞车组改「相对入口目录 slug」⇒ 非撞车工程零变化。
+    std::unordered_map<std::string, std::string> moduleKeyOf =
+        mgr.computeModuleKeys(opts.inputPath);
+    auto moduleKeyOfPath = [&](const std::string& p) -> std::string {
+        auto it = moduleKeyOf.find(p);
+        return it != moduleKeyOf.end() ? it->second : Aura::stemOf(p);
+    };
 
     // ============================================================
     // 🔵 feature-21 Phase 5（P5-6，change.md §10）：运行期注解表 gate（多文件口径）
@@ -999,7 +1020,7 @@ int compileMultiFile(const CliOptions& opts, bool keepIntermediate, Aura::Diagno
             if (it == cgResults.end() || !it->second.meta) continue;   // 内置模块 / 无 collector
             merger.addModule(*it->second.meta);
         }
-        merger.finalize();                                  // 一次性写回 index + 建映射（单线程，无锁）
+        merger.finalize(&xmod);   // 一次性写回 index（= xmod.typeId）+ 建映射（单线程，无锁）
 
         const std::string metaHdrPath = outDir + "/aura.meta.h";
         const std::string metaCppPath = outDir + "/aura.meta.cpp";

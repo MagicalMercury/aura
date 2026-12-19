@@ -1,7 +1,9 @@
 #pragma once
 #include "ModuleSummary.h"
 #include "SymbolKey.h"
+#include "DeclSymbols.h"
 #include <cctype>
+#include <initializer_list>
 #include <memory>
 #include <optional>
 #include <string>
@@ -35,6 +37,9 @@ struct ImportEdge {
 struct ModuleEntry {
     ModuleId id;
     std::vector<ImportEdge> imports;   // 源码声明序（同 target 可多次）
+    // feature-24 批 7（D1）：声明级符号（CT 可见性 / typeId 用；无 Sema 也能建立）。
+    //   由 main / CompilationDriver 临时视图 / 测试 helper 在 buildDecls 前填好。
+    std::vector<DeclSymbol> decls;
     std::unique_ptr<ModuleSummary> summary;  // Sema 成功后由主线程 publish；之前为空
     // P2-5（D1 诊断）：driver 在 buildDecls 时填入的源码文本（绝对路径文件的原文）。
     //   reportOrigin（§4.3）据此给 Diagnostic 快照 sourceLine；由 ModuleManager/读文件一次性取得。
@@ -54,12 +59,25 @@ public:
     const ModuleEntry* entry(const std::string& path) const;
     const ModuleSummary* summary(const std::string& path) const;
     const std::vector<ImportEdge>& importsOf(const std::string& path) const;
+    const std::vector<DeclSymbol>& declsOf(const std::string& path) const;
+    // 精确声明查找（不看可见性；无匹配返回 nullptr）。
+    const DeclSymbol* findDecl(const std::string& path, const std::string& name,
+                               std::initializer_list<DeclKind> kinds) const;
 
     // 可见性：唯一实现。runtime = 本模块全部 ∪ 直接 import 的「导出符号」
-    //（导出策略 = !anyPublic || isPublic）；comptime = 本模块全部 ∪ 直接 import 的 pub。
-    //   覆盖：类型 / 函数 / 构造器 / 编译期符号（key.name = 本地名）。
+    //（导出策略 = !anyPublic || isPublic）；comptime = 本模块全部 ∪ 直接 import 的 public
+    //   DeclSymbol（传递依赖不可见；builtin 按 D4：interfaces/builtin 恒可见，io 需直接 import io）。
     bool visible(const std::string& fromPath, const SymbolKey& key,
                  bool comptime = false) const;
+    // feature-24 批 7（D2）：按 kind 过滤的可见声明集合（entries_ 序 × 模块内声明序）。
+    std::vector<const DeclSymbol*> visibleDecls(
+        const std::string& fromPath,
+        std::initializer_list<DeclKind> kinds,
+        bool comptime = true) const;
+    // 同名可见声明全集（确定性序：builtin 固定序 → 用户 orderedModules 序 → 声明序）。
+    std::vector<const DeclSymbol*> resolveAll(
+        const std::string& fromPath, const std::string& name,
+        std::initializer_list<DeclKind> kinds, bool comptime = true) const;
     // 方法可见性：ownerPath = 声明方法的模块；方法经 methodsByReceiver 索引定位，
     //   不扫全 methods 表（P1-8）。扩展方法（receiver 是导入类型）按 ImplFact 出口
     //   （裁定 ③：只允许 impl 形态；isExported(implIface 存在 & sig.isPublic)）。
@@ -102,14 +120,20 @@ public:
     // 诊断源码文本（P2-5）：entry(path)->source；空 ⇒ 诊断只输出 file:line:col
     const std::string* sourceOf(const std::string& path) const;
 
-    // 统一 typeId（P4；声明级构建时按确定序一次分配）
+    // 统一 typeId（P4；声明级构建时按确定序一次分配）：1 起连续，0 = 未知。
+    //   `key` 仅 path+name：同名普通类型与 #type 并存时返回声明序首个；精确取用带 kind 重载。
     uint32_t typeId(const SymbolKey& key) const;
+    uint32_t typeId(const SymbolKey& key, DeclKind kind) const;
 
 private:
-    void rebuildTypeIds();
+    bool isBuiltinPath(const std::string& path) const;
+    bool builtinAccessible(const std::string& fromPath, const std::string& modulePath) const;
+    bool declAccessible(const std::string& fromPath, const ModuleEntry& e,
+                        const DeclSymbol& sym, bool comptime, bool runtimePolicy) const;
     std::vector<ModuleEntry> entries_;
     std::unordered_map<std::string, size_t> index_;
     std::unordered_map<std::string, uint32_t> typeIds_;
+    std::unordered_map<std::string, uint32_t> typeIdsByKind_;
 };
 
 } // namespace Aura::meta

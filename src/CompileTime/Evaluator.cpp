@@ -17,6 +17,7 @@
 // feature-21 Phase 5c（§2.1/N5/F6）：哨兵前缀的统一处理（stripMeta / reflectViewTypeName）。
 #include "CompileTime/Sentinel.h"
 #include "TypeIndex.h"
+#include "../Metadata/BuiltinModules.h"   // feature-24 批 7（D4）：builtin 伪模块路径判定
 
 // feature-21 Phase 4b §4.4：`declKindName`/`declQualifiedName` 要读四类声明
 // 的完整定义（`MountTable.h` 只有 `Decl` 前置声明）⇒ 显式补 include。
@@ -933,6 +934,11 @@ Task<Value> Evaluator::evalCall(const CallExpr& call, Env& env, bool comptime) {
     bool ambiguous = false;
     const FunInfo* fi = index_.fun(id->name, modulePath_, &ambiguous);
     if (ambiguous) fail(call, "ambiguous public '#fun' '" + id->name + "'");
+    // feature-24 批 7（D4）：builtin 伪模块的函数声明（builtin.aurai 的 C++ 桥接声明，
+    //   无 body）不是 CT 可求值体 —— 仍由 CT 内建实现（callBuiltin）处理，保持既有语言语义
+    //   （如 `str(...)`）；不能落到 callFun 的 `has no body` 失败。
+    if (fi && fi->decl && !fi->decl->body && meta::isBuiltinModulePath(fi->modulePath))
+        co_return co_await callBuiltin(id->name, call, env);
     if (fi) {
         if (!comptime && fi->isComptime)
             fail(call, "'#fun' must be called with '#'");
@@ -958,7 +964,9 @@ Task<Value> Evaluator::evalMetaCall(const MetaCallExpr& call, Env& env) {
     bool ambiguous = false;
     const FunInfo* fi = index_.fun(r->name, modulePath_, &ambiguous);
     if (ambiguous) fail(call, "ambiguous public '#fun' '" + r->name + "'");
-    if (!fi) fail(call, "undefined compile-time function '#" + r->name + "'");
+    // builtin 伪模块的 C++ 桥接声明无 body（不是 `#fun`）⇒ 按未定义 `#fun` 报（旧文案）。
+    if (!fi || (fi->decl && !fi->decl->body && meta::isBuiltinModulePath(fi->modulePath)))
+        fail(call, "undefined compile-time function '#" + r->name + "'");
     std::vector<Value> args;
     for (const auto& a : call.args) args.push_back(co_await evalExpr(*a, env));
     std::vector<std::string> explicitTypes;

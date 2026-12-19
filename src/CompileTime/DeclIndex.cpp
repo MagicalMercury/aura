@@ -12,9 +12,13 @@
 //   TupleTypeExpr { elementTypes }
 //   EnumTypeExpr  { bindingTypes }
 // 与 Sema 侧 `forEachGenericRef`（DeclChecker.cpp:59-78）的覆盖面保持一致。
+//
+// feature-24 批 7（D2/D3）：可见性收口 —— 旧「扫 funs_/methods_ 按 isPublic 判跨模块」的
+//   循环已删除，统一走 CrossModuleContext::visibleDecls/resolveAll（唯一实现）。
 // ============================================================
 
 #include "DeclIndex.h"
+#include "../Metadata/CrossModuleContext.h"
 
 #include <algorithm>
 #include <set>
@@ -96,22 +100,64 @@ std::vector<std::string> typeParamsOf(const MethodDecl& m) {
 
 } // namespace
 
+void DeclIndex::registerFun(const std::string& modulePath, const FunDecl* f) {
+    if (!f) return;
+    if (funByDecl_.count(f)) return;
+    auto info = std::make_unique<FunInfo>(FunInfo{
+        .decl = f, .typeParams = typeParamsOf(*f), .isComptime = f->isComptime,
+        .modulePath = modulePath, .isPublic = f->isPublic});
+    funByDecl_[f] = info.get();
+    funs_.push_back(std::move(info));
+}
+
+void DeclIndex::registerMethod(const std::string& modulePath, const MethodDecl* m) {
+    if (!m) return;
+    if (m->isConstructor) return;   // 构造器不进索引（既有口径）
+    if (methodByDecl_.count(m)) return;
+    auto info = std::make_unique<MethodInfo>(MethodInfo{
+        .decl = m, .typeParams = typeParamsOf(*m),
+        .modulePath = modulePath, .isPublic = m->isPublic,
+        .isComptime = isComptimeMethod(*m)});
+    methodByDecl_[m] = info.get();
+    methods_.push_back(std::move(info));
+}
+
 void DeclIndex::addModule(const std::string& modulePath, const Program& program) {
     for (const auto& d : program.decls) {
         if (!d) continue;
         if (auto* f = dynamic_cast<const FunDecl*>(d.get())) {
-            funs_.push_back(FunInfo{.decl = f, .typeParams = typeParamsOf(*f), .isComptime = f->isComptime,
-                                    .modulePath = modulePath, .isPublic = f->isPublic});
+            registerFun(modulePath, f);
             continue;
         }
         if (auto* m = dynamic_cast<const MethodDecl*>(d.get())) {
-            // feature-21 P8（F17）：`#X` 接收者的编译期方法**进索引**（不再 continue ⇒ 永不入索引）；
-            //   构造器仍排除（其物化形态与编译期调用无关）。
-            if (m->isConstructor) continue;
-            methods_.push_back(MethodInfo{.decl = m, .typeParams = typeParamsOf(*m),
-                                          .modulePath = modulePath, .isPublic = m->isPublic,
-                                          .isComptime = isComptimeMethod(*m)});
+            // feature-21 P8（F17）：`#X` 接收者的编译期方法**进索引**；构造器仍排除。
+            registerMethod(modulePath, m);
             continue;
+        }
+    }
+}
+
+void DeclIndex::setContext(const meta::CrossModuleContext* ctx) {
+    ctx_ = ctx;
+    if (!ctx_) return;
+    // 同步 xmod 全量声明级符号（含 builtin 伪模块）到本索引存储（按 decl 指针去重）。
+    for (const meta::ModuleEntry& e : ctx_->entries()) {
+        for (const meta::DeclSymbol& sym : e.decls) {
+            if (!sym.decl) continue;
+            switch (sym.kind) {
+                case meta::DeclKind::Fun:
+                case meta::DeclKind::CtFun:
+                    if (auto* f = dynamic_cast<const FunDecl*>(sym.decl))
+                        registerFun(sym.key.modulePath, f);
+                    break;
+                case meta::DeclKind::Method:
+                case meta::DeclKind::CtMethod:
+                    if (auto* m = dynamic_cast<const MethodDecl*>(sym.decl))
+                        registerMethod(sym.key.modulePath, m);
+                    break;
+                default:
+                    break;
+            }
         }
     }
 }
@@ -120,21 +166,31 @@ const FunInfo* DeclIndex::fun(const std::string& name,
                               const std::string& currentModule,
                               bool* ambiguous) const {
     if (ambiguous) *ambiguous = false;
-    const FunInfo* pub = nullptr;
-    int pubCount = 0;
-    for (const auto& f : funs_) {
-        if (!f.decl || f.decl->name != name) continue;
-        if (f.modulePath == currentModule) return &f;   // 同模块优先（含私有）
-        if (f.isPublic) {
-            if (!pub) pub = &f;
-            ++pubCount;
+    if (!ctx_) return nullptr;   // 未接统一 context：不退回旧扫描（D3）
+    const std::vector<const meta::DeclSymbol*> syms = ctx_->resolveAll(
+        currentModule, name, {meta::DeclKind::Fun, meta::DeclKind::CtFun}, true);
+    const FunInfo* local = nullptr;
+    const FunInfo* ext = nullptr;
+    std::string extModule;
+    bool multi = false;
+    for (const meta::DeclSymbol* s : syms) {
+        const auto it = funByDecl_.find(s->decl);
+        if (it == funByDecl_.end()) continue;
+        if (s->key.modulePath == currentModule) {
+            if (!local) local = it->second;         // 同模块优先（含私有）
+        } else if (!ext) {
+            ext = it->second;
+            extModule = s->key.modulePath;
+        } else if (s->key.modulePath != extModule) {
+            multi = true;   // 歧义 = 跨模块多个公开同名；同模块多个重载不算
         }
     }
-    if (pubCount > 1) {
+    if (local) return local;
+    if (multi) {
         if (ambiguous) *ambiguous = true;
         return nullptr;
     }
-    return pub;
+    return ext;
 }
 
 const MethodInfo* DeclIndex::method(const std::string& receiverType,
@@ -142,40 +198,71 @@ const MethodInfo* DeclIndex::method(const std::string& receiverType,
                                     const std::string& currentModule,
                                     bool* ambiguous) const {
     if (ambiguous) *ambiguous = false;
-    const MethodInfo* pub = nullptr;
-    int pubCount = 0;
+    if (!ctx_) return nullptr;
     const std::string base = normalizeReceiverKey(baseTypeName(receiverType));
-    for (const auto& m : methods_) {
-        if (!m.decl || m.decl->name != name) continue;
-        if (normalizeReceiverKey(baseTypeName(m.decl->receiverType)) != base) continue;
-        // 编译期方法只对 `#X` 接收者的调用可见；运行期方法只对具名类型可见。
-        // （同模块优先/跨模块 pub 的既有规则不变）
-        if (m.modulePath == currentModule) return &m;
-        if (m.isPublic) {
-            if (!pub) pub = &m;
-            ++pubCount;
+    const std::vector<const meta::DeclSymbol*> syms = ctx_->visibleDecls(
+        currentModule, {meta::DeclKind::Method, meta::DeclKind::CtMethod}, true);
+    const MethodInfo* local = nullptr;
+    const MethodInfo* ext = nullptr;
+    std::string extModule;
+    bool multi = false;
+    for (const meta::DeclSymbol* s : syms) {
+        const auto it = methodByDecl_.find(s->decl);
+        if (it == methodByDecl_.end()) continue;
+        const MethodInfo* m = it->second;
+        if (!m->decl || m->decl->name != name) continue;
+        if (normalizeReceiverKey(baseTypeName(m->decl->receiverType)) != base) continue;
+        if (m->modulePath == currentModule) {
+            if (!local) local = m;
+        } else if (!ext) {
+            ext = m;
+            extModule = m->modulePath;
+        } else if (m->modulePath != extModule) {
+            multi = true;   // 歧义 = 跨模块多个公开同名；同模块多个重载不算
         }
     }
-    if (pubCount > 1) {
+    if (local) return local;
+    if (multi) {
         if (ambiguous) *ambiguous = true;
         return nullptr;
     }
-    return pub;
+    return ext;
 }
 
 std::vector<const MethodInfo*> DeclIndex::methodsOf(const std::string& receiverType,
                                                     const std::string& currentModule) const {
     std::vector<const MethodInfo*> out;
+    if (!ctx_) return out;
     std::set<std::string> seen;
     const std::string base = baseTypeName(receiverType);
-    for (const auto& m : methods_) {
-        if (!m.decl) continue;
-        if (baseTypeName(m.decl->receiverType) != base) continue;
-        if (m.modulePath != currentModule && !m.isPublic) continue;
-        if (!seen.insert(m.decl->name).second) continue;   // 同名去重（本仓无重载）
-        out.push_back(&m);
+    const std::vector<const meta::DeclSymbol*> syms = ctx_->visibleDecls(
+        currentModule, {meta::DeclKind::Method, meta::DeclKind::CtMethod}, true);
+    for (const meta::DeclSymbol* s : syms) {
+        const auto it = methodByDecl_.find(s->decl);
+        if (it == methodByDecl_.end()) continue;
+        const MethodInfo* m = it->second;
+        if (!m->decl) continue;
+        if (baseTypeName(m->decl->receiverType) != base) continue;
+        if (!seen.insert(m->decl->name).second) continue;   // 同名去重（本仓无重载）
+        out.push_back(m);
     }
     return out;
+}
+
+const FunInfo* DeclIndex::findByKey(const meta::SymbolKey& key) const {
+    for (const auto& f : funs_) {
+        if (!f->decl) continue;
+        if (f->modulePath == key.modulePath && f->decl->name == key.name) return f.get();
+    }
+    return nullptr;
+}
+
+const MethodInfo* DeclIndex::findMethodByKey(const meta::SymbolKey& key) const {
+    for (const auto& m : methods_) {
+        if (!m->decl) continue;
+        if (m->modulePath == key.modulePath && m->decl->name == key.name) return m.get();
+    }
+    return nullptr;
 }
 
 } // namespace Aura::ct

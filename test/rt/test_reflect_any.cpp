@@ -10,7 +10,7 @@
 //   · `kTypeTable` 的强定义由 test/rt/test_reflect_enum.cpp 提供；
 //     `kSymbolTable` / `kAnnotTable` 由 test/rt/test_reflect.cpp 提供 —— **本文件不得重复定义**
 //     （`aura_tests` 总入口把全部 rt object 链进同一 exe）。
-//   · `TypeInfo` 阶段 3 起是 **10 字段**（末位 `auraName`，D11）。
+//   · `TypeInfo` feature-24 批 7（D5）起是 **11 字段**（末位 `index` = 统一 typeId）。
 // ============================================================
 #include "builtin/reflect.h"
 #include "builtin/error.h"
@@ -29,7 +29,7 @@ namespace aura_rt::meta {
 // T18：一条 bit11（Fun）的容器条目 = callable 的生产者
 const TypeInfo kContainerTypeTable[] = {
     { "fun(int) -> int", static_cast<uint32_t>(TypeKindBits::Fun),
-      nullptr, nullptr, 0u, nullptr, 0u, nullptr, 0u, nullptr },
+      nullptr, nullptr, 0u, nullptr, 0u, nullptr, 0u, nullptr, 0u },
 };
 const uint32_t kContainerTypeCount = 1;
 

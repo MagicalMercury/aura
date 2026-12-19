@@ -66,11 +66,17 @@ bool runMetaPipeline(const std::string& src, DiagnosticEngine& diag) {
         if (!driver.expandSingleFile(*prog, kModule, mgr)) return false;
     }
 
+    // feature-24 批 7（D3）：统一 context（builtin 伪模块 + self decls），三索引 setContext。
+    meta::CrossModuleContext xmod;
+    initCtXmodSingle(xmod, kModule, *prog);
+
     // feature-21 Phase 4a §3.1：DeclIndex + MetaRegistry（同模块路径）
     ct::DeclIndex index;
-    index.addModule(kModule, *prog);
-
+    ct::TypeIndex typeIndex;
     ct::MetaRegistry reg;
+    bindCtIndexes(xmod, index, typeIndex, reg);
+    index.addModule(kModule, *prog);
+    typeIndex.addModule(kModule, *prog);
     ct::MountTable mounts;
     {
         std::vector<std::string> errors;

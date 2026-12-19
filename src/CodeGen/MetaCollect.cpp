@@ -10,6 +10,7 @@
 #include "../CompileTime/MountTable.h"    // feature-21 P5-6：MountRecord / MountField
 #include "../CompileTime/Sentinel.h"      // feature-21 P5c（N5）：ct::stripMeta / ct::literalText
 #include "../CompileTime/Value.h"         // feature-21 P5-6：ct::Value（literalText）
+#include "../Metadata/CrossModuleContext.h" // feature-24 批 7（D5）：finalize 的 typeId 来源
 
 #include <string>
 #include <utility>
@@ -46,6 +47,7 @@ void MetaCollector::collectType(MetaTypeRec rec) {
     // ⚠️ 实测差异（见实施批回报 §6）：change.md §3.2 的 `MetaTypeRec` **没有**「本模块序号」
     //    字段（只有全局 `index`）⇒ 本模块次序号**无落点可写**；类型在表内的次序由 `types_`
     //    的追加次序隐含（与 `MetaMerger` 的 allTypes 次序 = addModule 序一致）。
+    rec.moduleKey = moduleKey_;   // feature-24 批 7（D5）：typeId 的身份键（模块 path）
     ++seqType_;
     types_.push_back(std::move(rec));
 }
@@ -191,24 +193,31 @@ void MetaMerger::addModule(const MetaCollector& mc) {
     for (const EnumVariantRec& rec : mc.enumVariants()) enumVariants_.push_back(rec);
 }
 
-void MetaMerger::finalize() {
+void MetaMerger::finalize(const meta::CrossModuleContext* xmod) {
     // 合并完成后一次性写回全局 index + 建「限定名 → index」映射（单线程，无竞争）。
     // 幂等：重复调用结果一致（同一输入连续生成两次 ⇒ 表文本逐字节一致，§5 验证步 6）。
     symbolIndexOf_.clear();
     nextSymbolIndex_ = 0;
-    nextTypeIndex_   = 0;
     for (MetaSymbolRec& rec : symbols_) {
         rec.index = nextSymbolIndex_++;
         symbolIndexOf_[rec.name] = rec.index;
     }
+    // feature-24 批 7（D5）：`MetaTypeRec.index` = 统一 typeId（xmod.typeId；1 起连续，0 = 未知），
+    //   与 CT `Type.id()` / 运行期 `TypeInfo.index` 同源；`typeIndexOf_` 仍是「名 → kTypeTable 行号」
+    //   （MetaEmit 发 `&kTypeTable[row]` 用；行下标 ≠ typeId）。无 xmod（旧单测直调）时 index = 0。
     typeIndexOf_.clear();
-    for (MetaTypeRec& rec : types_) {
-        rec.index = nextTypeIndex_++;
+    for (std::size_t i = 0; i < types_.size(); ++i) {
+        MetaTypeRec& rec = types_[i];
+        const uint32_t row = static_cast<uint32_t>(i);
+        meta::DeclKind dk = meta::DeclKind::Type;
+        if (rec.kind & (1u << 10))      dk = meta::DeclKind::CtType;   // TypeKindBits::CompileTime
+        else if (rec.kind & (1u << 9))  dk = meta::DeclKind::Enum;     // TypeKindBits::Enum
+        rec.index = xmod ? xmod->typeId(meta::SymbolKey{rec.moduleKey, rec.name}, dk) : 0u;
         // 三个键都登记：裸名（既有向后兼容）/ C++ 限定名（ns::Name，渲染 offsetof 与 owner 用）
         // / Aura 限定名（阶段 3 的 typeByName 两级匹配用）。
-        typeIndexOf_[rec.name] = rec.index;
-        if (!rec.nsName.empty()) typeIndexOf_[rec.nsName + "::" + rec.name] = rec.index;
-        if (!rec.auraQualifiedName.empty()) typeIndexOf_[rec.auraQualifiedName] = rec.index;
+        typeIndexOf_[rec.name] = row;
+        if (!rec.nsName.empty()) typeIndexOf_[rec.nsName + "::" + rec.name] = row;
+        if (!rec.auraQualifiedName.empty()) typeIndexOf_[rec.auraQualifiedName] = row;
     }
 
     // ---- feature-21 P8（B1）：三张子表的段偏移（前缀和）----

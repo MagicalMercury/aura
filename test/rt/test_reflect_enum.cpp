@@ -8,8 +8,10 @@
 //    `runtime/builtin/reflect_tables.cpp` 的 weak 默认空表 ⇒ 测试 exe 里读得到 "Color" 行）。
 //    ⚠️ `kSymbolTable` / `kAnnotTable` 的强定义由 `test/rt/test_reflect.cpp` 提供，
 //    本文件**不得**重复定义（`aura_tests` 总入口把两类 object 链进同一 exe ⇒ 重定义）。
-//    ⚠️ `TypeInfo` 阶段 3 起是 **10 字段**（末位 `auraName`，D11）；本夹具的 `Color` 行
-//    填 `"a.Color"` 供 `typeByName` 的限定名匹配用例（`T::name()` 仍是裸名 "Color"）。
+//    ⚠️ `TypeInfo` feature-24 批 7（D5）起是 **11 字段**（末位 `index` = 统一 typeId）；
+//    本夹具的 `Color` 行填 `"a.Color"` 供 `typeByName` 的限定名匹配用例
+//    （`T::name()` 仍是裸名 "Color"）；`index` 填 1/2（模拟 typeId，供 `Entry{1,id}` 按
+//    `.index` 查行；**行下标 ≠ index**）。
 // ============================================================
 #include "builtin/reflect.h"
 #include "builtin/string.h"
@@ -30,10 +32,11 @@ namespace aura_rt::meta {
 
 const TypeInfo kTypeTable[] = {
     // name    kind                                         desc     fields       fCount methods        mCount tparams tCount auraName
-    // feature-21 P8（阶段 3 / D11）：末位 auraName = Aura 限定名（"a.Color" 用于 typeByName 命中）
-    { "Color", static_cast<uint32_t>(TypeKindBits::Enum),  nullptr, nullptr,     0u,    nullptr,       0u,    nullptr, 0u, "a.Color" },
+    // feature-21 P8（阶段 3 / D11）：auraName = Aura 限定名（"a.Color" 用于 typeByName 命中）
+    // feature-24 批 7（D5）：末位 index = 统一 typeId（模拟值 1 / 2；行下标 0 / 1 ≠ index）
+    { "Color", static_cast<uint32_t>(TypeKindBits::Enum),  nullptr, nullptr,     0u,    nullptr,       0u,    nullptr, 0u, "a.Color", 1u },
     { "T9bPoint", static_cast<uint32_t>(TypeKindBits::Record),
-                                                           nullptr, kFieldTable, 2u,    kMethodTable,  1u,    nullptr, 0u, nullptr },
+                                                           nullptr, kFieldTable, 2u,    kMethodTable,  1u,    nullptr, 0u, nullptr, 2u },
 };
 const uint32_t kTypeCount = 2;
 
@@ -75,13 +78,17 @@ TEST(ReflectEnumRuntime, T5RuntimeTypeKindIsEnum) {
 
 // ============================================================
 // T6 —— `Entry.kind()` 对类型条目返回 `"enum"`
-// 意图：`Entry::kind()` 走 `kindNameOf(&kTypeTable[index])`。
+// 意图（feature-24 批 7 / D5）：`Entry::kind()`（indexKind==1）按 `TypeInfo.index`
+//   （统一 typeId）查 kTypeTable 行，**不再**用数组下标。Color 行的 index = 1。
 // ============================================================
 TEST(ReflectEnumRuntime, T6EntryKindIsEnum) {
-    GcString* k = Entry{1u, 0u}.kind();
+    GcString* k = Entry{1u, 1u}.kind();
     ASSERT_TRUE(k != nullptr);
     EXPECT_EQ(std::string(k->view()), std::string("enum"));
     EXPECT_NE(std::string(k->view()), std::string("record"));
+    // index = 0（未知）/ 不存在的 id ⇒ 空串（不越界、不误命中）
+    EXPECT_EQ(std::string(Entry{1u, 0u}.kind()->view()), std::string(""));
+    EXPECT_EQ(std::string(Entry{1u, 999u}.kind()->view()), std::string(""));
 }
 
 // ============================================================

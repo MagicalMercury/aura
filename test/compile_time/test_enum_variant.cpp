@@ -69,8 +69,9 @@ TEST(Phase8EnumVariant, T42TableEmittedUnderReflectGate) {
     EXPECT_CONTAINS(r.unit.metaImpl, "{ \"Color\", \"Green\", 1u, 0u, 0LL, nullptr, nullptr }");
     EXPECT_CONTAINS(r.unit.metaImpl, "kEnumVariantCount   = 2");
     // D11：kTypeTable 行的第 10 列 = Aura 限定名（文件 stem + "." + 类型名）
+    // feature-24 批 7（D5）：第 11 列 = 统一 typeId（builtin 固定序占 1..5 ⇒ 用户首个类型 Color = 6）
     EXPECT_CONTAINS(r.unit.metaImpl,
-        "\"Color\", static_cast<uint32_t>(TypeKindBits::Enum), nullptr, nullptr, 0, nullptr, 0, nullptr, 0, \"probe.Color\" }");
+        "\"Color\", static_cast<uint32_t>(TypeKindBits::Enum), nullptr, nullptr, 0, nullptr, 0, nullptr, 0, \"probe.Color\", 6u }");
 
     // D5：无 reflect（且无注解）⇒ 产物里没有变体表的任何痕迹
     auto nr = genWithMeta("enum type Color = { Red, Green }", "probe.aura", false);

@@ -19,6 +19,10 @@
 
 #include "ExpandConst.h"
 
+// feature-24 批 7（D2）：`#const` 跨模块可见性改走统一 CrossModuleContext::visibleDecls
+#include "../Metadata/BuiltinModules.h"
+#include "../Metadata/CrossModuleContext.h"
+
 #include <algorithm>
 #include <cassert>
 #include <cstddef>
@@ -1041,18 +1045,92 @@ bool buildConstTable(const WorkingMap& working, const std::vector<std::string>& 
         }
     }
 
-    // 第三遍：moduleVisible（各直接 import 模块的 pubExports 合并；同名不同源 ⇒ 歧义 nullptr）
-    for (const auto& file : order) {
-        auto& vis = out.moduleVisible[file];
-        ModuleInfo* mi = mgr.moduleAt(file);
-        if (!mi) continue;
-        for (const auto& ii : mi->imports) {
-            if (ii.isBuiltin) continue;
-            auto ex = out.pubExports.find(ii.path);
-            if (ex == out.pubExports.end()) continue;
-            for (const auto& [fst, snd] : ex->second) {
-                if (auto cur = vis.find(fst); cur == vis.end()) vis.emplace(fst, snd);
-                else if (cur->second != snd) cur->second = nullptr;   // 歧义标记
+    // 第三遍（feature-24 批 7 / D2）：moduleVisible 改走统一可见性 ——
+    //   每轮基于**本轮 working** 的 AST 构造临时 DeclSymbols/Context（builtin 伪模块 +
+    //   当轮 order 的模块/imports），用 CrossModuleContext::visibleDecls({CtConst}, comptime=true)
+    //   取代旧的「直接合并 pubExports」循环（唯一可见性实现；传递依赖不可见；确定性 = order 序）。
+    {
+        meta::CrossModuleContext xmod;
+        std::vector<meta::ModuleEntry> entries;
+        entries.reserve(order.size());
+        uint32_t ord = 0;
+        for (const auto& file : order) {
+            auto it = working.find(file);
+            if (it == working.end() || !it->second) continue;
+            meta::ModuleEntry e;
+            e.id.path = file;
+            e.id.moduleName = stemOf(file);
+            e.id.nsName = "";
+            e.id.order = ord++;
+            // import 边：① 本轮 working AST 的顶层 ImportDecl（单文件 / 静态 import）；
+            //          ② mgr.moduleAt(file)->imports（上一轮 publishWorkingImports 发布的
+            //             宏生成 import —— 本轮 working 里尚未 unquote，只存在于模块元信息）。
+            //   两者按（builtin 名 / 解析后目标路径）去重；顺序：AST 声明序在前、发布补漏在后。
+            std::vector<std::string> seenImp;
+            auto addImport = [&](meta::ImportEdge&& ie) {
+                const std::string key = ie.isBuiltin ? ("b:" + ie.builtinName)
+                                                     : ("u:" + ie.targetPath);
+                for (const auto& s : seenImp) if (s == key) return;
+                seenImp.push_back(key);
+                e.imports.push_back(std::move(ie));
+            };
+            for (const auto& d : it->second->decls) {
+                if (!d || isComptimeDecl(*d)) continue;
+                const auto* imp = dynamic_cast<const ImportDecl*>(d.get());
+                if (!imp) continue;
+                meta::ImportEdge ie;
+                ie.alias = imp->alias;
+                ie.isBuiltin = imp->isBuiltin;
+                if (imp->isBuiltin) {
+                    ie.builtinName = imp->path;
+                } else {
+                    std::string resolved = imp->path;
+                    if (!fsPath(resolved).is_absolute())
+                        resolved = mgr.resolveImportPathFrom(imp->path, dirOfPath(file));
+                    if (resolved.empty()) continue;   // 收敛轮会在 applyUnquotes 报 cannot resolve
+                    ie.targetPath = resolved;
+                }
+                addImport(std::move(ie));
+            }
+            if (const ModuleInfo* mi = mgr.moduleAt(file)) {
+                for (const auto& ii : mi->imports) {
+                    meta::ImportEdge ie;
+                    ie.alias = ii.alias;
+                    ie.isBuiltin = ii.isBuiltin;
+                    if (ii.isBuiltin) {
+                        ie.builtinName = ii.path;
+                    } else {
+                        std::string resolved = ii.path;
+                        if (!fsPath(resolved).is_absolute())
+                            resolved = mgr.resolveImportPathFrom(ii.path, dirOfPath(file));
+                        if (resolved.empty()) continue;
+                        ie.targetPath = resolved;
+                    }
+                    addImport(std::move(ie));
+                }
+            }
+            e.decls = meta::collectDeclSymbols(e.id, *it->second);
+            entries.push_back(std::move(e));
+        }
+        meta::prependBuiltinModuleEntries(entries);
+        xmod.buildDecls(std::move(entries));
+
+        for (const auto& file : order) {
+            auto& vis = out.moduleVisible[file];
+            for (const meta::DeclSymbol* sym : xmod.visibleDecls(
+                     file, {meta::DeclKind::CtConst}, true)) {
+                if (sym->key.modulePath == file) continue;   // 本地由 resolveConst 本地分支处理
+                const auto fit = out.entries.find(sym->key.modulePath);
+                if (fit == out.entries.end()) continue;
+                const ConstEntry* hit = nullptr;
+                for (const ConstEntry& e : fit->second) {
+                    if (e.scopeBlock != nullptr) continue;   // 局部 #const 不跨模块可见
+                    if (e.name == sym->key.name && e.decl == sym->decl) { hit = &e; break; }
+                }
+                if (!hit) continue;
+                auto cur = vis.find(sym->key.name);
+                if (cur == vis.end()) vis.emplace(sym->key.name, hit);
+                else if (cur->second != hit) cur->second = nullptr;   // 歧义标记
             }
         }
     }

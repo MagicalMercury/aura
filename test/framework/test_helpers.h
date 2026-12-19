@@ -18,6 +18,7 @@
 #include "Diag/DiagnosticEngine.h"
 #include "Metadata/CrossModuleContext.h"   // feature-24 批 3：Sema 导入投影驱动
 #include "module_graph.h"                  // feature-24 批 4：统一多模块/单文件 CodeGen 驱动
+#include "ct_ctx.h"                        // feature-24 批 7：CT 统一 context helper
 // feature-24 批 5：带元数据管线准备的编译 helper（compileSourceWithMeta）所需
 #include "CompileTime/AnnotatePass.h"
 #include "CompileTime/DeclIndex.h"
@@ -145,7 +146,7 @@ inline Aura::CompileUnit compileSource(
     //   (`<single>`)，否则 adapterOwner 等 ImplFact 查询会失配。
     Aura::meta::CrossModuleContext xmod;
     const std::string selfPath = singleFileSelfPath("");
-    initSingleFileXmod(xmod, moduleName, "", {}, selfPath);
+    initSingleFileXmod(xmod, moduleName, "", {}, selfPath, program.get());
     Aura::SemAnalyzer sema(diag);
     sema.setCrossModule(&xmod, selfPath);
     (void)sema.analyze(*program);
@@ -192,11 +193,20 @@ inline Aura::CompileUnit compileSourceWithMeta(
         Aura::CompilationDriver driver(diag);
         if (!driver.expandSingleFile(*program, kModule, mgr)) return unit;
     }
+    // feature-24 批 7（D3）：统一 context —— xmod（builtin 伪模块 + self decls）在 CT 之前构建，
+    //   三索引 setContext 后查找/typeId 都走同一可见性实现（与 main.cpp 单文件同序）。
+    Aura::meta::CrossModuleContext xmod;
+    // self 键 = kModule；imports 从 Program 的 ImportDecl 取（含 `import io` 的 builtin 边，
+    // D4 下 `#Io` 需要它可见）；decls + builtin 伪模块同 main.cpp 单文件。
+    initCtXmodSingle(xmod, kModule, *program);
     Aura::ct::DeclIndex index;
+    index.setContext(&xmod);
     index.addModule(kModule, *program);
     Aura::ct::TypeIndex typeIndex;
+    typeIndex.setContext(&xmod);
     typeIndex.addModule(kModule, *program);
     Aura::ct::MetaRegistry reg;
+    reg.setContext(&xmod);
     Aura::ct::MountTable mounts;
     {
         std::vector<std::string> errors;
@@ -219,8 +229,7 @@ inline Aura::CompileUnit compileSourceWithMeta(
 
     // feature-24 批 5：analyze 前绑定 xmod（self 键 = kModule，与 setMetaContext 的
     //   modulePath 同串）——本地身份键/ImplFact 键一致（main.cpp 单文件同序）。
-    Aura::meta::CrossModuleContext xmod;
-    initSingleFileXmod(xmod, moduleName, "", {}, kModule);
+    // （xmod 已在 CT 之前构建并接线到三索引；此处直接复用同一 context。）
     Aura::SemAnalyzer sema(diag);
     sema.setMetaContext(&reg, &mounts, kModule);
     sema.setComptimeDeps(&index, &typeIndex, kModule);

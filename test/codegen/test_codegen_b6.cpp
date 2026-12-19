@@ -23,6 +23,7 @@ using namespace aura_test;
 TEST(CodeGenB6, IoSyncCoroMainTaskIsDriven) {
     Aura::DiagnosticEngine diag;
     const std::string src =
+        "import io\n"   // feature-24 批 7（D4）：builtin:io 的 `#type Io` 仅直接 import io 可见
         "#Io{ sync = true }\n"
         "fun main(io: Io) {\n"
         "    let ch: channel<int> = channel(4)\n"
@@ -45,6 +46,7 @@ TEST(CodeGenB6, IoSyncCoroMainTaskIsDriven) {
 TEST(CodeGenB6, IoSyncPlainMainStaysDirectCall) {
     Aura::DiagnosticEngine diag;
     const std::string src =
+        "import io\n"   // feature-24 批 7（D4）
         "#Io{ sync = true }\n"
         "fun main(io: Io) {\n"
         "    io.println(\"x\")\n"

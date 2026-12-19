@@ -11,7 +11,7 @@
 //   · `kTypeTable` 的强定义由 test/rt/test_reflect_enum.cpp 提供（Color[0] / T9bPoint[1]）；
 //     `kContainerTypeTable` 由 test/rt/test_reflect_any.cpp 提供 —— **本文件不得重复定义**
 //     （`aura_tests` 总入口把全部 rt object 链进同一 exe ⇒ 重定义）。
-//   · `TypeInfo` 阶段 3 起是 **10 字段**（末位 `auraName`，D11）。
+//   · `TypeInfo` feature-24 批 7（D5）起是 **11 字段**（末位 `index` = 统一 typeId）。
 //   · 编号从 **T32** 起：T21–T31 已被阶段 2 的补批占用（简报 §四）。
 // ============================================================
 #include "builtin/reflect.h"

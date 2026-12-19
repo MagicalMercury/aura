@@ -279,10 +279,10 @@ std::string renderTables(const MetaMerger& merger, bool reflectUsed) {
     o << "const uint32_t    kModuleCount   = " << merger.moduleBase().size() << ";\n";
 
     // ---- 类型表 ----
-    // TypeInfo 字段序（§3.1 + 阶段 3 D11）：
-    //   name/kind/desc/fields/fieldCount/methods/methodCount/typeParams/typeParamCount/auraName
-    // ⚠️ 见回报 §6：§3.3(A) 的示例 `{ "Player", "", TypeKindBits::Record, "", 0 }` 只有 5 个值、
-    //    且与 §3.1 的 TypeInfo 字段类型不符 ⇒ 此处按 §3.1 的定义（9 字段 + D11 的 auraName = 10）渲染。
+    // TypeInfo 字段序（§3.1 + 阶段 3 D11 + feature-24 批 7 D5）：
+    //   name/kind/desc/fields/fieldCount/methods/methodCount/typeParams/typeParamCount/auraName/index
+    // ⚠️ feature-24 批 7（D5）：末位 `index` = 统一 typeId（= t.index；CT Type.id() 同源）；
+    //    行下标 != typeId（reflect 的 Entry 按 `.index` 查行，不再用数组下标）。
     o << "const TypeInfo    kTypeTable[]   = {\n";
     for (const MetaTypeRec& t : tys) {
         // D10：声明级 fields/methods/typeParams —— 非泛型 record 填 fields 段，泛型恒 0。
@@ -297,9 +297,10 @@ std::string renderTables(const MetaMerger& merger, bool reflectUsed) {
           << "), nullptr, "
           << fieldsRef << ", " << fieldCount << ", "
           << methodsRef << ", " << methodCount << ", "
-          // typeParams：声明级恒 0（D10）；末位 = D11 的 Aura 限定名（文件 stem + "." + 类型名）
+          // typeParams：声明级恒 0（D10）；auraName = D11 的 Aura 限定名；index = 统一 typeId（D5）
           << "nullptr, 0, "
-          << (t.auraQualifiedName.empty() ? "nullptr" : lit(t.auraQualifiedName)) << " },\n";
+          << (t.auraQualifiedName.empty() ? "nullptr" : lit(t.auraQualifiedName)) << ", "
+          << t.index << "u },\n";
     }
     o << "};\n";
     o << "const uint32_t    kTypeCount     = " << tys.size() << ";\n";
@@ -341,7 +342,7 @@ std::string renderTables(const MetaMerger& merger, bool reflectUsed) {
         const std::vector<MetaTypeRec>& cts = merger.allContainerTypes();
         if (cts.empty()) {
             o << "const TypeInfo   kContainerTypeTable[] = {\n";
-            o << "    { nullptr, 0u, nullptr, nullptr, 0u, nullptr, 0u, nullptr, 0u, nullptr }\n";
+            o << "    { nullptr, 0u, nullptr, nullptr, 0u, nullptr, 0u, nullptr, 0u, nullptr, 0u }\n";
             o << "};\n";
             o << "const uint32_t   kContainerTypeCount = 0;\n";
         } else {
@@ -362,8 +363,9 @@ std::string renderTables(const MetaMerger& merger, bool reflectUsed) {
                   << ", nullptr, 0, "
                   << (t.typeParams.empty() ? "nullptr" : ("kContainerParams_" + std::to_string(i)))
                   << ", " << t.typeParams.size() << ", "
-                  // D11：容器行也带 Aura 限定名（qualAuraNameOf；空 ⇒ nullptr）
-                  << (t.auraQualifiedName.empty() ? "nullptr" : lit(t.auraQualifiedName)) << " },\n";
+                  // D11：容器行也带 Aura 限定名（qualAuraNameOf；空 ⇒ nullptr）；
+                  // D5：容器行无统一 typeId（index = 0）
+                  << (t.auraQualifiedName.empty() ? "nullptr" : lit(t.auraQualifiedName)) << ", 0u },\n";
             }
             o << "};\n";
             o << "const uint32_t   kContainerTypeCount = " << cts.size() << ";\n";

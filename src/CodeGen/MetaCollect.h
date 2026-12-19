@@ -12,6 +12,7 @@ namespace Aura {
 struct Decl;            // 前向（AST/Stmt.h）
 struct SemType;         // 前向（SemType.h 定义为 struct；A5：避免 mismatched-tags）
 namespace ct { class MountTable; }   // feature-21 P5-6：serializeMounts 入参（完整定义在 MountTable.h）
+namespace meta { class CrossModuleContext; }   // feature-24 批 7（D5）：finalize 的 typeId 来源
 
 // ============================================================
 // feature-21 Phase 5（P5-6，change.md §8.2）：**一条已挂载的注解**
@@ -103,6 +104,9 @@ struct MetaTypeRec {
     std::string name;        // Aura 类型名
     uint32_t    kind = 0;    // meta::TypeKindBits 位组合
     std::string nsName;      // _desc 所在命名空间
+    // feature-24 批 7（D5）：所属模块身份键（= MetaCollector::moduleKey_ = 拓扑稳定键 path）；
+    //   容器/泛型实例行留空（index=0）。MetaMerger::finalize 用它 + name 向 xmod 取统一个 typeId。
+    std::string moduleKey;
     std::string descSymbol;  // 🔴 O11 修订：`_desc` 的 **C++ 限定名**，**基础投影阶段恒为空串**
                              // ⚠️ 实测 `_desc` 是**类静态成员**：
                              //   · `runtime/types.h:268` 的 `static const TypeDescriptor _desc;` 是 **Error 类自己的**（runtime 侧同型实例）
@@ -110,7 +114,8 @@ struct MetaTypeRec {
                              //   🔴 O38 修订（终审）：原只引 `types.h:268`（那是 Error 的）⇒ 证据行须补生成侧两处
                              //    裸 `"Player_desc"` **不是**合法 C++ 符号名（须 `User::_desc`，且定义在别处）
                              //    ⇒ 原示例失实。本阶段（基础投影）**不解析**该列，预留字段、写空串。
-    uint32_t    index = 0;   // 全局索引（`MetaMerger::finalize()` 分配）
+    uint32_t    index = 0;   // 统一 typeId（feature-24 批 7 / D5：`finalize(xmod)` 取 xmod.typeId；
+                             //   1 起连续，0 = 未知/容器行。**不再**是 kTypeTable 行号）
     // ---- feature-21 Phase 5（P5-6，change.md §8.2）：本类型已挂载的注解（追加序）----
     //   `#type` 合成记录（kind 带 bit10）与普通 `type` 记录**都**可能带注解（K2：不去重）。
     std::vector<MountedAnnot> annotations;
@@ -265,8 +270,10 @@ public:
     // 主线程**按 orderedModules 序**逐个调用（顺序确定 ⇒ 索引确定，红线②）
     void addModule(const MetaCollector& mc);
 
-    // 合并完成后一次性写回全局 index / 建「限定名 → index」映射（单线程，无竞争）
-    void finalize();
+    // 合并完成后一次性写回全局 index / 建「限定名 → 行号」映射（单线程，无竞争）。
+    // feature-24 批 7（D5）：`xmod` 非空时 `MetaTypeRec.index` = xmod.typeId（统一个 typeId）；
+    //   `typeIndexOf_` 仍是「类型名 → kTypeTable **行号**」（MetaEmit 取址用，行号 ≠ typeId）。
+    void finalize(const meta::CrossModuleContext* xmod = nullptr);
 
     // ---- 产物生成所需的只读视图（主线程）----
     const std::vector<MetaSymbolRec>& allSymbols() const { return symbols_; }
@@ -283,7 +290,9 @@ public:
     //   消费者：`MetaEmit::renderTables` 渲染 `kModuleBase[]` / `kModuleCount`。
     const std::vector<uint32_t>& moduleBase() const { return moduleBase_; }
 
-    // ---- feature-21 P8（B1）：类型名 → kTypeTable 下标（C++ 限定名 / Aura 裸名 / Aura 限定名）----
+    // ---- feature-21 P8（B1）：类型名 → kTypeTable **行号**（C++ 限定名 / Aura 裸名 / Aura 限定名）----
+    //   ⚠️ feature-24 批 7（D5）：值是**行号**（MetaEmit 发 `&kTypeTable[row]` 用），**不是** typeId；
+    //      `MetaTypeRec.index` 才是统一 typeId（= 运行期 TypeInfo.index / CT Type.id()）。
     const std::unordered_map<std::string, uint32_t>& typeIndex() const { return typeIndexOf_; }
     // 每模块 header stem（addModule 调用序；与 moduleBase_ 同序）
     const std::vector<std::string>& headerStems() const { return headerStems_; }
@@ -335,7 +344,6 @@ private:
     std::vector<uint32_t>         anonBase_;     // 每模块在**匿名帧区**内的起始下标
     std::unordered_map<std::string, uint32_t> symbolIndexOf_;
     uint32_t nextSymbolIndex_ = 0;
-    uint32_t nextTypeIndex_   = 0;
 
     // ---- feature-21 P8（B1）：类型名 → 下标 + 三张子表的段偏移缓存 ----
     // ⚠️ 键用 `const MetaSymbolRec*` / `const MetaTypeRec*`：它们指向 `symbols_` / `types_`

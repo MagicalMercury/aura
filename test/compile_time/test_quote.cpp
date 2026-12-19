@@ -91,12 +91,16 @@ PipelineOut runPipeline(const std::string& src, DiagnosticEngine& diag,
         if (!driver.expandSingleFile(*prog, kModule, mgr)) return out;
     }
 
-    ct::DeclIndex index;
-    index.addModule(kModule, *prog);
-    ct::TypeIndex typeIndex;
-    typeIndex.addModule(kModule, *prog);
+    // feature-24 批 7（D3）：统一 context（builtin 伪模块 + self decls），三索引 setContext。
+    meta::CrossModuleContext xmod;
+    initCtXmodSingle(xmod, kModule, *prog);
 
+    ct::DeclIndex index;
+    ct::TypeIndex typeIndex;
     ct::MetaRegistry reg;
+    bindCtIndexes(xmod, index, typeIndex, reg);
+    index.addModule(kModule, *prog);
+    typeIndex.addModule(kModule, *prog);
     ct::MountTable mounts;
     {
         std::vector<std::string> errors;
@@ -165,7 +169,11 @@ ConstEvalOut evalConst(const std::string& src, const std::string& constName,
         return out;
     }
 
+    // feature-24 批 7（D3）：Evaluator 经 DeclIndex 查 `#fun`，必须先接统一 context。
+    meta::CrossModuleContext xmod;
+    initCtXmodSingle(xmod, kModule, *prog);
     ct::DeclIndex index;
+    index.setContext(&xmod);
     index.addModule(kModule, *prog);
     ct::Evaluator ev(diag, index, kModule, ct::EvalLimits{});
     ct::Env env;

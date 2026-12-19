@@ -86,6 +86,12 @@ struct TypeInfo {
     // ⚠️ **只用于** `reflect.typeByName` 的限定名匹配；`Type::name()` 仍是上式 `name`（裸名）。
     // ⚠️ 末尾追加 ⇒ 既有聚合初始化必须补第 10 个值（`nullptr`），字段序不得插队。
     const char*            auraName;
+    // ---- feature-24 批 7（D5）：统一 typeId（1 起连续；0 = 未知 / 容器行 / 无容器 id）----
+    // 与 CT `#reflect.Type.id()` 同源（CrossModuleContext::typeId 单一分配点）。
+    // ⚠️ 末尾追加（append-only）⇒ 既有聚合初始化必须补第 11 个值（`0u`）；
+    // ⚠️ **kTypeTable 行下标 ≠ typeId**：运行期按 index 查行（reflect.cpp 的 Entry）；
+    //    生成侧的 `&kTypeTable[row]`（行号）仍用 MetaMerger::typeIndex()。
+    uint32_t               index;
 };
 
 // ============================================================

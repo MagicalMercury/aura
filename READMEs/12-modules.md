@@ -125,3 +125,4 @@ fun helper2() { ... }             // 自动公开
 2. 被导出的 `type` 的方法与字段随类型一并公开（Go 风格，无字段/方法级 `pub`）。
 3. **import 不透传**：模块 B `import "a.aura"` 后，B 自身不导出 A 的符号；模块 C `import "b.aura"` 无法间接访问 A 的符号。C 若需要 A 的符号，直接 `import "a.aura"` 即可（import 按路径直达，无层级传递）。
 4. `pub` 仅可修饰声明（`type` / `fun` / 方法 / 构造函数）；`pub import` 为错误。
+5. 编译期声明（`#fun` / `#type` / `#const`）的跨模块可见性同此规则：仅直接 `import` 的模块的 `pub` 项可见，import 不透传；内置接口 `Stringer`/`Comparable`/`Iterator` 全局可见，内置 `io` 模块的成员（如 `Io`）需直接 `import io`。

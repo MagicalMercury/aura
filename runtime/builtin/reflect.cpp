@@ -80,9 +80,10 @@ const meta::TypeInfo* typeByName(std::string_view n) {
 
 // feature-21 P8（P1-3 / design §7）：typeInfoOf 的兜底 —— **静态**、长存、name 非空。
 // 语义：正常路径永不命中；命中 = 收集面遗漏 = 编译器内部 bug。
-// 字段数按 §1.12 的 R-9 约定：阶段 3 起 TypeInfo 是 **10 字段**（末位 `auraName`）。
+// 字段数按 §1.12 的 R-9 约定：feature-24 批 7（D5）起 TypeInfo 是 **11 字段**
+// （末位 `index` = 统一 typeId；未知 = 0u）。
 const meta::TypeInfo kUnknownTypeInfo = {
-    "<unknown>", 0u, nullptr, nullptr, 0u, nullptr, 0u, nullptr, 0u, nullptr
+    "<unknown>", 0u, nullptr, nullptr, 0u, nullptr, 0u, nullptr, 0u, nullptr, 0u
 };
 
 // feature-21 P8（2.3-E）：两张投影表的前缀和（规模小，线性扫）。
@@ -106,6 +107,17 @@ uint32_t paramAsFieldBase(uint32_t symIdx) {
 //    它 **extern 引用** `meta::kSymbolTable`/`kSymbolCount`，链接器可正确解析到测试强定义。
 const meta::SymbolInfo* symbolAt(uint32_t i) {
     return i < meta::kSymbolCount ? meta::kSymbolTable + i : nullptr;
+}
+// feature-24 批 7（D5）：统一 typeId（AnnotEntry.index / Entry.index，indexKind==1）→ kTypeTable 行。
+//   ⚠️ TypeInfo.index 是统一 typeId（1 起），**kTypeTable 行下标 ≠ typeId** ⇒ 线性按 `.index`
+//   查行（0 = 未知/容器行，不匹配任何行）。与 `symbolAt` 同款：extern 引用表，链接器能解析到强定义。
+const meta::TypeInfo* typeById(uint32_t id) {
+    if (id == 0) return nullptr;
+    for (uint32_t i = 0; i < meta::kTypeCount; ++i) {
+        const meta::TypeInfo* ti = meta::kTypeTable + i;
+        if (ti->index == id) return ti;
+    }
+    return nullptr;
 }
 } // namespace
 
@@ -172,14 +184,13 @@ Array<VariantSpec>* Type::variants() const {
 
 GcString* Entry::name() const {
     if (indexKind == 0) { const meta::SymbolInfo* s = symbolAt(index); return GcString::make(s && s->name ? s->name : ""); }
-    if (index >= meta::kTypeCount) return GcString::make("");            // Y7：越界保护（与 invoke 对称）
-    const meta::TypeInfo* t = meta::kTypeTable + index;
-    return GcString::make(t->name ? t->name : "");
+    const meta::TypeInfo* t = typeById(index);                           // D5：按 .index 查行（非行下标）
+    return GcString::make(t && t->name ? t->name : "");
 }
 GcString* Entry::kind() const {
     if (indexKind == 1) {
-        if (index >= meta::kTypeCount) return GcString::make("");        // Y7
-        return GcString::make(kindNameOf(&meta::kTypeTable[index]));     // M5：复用位映射（type/interface/#type/record/enum…）
+        const meta::TypeInfo* t = typeById(index);                       // D5：按 .index 查行
+        return GcString::make(t ? kindNameOf(t) : "");                   // M5：复用位映射（type/interface/#type/record/enum…）
     }
     const meta::SymbolInfo* s = symbolAt(index);
     if (!s) return GcString::make("");                                   // Y7

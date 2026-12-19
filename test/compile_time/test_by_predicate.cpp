@@ -71,17 +71,21 @@ bool runMetaPipeline(const std::string& src, DiagnosticEngine& diag) {
         if (!driver.expandSingleFile(*prog, kModule, mgr)) return false;
     }
 
+    // feature-24 批 7（D3）：统一 context（builtin 伪模块 + self decls），三索引 setContext 后
+    //   可见性/typeId 都走同一实现（与 main.cpp 单文件同序）。
+    meta::CrossModuleContext xmod;
+    initCtXmodSingle(xmod, kModule, *prog);
+
     // feature-21 Phase 4a §3.1：DeclIndex + MetaRegistry（同模块路径）
     ct::DeclIndex index;
-    index.addModule(kModule, *prog);
-
     // feature-21 Phase 5 §7（P5-8a）：类型索引 —— `#reflect.type(#T)` 依赖它（main.cpp:189-216）。
     // 必须在 EvalPass **之前**建好并注入，否则 X7 的 `#reflect.type(#Player)` 会报
     // `unknown type '#Player'`（4b driver 未注入、只测负例，故此处显式补齐）。
     ct::TypeIndex typeIndex;
-    typeIndex.addModule(kModule, *prog);
-
     ct::MetaRegistry reg;
+    bindCtIndexes(xmod, index, typeIndex, reg);
+    index.addModule(kModule, *prog);
+    typeIndex.addModule(kModule, *prog);
     ct::MountTable mounts;
     {
         std::vector<std::string> errors;
