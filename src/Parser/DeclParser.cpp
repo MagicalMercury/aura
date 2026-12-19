@@ -227,8 +227,16 @@ std::vector<std::unique_ptr<ASTNode>> Parser::parseMountPrefixes() {
             else
                 out.push_back(parseHashCallAfterHash());
         }
-        else if (t2 != TokType::Dot)    out.push_back(parseMetaValueRefAfterHash()); // 裸名（D2）
-        else break;   // #name.member：交给 parseHashDecl 报错
+        else if (t2 == TokType::Dot) {
+            // feature-24 批 8（A11，D1）：限定构造前缀 `#mod.T{...}` / `#mod.T<...>{...}`。
+            //   前瞻与表达式位共用 lookaheadQualifiedMetaConstruct（同一份，不复制）。
+            //   声明前缀位无语句头歧义（bug-157 §2.5）；非构造形状（孤立 `#name.member`）
+            //   保持旧 break（交给 parseHashDecl 报错）。
+            if (t1 == TokType::Identifier && lookaheadQualifiedMetaConstruct())
+                out.push_back(parseMetaConstructAfterHash());
+            else break;
+        }
+        else out.push_back(parseMetaValueRefAfterHash()); // 裸名（D2）
     }
     return out;
 }
@@ -250,12 +258,21 @@ std::unique_ptr<ASTNode> Parser::parseMetaValueRefAfterHash() {
 }
 
 // feature-21 Phase 1：`#X{ k = v, ... }`（进入时 current = `#`）。
+// feature-24 批 8（A11，D1）：限定构造 `#a.b.T{...}` / `#a.b.T<...>{...}` ——
+//   `Identifier (Dot Identifier)+` 的前缀段入 `qualifier`，末段仍为 `typeName`；
+//   旧的非限定 `#T{...}` qualifier 为空，逐字不变。调用方（ExprParser / DeclParser）
+//   已经用 lookaheadQualifiedMetaConstruct 判定形状，此处只按形状消费。
 std::unique_ptr<ASTNode> Parser::parseMetaConstructAfterHash() {
     auto hashTok = advance();              // '#'
-    auto& nameTok = advance();             // 类型名
+    std::vector<std::string> segs;
+    segs.push_back(advance().lexeme);      // 首段（类型名或限定前缀）
+    while (match(TokType::Dot))            // 限定前缀段（`.type` 等成员名关键字亦可作段）
+        segs.push_back(consumeMemberName().lexeme);
     auto n = std::make_unique<MetaConstructExpr>();
     setNodePos(n.get(), hashTok);
-    n->typeName = nameTok.lexeme;
+    n->typeName = segs.back();
+    if (segs.size() > 1)
+        n->qualifier.assign(segs.begin(), segs.end() - 1);
     // bug-185（外审 B，批 7）：可选显式类型实参 `#Container<int>{ value = 5 }`。
     //   调用方（parseMountPrefixes 的 `Less` 分支）已用 **lookaheadTypeArgsBeforeRecord()**
     //   确认 `'<' 后是类型列表、以 '>' 收尾且紧跟 '{'`，故此处可放心消费。

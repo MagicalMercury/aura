@@ -121,6 +121,10 @@ struct RecordExpr final : ASTNode {
 // ============================================================
 struct MetaConstructExpr final : ASTNode {
     std::string typeName;
+    // feature-24 批 8（A11，D1）：`#mod.T{...}` 的限定前缀段（源码顺序；末段仍为 typeName）。
+    //   旧的非限定构造 `#T{...}` 恒为空 ⇒ 既有行为逐字不变。仅 Parser 按语法形状收集，
+    //   求值期经 CrossModuleContext 的 import 表解析 base 模块。
+    std::vector<std::string> qualifier;
     // bug-185（外审 B，批 7）：`#Container<int>{ ... }` 的显式类型实参（可省略）。
     // 旧式 `#Container{ ... }` 恒为空 ⇒ 既有行为逐字不变（与 MetaCallExpr::typeArgs 同形态）。
     std::vector<std::unique_ptr<TypeExpr>> typeArgs;
@@ -130,6 +134,7 @@ struct MetaConstructExpr final : ASTNode {
     [[nodiscard]] std::unique_ptr<ASTNode> clone() const override {
         auto n = std::make_unique<MetaConstructExpr>();
         n->typeName = typeName;
+        n->qualifier = qualifier;
         for (auto& t : typeArgs)
             n->typeArgs.emplace_back(t ? std::unique_ptr<TypeExpr>(dynamic_cast<TypeExpr*>(t->clone().release())) : nullptr);
         for (auto& f : fields) {

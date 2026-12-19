@@ -94,6 +94,8 @@ bool runMetaPipeline(const std::string& src, DiagnosticEngine& diag) {
     meta.setMetaDeps(&reg, &mounts);
     meta.setTypeIndex(&typeIndex);
     if (!meta.runMetadata(*prog)) return false;
+    // feature-24 批 8（C2）：`by #f` 谓词后置（A+B 之后、Annotate/C/Sema 之前）。
+    if (!meta.evaluatePredicatesForModule(kModule)) return false;
 
     // C（表达式位求值回写 + 编译期专属值守卫）
     ct::EvalPass expr(diag, index, kModule);

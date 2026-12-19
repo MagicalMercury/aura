@@ -16,6 +16,8 @@
 
 #include "Sema/SemAnalyzer.h"
 #include "Sema/BuiltinRegistry.h"     // feature-24 批 5：内置 Io MetaTypeDecl（同一指针识别）
+#include "Metadata/CrossModuleContext.h"   // feature-24 批 8（D1 残余）：跨模块 #type 来源归属
+#include "Metadata/MetadataDiag.h"         // reportOrigin
 #include "CompileTime/MountTable.h"   // ct::MountRecord
 #include "CompileTime/MountTarget.h"  // feature-21 P5c（F10）：四界目标单一来源
 #include "CompileTime/Value.h"        // ct::Value
@@ -378,7 +380,8 @@ bool SemAnalyzer::checkMetaTypeWhere(const ct::MountRecord& rec, const ASTNode& 
 
     // ── ③ 判定：完全复用 `evaluateWhere`（§5.3 的 impl / by #f / 多界包全形态）────
     // 先 quiet 整体探测（筛选语义的唯一来源：目标未绑定 / 未物化泛型变量都跳过）。
-    if (evaluateWhere(where, gmap, at, /*quiet=*/true)) return true;
+    // feature-24 批 8（D1 残余）：`#type` 的 where 约束 AST 来源 = rec.metaModulePath。
+    if (evaluateWhere(where, gmap, at, /*quiet=*/true, rec.metaModulePath)) return true;
 
     // 失败 ⇒ 用 quiet=false **只重放第一个**失败界 ⇒ 同一实例化点恰好一条诊断（红线 #2）。
     // 文案沿用 evaluateBound 既有款式：`'int' does not implement 'Named' (required by 'where { T ... }')`。
@@ -391,7 +394,8 @@ bool SemAnalyzer::checkMetaTypeWhere(const ct::MountRecord& rec, const ASTNode& 
         if (auto* g = dynamic_cast<const GenericSemType*>(it->second.get());
             g && g->resolvedName.empty()) continue;
         if (!item.hasBound) continue;
-        if (evaluateBound(item.bound, *it->second, item.target, at, &gmap, /*quiet=*/true)) continue;
+        if (evaluateBound(item.bound, *it->second, item.target, at, &gmap, /*quiet=*/true,
+                          rec.metaModulePath)) continue;
         // 已确认「整体不满足」⇒ 找到第一个失败叶界并让它出**唯一**一条诊断
         std::function<bool(const Bound&)> replayFirstFailed = [&](const Bound& b) -> bool {
             if (b.kind == Bound::Kind::Pack) {
@@ -399,8 +403,9 @@ bool SemAnalyzer::checkMetaTypeWhere(const ct::MountRecord& rec, const ASTNode& 
                     if (replayFirstFailed(sub)) return true;
                 return false;
             }
-            if (evaluateBound(b, *it->second, item.target, at, &gmap, /*quiet=*/true)) return false;
-            evaluateBound(b, *it->second, item.target, at, &gmap, /*quiet=*/false);
+            if (evaluateBound(b, *it->second, item.target, at, &gmap, /*quiet=*/true,
+                              rec.metaModulePath)) return false;
+            evaluateBound(b, *it->second, item.target, at, &gmap, /*quiet=*/false, rec.metaModulePath);
             return true;
         };
         replayFirstFailed(item.bound);
@@ -485,13 +490,37 @@ void SemAnalyzer::checkMetaMounts() {
             }
             const Value* v = rec.field(fld.name);
             if (!v || !fld.type) continue;
-            auto declared = resolveType(*fld.type);
+            // feature-24 批 8（D1 残余）：跨模块 `#type`（`#mod.T{...}`）的字段类型 AST 属于
+            //   依赖模块 ⇒ 该子树解析诊断按 reportOrigin 归属依赖模块；字段类型无法解析时
+            //   外层诊断也归属 `#type` 声明处（不编造行号：用 rec.meta 的声明行列）。
+            //   本地 `#type` 保持原样（error(*rec.decl, ...)）。
+            // ⚠️ 无跨模块上下文（xmod_ == nullptr，如部分单模块测试 driver）时退回本地诊断，
+            //   不调用 reportOrigin（否则解引用空指针）。
+            const bool crossMeta = xmod_ && !rec.metaModulePath.empty()
+                && rec.metaModulePath != modulePath_;
+            std::unique_ptr<SemType> declared;
+            if (crossMeta) {
+                ErrorOriginScope originScope(*this, rec.metaModulePath);
+                declared = resolveType(*fld.type);
+            } else {
+                declared = resolveType(*fld.type);
+            }
             if (!declared) {
-                error(*rec.decl, "cannot resolve type of metadata field '" + fld.name + "'");
+                if (crossMeta)
+                    meta::reportOrigin(diag_, *xmod_,
+                                       meta::Origin{rec.metaModulePath, rec.meta->line, rec.meta->col},
+                                       "cannot resolve type of metadata field '" + fld.name + "'");
+                else
+                    error(*rec.decl, "cannot resolve type of metadata field '" + fld.name + "'");
                 continue;
             }
             if (dynamic_cast<const ErrorSemType*>(declared.get())) {   // 审查 🟡-4 终审
-                error(*rec.decl, "cannot resolve type of metadata field '" + fld.name + "'");
+                if (crossMeta)
+                    meta::reportOrigin(diag_, *xmod_,
+                                       meta::Origin{rec.metaModulePath, rec.meta->line, rec.meta->col},
+                                       "cannot resolve type of metadata field '" + fld.name + "'");
+                else
+                    error(*rec.decl, "cannot resolve type of metadata field '" + fld.name + "'");
                 continue;
             }
             switch (matchDeclaredType(*declared, *v)) {

@@ -18,6 +18,7 @@
 #include "CompileTime/Sentinel.h"
 #include "TypeIndex.h"
 #include "../Metadata/BuiltinModules.h"   // feature-24 批 7（D4）：builtin 伪模块路径判定
+#include "../Metadata/CrossModuleContext.h"  // feature-24 批 8（A11，D2）：#mod 限定名解析 / typeId
 
 // feature-21 Phase 4b §4.4：`declKindName`/`declQualifiedName` 要读四类声明
 // 的完整定义（`MountTable.h` 只有 `Decl` 前置声明）⇒ 显式补 include。
@@ -265,12 +266,36 @@ Task<Value> Evaluator::evalExpr(const ASTNode& expr, Env& env) {
 // ============================================================
 
 Task<Value> Evaluator::evalMetaConstruct(const MetaConstructExpr& e, Env& env) {
-    if (!metaRegistry_)
-        fail(e, "compile-time type '" + e.typeName + "' requires metadata registration");
-    bool amb = false;
-    const MetaTypeInfo* info = metaRegistry_->find(e.typeName, modulePath_, &amb);
-    if (amb) fail(e, "ambiguous compile-time type '" + e.typeName + "'");
-    if (!info) fail(e, "undefined compile-time type '" + e.typeName + "'");
+    const MetaTypeInfo* info = nullptr;
+    if (!e.qualifier.empty()) {
+        // feature-24 批 8（A11，D2）：`#base.T{...}` 限定 #type 构造。
+        //   base 必须是当前模块直接 import 的用户模块别名/moduleName；目标必须是该模块
+        //   导出（public）的 `#type`；缺失/不可构造一律明确报错（不静默退回）。
+        if (e.qualifier.size() != 1)
+            fail(e, "nested qualified compile-time types are not supported");
+        const std::string& base = e.qualifier.front();
+        const std::string spelled = meta::SymbolSpeller::diagnostic(base, e.typeName);
+        if (!metaRegistry_)
+            fail(e, "compile-time type '" + spelled + "' requires metadata registration");
+        const meta::CrossModuleContext* ctx = index_.context();
+        const auto path = ctx ? ctx->importedUserModulePath(modulePath_, base) : std::nullopt;
+        if (!path) fail(e, "module '" + base + "' is not imported");
+        const meta::SymbolKey key{*path, e.typeName};
+        info = metaRegistry_->findByKey(key);
+        if (!info || !ctx->visible(modulePath_, key, true)) {
+            // 目标只是运行期 type/interface（非 #type）⇒ 明确报「不可构造」而非「缺失」。
+            const ct::TypeEntry* te = typeIndex_ ? typeIndex_->findByKey(key) : nullptr;
+            if (te) fail(e, "'" + spelled + "' is not a compile-time constructible type");
+            fail(e, "module '" + base + "' has no exported compile-time type '" + spelled + "'");
+        }
+    } else {
+        if (!metaRegistry_)
+            fail(e, "compile-time type '" + e.typeName + "' requires metadata registration");
+        bool amb = false;
+        info = metaRegistry_->find(e.typeName, modulePath_, &amb);
+        if (amb) fail(e, "ambiguous compile-time type '" + e.typeName + "'");
+        if (!info) fail(e, "undefined compile-time type '" + e.typeName + "'");
+    }
 
     Value v;
     v.kind = Value::Kind::Record;
@@ -955,6 +980,29 @@ Task<Value> Evaluator::evalMetaCall(const MetaCallExpr& call, Env& env) {
     // bug-122：`#f(...).m(...)` 的真实 AST 是 MetaCallExpr(callee = MetaMemberExpr)，
     // 不是 MethodCallExpr。这里先对 base 求值，再走与 `evalMethod` 共用的方法分派。
     if (auto* mm = dynamic_cast<const MetaMemberExpr*>(call.callee.get())) {
+        // feature-24 批 8（A11，D2）：`#base.member(...)` 按形状分派：
+        //   · base == reflect（内建绑定）⇒ 旧语义（内建优先，用户 `as reflect` 不劫持）；
+        //   · base 是直接 import 的用户模块别名/moduleName ⇒ 目标模块的 `#fun member`
+        //     （DeclIndex::findByKey + visible(comptime=true) + 必须是 `#fun`）；
+        //   · 否则 ⇒ 旧行为（先求值 base 再 callMethodOn；`#CFG.bump()` 等旧报错不变）。
+        if (auto* baseRef = dynamic_cast<const MetaValueRefExpr*>(mm->base.get());
+            baseRef && baseRef->name != "reflect") {
+            const meta::CrossModuleContext* ctx = index_.context();
+            if (auto path = ctx ? ctx->importedUserModulePath(modulePath_, baseRef->name)
+                                : std::nullopt) {
+                const meta::SymbolKey key{*path, mm->member};
+                const FunInfo* fi = index_.findByKey(key);
+                if (!fi || !fi->isComptime || !ctx->visible(modulePath_, key, true))
+                    fail(call, "module '" + baseRef->name + "' has no exported compile-time "
+                               "function '" + mm->member + "'");
+                std::vector<Value> args;
+                for (const auto& a : call.args) args.push_back(co_await evalExpr(*a, env));
+                std::vector<std::string> explicitTypes;
+                for (const auto& t : call.typeArgs) explicitTypes.push_back(typeNameOf(*t));
+                co_return co_await callFun(*fi->decl, fi->typeParams, std::move(args),
+                                           explicitTypes, env);
+            }
+        }
         Value obj = co_await evalExpr(*mm->base, env);
         co_return co_await callMethodOn(std::move(obj), mm->member, call.args, env, call);
     }
@@ -1129,6 +1177,38 @@ Task<Value> Evaluator::callMethodOn(Value obj, const std::string& name,
                 // 实参（审查 🟡-1）；`#type` 优先，其次运行期类型表；kind 统一 "type"/"record"。
                 if (args.size() != 1) fail(at, "'#reflect.type' expects 1 argument");
                 auto* ref = dynamic_cast<const MetaValueRefExpr*>(args[0].get());
+                // feature-24 批 8（A11，D2）：`#reflect.type(#base.T)` — 实参是模块限定的
+                //   MetaMemberExpr(base=MetaValueRefExpr)。base 是直接 import 的用户模块
+                //   别名/moduleName ⇒ 目标模块类型（MetaRegistry/TypeIndex 的 findByKey +
+                //   visible(comptime=true)）；否则按旧规则（`#reflect.*` 内建优先/报错不变）。
+                auto* mem = dynamic_cast<const MetaMemberExpr*>(args[0].get());
+                auto* memBase = mem ? dynamic_cast<const MetaValueRefExpr*>(mem->base.get()) : nullptr;
+                if (!ref && memBase) {
+                    const meta::CrossModuleContext* ctx = index_.context();
+                    const auto path = ctx ? ctx->importedUserModulePath(modulePath_, memBase->name)
+                                          : std::nullopt;
+                    if (path) {
+                        const meta::SymbolKey key{*path, mem->member};
+                        const std::string spelled =
+                            meta::SymbolSpeller::diagnostic(memBase->name, mem->member);
+                        if (!ctx->visible(modulePath_, key, true))
+                            fail(at, "unknown type '#" + spelled + "'");
+                        const ct::MetaTypeInfo* mt =
+                            metaRegistry_ ? metaRegistry_->findByKey(key) : nullptr;
+                        if (mt)
+                            co_return makeTypeView(mt->decl->name, "type",
+                                                   ctx->typeId(key, meta::DeclKind::CtType));
+                        const ct::TypeEntry* te =
+                            typeIndex_ ? typeIndex_->findByKey(key) : nullptr;
+                        if (te) {
+                            bool isEnum = false;
+                            if (auto* td = dynamic_cast<const TypeDecl*>(te->decl))
+                                isEnum = dynamic_cast<const EnumTypeExpr*>(td->type.get()) != nullptr;
+                            co_return makeTypeView(te->name, isEnum ? "enum" : "record", te->id);
+                        }
+                        fail(at, "unknown type '#" + spelled + "'");
+                    }
+                }
                 if (!ref) fail(at, "'#reflect.type' expects a type name");
                 bool amb = false;
                 const ct::MetaTypeInfo* mt = metaRegistry_ ? metaRegistry_->find(ref->name, modulePath_, &amb) : nullptr;

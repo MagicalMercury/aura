@@ -102,6 +102,8 @@ inline void forEachExprChild(ASTNode& node,
         return;
     }
     if (auto* e = dynamic_cast<MetaConstructExpr*>(&node)) {        // typeArgs, fields[].value（§8.4）
+        // feature-24 批 8（A11）：`qualifier` 是字符串段（模块别名/类型前缀），不是 AST 子槽，
+        //   无需下钻。
         // bug-185（批 7）：显式类型实参 `#Container<int>{...}` 也是类型槽 —— 必须走
         // visitTypeSlot，否则泛型替换/限定名改写/深拷贝都会漏掉它。
         for (auto& t : e->typeArgs) visitTypeSlot(t, fn);

@@ -285,7 +285,8 @@ std::unique_ptr<SemType> SemAnalyzer::applyTypeArgs(
             if (!typeArgs[k] || dynamic_cast<const GenericTypeRef*>(typeArgs[k].get())) continue;
             map[sym.typeParams[k]] = resolveType(*typeArgs[k]);
         }
-        if (!map.empty()) evaluateWhere(*sym.where, map, *typeArgs.front());
+        if (!map.empty())
+            evaluateWhere(*sym.where, map, *typeArgs.front(), /*quiet=*/false, sym.originModule);
     }
     return result;
 }

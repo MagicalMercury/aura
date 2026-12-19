@@ -31,6 +31,7 @@ struct ByResult;      // 同上：`by #f` 谓词求值结果（findByResult 返�
 class DeclIndex;
 class TypeIndex;
 class Evaluator;
+struct FunInfo;
 } // namespace ct
 
 // feature-24 批 2（P2-1）：跨模块元数据（影子；不切 importExports/extractExports）
@@ -277,7 +278,8 @@ private:
         const std::vector<std::unique_ptr<ASTNode>>& args,
         std::map<std::string, std::unique_ptr<SemType>>& genericMap,
         size_t defaultCount = 0,                         // 尾部默认参数个数（C3.1 保证连续）
-        const WhereClause* where = nullptr);             // feature-21 Phase 7：调用点实例化检查
+        const WhereClause* where = nullptr,              // feature-21 Phase 7：调用点实例化检查
+        std::string_view whereModule = {});              // feature-24 批 8（D1）：where 所属模块（空/本模块=本地）
 
     // ============ feature-21 Phase 7：泛型约束的实例化检查 ============
     // 对一个 where 子句求值（genericMap = 类型参数 → 实际 SemType）。
@@ -287,21 +289,25 @@ private:
     //   返回值反映「满足 / 不满足」——供 `inferCallableCall` 多签名分支把候选逐个排除。
     bool evaluateWhere(const WhereClause& where,
                        const std::map<std::string, std::unique_ptr<SemType>>& genericMap,
-                       const ASTNode& at, bool quiet = false);
+                       const ASTNode& at, bool quiet = false,
+                       std::string_view whereModule = {});
     // 单个界求值（Impl / Pack 递归；By 见 `callTypePredicate`；Throws 属其它阶段，直接放行）
     // feature-21 P8：第 5 参把 genericMap 带进 Impl 实参解析（跨模块 `Comparable<T>` 的 T
     //   在约束侧 AST 里，本模块符号表无该 GenericParam ⇒ 不代入会误报 undefined type 'T'）。
     // 第 6 参 quiet 同 evaluateWhere（默认 false 保既有调用零改动）。
+    // feature-24 批 8（D1）：第 7 参 whereModule = 约束 AST 所属模块（来源属于依赖模块时，
+    //   约束 AST 的诊断按 reportOrigin 归属依赖模块；空/本模块 = 本地语义不变）。
     bool evaluateBound(const Bound& b, const SemType& concrete,
                        const std::string& target, const ASTNode& at,
                        const std::map<std::string, std::unique_ptr<SemType>>* genericMap = nullptr,
-                       bool quiet = false);
+                       bool quiet = false, std::string_view whereModule = {});
     // feature-21 Phase 7（S3）：`by #f` —— 从 DeclIndex 查 `#fun`，再以 `#reflect.Type`
     // 视图调用谓词。返回 false = 不满足（quiet=false 时已报错：未知谓词 / 非 bool 返回 /
     // 谓词返回 false）。
-    [[nodiscard]] const FunDecl* lookupComptimeFun(const std::string& name) const;
+    // feature-24 批 8（D1）：返回 FunInfo（含 modulePath 来源），供跨模块谓词诊断归属。
+    [[nodiscard]] const ct::FunInfo* lookupComptimeFun(const std::string& name) const;
     bool callTypePredicate(const FunDecl& pred, const SemType& concrete, const ASTNode& at,
-                           bool quiet = false);
+                           bool quiet = false, std::string_view predModule = {});
     // 显示名（诊断文案用）：record/enum 取 canonicalName、generic 取 name、其余走 toString
     [[nodiscard]] std::string semTypeDisplayName(const SemType& t) const;
     // `#reflect.Type` 视图的 kind 字段：enum/record/prim/array/optional/interface/generic
@@ -891,6 +897,22 @@ private:
                                      const std::vector<std::size_t>& packPath,
                                      const std::string& funName) const;
     std::string lastMountFail_;          // F7：最后一个失败项的原因
+    // feature-24 批 8（D1 残余）：来源属于依赖模块的跨模块求值诊断（where/模板参数解析/
+    //   跨模块元数据字段类型）按 reportOrigin 归属依赖模块（file + 源码行快照）；空或
+    //   == modulePath_ 时保持本地 diag_.error（既有语义不变）。ErrorOriginScope 在解析
+    //   依赖模块 AST 子树期间设置/恢复（RAII；异常安全）。
+    std::string errorOriginModule_;
+    struct ErrorOriginScope {
+        SemAnalyzer& s;
+        std::string saved;
+        ErrorOriginScope(SemAnalyzer& a, std::string m)
+            : s(a), saved(std::move(a.errorOriginModule_)) {
+            a.errorOriginModule_ = std::move(m);
+        }
+        ~ErrorOriginScope() { s.errorOriginModule_ = std::move(saved); }
+        ErrorOriginScope(const ErrorOriginScope&) = delete;
+        ErrorOriginScope& operator=(const ErrorOriginScope&) = delete;
+    };
     // feature-21 P8（B8）：**精确比较**接口泛型实参。
     //   · 两版都**去 const**（函数体内要调非 const 的 resolveType，见 SemAnalyzer.h:97；
     //     调用点全在非 const 上下文：checkGenericWhere / evaluateBound / checkBound）。

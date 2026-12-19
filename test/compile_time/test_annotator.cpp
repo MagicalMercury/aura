@@ -95,6 +95,8 @@ bool runFromProgram(const std::unique_ptr<Program>& prog, DiagnosticEngine& diag
     meta.setMetaDeps(&reg, &mounts);
     meta.setTypeIndex(&typeIndex);
     if (!meta.runMetadata(*prog)) return false;
+    // feature-24 批 8（C2）：`by #f` 谓词后置（A+B 之后、Annotate/C/Sema 之前）。
+    if (!meta.evaluatePredicatesForModule(kModule)) return false;
 
     if (opt.annotate) {   // ★ Phase 6：EvalPass(A+B) 之后、C 之前
         ct::AnnotatePass ann(diag, index, kModule, &reg, &mounts, &typeIndex);

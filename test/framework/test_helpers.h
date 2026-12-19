@@ -218,6 +218,8 @@ inline Aura::CompileUnit compileSourceWithMeta(
     meta.setMetaDeps(&reg, &mounts);
     meta.setTypeIndex(&typeIndex);
     if (!meta.runMetadata(*program)) return unit;
+    // feature-24 批 8（C2）：`by #f` 谓词后置（A+B 之后、Annotate/C/Sema 之前）。
+    if (!meta.evaluatePredicatesForModule(kModule)) return unit;
 
     Aura::ct::AnnotatePass ann(diag, index, kModule, &reg, &mounts, &typeIndex);
     if (!ann.run(*program)) return unit;

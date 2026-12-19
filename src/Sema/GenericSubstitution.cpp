@@ -183,7 +183,8 @@ void SemAnalyzer::checkCallArgs(
     const std::vector<std::unique_ptr<ASTNode>>& args,
     std::map<std::string, std::unique_ptr<SemType>>& genericMap,
     size_t defaultCount,
-    const WhereClause* where) {
+    const WhereClause* where,
+    std::string_view whereModule) {
     // 参数数量检查（支持默认参数：实参数量在 [min, total] 内合法）
     size_t total = formalTypes.size();
     size_t min   = total - defaultCount;
@@ -238,7 +239,7 @@ void SemAnalyzer::checkCallArgs(
     // feature-21 Phase 7：泛型约束的实例化检查（参数位）
     // 审查 1.2：Sema 没有 ok_ 成员 ⇒ 用 diag_ 的错误状态跳过，避免级联误报
     if (diag_.hasErrors()) return;
-    if (where) evaluateWhere(*where, genericMap, callNode);
+    if (where) evaluateWhere(*where, genericMap, callNode, /*quiet=*/false, whereModule);
     // #1：record 字面量实参 canonicalName 传播——inferRecordExpr 只按期望反推字段、
     // 不写 canonicalName；必须由 propagateCanonicalName 写入（含 GenericSemType{Optional}
     // / OptionalSemType / UnionSemType 分支对 some(record) 实参的下钻），否则

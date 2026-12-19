@@ -318,6 +318,27 @@ fun main(io: Io) throws {
 - `#compile_error()` 或 `#compile_error("a", "b")` ⇒ `'#compile_error' expects exactly 1 string argument`
 - `#compile_error(42)` ⇒ `'#compile_error' argument must be a string`
 
+### 17.3.6 跨模块限定名：`#mod.f(...)` 与 `#mod.T{...}`
+
+编译期调用、元数据构造与类型实参支持模块限定名。`base` 必须是当前模块**直接** `import` 的用户模块别名，或非别名 import 的模块名（`import` 可以写在文件后面；import 不透传）：
+
+```aura
+import "lib.aura" as lib
+
+fun main() {
+    let a = #lib.double(21)             // 调用 lib 的 pub #fun double
+    let b = #lib.T{ x = 1 }             // 构造 lib 的 pub #type T
+    let id = #(#reflect.type(#lib.T).id())   // 类型视图：lib.T
+}
+```
+
+- 形状分派（不写「同名歧义」诊断）：
+  - `#base.member(...)`（调用形状）⇒ `base` 模块导出的 `#fun`；缺失报 `module 'x' has no exported compile-time function 'member'`；
+  - `#base.member{...}` / `#base.member<T>{...}`（构造形状）⇒ `base` 模块导出的 `#type`；缺失/非 `#type` 明确报错；
+  - `#reflect.type(#base.member)`（类型位置）⇒ `base` 模块导出的类型；
+  - **裸** `#base.member`（后面不是 `(` / `{` / `<`）仍是旧的 `#const` 展开/字段访问；`#mod.CONST` 不支持；
+- **内建 `#reflect` 优先**：即使用户 `import ... as reflect`，`#reflect.type(...)` 等仍解析到内建编译期绑定（该用户模块的限定访问改用别的别名或非别名 import 的模块名）。
+
 ## 17.4 `#fun`：编译期函数
 
 `#fun` 定义一个**只在编译期被调用**的函数：它不会进入生成的程序，只在求值时执行。

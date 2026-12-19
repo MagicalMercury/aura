@@ -244,6 +244,12 @@ private:
     //   语句位 `#X<...>{...}` 的 currentIdx_ 指向 `#` ⇒ 传 2 —— **复用的仍是同一套扫描**，
     //   不另写第二份前瞻（两套前瞻必然漂移）。
     bool lookaheadTypeArgsBeforeRecord(std::size_t ltOffset = 0) const;
+    // feature-24 批 8（A11，D1）：限定构造前瞻 `#a.b.T{...}` / `#a.b.T<...>{...}`。
+    //   currentIdx_ 指向 `#` 时调用；只读不消费。条件：`#` + Identifier + (Dot Identifier)+
+    //   （≥2 段）后接 `{`（仅 `!inStmtHeaderExpr_`，沿用 bug-157 层①位置判据）或
+    //   `<...>{`（复用 lookaheadTypeArgsBeforeRecord，ltOffset 按当前位置计算）。
+    //   segCount 非空时写回段数（含首段与末段）。ExprParser / DeclParser 共用同一份前瞻。
+    bool lookaheadQualifiedMetaConstruct(std::size_t* segCount = nullptr) const;
 
     // --- 解析闭包 ---
     std::unique_ptr<ASTNode> parseFunExpr();

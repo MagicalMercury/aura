@@ -97,6 +97,8 @@ IdOut runIdPipeline(const std::string& src, DiagnosticEngine& diag) {
     metaPass.setMetaDeps(&reg, &mounts);
     metaPass.setTypeIndex(&typeIndex);
     if (!metaPass.runMetadata(*prog)) return out;
+    // feature-24 批 8（C2）：`by #f` 谓词后置（A+B 之后、Annotate/C/Sema 之前）。
+    if (!metaPass.evaluatePredicatesForModule(kModule)) return out;
 
     ct::EvalPass exprPass(diag, index, kModule);
     exprPass.setMetaDeps(&reg, &mounts);

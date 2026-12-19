@@ -246,6 +246,8 @@ void SemAnalyzer::importFuncSymbol(const std::string& name, const meta::Callable
     sym.type = f.returnType ? meta::TypeProjector::project(*f.returnType, bind, *xmod_) : nullptr;
     sym.throws = f.throws;
     sym.where = f.where;   // 跨模块泛型约束（指针指向依赖模块 AST，常驻）
+    // feature-24 批 8（D1 残余）：where AST 来源模块（诊断归属用；origin 缺失时回落 import 目标路径）
+    sym.originModule = !f.origin.file.empty() ? f.origin.file : bind.targetPath;
     if (!importNameAllowed(name, bind)) return;   // 裁定 ①
     symtab_.defineGlobal(std::move(sym));
 }
@@ -286,6 +288,8 @@ void SemAnalyzer::projectModule(const meta::ModuleSummary& src, const meta::Impo
                                : ErrorSemType::make();
         }
         sym.where = tf.where;
+        // feature-24 批 8（D1 残余）：where AST 来源模块（诊断归属用；origin 缺失时回落 summary 路径）
+        sym.originModule = !tf.origin.file.empty() ? tf.origin.file : src.id.path;
         sym.typeParams = tf.typeParams;
         sym.isImported = true;
         if (!importNameAllowed(sym.name, bind)) {

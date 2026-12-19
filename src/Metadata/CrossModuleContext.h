@@ -85,6 +85,13 @@ public:
                        const SymbolKey& receiver, const std::string& method) const;
     // 直接 import 的 target 路径集合 / 是否为本模块
     static bool isLocal(const std::string& fromPath, const SymbolKey& key);
+    // feature-24 批 8（A11，D2）：`#base.member` 的 base → 直接 import 的用户模块路径。
+    //   · 用户模块边中先按声明序找 `alias == base`（首个）；没有再找非别名 import 的
+    //     `moduleName == base`（首个）；
+    //   · builtin 边不参与（`#reflect` 由内建绑定优先单独处理）；
+    //   · 未命中返回 nullopt。单一来源（Parser 不做 import 前瞻；求值期统一经此解析）。
+    std::optional<std::string> importedUserModulePath(const std::string& fromPath,
+                                                      const std::string& base) const;
 
     // 源码名解析：支持 "lib.Pt" / "lib::Pt" / 裸名（泛型实参后缀会被剥掉返回基名的 key）
     struct Resolved {

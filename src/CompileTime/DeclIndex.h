@@ -53,6 +53,9 @@ public:
     // feature-24 批 7（D3）：统一可见性/身份上下文（必须接线；未接时 find 一律 nullptr）。
     //   setContext 会同步 xmod 全部 entries 的 decls（含 builtin 伪模块）。
     void setContext(const meta::CrossModuleContext* ctx);
+    // feature-24 批 8（A11，D2）：Evaluator/EvalPass 经此读取统一 context（importsOf 等），
+    //   不复制 import 表；未接线时为 nullptr。
+    const meta::CrossModuleContext* context() const { return ctx_; }
 
     // 可见性：同模块优先；跨模块按统一可见性（直接 import 的 public / builtin）唯一；多候选 ⇒ ambiguous。
     const FunInfo* fun(const std::string& name, const std::string& currentModule,

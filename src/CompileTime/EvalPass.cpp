@@ -16,6 +16,8 @@
 #include "EvalPass.h"
 #include "MetaRegistry.h"
 #include "MountTable.h"
+#include "TypeIndex.h"                       // feature-24 批 8（A11）：限定挂载前缀查 TypeIndex
+#include "../Metadata/CrossModuleContext.h"  // feature-24 批 8（A11，D2）：#mod 限定挂载前缀
 // feature-21 Phase 5c（N13/F6）：哨兵前缀 → 用户可见名的统一映射。
 #include "Sentinel.h"
 // feature-21 Phase 5c（§5.2/B3/F10）：`#where` 四界目标的单一来源（与 Sema 共用）。
@@ -116,6 +118,14 @@ EvalPassResult EvalPass::run(Program& program) {
         r.replaced = replaced_;
         return r;
     }
+    // feature-24 批 8（C2）：组合入口 `run()` 保持完整 A+B+谓词+C 语义（main 分步调用时
+    //   谓词由 main 在全部模块 A+B 完成后按 orderedModules 调 evaluatePredicatesForModule）。
+    if (!evaluatePredicatesForModule(modulePath_)) {
+        EvalPassResult r;
+        r.ok = false;
+        r.replaced = replaced_;
+        return r;
+    }
     (void)runExpressions(program);
     EvalPassResult r;
     r.ok = ok_ && !diag_.hasErrors();
@@ -168,17 +178,50 @@ void EvalPass::collectMounts(Program& program) {
         for (auto it = d->metaPrefixes.rbegin(); it != d->metaPrefixes.rend(); ++it) {
             auto* mc = dynamic_cast<MetaConstructExpr*>(it->get());
             if (!mc) continue;                        // Phase 6：注解器前缀交 AnnotatePass（S-D 已删）
-            bool amb = false;
-            const MetaTypeInfo* info = metaRegistry_->find(mc->typeName, modulePath_, &amb);
-            if (amb) {
-                diag_.error(mc->line, mc->col,
-                            "ambiguous compile-time type '" + mc->typeName + "'");
-                continue;
-            }
-            if (!info) {
-                diag_.error(mc->line, mc->col,
-                            "undefined compile-time type '" + mc->typeName + "'");
-                continue;
+            const MetaTypeInfo* info = nullptr;
+            if (!mc->qualifier.empty()) {
+                // feature-24 批 8（A11，D2）：`#base.T{...}` 限定挂载前缀。
+                //   base 必须是直接 import 的用户模块别名/moduleName；目标必须是该模块
+                //   导出的 `#type`。与表达式位 evalMetaConstruct 同口径（文案一致）。
+                if (mc->qualifier.size() != 1) {
+                    diag_.error(mc->line, mc->col,
+                                "nested qualified compile-time types are not supported");
+                    continue;
+                }
+                const std::string& base = mc->qualifier.front();
+                const std::string spelled = meta::SymbolSpeller::diagnostic(base, mc->typeName);
+                const meta::CrossModuleContext* ctx = index_.context();
+                const auto path = ctx ? ctx->importedUserModulePath(modulePath_, base) : std::nullopt;
+                if (!path) {
+                    diag_.error(mc->line, mc->col, "module '" + base + "' is not imported");
+                    continue;
+                }
+                const meta::SymbolKey key{*path, mc->typeName};
+                info = metaRegistry_->findByKey(key);
+                if (!info || !ctx->visible(modulePath_, key, true)) {
+                    const ct::TypeEntry* te = typeIndex_ ? typeIndex_->findByKey(key) : nullptr;
+                    if (te)
+                        diag_.error(mc->line, mc->col,
+                                    "'" + spelled + "' is not a compile-time constructible type");
+                    else
+                        diag_.error(mc->line, mc->col,
+                                    "module '" + base + "' has no exported compile-time type '"
+                                    + spelled + "'");
+                    continue;
+                }
+            } else {
+                bool amb = false;
+                info = metaRegistry_->find(mc->typeName, modulePath_, &amb);
+                if (amb) {
+                    diag_.error(mc->line, mc->col,
+                                "ambiguous compile-time type '" + mc->typeName + "'");
+                    continue;
+                }
+                if (!info) {
+                    diag_.error(mc->line, mc->col,
+                                "undefined compile-time type '" + mc->typeName + "'");
+                    continue;
+                }
             }
             if (!seenTypes.insert(info->decl->name).second) {
                 diag_.error(mc->line, mc->col,
@@ -213,6 +256,7 @@ void EvalPass::collectMounts(Program& program) {
             MountRecord rec;
             rec.decl = d.get();
             rec.meta = info->decl;
+            rec.metaModulePath = info->modulePath;   // feature-24 批 8（D1）：跨模块 #type 来源
             rec.at = mc;
             rec.modulePath = modulePath_;
             rec.order = order++;
@@ -234,26 +278,39 @@ void EvalPass::collectMounts(Program& program) {
             mountTable_->add(std::move(rec));
         }
     }
-    // feature-21 Phase 5c §5.2（B4）：B 阶段末尾的两段式求值——挂载记录已收集完，
-    // 统一求值 `by #f` 谓词，结果只写回 `MountRecord::byResults`（诊断留 5c-4 由 Sema 出）。
-    evaluateMountPredicates();
+    // feature-24 批 8（C2）：`by #f` 谓词求值已从 B 阶段末尾后移 —— 这里不再求值，
+    // 由 main 在全部模块 A+B 完成后按模块调用 `evaluatePredicatesForModule`。
 }
 
 // ============================================================
 // feature-21 Phase 5c §5.2：`by #f` 谓词求值（只记录，不报错）
+// feature-24 批 8（C2）：公开入口 `evaluatePredicatesForModule` —— 谓词读取的全局
+//   挂载表在全部模块 A+B 入表后才求值；只对指定模块的记录求值（modulePath 过滤）。
 // ============================================================
 
-void EvalPass::evaluateMountPredicates() {
-    for (ct::MountRecord& rec : mountTable_->recordsMutable()) {          // N4：两段式写回
-        if (rec.modulePath != modulePath_) continue;                      // N3：多文件同表
-        if (!rec.meta || !rec.meta->mountWhere) continue;
-        for (std::size_t i = 0; i < rec.meta->mountWhere->items.size(); ++i) {
-            const WhereItem& item = rec.meta->mountWhere->items[i];
-            if (!item.hasBound) continue;                                 // 只写目标 = 无界
-            std::vector<std::size_t> path;
-            evalByForItem(rec, i, item, path);
+bool EvalPass::evaluatePredicatesForModule(const std::string& modulePath) {
+    if (!ensureEvaluator()) return false;
+    if (!metaRegistry_ || !mountTable_) return true;   // 未注入 ⇒ 跳过元数据（与 runMetadata 同口径）
+    evaluator_->setMetaRegistry(metaRegistry_);
+    evaluator_->setMountTable(mountTable_);
+    evaluator_->setEvalPhase(Evaluator::EvalPhase::Meta);
+    phase_ = Phase::Meta;
+    const auto before = diag_.errorCount();
+    try {
+        for (ct::MountRecord& rec : mountTable_->recordsMutable()) {      // N4：两段式写回
+            if (rec.modulePath != modulePath) continue;                   // N3：多文件同表
+            if (!rec.meta || !rec.meta->mountWhere) continue;
+            for (std::size_t i = 0; i < rec.meta->mountWhere->items.size(); ++i) {
+                const WhereItem& item = rec.meta->mountWhere->items[i];
+                if (!item.hasBound) continue;                             // 只写目标 = 无界
+                std::vector<std::size_t> path;
+                evalByForItem(rec, i, item, path);
+            }
         }
+    } catch (const EvalFailure& f) {
+        handleFailure(f);
     }
+    return ok_ && diag_.errorCount() == before;
 }
 
 void EvalPass::evalByForItem(ct::MountRecord& rec, const std::size_t itemIndex,
@@ -636,8 +693,12 @@ void EvalPass::walkExpr(std::unique_ptr<ASTNode>& slot,
             return;
         }
         // C 阶段：出现在运行期表达式槽 ⇒ 编译期类型不能进运行期（统一文案）
+        // feature-24 批 8（A11）：限定构造按 `module.Type` 形态显示（SymbolSpeller 单源）。
+        const std::string shown = mc->qualifier.size() == 1
+            ? meta::SymbolSpeller::diagnostic(mc->qualifier.front(), mc->typeName)
+            : mc->typeName;
         diag_.error(mc->line, mc->col,
-                    "compile-time type '" + mc->typeName + "' cannot be used in runtime code");
+                    "compile-time type '" + shown + "' cannot be used in runtime code");
         return;
     }
 

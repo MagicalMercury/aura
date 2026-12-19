@@ -44,6 +44,9 @@ struct MountRecord {
     const MetaTypeDecl* meta = nullptr;
     const ASTNode* at = nullptr;   // Phase 5：前缀节点（第 18 条 B，报错锚点）
     std::string modulePath;
+    // feature-24 批 8（D1 残余）：`#type` 元数据声明所在模块 sourcePath（EvalPass 从
+    //   MetaTypeInfo::modulePath 填；跨模块 `#mod.T{...}` 时诊断归属依赖模块）。
+    std::string metaModulePath;
     std::vector<MountField> fields;
     std::vector<ByResult> byResults;   // P5-5c：B 阶段末尾求值的结果
     int order = 0;            // 同一声明内：0 = 最近

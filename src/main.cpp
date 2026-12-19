@@ -300,6 +300,9 @@ int compileSingleFile(const CliOptions& opts, Aura::DiagnosticEngine& diag) {
         //   `EvalPass.cpp:90`）—— 同一 `opts.inputPath` 键。
         evalA.setTypeIndex(&typeIndex);
         if (!evalA.runMetadata(*program)) return failFast();
+        // feature-24 批 8（C2）：`by #f` 谓词后置 —— A+B（挂载表入表）之后、AnnotatePass 之前
+        //   单文件求值一次（谓词结果只写 byResults；谓词失败仍由 Sema 报）。
+        if (!evalA.evaluatePredicatesForModule(opts.inputPath)) return failFast();
 
         // feature-21 Phase 6（B2）：注解器应用 + 织入（A+B 之后、C 之前）。
         Aura::ct::AnnotatePass ann(diag, ctIndex, opts.inputPath, &metaReg, &mounts, &typeIndex);
@@ -613,6 +616,21 @@ int compileMultiFile(const CliOptions& opts, bool keepIntermediate, Aura::Diagno
             ev.setMetaDeps(&metaReg, &mounts);
             ev.setTypeIndex(&typeIndex);   // P5-8a：同一 `path` 键
             if (!ev.runMetadata(*mod->ast)) {
+                std::cerr << "Compilation failed with " << diag.errorCount() << " error(s):\n";
+                diag.print(std::cerr);
+                return 1;
+            }
+        }
+        // ---- feature-24 批 8（C2）：`by #f` 谓词后置 ----
+        // 全部模块 A+B（挂载表入表）完成后，按 orderedModules 逐模块求值谓词；结果只写
+        // `MountRecord::byResults`（谓词失败仍由 Sema checkBound 统一报）。确定性顺序。
+        for (const std::string& path : orderedModules) {
+            auto* mod = mgr.moduleAt(path);
+            if (!mod || mod->isBuiltin || !mod->ast) continue;
+            Aura::ct::EvalPass ev(diag, ctIndex, path);
+            ev.setMetaDeps(&metaReg, &mounts);
+            ev.setTypeIndex(&typeIndex);   // P5-8a：同一 `path` 键
+            if (!ev.evaluatePredicatesForModule(path)) {
                 std::cerr << "Compilation failed with " << diag.errorCount() << " error(s):\n";
                 diag.print(std::cerr);
                 return 1;

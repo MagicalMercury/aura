@@ -524,6 +524,16 @@ std::unique_ptr<ASTNode> Parser::parseHashExpr() {
         // 否则落到下方 `MetaValueRefExpr` 分支：`#N` 是裸编译期常量，`{` 是语句块
     }
 
+    // feature-24 批 8（A11，D1）：限定构造 `#a.b.T{...}` / `#a.b.T<...>{...}`。
+    //   前瞻共用 lookaheadQualifiedMetaConstruct（ExprParser / DeclParser 同一份，
+    //   不复制第二套）；不成立则落回下方裸名 + parseMetaSuffix 的既有路径
+    //   （`#mod.member` 仍组成 MetaMemberExpr / MetaCallExpr，`#x.y < 5` 等仍按旧语义）。
+    //   后接 `{` 时沿用 bug-157 层①位置判据（inStmtHeaderExpr_ ⇒ 留给语句块）；
+    //   非语句头位置只认形状（字段名可为关键字）；`<...>` 复用 lookaheadTypeArgsBeforeRecord。
+    if (peekAt(1).type == TokType::Identifier && peekAt(2).type == TokType::Dot
+        && lookaheadQualifiedMetaConstruct())
+        return parseMetaSuffix(parseMetaConstructAfterHash(), hashTok);   // #a.b.T{...}
+
     if (peekAt(1).type == TokType::Identifier && peekAt(2).type == TokType::LParen)
         return parseMetaSuffix(parseHashCallAfterHash(), hashTok);        // #f(...)
     // feature-21 Phase 3（L1）：`#f<int>(...)` —— 类型实参前瞻不成立时
@@ -640,6 +650,39 @@ bool Parser::lookaheadTypeArgsBeforeCall() const {
             return i < tokens_.size() && tokens_[i].type == TokType::LParen;
         }
         if (tokens_[i].type == TokType::Comma) { ++i; continue; }
+        return false;
+    }
+    return false;
+}
+
+bool Parser::lookaheadQualifiedMetaConstruct(std::size_t* segCount) const {
+    // feature-24 批 8（A11，D1）：`#` + Identifier + (Dot Identifier)+ 后接 `{` 或 `<...>{`。
+    //   currentIdx_ 指向 `#`（偏移 0）。只读不消费 token。
+    if (segCount) *segCount = 0;
+    if (currentIdx_ >= tokens_.size() || tokens_[currentIdx_].type != TokType::Hash) return false;
+    std::size_t i = currentIdx_ + 1;
+    if (i >= tokens_.size() || tokens_[i].type != TokType::Identifier) return false;
+    ++i;                                   // 首段
+    std::size_t segs = 1;
+    while (i + 1 < tokens_.size()
+           && tokens_[i].type == TokType::Dot && tokens_[i + 1].type == TokType::Identifier) {
+        i += 2;
+        ++segs;
+    }
+    if (segs < 2) return false;            // 必须至少 `a.b` 两段（非限定 `#X{` 走既有分支）
+    if (i >= tokens_.size()) return false;
+    if (tokens_[i].type == TokType::LBrace) {
+        // 沿用 bug-157 层①位置判据：语句头表达式的 `{` 是语句体（`if #CFG.flag {`）。
+        if (inStmtHeaderExpr_) return false;
+        if (segCount) *segCount = segs;
+        return true;
+    }
+    if (tokens_[i].type == TokType::Less) {
+        const std::size_t ltOffset = i - currentIdx_;   // `#` → `<` 的偏移
+        if (lookaheadTypeArgsBeforeRecord(ltOffset)) {
+            if (segCount) *segCount = segs;
+            return true;
+        }
         return false;
     }
     return false;

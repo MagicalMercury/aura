@@ -114,6 +114,8 @@ PipelineOut runPipeline(const std::string& src, DiagnosticEngine& diag,
     meta.setMetaDeps(&reg, &mounts);
     meta.setTypeIndex(&typeIndex);
     if (!meta.runMetadata(*prog)) return out;
+    // feature-24 批 8（C2）：`by #f` 谓词后置（A+B 之后、Annotate/C/Sema 之前）。
+    if (!meta.evaluatePredicatesForModule(kModule)) return out;
 
     // ★ Phase 6：注解器织入 + 语句位 Code 注入（必须在 C 之前）
     if (opt.annotate) {

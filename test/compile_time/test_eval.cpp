@@ -975,7 +975,8 @@ std::unique_ptr<Program> runMetaEvalPass(const std::string& src,
 
     ct::EvalPass meta(diag, index, modulePath);
     meta.setMetaDeps(&reg, &mounts);
-    const bool m = meta.runMetadata(*prog);
+    // feature-24 批 8（C2）：`by #f` 谓词后置（A+B 之后；与 main 同序）。
+    const bool m = meta.runMetadata(*prog) && meta.evaluatePredicatesForModule(modulePath);
     if (metaOk) *metaOk = m;
     if (!m) return prog;
 

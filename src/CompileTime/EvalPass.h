@@ -50,6 +50,10 @@ public:
     // feature-21 Phase 5 §7（审查 🔴-4）：类型索引注入 → 传给 Evaluator（条目 id）。
     void setTypeIndex(const TypeIndex* t) { typeIndex_ = t; }
     bool runMetadata(Program& program);        // A + B（带 EvalFailure 捕获）
+    // feature-24 批 8（C2）：`by #f` 谓词后置 —— `runMetadata` 只做 A+B（全模块收集挂载记录）；
+    //   main 在全部模块 A+B 完成后按 orderedModules 调用本方法求值（只对 rec.modulePath ==
+    //   modulePath 的记录），结果只写回 `MountRecord::byResults`（谓词失败仍由 Sema 报）。
+    bool evaluatePredicatesForModule(const std::string& modulePath);
     bool runExpressions(Program& program);     // C（walkDecls，带 EvalFailure 捕获）
     EvalPassResult run(Program& program);
 
@@ -57,8 +61,8 @@ private:
     void walkMetaValues(Program& program);     // A
     void collectMounts(Program& program);      // B
     // feature-21 Phase 5c（§5.1/B4）：两段式求值——B 阶段收集完挂载记录后，
-    // 末尾统一求值 `by #f` 谓词，结果只写回 `MountRecord::byResults`（诊断留 5c-4）。
-    void evaluateMountPredicates();
+    // 由 `evaluatePredicatesForModule` 统一求值 `by #f` 谓词，结果只写回
+    // `MountRecord::byResults`（诊断留 5c-4）。
     void evalByForItem(ct::MountRecord& rec, std::size_t itemIndex,
                        const WhereItem& item, std::vector<std::size_t>& path);
     void evalByForBound(ct::MountRecord& rec, std::size_t itemIndex,

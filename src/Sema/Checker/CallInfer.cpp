@@ -253,7 +253,8 @@ std::unique_ptr<SemType> SemAnalyzer::inferCall(const CallExpr& e,
                 }
             }
         }
-        checkCallArgs(e, callee->name, "function", formalTypes, e.args, genericMap, dc, sym->where);
+        checkCallArgs(e, callee->name, "function", formalTypes, e.args, genericMap, dc,
+                      sym->where, sym->originModule);
         auto result = sym->type ? sym->type->clone() : ErrorSemType::make();
         auto applied = applyGenericMap(std::move(result), genericMap);
         // G4 修复 2：对列表实参的 inferredType 用 genericMap 代换（与返回类型同机制）。
@@ -321,7 +322,7 @@ std::unique_ptr<SemType> SemAnalyzer::inferCall(const CallExpr& e,
         // feature-24 批 3（B13）：构造器自己的 where 优先（导入投影字段 ctorWhere）；
         //   缺省（本地无自己的 where / 导入构造器无 where）回退类型 where —— 旧行为保留。
         checkCallArgs(e, callee->name, "constructor", formalTypes, e.args, genericMap, dc,
-                      sym->ctorWhere ? sym->ctorWhere : sym->where);
+                      sym->ctorWhere ? sym->ctorWhere : sym->where, sym->originModule);
         // 泛型 record 构造调用点 receiver 泛型 T 无法从形参推导时的干净报错。
         // 泛型 record B<T> 的 ctor 形参若不含 T（如 B(f: Transform<int>)），
         // collectMethodTParams 仍按 receiverTypeArgs 模板化 B_ctor → C++ 函数模板
@@ -663,7 +664,7 @@ std::unique_ptr<SemType> SemAnalyzer::inferMethodCall(const MethodCallExpr& e,
                     const WhereClause* ctorWhere = imported->ctorWhere
                         ? imported->ctorWhere : imported->where;
                     checkCallArgs(e, ctorName, "constructor", formalTypes, e.args,
-                                  genericMap, dc, ctorWhere);
+                                  genericMap, dc, ctorWhere, imported->originModule);
                     // 未绑定泛型时与本地同款干净报错（不能留坏 C++）
                     if (!imported->typeParams.empty() && !diag_.hasErrors() && !expected) {
                         std::vector<std::string> unboundFromFormal;

@@ -66,6 +66,9 @@ struct Symbol {
     std::string belongsToModule;  // 非空 = 来自此模块的导入
     bool isImported = false;      // 来自 import 注入（永远不透传 re-export）
     bool isPublic = true;  // Phase B: 默认公开（向后兼容：无 pub 时暂不破坏现有行为）
+    // feature-24 批 8（D1 残余）：导入符号来源模块 sourcePath（空 = 本地/未知）。
+    //   用于跨模块 where 约束 AST 的诊断归属（reportOrigin）。
+    std::string originModule;
 };
 
 } // namespace Aura

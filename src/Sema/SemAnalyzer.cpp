@@ -9,6 +9,7 @@
 #include "../Metadata/ModuleSummaryBuilder.h"
 // feature-24 批 3（P0-2）：导出默认值可移植性谓词
 #include "../Metadata/TypeFacts.h"
+#include "../Metadata/MetadataDiag.h"   // feature-24 批 8（D1 残余）：跨模块来源 reportOrigin
 #include <algorithm>
 
 namespace Aura {
@@ -96,22 +97,49 @@ bool SemAnalyzer::analyze(const Program& program) {
 // ============================================================
 
 void SemAnalyzer::error(const ASTNode& node, const std::string& msg) {
+    // feature-24 批 8（D1 残余）：当前处于「解析依赖模块 AST 子树」的作用域（errorOriginModule_
+    //   非空且 != 本模块）且有 ctx ⇒ 诊断按来源归属（file + 源码行快照），不再写成当前模块。
+    if (!errorOriginModule_.empty() && errorOriginModule_ != modulePath_ && xmod_) {
+        meta::reportOrigin(diag_, *xmod_,
+                           meta::Origin{errorOriginModule_, node.line, node.col}, msg);
+        return;
+    }
     diag_.error(node, msg);
 }
 
 void SemAnalyzer::error(const ASTNode& node, const std::string& msg, const std::string& hint) {
+    if (!errorOriginModule_.empty() && errorOriginModule_ != modulePath_ && xmod_) {
+        meta::reportOrigin(diag_, *xmod_,
+                           meta::Origin{errorOriginModule_, node.line, node.col}, msg, hint);
+        return;
+    }
     diag_.error(node, msg, hint);
 }
 
 void SemAnalyzer::error(const ASTNode& node, DiagCode code, const std::string& msg, const std::string& hint) {
+    if (!errorOriginModule_.empty() && errorOriginModule_ != modulePath_ && xmod_ && code == DiagCode::None) {
+        meta::reportOrigin(diag_, *xmod_,
+                           meta::Origin{errorOriginModule_, node.line, node.col}, msg, hint);
+        return;
+    }
     diag_.error(node, code, msg, hint);
 }
 
 void SemAnalyzer::error(int line, int col, const std::string& msg) {
+    if (!errorOriginModule_.empty() && errorOriginModule_ != modulePath_ && xmod_) {
+        meta::reportOrigin(diag_, *xmod_,
+                           meta::Origin{errorOriginModule_, line, col}, msg);
+        return;
+    }
     diag_.error(line, col, msg);
 }
 
 void SemAnalyzer::error(int line, int col, DiagCode code, const std::string& msg, const std::string& hint) {
+    if (!errorOriginModule_.empty() && errorOriginModule_ != modulePath_ && xmod_ && code == DiagCode::None) {
+        meta::reportOrigin(diag_, *xmod_,
+                           meta::Origin{errorOriginModule_, line, col}, msg, hint);
+        return;
+    }
     diag_.error(line, col, code, msg, hint);
 }
 
@@ -405,7 +433,7 @@ std::string SemAnalyzer::resolveSelfTarget(const Decl& decl) const {
 //   多签名分支用「满足 / 不满足」筛选候选，失败只排除候选、不报错）。
 bool SemAnalyzer::evaluateWhere(const WhereClause& where,
                                 const std::map<std::string, std::unique_ptr<SemType>>& genericMap,
-                                const ASTNode& at, bool quiet) {
+                                const ASTNode& at, bool quiet, std::string_view whereModule) {
     bool ok = true;
     for (const auto& item : where.items) {
         auto it = genericMap.find(item.target);
@@ -419,25 +447,26 @@ bool SemAnalyzer::evaluateWhere(const WhereClause& where,
         if (auto* g = dynamic_cast<const GenericSemType*>(it->second.get());
             g && g->resolvedName.empty()) continue;
         if (!item.hasBound) continue;                           // 审查 1.1：hasBound 是标志，bound 是值
-        ok = evaluateBound(item.bound, *it->second, item.target, at, &genericMap, quiet) && ok;
+        ok = evaluateBound(item.bound, *it->second, item.target, at, &genericMap, quiet, whereModule) && ok;
     }
     return ok;
 }
 
 // 从 DeclIndex 查 `#fun` 声明（签名以 src/CompileTime/DeclIndex.h 实测为准）
-const FunDecl* SemAnalyzer::lookupComptimeFun(const std::string& name) const {
+// feature-24 批 8（D1）：返回 FunInfo（含 modulePath 来源），跨模块谓词诊断归属用。
+const ct::FunInfo* SemAnalyzer::lookupComptimeFun(const std::string& name) const {
     if (!ctIndex_) return nullptr;
     bool amb = false;
     const ct::FunInfo* fi = ctIndex_->fun(name, modulePath_, &amb);
     if (amb || !fi || !fi->isComptime) return nullptr;
-    return fi->decl;
+    return fi;
 }
 
 // feature-21 Phase 7：调用 `by #f` 谓词（收 #reflect.Type，返 bool）。
 // `callMountPredicate` 的 bool 校验失败以 `ct::EvalFailure` 抛出（Evaluator.h:224），
 // 这里就地转成 Sema 诊断（否则异常会逃出 analyze）。谓词返回 false 不是异常，由调用方报错。
 bool SemAnalyzer::callTypePredicate(const FunDecl& pred, const SemType& concrete, const ASTNode& at,
-                                    bool quiet) {
+                                    bool quiet, std::string_view predModule) {
     if (!evaluator_) return true;                       // 未注入 ⇒ 保守放行（S3 前）
     const std::string name = semTypeDisplayName(concrete);   // 审查 1.2：typeNameOf 不存在
     const std::string kind = semTypeKind(concrete);          // 同上
@@ -450,7 +479,20 @@ bool SemAnalyzer::callTypePredicate(const FunDecl& pred, const SemType& concrete
     } catch (const ct::EvalFailure& f) {
         // 唯一 bool 校验点：`'by #f' predicate must return bool`（原样转诊断）
         // feature-21 P8 阶段 6 补批（B4/F27）：quiet ⇒ 只判「不满足」，不转诊断
-        if (!quiet) error(at, f.message);
+        // feature-24 批 8（D1 残余）：谓词来自依赖模块时，失败来源属于依赖模块的 `#fun`
+        //   声明/求值节点 ⇒ reportOrigin 归属（file = 谓词声明模块；行/列 = 失败节点，
+        //   无则谓词声明处）；本地谓词保持 error(at, ...) 原样。
+        if (!quiet) {
+            if (!predModule.empty() && predModule != modulePath_ && xmod_) {
+                meta::reportOrigin(diag_, *xmod_,
+                                   meta::Origin{std::string(predModule),
+                                                f.node ? f.node->line : pred.line,
+                                                f.node ? f.node->col : pred.col},
+                                   f.message);
+            } else {
+                error(at, f.message);
+            }
+        }
         return false;
     }
 }
@@ -458,35 +500,45 @@ bool SemAnalyzer::callTypePredicate(const FunDecl& pred, const SemType& concrete
 bool SemAnalyzer::evaluateBound(const Bound& b, const SemType& concrete,
                                 const std::string& target, const ASTNode& at,
                                 const std::map<std::string, std::unique_ptr<SemType>>* genericMap,
-                                bool quiet) {
+                                bool quiet, std::string_view whereModule) {
     switch (b.kind) {
         case Bound::Kind::Impl: {
+            // feature-24 批 8（D1 残余）：约束侧 implArgs 的 TypeExpr 属于 where 所在模块的
+            //   AST；若 where 来自依赖模块（whereModule 非空且 != 本模块），解析该 TypeExpr
+            //   子树的诊断按 reportOrigin 归属依赖模块（本地/本模块 where 保持原样）。
+            const bool crossWhere = !whereModule.empty() && whereModule != modulePath_;
             // 约束侧的实参先 resolveType 成 SemType（生命周期：resolved 容器保证存活）
             std::vector<std::unique_ptr<SemType>> resolved;
             std::vector<const SemType*> argPtrs;
-            for (const auto& te : b.implArgs) {
-                if (!te) continue;
-                // feature-21 P8（T50b）：约束实参里的泛型形参（`Comparable<T>` 的 T）先按
-                //   genericMap 代入。跨模块时该 T 是依赖模块的 GenericParam，本模块符号表
-                //   没有它 ⇒ 直接 resolveType 会误报 undefined type 'T'。
-                if (genericMap) {
-                    const std::string* pname = nullptr;
-                    if (auto* nt = dynamic_cast<const NamedType*>(te.get());
-                        nt && nt->namespacePrefix.empty() && nt->typeArgs.empty())
-                        pname = &nt->name;
-                    else if (auto* gt = dynamic_cast<const GenericTypeRef*>(te.get()))
-                        pname = &gt->name;
-                    if (pname) {
-                        auto mit = genericMap->find(*pname);
-                        if (mit != genericMap->end() && mit->second) {
-                            resolved.push_back(mit->second->clone());
-                            argPtrs.push_back(resolved.back().get());
-                            continue;
+            {
+                // ⚠️ scope 只包约束 AST（b.implArgs）的解析：下方 implHas 失败的 error(at, ...)
+                //   的 at 是本模块调用点，必须保持本地归属（不能被归到依赖模块）。
+                std::optional<ErrorOriginScope> originScope;
+                if (crossWhere) originScope.emplace(*this, std::string(whereModule));
+                for (const auto& te : b.implArgs) {
+                    if (!te) continue;
+                    // feature-21 P8（T50b）：约束实参里的泛型形参（`Comparable<T>` 的 T）先按
+                    //   genericMap 代入。跨模块时该 T 是依赖模块的 GenericParam，本模块符号表
+                    //   没有它 ⇒ 直接 resolveType 会误报 undefined type 'T'。
+                    if (genericMap) {
+                        const std::string* pname = nullptr;
+                        if (auto* nt = dynamic_cast<const NamedType*>(te.get());
+                            nt && nt->namespacePrefix.empty() && nt->typeArgs.empty())
+                            pname = &nt->name;
+                        else if (auto* gt = dynamic_cast<const GenericTypeRef*>(te.get()))
+                            pname = &gt->name;
+                        if (pname) {
+                            auto mit = genericMap->find(*pname);
+                            if (mit != genericMap->end() && mit->second) {
+                                resolved.push_back(mit->second->clone());
+                                argPtrs.push_back(resolved.back().get());
+                                continue;
+                            }
                         }
                     }
+                    resolved.push_back(resolveType(*te));          // 存容器保证存活
+                    argPtrs.push_back(resolved.back().get());
                 }
-                resolved.push_back(resolveType(*te));          // 存容器保证存活
-                argPtrs.push_back(resolved.back().get());
             }
             if (!implHas(concrete, b.name, argPtrs)) {
                 // feature-21 P8 阶段 6 补批（B4/F27）：quiet ⇒ 只判「不满足」不报诊断
@@ -500,18 +552,19 @@ bool SemAnalyzer::evaluateBound(const Bound& b, const SemType& concrete,
         case Bound::Kind::Pack: {
             bool ok = true;
             for (const auto& sub : b.pack)
-                ok = evaluateBound(sub, concrete, target, at, genericMap, quiet) && ok;
+                ok = evaluateBound(sub, concrete, target, at, genericMap, quiet, whereModule) && ok;
             return ok;
         }
         case Bound::Kind::By: {
             // 审查 1.16：DeclIndex 的查询 API 以实测为准（plan 的 `index_.fun(name, modulePath_)` 未核实）
-            const FunDecl* f = lookupComptimeFun(b.name);
+            const ct::FunInfo* fi = lookupComptimeFun(b.name);
+            const FunDecl* f = fi ? fi->decl : nullptr;
             if (!f) {
                 if (!quiet) error(at, "unknown compile-time function '#" + b.name + "'");
                 return false;
             }
             const int before = diag_.errorCount();
-            if (!callTypePredicate(*f, concrete, at, quiet)) {
+            if (!callTypePredicate(*f, concrete, at, quiet, fi ? fi->modulePath : std::string{})) {
                 // 谓词抛 EvalFailure（如返回非 bool）时 callTypePredicate 已转诊断 ⇒ 不重复报
                 if (!quiet && diag_.errorCount() == before) {
                     error(at, "constraint 'by #" + b.name + "' returned false for '"

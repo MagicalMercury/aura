@@ -735,7 +735,10 @@ void CodeSpliceStmt::print(std::ostream& os, int indent) const {
 }
 void MetaConstructExpr::print(std::ostream& os, int indent) const {
     printIndent(os, indent);
-    os << "MetaConstructExpr: " << typeName << '\n';
+    os << "MetaConstructExpr: ";
+    // feature-24 批 8（A11）：限定构造按源码形态 `#a.b.T` 打印（非限定旧形态不变）。
+    for (const auto& q : qualifier) os << q << '.';
+    os << typeName << '\n';
     // bug-185（批 7）：显式类型实参 `#Container<int>{...}`（旧式无实参时整段不输出）
     for (auto& t : typeArgs) {
         printIndent(os, indent + 1);

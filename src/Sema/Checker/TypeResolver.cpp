@@ -59,7 +59,8 @@ std::unique_ptr<SemType> SemAnalyzer::resolveType(const TypeExpr& astType) {
                     if (dynamic_cast<const GenericTypeRef*>(n->typeArgs[k].get())) continue;
                     map[sym->typeParams[k]] = resolveType(*n->typeArgs[k]);
                 }
-                if (!map.empty()) evaluateWhere(*sym->where, map, *n);   // NamedType : TypeExpr : ASTNode ✓
+                if (!map.empty())
+                    evaluateWhere(*sym->where, map, *n, /*quiet=*/false, sym->originModule);   // NamedType : TypeExpr : ASTNode ✓
             }
             if (sym && sym->kind == SymKind::TypeAlias && !sym->typeParams.empty()) {
                 // 泛型实参数必须与声明一致（缺省/多余均报错，D4）

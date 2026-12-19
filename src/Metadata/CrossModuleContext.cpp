@@ -214,6 +214,26 @@ bool CrossModuleContext::isLocal(const std::string& fromPath, const SymbolKey& k
     return key.modulePath == fromPath;
 }
 
+std::optional<std::string>
+CrossModuleContext::importedUserModulePath(const std::string& fromPath,
+                                           const std::string& base) const {
+    if (base.empty()) return std::nullopt;
+    const ModuleEntry* from = entry(fromPath);
+    if (!from) return std::nullopt;
+    // 1) alias 命中（按 import 声明序首个）
+    for (const auto& e : from->imports) {
+        if (e.isBuiltin) continue;
+        if (!e.alias.empty() && e.alias == base) return e.targetPath;
+    }
+    // 2) 非别名 import 的 moduleName 命中（按声明序首个）
+    for (const auto& e : from->imports) {
+        if (e.isBuiltin) continue;
+        if (e.alias.empty() && !e.moduleName.empty() && e.moduleName == base)
+            return e.targetPath;
+    }
+    return std::nullopt;
+}
+
 // ============================================================
 // 源码名解析
 // ============================================================
