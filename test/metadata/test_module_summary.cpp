@@ -4,7 +4,7 @@
 // 驱动：parseSource（test_helpers）→ 独立 SemAnalyzer（setCrossModule + analyze）
 //       → buildSummary（build 内 finalizeIndexes + CoroAnalysis::run）。
 // 覆盖：types/funcs/methods/ctors/接口默认方法/impls/ctFacts/methodsByReceiver/
-//       portableDefault/closureReturn/anyPublic/isExported/影子对照 extractExports。
+//       portableDefault/closureReturn/anyPublic/isExported/核心字段不变量。
 // ============================================================
 #include "framework/test_framework.h"
 #include "framework/test_helpers.h"
@@ -411,9 +411,10 @@ TEST(ModuleSummaryBuilder, CoroFlagsPropagate) {
 }
 
 // ============================================================
-// 影子对照：summary vs extractExports（核心字段；不要求逐字段全等）
+// 核心字段不变量（feature-24 批 6：旧影子对照 extractExports 已随旧导出表删除；
+//   改写为纯 summary 字段断言，覆盖等价：types/funcs/ctors/methods/impls）
 // ============================================================
-TEST(ModuleSummaryBuilder, ShadowCompareWithExtractExports) {
+TEST(ModuleSummaryBuilder, SummaryCoreFieldInvariants) {
     DiagnosticEngine diag;
     ModuleManager::loadBuiltinAurai();
     auto program = parseSource(
@@ -434,54 +435,56 @@ TEST(ModuleSummaryBuilder, ShadowCompareWithExtractExports) {
     auto summary = sema.buildSummary(*program);
     ASSERT_TRUE(summary != nullptr);
 
-    const ModuleExports ex = sema.extractExports();
-
-    // types 键集合一致
+    // types：P（record，带 SemType）与 G（interface，SemType 为空）均在 summary->types
     {
-        std::set<std::string> exKeys, sumKeys;
-        for (const auto& [k, v] : ex.types) { (void)v; exKeys.insert(k); }
-        for (const auto& [k, v] : summary->types) { (void)v; sumKeys.insert(k); }
-        EXPECT_TRUE(exKeys == sumKeys);
+        std::set<std::string> keys;
+        for (const auto& [k, v] : summary->types) { (void)v; keys.insert(k); }
+        EXPECT_TRUE(keys.contains("P"));
+        EXPECT_TRUE(keys.contains("G"));
+        const TypeFact* p = summary->type("P");
+        ASSERT_TRUE(p != nullptr);
+        EXPECT_TRUE(p->kind == TypeFact::Kind::Record);
+        EXPECT_TRUE(p->type != nullptr);
+        EXPECT_TRUE(p->isPublic);
+        const TypeFact* g = summary->type("G");
+        ASSERT_TRUE(g != nullptr);
+        EXPECT_TRUE(g->kind == TypeFact::Kind::Interface);
+        EXPECT_TRUE(g->type == nullptr);
+        EXPECT_TRUE(g->isPublic);
     }
-    // funcs 键集合 + 参数个数/throws 一致
+    // funcs：键集合 = {boom, f}；参数个数与 throws 与声明一致
     {
-        std::set<std::string> exKeys, sumKeys;
-        for (const auto& [k, v] : ex.funcs) { (void)v; exKeys.insert(k); }
-        for (const auto& [k, v] : summary->funcs) { (void)v; sumKeys.insert(k); }
-        EXPECT_TRUE(exKeys == sumKeys);
-        for (const auto& [name, fe] : ex.funcs) {
-            const FuncFact* ff = summary->func(name);
-            ASSERT_TRUE(ff != nullptr);
-            EXPECT_EQ(ff->sig.params.size(), fe.params.size());
-            EXPECT_EQ(ff->sig.throws, fe.throws);
-        }
+        std::set<std::string> keys;
+        for (const auto& [k, v] : summary->funcs) { (void)v; keys.insert(k); }
+        EXPECT_TRUE(keys == (std::set<std::string>{"boom", "f"}));
+        const FuncFact* ff = summary->func("f");
+        ASSERT_TRUE(ff != nullptr);
+        ASSERT_EQ(ff->sig.params.size(), 2u);
+        EXPECT_FALSE(ff->sig.throws);
+        const FuncFact* fb = summary->func("boom");
+        ASSERT_TRUE(fb != nullptr);
+        ASSERT_EQ(fb->sig.params.size(), 1u);
+        EXPECT_TRUE(fb->sig.throws);
     }
-    // ctors：extractExports 的 ctors 键 = summary 里 isConstructor 方法的 receiver 本地名
+    // ctors：P 的构造器（isConstructor，形参带默认值）
     {
-        EXPECT_EQ(ex.ctors.count("P"), 1u);
         const MethodFact* ctor = summary->method(SymbolKey{kPath, "P"}, "P");
         ASSERT_TRUE(ctor != nullptr);
         EXPECT_TRUE(ctor->isConstructor);
         ASSERT_EQ(ctor->sig.params.size(), 1u);
+        EXPECT_TRUE(ctor->sig.params[0].hasDefault);
     }
-    // methods：extractExports 的 methods[记录规范名] 方法名集合 = summary 里该 receiver 的
-    // 非构造、非接口默认方法集合
+    // methods：P 的非构造、非接口默认方法集合 = {m}
     {
-        const auto it = ex.methods.find("P");
-        ASSERT_TRUE(it != ex.methods.end());
-        std::set<std::string> exNames, sumNames;
-        for (const auto& s : it->second) exNames.insert(s.name);
+        std::set<std::string> sumNames;
         for (const MethodFact* mf : summary->methodsOf(SymbolKey{kPath, "P"})) {
             if (!mf || mf->isConstructor || mf->hasDefaultBody) continue;
             sumNames.insert(mf->sig.name);
         }
-        EXPECT_TRUE(exNames == sumNames);
+        EXPECT_TRUE(sumNames == (std::set<std::string>{"m"}));
     }
-    // impls：record/iface 对一致（name 维度）
+    // impls：record/iface 对 + 方法名
     {
-        ASSERT_EQ(ex.impls.count("P"), 1u);
-        EXPECT_EQ(ex.impls.at("P").size(), 1u);
-        EXPECT_EQ(ex.impls.at("P")[0].iface, "G");
         ASSERT_EQ(summary->impls.size(), 1u);
         EXPECT_EQ(summary->impls[0].record.name, "P");
         EXPECT_EQ(summary->impls[0].iface.name, "G");

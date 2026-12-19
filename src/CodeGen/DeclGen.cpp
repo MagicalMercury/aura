@@ -1,5 +1,4 @@
 #include "CodeGen.h"
-#include "../Module/ModuleManager.h"   // A2：ifaceMethodHasAdapterImpl 需要 ModuleExports 完整类型
 #include "../Sema/BuiltinRegistry.h"
 #include "../Sema/SemType.h"
 #include <algorithm>
@@ -702,13 +701,13 @@ void CodeGenerator::genIfaceAdapter(std::ostream& h,
         aref.ownedHere && !aref.cppName.empty())
         adapterName = aref.cppName;
     else
-        adapterName = ifaceAdapterCppName(recordName, iface.name).bare;
+        adapterName = env_.adapterNameFor(recordName, iface.name).bare;
     // bug-171（2026-12-13）：record 的 C++ 名一律过 `recordCppName`（单源）。
     //   · 本模块 record ⇒ 原样返回（产物逐字不变）；
     //   · 导入 record（171 场景）⇒ `aura_mod_x::Pt`。
     //   ⚠️ 前向声明只对**本模块** record 合法：`struct ns::Type;` 在 C++ 里非法，
     //      跨模块类型由依赖模块的 header 提供（本 header 已 include 它）。
-    const std::string recCpp = recordCppName(safeName(recordName));
+    const std::string recCpp = env_.recordClassName(safeName(recordName));
     if (recCpp == safeName(recordName))
         h << "struct " << recCpp << ";\n";
     // 适配器可能生成于 record 定义之前（接口 decl 先于 type decl）：
@@ -880,10 +879,10 @@ void CodeGenerator::genIfaceAdapterFromSemType(
         aref.ownedHere && !aref.cppName.empty())
         adapterName = aref.cppName;
     else
-        adapterName = ifaceAdapterCppName(recordName, iface.name).bare;
+        adapterName = env_.adapterNameFor(recordName, iface.name).bare;
     // bug-171：record C++ 名过 `recordCppName`（本模块原样；导入 record ⇒ `aura_mod_x::Pt`）。
     //   前向声明只对本模块 record 合法（`struct ns::Type;` 非法）。
-    const std::string recCpp = recordCppName(safeName(recordName));
+    const std::string recCpp = env_.recordClassName(safeName(recordName));
     if (recCpp == safeName(recordName))
         h << "struct " << recCpp << ";\n";
 

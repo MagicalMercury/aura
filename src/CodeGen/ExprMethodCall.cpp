@@ -1,5 +1,4 @@
 #include "CodeGen.h"
-#include "../Module/ModuleManager.h"   // bug-159：ModuleExports::funcIfaceParams 的完整定义
 #include "../Sema/BuiltinRegistry.h"
 #include "../Sema/SemType.h"
 #include <cctype>

@@ -493,7 +493,7 @@ std::string CodeGenerator::genIdentifier(const Identifier& e, FunctionGenContext
     //     ② `importedSymbolNs` 认定它属于某个**非别名** import —— 本模块声明、别名 import
     //        （`lib.double` 走既有 `::`）、本模块 let 绑定的可调用值都已在那里排除。
     if (e.inferredType && dynamic_cast<const FuncSemType*>(e.inferredType)) {
-        if (std::string impNs = importedSymbolNs(e.name); !impNs.empty())
+        if (std::string impNs = env_.bareSymbolNs(e.name); !impNs.empty())
             return impNs + "::" + cppName;
     }
 
@@ -902,7 +902,7 @@ std::string CodeGenerator::genRecordExpr(const RecordExpr& e, bool isCoroutine, 
     //   `recordCppName` 对「canonicalName 已含 `::`」（别名 import 的 `lib::Pt`）原样返回，
     //   对本模块 record（`registeredTypes_` 命中）也原样返回 ⇒ 既有产物逐字节不变。
     // ============================================================
-    if (std::string recType = recordCppName(getCanonical()); !recType.empty()) {
+    if (std::string recType = env_.recordClassName(getCanonical()); !recType.empty()) {
         int idx = recordAllocCounter_++;
         std::string var = "_rec_" + std::to_string(idx);
         std::ostringstream oss;

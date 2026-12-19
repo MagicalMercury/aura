@@ -107,7 +107,7 @@ void CodeGenerator::registerImportedEnumAnnotation(const NamedType& n, const Enu
 
 bool CodeGenerator::isImportedEnumTypeName(const NamedType& n) const {
     if (n.namespacePrefix.empty()) return false;
-    return importedEnumNames_.contains(codegenQualifiedAuraTypeName(n));
+    return env_.isImportedEnumSpelling(codegenQualifiedAuraTypeName(n));
 }
 
 void CodeGenerator::registerImportedEnumAnnotations(const TypeExpr* t) {

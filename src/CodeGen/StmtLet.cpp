@@ -156,7 +156,7 @@ void CodeGenerator::genLetStmt(std::ostream& cpp, const LetDecl& decl, FunctionG
             if (!baseName.empty()
                 && (rs->canonicalName.find('<') != std::string::npos
                     || !typeAliasTemplateParams_.contains(baseName)))
-                type = recordCppName(rs->canonicalName) + "*";
+                type = env_.recordClassName(rs->canonicalName) + "*";
         } else if (auto* gs = dynamic_cast<const GenericSemType*>(decl.inferredType)) {
             if (!gs->resolvedName.empty()) {
                 // 内置 Iterator：resolvedName 即值视图类型（aura_rt::Iterator<T>，无 *）；
@@ -1085,7 +1085,7 @@ void CodeGenerator::genConstStmt(std::ostream& cpp, const ConstDecl& decl, Funct
             if (ro) {
                 std::string recKey = ro->canonicalName;
                 if (const size_t lt = recKey.find('<'); lt != std::string::npos) recKey = recKey.substr(0, lt);
-                if (const auto mIt = recordMethods_.find(recKey); mIt == recordMethods_.end() || !mIt->second.contains(ma->member))
+                if (!env_.hasLocalRecordMethod(recKey, ma->member))
                     initIsFunFieldRead = true;
             }
         }

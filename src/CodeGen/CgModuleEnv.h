@@ -4,15 +4,17 @@
 //
 // CodeGen 侧「模块事实」的唯一派生点 + 只读查询门面：
 //   · 查询全部转发 `meta::ModuleView`（**不在 env 里再写一套名字解析**）；
-//   · `initFromSummary(view, cg)` 是**唯一派生点**：把 change.md §5.1.1 旧表 1–19
-//     从 `ModuleSummary`/`ModuleView` 一次派生（键格式逐字沿用旧口径）；
+//   · 批 4 的旧表 1–19 派生点；**批 6（D2/D3）已删除全部旧表**：`initFromSummary` 只绑定
+//     视角与生成期 `declaredFunNames_`，其余查询按需从 `ModuleSummary`/`ModuleView` 派生
+//     （见文件后半：9 个旧辅助迁入的新名查询 + 6 张旧表的精确等价派生查询）；
 //   · 批 4 尚无 `CgContext`（批 9 才拆类）：构造方式与 plan 的 `CgModuleEnv(CgContext&)`
-//     不同 —— 由 `CodeGenerator::generate` 传入 `CodeGenerator&`（friend 访问旧表），
-//     批 9 拆类时收敛；`view_` 由 `initFromSummary` 设置（可重复初始化，先清后填）。
+//     不同 —— 由 `CodeGenerator::generate` 传入 `CodeGenerator&`（friend 读生成期状态），
+//     批 9 拆类时收敛；`view_` 由 `initFromSummary` 设置（可重复初始化）。
 // ============================================================
 #include "../Metadata/ModuleView.h"
 #include "../Metadata/ModuleSummary.h"
 
+#include <optional>
 #include <string>
 #include <utility>
 #include <vector>
@@ -20,6 +22,7 @@
 namespace Aura {
 
 struct ASTNode;
+struct EnumSemType;
 
 class CodeGenerator;
 
@@ -93,6 +96,56 @@ public:
                                                const std::string& local) const;
     bool hasExportedCtorFromPath(const std::string& path, const std::string& typeLocal) const;
     bool isExportedIfaceFromPath(const std::string& path, const std::string& local) const;
+
+    // ============================================================
+    // feature-24 批 6（D1）：原 CodeGenerator 9 个跨模块辅助迁入（单源；旧名已删）
+    //   语义逐字沿用批 5（输出零漂移）；本地生成期状态（declaredFunNames_ /
+    //   callableObjVars_ 等）通过 friend 读 cg_ 现场状态。
+    // ============================================================
+    struct AdapterName {
+        std::string bare;
+        std::string ns;
+        [[nodiscard]] std::string full() const {
+            return ns.empty() ? bare : (ns + "::" + bare);
+        }
+    };
+    [[nodiscard]] std::string bareSymbolNs(const std::string& name) const;
+    [[nodiscard]] std::string bareCtorNs(const std::string& name) const;
+    [[nodiscard]] std::string bareTypeCppName(const std::string& name) const;
+    [[nodiscard]] std::string recordNsOf(const std::string& recName) const;
+    [[nodiscard]] std::string recordClassName(const std::string& canonicalName) const;
+    [[nodiscard]] std::string enumNsOf(const std::string& enumName) const;
+    [[nodiscard]] std::string enumShellName(const EnumSemType& en) const;
+    [[nodiscard]] std::string implAdapterFullName(const std::string& recordKey,
+                                                  const std::string& ifaceName) const;
+    [[nodiscard]] AdapterName adapterNameFor(const std::string& recordKey,
+                                             const std::string& ifaceName) const;
+
+    // ============================================================
+    // feature-24 批 6（D2）：6 张旧表的精确等价派生查询（不存成员表，按需从 summary 派生）
+    // ============================================================
+    // 旧 importedEnumNames_：源码限定拼写（alias.name / moduleName.name）是否为导入 enum
+    [[nodiscard]] bool isImportedEnumSpelling(const std::string& qualified) const;
+    // 旧 recordMethods_：本模块方法名集合（仅自模块 MethodDecl 声明的方法，不含构造器）
+    [[nodiscard]] bool hasLocalRecordMethod(const std::string& recvSpelling,
+                                            const std::string& method) const;
+    // 旧 recordMethodIface_ 的键存在性：本模块是否有该 receiver 拼写的 impl 方法体
+    [[nodiscard]] bool localRecordHasImpl(const std::string& recvSpelling) const;
+    // 旧 adapterImplDeclared_：键 = `receiverType + "." + methodName`
+    [[nodiscard]] bool adapterImplDeclaredFor(const std::string& recvDotMethodKey) const;
+    // 旧 fnThrows_：仅本模块函数/方法条目；nullopt = 旧表 miss（调用方按「可抛」保守处理）
+    [[nodiscard]] std::optional<bool> localFuncThrows(const std::string& name) const;
+    [[nodiscard]] std::optional<bool> localMethodThrows(const std::string& recvSpelling,
+                                                        const std::string& method) const;
+    // 旧 interfaceImplementations_：按旧 std::map 遍历序（rec 字典序 → iface 字典序）展平
+    struct ImplEntry {
+        std::string recordKey;
+        std::string ifaceSpelling;
+        std::vector<std::string> ifaceArgs;
+    };
+    [[nodiscard]] std::vector<ImplEntry> implEntries() const;
+    [[nodiscard]] bool implEntryExists(const std::string& recordKey,
+                                       const std::string& ifaceSpelling) const;
 
 private:
     const meta::ModuleView* view_ = nullptr;

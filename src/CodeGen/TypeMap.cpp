@@ -597,7 +597,7 @@ std::string CodeGenerator::mapNamedType(const std::string& name) {
     //   ⚠️ 别名 import 不参与（`alias.Type` 带 namespacePrefix，走 mapType 既有分支）。
     //   堆/值口径（record 补 `*`、enum 不补）与 mapType 的「跨模块类型都是堆指针」一致，
     //   判定实现在 CodeGen.cpp（唯一持有 ModuleExports 完整定义处）。
-    if (std::string importedCpp = importedTypeCppName(name); !importedCpp.empty())
+    if (std::string importedCpp = env_.bareTypeCppName(name); !importedCpp.empty())
         return importedCpp;
 
     // 未知类型 → 保守返回
@@ -759,7 +759,7 @@ std::string CodeGenerator::mapSemType(const SemType& semType) {
             //   ⇒ 再补一次会得到 `aura_mod_x::lib::Box` 坏 C++；而裸名补成
             //   `aura_mod_x::Box` 在 header/impl 两侧都合法。本模块 record ⇒
             //   `importedRecordNs` 返回空串 ⇒ 产物逐字节不变。
-            return recordCppName(r->canonicalName) + "*";
+            return env_.recordClassName(r->canonicalName) + "*";
         }
         return "aura_rt::GcObject*";
     }
@@ -801,7 +801,7 @@ std::string CodeGenerator::mapSemType(const SemType& semType) {
         //   同一张表、同一判据：`importedTypeCppName` 对接口是**值视图**、不补 `*`
         //   （TypeMap.cpp:197-204 的既有口径）。本模块接口由 `interfaceNames_` 命中 ⇒
         //   返回空串 ⇒ 产物逐字节不变。
-        else if (const std::string full = importedTypeCppName(baseName); !full.empty())
+        else if (const std::string full = env_.bareTypeCppName(baseName); !full.empty())
             baseName = full;
         if (is->typeArgs.empty()) return baseName;
         std::string result = baseName + "<";
@@ -864,7 +864,7 @@ std::string CodeGenerator::mapSemType(const SemType& semType) {
         //   （SemAnalyzer.cpp:92；非别名 import 在 :81 整体提前返回）⇒ 非别名 import 的
         //   枚举仍退化成裸 `Color`（F-1 的口径本身没错：限定名只落 declModule、不进
         //   canonicalName）。本单元声明的 enum 仍产出裸名 ⇒ 既有产物逐字节不变。
-        std::string name = enumCppShellName(*en);
+        std::string name = env_.enumShellName(*en);
         if (name.empty()) return {"/* unknown_enum */"};
         return name;
     }

@@ -285,7 +285,7 @@ TEST(SemaImportProjection, WhereTraitAliasStillRejectsNonImplementer) {
 // ============================================================
 // ⑤ 私有声明不投影（hasAnyPub=false 全导出 vs 有 pub 只 pub；方法按 receiver 类型）
 // ============================================================
-TEST(SemaImportProjection, NoPubModuleExportsEverything) {
+TEST(SemaImportProjection, NoPubExportsEverything) {
     auto dir = projTempDir();
     writeProjFile(dir, "nopub.aura",
         "type Thing = { v: int }\n"

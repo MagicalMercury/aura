@@ -685,7 +685,7 @@ void CodeGenerator::genMethodDecl(std::ostream& h, std::ostream& cpp,
     //   `aura_rt::FrameSlot<Pt*> _this(_rf_0, this)`（裸 `Pt`）⇒ g++ `'Pt' has not been
     //   declared`（171 的 ② 号损坏；简报初版只列了 ①③，这条是探针额外暴露的）。
     //   本模块 record 由 `recordCppName` 原样返回 ⇒ 产物逐字不变。
-    else recvFullType = recordCppName(recvFullType);
+    else recvFullType = env_.recordClassName(recvFullType);
 
     // 跟踪方法接收者 self 的类型
     if (!decl.receiverTypeArgs.empty() || !registeredTypes_.contains(decl.receiverType) || registeredTypes_[decl.receiverType])
@@ -769,7 +769,7 @@ void CodeGenerator::genMethodDecl(std::ostream& h, std::ostream& cpp,
     //   否则「有定义无声明」⇒ g++ `no declaration matches`（实测踩到）。
     const bool adapterTrack = !decl.isConstructor && !decl.implInterface.empty()
         && decl.receiverTypeArgs.empty() && !valueReceiver
-        && adapterImplDeclared_.contains(decl.receiverType + "." + decl.name);
+        && env_.adapterImplDeclaredFor(decl.receiverType + "." + decl.name);
     auto appendParams = [&](std::string& s) {
         for (size_t i = 0; i < decl.params.size(); ++i) {
             if (i > 0) s += ", ";
@@ -793,7 +793,7 @@ void CodeGenerator::genMethodDecl(std::ostream& h, std::ostream& cpp,
             aref.hasOwner && !aref.cppName.empty())
             adapterFull = aref.cppName;
         else {
-            const AdapterName an = ifaceAdapterCppName(decl.receiverType, decl.implInterface);
+            const auto an = env_.adapterNameFor(decl.receiverType, decl.implInterface);
             adapterFull = an.full() + "::" + safeName(decl.name) + "Impl";
         }
         sig = sigRet + " " + adapterFull + "("

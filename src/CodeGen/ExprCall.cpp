@@ -4,7 +4,6 @@
 #include "../Sema/BuiltinRegistry.h"
 #include "../Sema/SemType.h"
 #include "../Sema/Symbol.h"             // 批 C（C4）：SymParam（跨模块默认参数 defaultExpr）
-#include "../Module/ModuleManager.h"    // 批 C（C4）：ModuleExports（导入函数默认参数表）
 #include <sstream>
 
 namespace Aura {
@@ -407,7 +406,7 @@ std::string CodeGenerator::genCallExpr(const CallExpr& e, bool isCoroutine,
             //   不依赖用户 `impl Stringer`：统一走本分支（E5 已把 enum impl 限为内置 Stringer）。
             // ============================================================
             if (auto* en = dynamic_cast<const EnumSemType*>(e.args[0]->inferredType)) {
-                const std::string shell = enumCppShellName(*en);
+                const std::string shell = env_.enumShellName(*en);
                 if (!shell.empty()) {
                     // 实参含 co_await（协程枚举调用 `!` 等）⇒ 先提到语句级临时，避免
                     //   co_await 被外层 genGcRootedArgs 的 deduced-return IIFE 吞进去
@@ -448,7 +447,7 @@ std::string CodeGenerator::genCallExpr(const CallExpr& e, bool isCoroutine,
                         recBare = recBare.substr(sc + 2);
                     const std::string adName =
                         (aref.ownedHere ? safeName(recBare)
-                                        : recordCppName(safeName(recName))) + "Stringer";
+                                        : env_.recordClassName(safeName(recName))) + "Stringer";
                     std::vector<std::pair<std::string, const SemType*>> stArgs;
                     stArgs.emplace_back(argExprs[0], e.args[0]->inferredType);
                     // P1 视图分派：同比较运算符，适配器由 gcConstruct 分配（{0} 已保护），
@@ -524,9 +523,9 @@ std::string CodeGenerator::genCallExpr(const CallExpr& e, bool isCoroutine,
         //   两者都由 exports 判定（`importedCtorNs` / `importedSymbolNs`）；
         //   本模块声明级符号 / 别名 import / 本模块 let 绑定的可调用值 ⇒ 空串 ⇒ 原样。
         if (!calleeName.empty()) {
-            if (std::string ctorNs = importedCtorNs(calleeName); !ctorNs.empty()) {
+            if (std::string ctorNs = env_.bareCtorNs(calleeName); !ctorNs.empty()) {
                 calleeExpr = ctorNs + "::" + safeName(calleeName) + "_ctor";
-            } else if (std::string impNs = importedSymbolNs(calleeName); !impNs.empty()) {
+            } else if (std::string impNs = env_.bareSymbolNs(calleeName); !impNs.empty()) {
                 calleeExpr = impNs + "::" + safeName(calleeName);
             }
         }
@@ -658,7 +657,7 @@ std::string CodeGenerator::genCallExpr(const CallExpr& e, bool isCoroutine,
                     // feature-24 批 5（A4/A5）：本分支现在也覆盖跨模块函数/方法形参
                     //   （ifaceParams 来自 env；此前仅本模块）。适配器归属/命名统一走
                     //   `env_.adapterRef`（adapterOwner 唯一模块）；0/多 owner 回退旧拼法。
-                    const std::string recCpp = recordCppName(safeName(recName));
+                    const std::string recCpp = env_.recordClassName(safeName(recName));
                     std::string ifaceBare = ifaceName;
                     if (const size_t lt = ifaceBare.find('<'); lt != std::string::npos)
                         ifaceBare = ifaceBare.substr(0, lt);

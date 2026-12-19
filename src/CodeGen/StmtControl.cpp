@@ -507,8 +507,7 @@ void CodeGenerator::genForStmt(std::ostream& cpp, const ForStmt& stmt,
             iterIsIterator = is->name == "Iterator";
         else if (auto* r = dynamic_cast<const RecordSemType*>(ty)) {
             // record 显式 impl Iterator<T> → 用接口元素类型生成 next() 循环
-            if (auto recIt = interfaceImplementations_.find(r->canonicalName); recIt != interfaceImplementations_.end()
-                && recIt->second.contains("Iterator"))
+            if (env_.implEntryExists(r->canonicalName, "Iterator"))
                 iterIsIterator = true;
         }
     }
@@ -526,7 +525,7 @@ void CodeGenerator::genForStmt(std::ostream& cpp, const ForStmt& stmt,
             //   裸 `FibIterator` ⇒ g++ `'Fib' was not declared in this scope`（实测）。
             //   别名（`lib.Fib` ⇒ `lib::Fib`，含 `::`）与本模块 record（`registeredTypes_`
             //   命中）都原样返回 ⇒ 这两类产物逐字节不变。
-            const std::string recCpp = recordCppName(safeName(recName));
+            const std::string recCpp = env_.recordClassName(safeName(recName));
             std::string adName = recCpp + "Iterator";
             writeLine(cpp, "auto _it_raw = [&]() -> auto {");
             // feature-15 S7-B3：本 IIFE 是 S7-B0 审计**漏掉的第 12 处**（见

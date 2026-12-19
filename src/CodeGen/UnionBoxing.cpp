@@ -146,7 +146,7 @@ std::string CodeGenerator::genRecordToViewIIFE(const std::string& expr,
     //     lib 的 header 生成 `namespace aura_mod_x { struct Pt {...}; struct PtShape final : GcObject {…}; }`
     //   ⇒ 必须用 `importedRecordNs` 把 recName 翻成 `aura_mod_x::Rec`，适配器名也带同一前缀。
     //   本模块 record ⇒ recNs 为空，下面三条表达式逐字回到原形态（产物零漂移）。
-    const std::string recNs = importedRecordNs(recName);
+    const std::string recNs = env_.recordNsOf(recName);
     std::string recBare = recName;
     if (!recNs.empty()) {
         if (const auto sc = recName.find("::"); sc != std::string::npos)
@@ -181,9 +181,9 @@ std::string CodeGenerator::genRecordToViewIIFE(const std::string& expr,
         aref.hasOwner && !aref.cppName.empty()) {
         adName = aref.cppName;
     } else {
-        const bool localImpl = recordMethodIface_.contains(recBare)
-                            || recordMethodIface_.contains(recName);
-        const std::string adNs = localImpl ? std::string() : importedRecordNs(recName);
+        const bool localImpl = env_.localRecordHasImpl(recBare)
+                            || env_.localRecordHasImpl(recName);
+        const std::string adNs = localImpl ? std::string() : env_.recordNsOf(recName);
         adName = (adNs.empty() ? std::string() : (adNs + "::"))
                + safeName(recBare) + ifaceBaseName;
     }

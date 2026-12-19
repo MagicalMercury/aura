@@ -4,9 +4,8 @@
 #include "../AST/Expr.h"
 #include "../AST/Stmt.h"
 #include "../AST/Type.h"
-#include "../Module/ModuleManager.h"
-#include "ImplRec.h"      // feature-21 P8（P0-3）：显式 impl 记录（ModuleExports 共用）
 #include "SemType.h"
+#include "Symbol.h"
 #include "SymbolTable.h"
 #include "BuiltinRegistry.h"
 #include "../Diag/DiagnosticEngine.h"
@@ -43,8 +42,8 @@ class CrossModuleContext;
 } // namespace meta
 
 // feature-24 批 3（A14）：显式 impl 记录（Sema 身份表用 SymbolKey 接口身份）。
-//   ⚠️ 与 ImplRec（字符串 iface，ModuleExports 共用）并存：ImplRec 保留给 extractExports
-//      / 旧 CodeGen；ImplRef 只用于 Sema 内部 recordImplIfaces_。
+//   feature-24 批 6：旧 ImplRec（字符串 iface）与 ImplRec.h 已随 ModuleExports 删除；
+//   ImplRef 只用于 Sema 内部 recordImplIfaces_。
 struct ImplRef {
     meta::SymbolKey iface;              // 解析后的接口身份键
     const MethodDecl* implDecl = nullptr; // 携带 implTypeArgs 的 AST 节点（常驻）
@@ -88,7 +87,7 @@ public:
     // ============ 跨模块导入/导出（Phase A；feature-24 批 3：导入改走 Context 投影）============
     // 旧 `importExports(alias, ModuleExports)` 已在批 3 删除；导入由 analyze() 内的
     // installImports()（src/Sema/ImportProjection.cpp）从 ModuleSummary 投影。
-    [[nodiscard]] ModuleExports extractExports() const;
+    // feature-24 批 6：旧 `extractExports()` 已删除（唯一消费者 main 的 exports 填充已删）。
 
     // ============ feature-24 批 2（P2-1）：跨模块元数据（影子）============
     // 注入只读上下文（批 2 只保存指针/路径，不切 importExports；批 3 才切换导入）。

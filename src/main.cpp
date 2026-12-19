@@ -671,8 +671,7 @@ int compileMultiFile(const CliOptions& opts, bool keepIntermediate, Aura::Diagno
         //   installImports() 从 ModuleSummary 投影（旧 importExports 循环已删除）。
         sema->setCrossModule(&xmod, mod->sourcePath);
         const bool ok = sema->analyze(*mod->ast);
-        // 成功模块才提取旧 ModuleExports（旧 CodeGen 消费）；失败模块不导出/不发布
-        if (ok) mod->exports = sema->extractExports();
+        (void)ok;   // 成功模块的 summary 由主线程在 Sema 后 buildSummary/publish（见下方）
         return sema;   // 交回主线程统一存入 moduleSemas
     };
 

@@ -70,8 +70,9 @@ std::string recvTypeNameOf(const SemType* t) {
 // 找 Expr 子树中首个**可抛**调用点（先序）的源码行。
 class FirstCallLineScanner {
 public:
-    // fns：A1 的可抛性索引（名字 → throws）。**不在表中 ⇒ 视为可抛**（保守原则）。
-    explicit FirstCallLineScanner(const std::map<std::string, bool>& fns) : fns_(fns) {}
+    // feature-24 批 6（D2）：旧 `fnThrows_` 表已删 —— 可抛性改查 `env_`（仅本模块条目；
+    //   **查不到 ⇒ 视为可抛**，保守原则不变）。
+    explicit FirstCallLineScanner(const CgModuleEnv& env) : env_(env) {}
 
     int  line  = 0;
     bool found = false;
@@ -120,7 +121,7 @@ public:
     bool visit(const RecordExpr& n, FirstCallLineScanner& s) { for (auto& f : n.fields) if (f.value && s.scanExpr(*f.value)) return true; return false; }
 
 private:
-    const std::map<std::string, bool>& fns_;
+    const CgModuleEnv& env_;
 
     // ---- 层 1：被调者是否可抛（查 A1 索引；查不到 ⇒ 可抛）----
     [[nodiscard]] bool callThrows(const CallExpr& n) const {
@@ -133,30 +134,28 @@ private:
         if (n.callee->inferredType
             && dynamic_cast<const CallableSemType*>(n.callee->inferredType))
             return true;
-        auto it = fns_.find(id->name);
-        if (it == fns_.end()) return true;   // 未知（内建 `str`/`int`·`float`、函数值、跨模块）⇒ 注入
-        return it->second;                   // 已知：按声明的 throws
+        if (const auto t = env_.localFuncThrows(id->name)) return *t;   // 已知（本模块）：按声明的 throws
+        return true;   // 未知（内建 `str`/`int`·`float`、函数值、跨模块）⇒ 注入
     }
 
     // ---- 层 1（方法形态）+ 层 2 兜底 ----
     [[nodiscard]] bool methodCallThrows(const MethodCallExpr& n) const {
         const std::string recv = recvTypeNameOf(n.object ? n.object->inferredType : nullptr);
         if (recv.empty()) return true;       // 接收者类型不可得 ⇒ 未知 ⇒ 注入（层 2 全靠这条兜）
-        const auto it = fns_.find(recv + "." + n.method);
-        if (it == fns_.end()) return true;   // 该类型无此方法条目（内建类型/接口/跨模块）⇒ 注入
-        return it->second;
+        if (const auto t = env_.localMethodThrows(recv, n.method)) return *t;
+        return true;   // 该类型无此方法条目（内建类型/接口/跨模块）⇒ 注入
     }
 };
 
 // 若语句为「值求值语句」且其表达式含**可抛**调用点 ⇒ 返回首个可抛调用点行号；否则 0。
-int firstCallLineOfStmt(const Stmt& stmt, const std::map<std::string, bool>& fns) {
+int firstCallLineOfStmt(const Stmt& stmt, const CgModuleEnv& env) {
     const ASTNode* expr = nullptr;
     if (auto* l = dynamic_cast<const LetDecl*>(&stmt))        expr = l->initializer.get();
     else if (auto* c = dynamic_cast<const ConstDecl*>(&stmt)) expr = c->initializer.get();
     else if (auto* r = dynamic_cast<const ReturnStmt*>(&stmt)) expr = r->expr.get();
     else if (auto* x = dynamic_cast<const ExprStmt*>(&stmt))   expr = x->expr.get();
     if (!expr) return 0;
-    FirstCallLineScanner sc(fns);
+    FirstCallLineScanner sc(env);
     sc.scanExpr(*expr);
     return sc.found ? sc.line : 0;
 }
@@ -251,7 +250,7 @@ void CodeGenerator::genStmt(std::ostream& cpp, const Stmt& stmt,
     //    本注入是纯噪音；② **它会改变生成码文本** ⇒ 在不注入 collector 的编译路径上
     //    （`test_helpers.h:135` 的 `compileSource`）**打破大量既有产物断言**。
     if (metaCollector_) {
-        int callLine = firstCallLineOfStmt(stmt, fnThrows_);
+        int callLine = firstCallLineOfStmt(stmt, env_);
         if (callLine > 0)
             writeLine(cpp, "aura_rt::setFrameLine(" + std::to_string(callLine) + ");");
     }

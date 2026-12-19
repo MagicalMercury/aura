@@ -5,6 +5,7 @@
 #include "../Sema/BuiltinRegistry.h"
 
 #include <algorithm>
+#include <map>
 #include <set>
 
 namespace Aura {
@@ -23,23 +24,11 @@ bool isEnumFact(const TypeFact& tf) {
     if (tf.kind == TypeFact::Kind::Enum) return true;
     return tf.type && dynamic_cast<const EnumSemType*>(tf.type.get()) != nullptr;
 }
-bool isRecordFact(const TypeFact& tf) {
-    if (tf.kind == TypeFact::Kind::Record) return true;
-    return tf.type && dynamic_cast<const RecordSemType*>(tf.type.get()) != nullptr;
-}
-bool isRecordOrEnumFact(const TypeFact& tf) { return isRecordFact(tf) || isEnumFact(tf); }
-
 std::vector<const ASTNode*> paramDefaultsOf(const CallableFact& sig) {
     std::vector<const ASTNode*> out;
     out.reserve(sig.params.size());
     for (const auto& p : sig.params) out.push_back(p.defaultExpr);
     return out;
-}
-
-bool anyDefaultParam(const CallableFact& sig) {
-    for (const auto& p : sig.params)
-        if (p.defaultExpr) return true;
-    return false;
 }
 
 } // namespace
@@ -319,58 +308,239 @@ std::vector<std::string> CgModuleEnv::implTypeArgsOf(const std::string& recSpell
 }
 
 // ============================================================
-// 唯一派生点：ModuleView → 旧表 1–19（change.md §5.1.1）
+// feature-24 批 6（D1）：原 CodeGenerator 9 个跨模块辅助迁入（单源；旧名已删）
+//   逻辑与批 5 逐字同口径（输出零漂移），区别仅：本地状态经 friend 读 cg_ 现场值。
 // ============================================================
 
-void CgModuleEnv::initFromSummary(const ModuleView& view, CodeGenerator& cg) {
-    view_ = &view;
-    cg_ = &cg;
-    xmod_ = cg.xmod_;
+std::string CgModuleEnv::bareSymbolNs(const std::string& name) const {
+    if (name.empty() || !cg_) return {};
+    // ① 本模块优先（声明级符号名；与旧实现同序）
+    if (cg_->declaredFunNames_.contains(name)) return {};
+    if (cg_->registeredTypes_.contains(name)) return {};
+    if (cg_->interfaceNames_.contains(name)) return {};
+    if (cg_->importNsNames_.contains(name)) return {};
+    // 本模块 let 绑定的可调用值（闭包 / 方法值 / 协程闭包）——可能是具名调用，不能加导入前缀
+    if (cg_->closureTaskVars_.contains(name) || cg_->callableObjVars_.contains(name)
+        || cg_->uClosureVars_.contains(name) || cg_->gcULetVarNames_.contains(name)
+        || cg_->coroClosureNames_.contains(name))
+        return {};
+    // ③ 非别名 import：命中即归属其命名空间（取第一个匹配，与旧实现同序）
+    for (const auto& imp : cg_->imports_) {
+        if (imp.isBuiltin || !imp.alias.empty()) continue;
+        if (exportedFuncFromPath(imp.path, name)) return imp.nsName;
+        if (hasExportedCtorFromPath(imp.path, name)) return imp.nsName;
+        if (exportedTypeFromPath(imp.path, name)) return imp.nsName;
+    }
+    return {};
+}
 
-    // ---- 清空旧表 1–19（可重复初始化；生成期状态 fnCallbackParams_/allIfaces_/
-    //      pendingMethods_/declaredFunRetTypes_ 等不动 —— 表 21–23 行）----
-    cg.coroutineFunctions_.clear();
-    cg.gcUClosureReturningFns_.clear();
-    cg.aliasRetTransparentFns_.clear();
-    cg.fnDefaultArgs_.clear();
-    cg.methodDefaultArgs_.clear();
-    cg.fnParamCppTypes_.clear();
-    cg.methodParamCppTypes_.clear();
-    cg.ctorTemplateParams_.clear();
-    cg.fnInterfaceParams_.clear();
-    cg.methodInterfaceParams_.clear();
-    cg.recordMethods_.clear();
-    cg.recordMethodIface_.clear();
-    cg.interfaceImplementations_.clear();
-    cg.adapterImplDeclared_.clear();
-    cg.fnThrows_.clear();
-    cg.declaredFunNames_.clear();
-    cg.fnParamTypeExprs_.clear();
-    cg.importedEnumNames_.clear();
+std::string CgModuleEnv::bareCtorNs(const std::string& name) const {
+    if (name.empty() || !cg_) return {};
+    if (cg_->registeredTypes_.contains(name)) return {};   // 本模块 record 的构造优先
+    if (cg_->declaredFunNames_.contains(name)) return {};  // 本模块函数名同形（防御）
+    for (const auto& imp : cg_->imports_) {
+        if (imp.isBuiltin || !imp.alias.empty()) continue;
+        if (hasExportedCtorFromPath(imp.path, name)) return imp.nsName;
+    }
+    return {};
+}
 
-    const ModuleSummary& self = view.self();
-    const std::string& selfPath = self.id.path;
+std::string CgModuleEnv::bareTypeCppName(const std::string& name) const {
+    if (name.empty() || !cg_) return {};
+    if (cg_->registeredTypes_.contains(name)) return {};   // 本模块类型优先
+    if (cg_->interfaceNames_.contains(name)) return {};
+    for (const auto& imp : cg_->imports_) {
+        if (imp.isBuiltin || !imp.alias.empty()) continue;
+        const TypeFact* tf = exportedTypeFromPath(imp.path, name);
+        if (!tf) continue;
+        // 「值语义」导出类型：enum（壳 struct）、interface（视图/基类 struct）与
+        //   类型别名（using 已含完整类型）都不补 `*`；只有 record（堆对象）补 `*`。
+        const bool isValueLike = tf->kind != TypeFact::Kind::Record
+            && !(tf->type && dynamic_cast<const RecordSemType*>(tf->type.get()) != nullptr);
+        return imp.nsName + "::" + name + (isValueLike ? "" : "*");
+    }
+    return {};
+}
 
-    // 本地函数/方法/构造器/接口方法的「接口形参表」（旧 genFunDecl/genMethodDecl/
-    //   genInterfaceDecl 的口径：形参 AST 是 NamedType 且名字 ∈ 本地接口或内置接口，
-    //   记 (idx, 裸名)）。⚠️ 不能用 ParamFact::ifaceSpelling：`Iterator<int>`/`Comparable<T>`
-    //   在内置泛型白名单里解析成 GenericSemType（非 InterfaceSemType）⇒ ifaceSpelling 为空，
-    //   而旧表（及打包/视图转换）按 AST NamedType 名 "Iterator" 登记。
-    auto ifaceParamsFromTypeAst = [&](const CallableFact& sig)
-        -> std::vector<std::pair<size_t, std::string>> {
-        std::vector<std::pair<size_t, std::string>> out;
-        for (size_t i = 0; i < sig.params.size(); ++i) {
-            const auto* nt = sig.params[i].typeAst
-                ? dynamic_cast<const NamedType*>(sig.params[i].typeAst) : nullptr;
-            if (!nt) continue;
-            bool builtinIface = false;
-            for (const auto& ai : BuiltinRegistry::get().auraiInterfaces())
-                if (ai && ai->name == nt->name) { builtinIface = true; break; }
-            if (cg.interfaceNames_.contains(nt->name) || builtinIface)
-                out.emplace_back(i, nt->name);
+std::string CgModuleEnv::recordNsOf(const std::string& recName) const {
+    if (recName.empty() || !cg_) return {};
+    std::string alias, bare = recName;
+    if (const auto pos = recName.find("::"); pos != std::string::npos) {
+        alias = recName.substr(0, pos);
+        bare = recName.substr(pos + 2);
+    }
+    // 泛型实例名（`Box<int32_t>`）在导出表里以基名登记
+    std::string base = bare;
+    if (const auto lt = base.find('<'); lt != std::string::npos) base = base.substr(0, lt);
+    if (cg_->registeredTypes_.contains(base) || cg_->registeredTypes_.contains(bare)) return {};
+    for (const auto& imp : cg_->imports_) {
+        if (imp.isBuiltin) continue;
+        if (imp.alias != alias) continue;
+        const TypeFact* tf = exportedTypeFromPath(imp.path, base);
+        if (!tf) continue;
+        const bool isRec = tf->kind == TypeFact::Kind::Record
+            || (tf->type && dynamic_cast<const RecordSemType*>(tf->type.get()) != nullptr);
+        if (!isRec) continue;
+        return imp.nsName;
+    }
+    return {};
+}
+
+std::string CgModuleEnv::recordClassName(const std::string& canonicalName) const {
+    if (canonicalName.empty()) return canonicalName;
+    if (canonicalName.find("::") != std::string::npos) return canonicalName;
+    if (std::string ns = recordNsOf(canonicalName); !ns.empty())
+        return ns + "::" + canonicalName;
+    return canonicalName;
+}
+
+std::string CgModuleEnv::enumNsOf(const std::string& enumName) const {
+    if (enumName.empty() || !cg_) return {};
+    std::string alias, bare = enumName;
+    if (const auto pos = enumName.find("::"); pos != std::string::npos) {
+        alias = enumName.substr(0, pos);
+        bare = enumName.substr(pos + 2);
+    }
+    std::string base = bare;
+    if (const auto lt = base.find('<'); lt != std::string::npos) base = base.substr(0, lt);
+    if (cg_->registeredTypes_.contains(base) || cg_->registeredTypes_.contains(bare)) return {};
+    for (const auto& imp : cg_->imports_) {
+        if (imp.isBuiltin) continue;
+        if (imp.alias != alias) continue;
+        const TypeFact* tf = exportedTypeFromPath(imp.path, base);
+        if (!tf) continue;
+        const bool isEnum = tf->kind == TypeFact::Kind::Enum
+            || (tf->type && dynamic_cast<const EnumSemType*>(tf->type.get()) != nullptr);
+        if (!isEnum) continue;
+        return imp.nsName;
+    }
+    return {};
+}
+
+std::string CgModuleEnv::enumShellName(const EnumSemType& en) const {
+    const std::string& shell = en.canonicalName.empty() ? en.name : en.canonicalName;
+    if (shell.empty()) return {};
+    const std::string safe = CodeGenerator::safeName(shell);
+    // ① 别名 import：Sema 已把模块别名写进 declModule ⇒ 直接用。
+    if (!en.declModule.empty()) return en.declModule + "::" + safe;
+    // ② 非别名 import：declModule 恒空，查导入 summary 把裸名翻成 `aura_mod_x::`。
+    if (const std::string ns = enumNsOf(shell); !ns.empty())
+        return ns + "::" + safe;
+    // ③ 本模块声明 ⇒ 裸名（产物逐字节不变）。
+    return safe;
+}
+
+std::string CgModuleEnv::implAdapterFullName(const std::string& recordKey,
+                                             const std::string& ifaceName) const {
+    const std::string recNs = recordNsOf(recordKey);
+    std::string recBare = recordKey;
+    if (const auto sc = recBare.rfind("::"); sc != std::string::npos)
+        recBare = recBare.substr(sc + 2);
+    std::string ifaceBare = ifaceName;
+    if (const auto dot = ifaceBare.rfind('.'); dot != std::string::npos)
+        ifaceBare = ifaceBare.substr(dot + 1);
+    const std::string bare = CodeGenerator::safeName(recBare) + ifaceBare;
+    return recNs.empty() ? bare : (recNs + "::" + bare);
+}
+
+CgModuleEnv::AdapterName CgModuleEnv::adapterNameFor(const std::string& recordKey,
+                                                     const std::string& ifaceName) const {
+    AdapterName out;
+    // 接口名可能是别名限定形态 `lib.Shape` ⇒ 适配器 C++ 名的接口后缀恒为裸接口名
+    std::string ifaceBare = ifaceName;
+    if (const auto dot = ifaceBare.rfind('.'); dot != std::string::npos)
+        ifaceBare = ifaceBare.substr(dot + 1);
+    out.bare = CodeGenerator::safeName(recordKey) + ifaceBare;
+    if (!localRecordHasImpl(recordKey))
+        out.ns = recordNsOf(recordKey);
+    return out;
+}
+
+// ============================================================
+// feature-24 批 6（D2）：6 张旧表的精确等价派生查询
+// ============================================================
+
+bool CgModuleEnv::isImportedEnumSpelling(const std::string& qualified) const {
+    if (!view_ || qualified.empty()) return false;
+    for (const auto& edge : view_->imports()) {
+        if (edge.isBuiltin || edge.targetPath.empty()) continue;
+        const ModuleSummary* dm = summaryOfPath(edge.targetPath);
+        if (!dm) continue;
+        for (const auto& [tname, tf] : dm->types) {
+            if (!dm->isExported(tf.isPublic)) continue;
+            if (!isEnumFact(tf)) continue;
+            if (!edge.alias.empty() && qualified == edge.alias + "." + tname) return true;
+            if (!dm->id.moduleName.empty() && qualified == dm->id.moduleName + "." + tname) return true;
+            if (!edge.moduleName.empty() && qualified == edge.moduleName + "." + tname) return true;
         }
-        return out;
-    };
+    }
+    return false;
+}
+
+bool CgModuleEnv::hasLocalRecordMethod(const std::string& recvSpelling,
+                                       const std::string& method) const {
+    if (!view_) return false;
+    for (const auto& mf : view_->self().methods) {
+        if (!mf.decl) continue;
+        const MethodDecl& md = *mf.decl;
+        if (!md.isConstructor && !md.receiverType.empty()
+            && md.receiverType == recvSpelling && md.name == method)
+            return true;
+    }
+    return false;
+}
+
+bool CgModuleEnv::localRecordHasImpl(const std::string& recvSpelling) const {
+    if (!view_) return false;
+    for (const auto& mf : view_->self().methods) {
+        if (!mf.decl) continue;
+        const MethodDecl& md = *mf.decl;
+        if (!md.implInterface.empty() && md.receiverTypeArgs.empty()
+            && md.receiverType == recvSpelling)
+            return true;
+    }
+    return false;
+}
+
+bool CgModuleEnv::adapterImplDeclaredFor(const std::string& recvDotMethodKey) const {
+    if (!view_ || !cg_) return false;
+    const ModuleSummary& self = view_->self();
+    const std::string& selfPath = self.id.path;
+    for (const auto& im : self.impls) {
+        if (!im.implDecl || im.ownerPath != selfPath) continue;
+        const MethodDecl& md = *im.implDecl;
+        if ((md.receiverType + "." + md.name) != recvDotMethodKey) continue;
+        if (cg_->ifaceMethodHasAdapterImpl(md.implInterface, md.name)) return true;
+    }
+    return false;
+}
+
+std::optional<bool> CgModuleEnv::localFuncThrows(const std::string& name) const {
+    if (!view_) return std::nullopt;
+    const FuncFact* f = view_->self().func(name);
+    if (!f) return std::nullopt;
+    return f->sig.throws;
+}
+
+std::optional<bool> CgModuleEnv::localMethodThrows(const std::string& recvSpelling,
+                                                   const std::string& method) const {
+    if (!view_) return std::nullopt;
+    const std::string want = recvSpelling + "." + method;
+    std::optional<bool> out;
+    for (const auto& mf : view_->self().methods) {
+        if (!mf.decl) continue;
+        const MethodDecl& md = *mf.decl;
+        if (md.isConstructor) continue;
+        if ((md.receiverType + "." + md.name) != want) continue;
+        const bool v = out.value_or(false) || mf.sig.throws;
+        out = v;
+    }
+    return out;
+}
+
+std::vector<CgModuleEnv::ImplEntry> CgModuleEnv::implEntries() const {
+    std::vector<ImplEntry> flat;
+    if (!view_) return flat;
 
     // 模块视角下的拼写（复刻旧 exports 的 displayTypeKey：本地/内置裸名；别名优先点号）
     auto displaySpelling = [&](const std::string& fromPath, const SymbolKey& key,
@@ -391,8 +561,8 @@ void CgModuleEnv::initFromSummary(const ModuleView& view, CodeGenerator& cg) {
         return key.name;
     };
 
-    // 复刻 extractExports 的 exports.impls 记录键拼写（本模块记录裸名；导入记录按本模块
-    //   自己的 import 边还原 alias::name / 裸 name，多别名各产一份，排序去重）。
+    // 复刻旧 exports.impls 的记录键拼写（本模块记录裸名；导入记录按本模块 import 边还原
+    //   alias::name / 裸 name，多别名各产一份，排序去重）。
     auto implRecordSpellings = [&](const ModuleSummary& dep,
                                    const SymbolKey& rec) -> std::vector<std::string> {
         std::vector<std::string> out;
@@ -412,231 +582,29 @@ void CgModuleEnv::initFromSummary(const ModuleView& view, CodeGenerator& cg) {
         return out;
     };
 
-    // ============================================================
-    // 18. importedEnumNames_ ← ModuleView 导入 summary 的 Enum TypeFact 限定名
-    //     （源码限定拼写 = alias.name；另补 moduleName.name 防非别名模块名限定形态）
-    // ============================================================
-    for (const auto& edge : view.imports()) {
-        if (edge.isBuiltin || edge.targetPath.empty()) continue;
-        const ModuleSummary* dm = summaryOfPath(edge.targetPath);
-        if (!dm) continue;
-        for (const auto& [tname, tf] : dm->types) {
-            if (!dm->isExported(tf.isPublic)) continue;
-            if (!isEnumFact(tf)) continue;
-            if (!edge.alias.empty()) cg.importedEnumNames_.insert(edge.alias + "." + tname);
-            if (!dm->id.moduleName.empty())
-                cg.importedEnumNames_.insert(dm->id.moduleName + "." + tname);
-            if (!edge.moduleName.empty())
-                cg.importedEnumNames_.insert(edge.moduleName + "." + tname);
-        }
+    // 与旧 interfaceImplementations_ 同序同覆盖语义（std::map：rec 字典序 → iface 字典序）
+    std::map<std::string, std::map<std::string, std::vector<std::string>>> table;
+    auto put = [&](const std::string& recKey, const std::string& ifaceSpelling,
+                   std::vector<std::string> argCpp) {
+        table[recKey][ifaceSpelling] = std::move(argCpp);
+    };
+
+    // 本地收集（self.methods 中带 implInterface 且非泛型 receiver）
+    for (const auto& mf : view_->self().methods) {
+        if (!mf.decl) continue;
+        const MethodDecl& md = *mf.decl;
+        if (md.implInterface.empty() || !md.receiverTypeArgs.empty()) continue;
+        std::vector<std::string> argCpp;
+        for (auto& ta : md.implTypeArgs)
+            argCpp.push_back(ta && cg_ ? cg_->mapType(*ta) : "???");
+        put(md.receiverType, md.implInterface, std::move(argCpp));
     }
-
-    // ============================================================
-    // 内置接口（interfaces.aurai）的方法表（旧 genInterfaceDecl 的注册面）：
-    //   builtin 接口不在 summary 里（批 4 无 builtin 伪模块）⇒ 从 BuiltinRegistry 补，
-    //   与旧 A 遍 genInterfaceDecl 注册逐字同口径（先注册内置，本地接口随后覆盖）。
-    // ============================================================
-    for (const auto& ai : BuiltinRegistry::get().auraiInterfaces()) {
-        if (!ai) continue;
-        const std::string iname = ai->name;
-        for (const auto& m : ai->methods) {
-            const std::string key = iname + "." + m.name;
-            std::vector<std::string> ptys;
-            ptys.reserve(m.params.size());
-            for (const auto& p : m.params) ptys.push_back(p.type ? cg.mapType(*p.type) : "");
-            cg.methodParamCppTypes_[key] = std::move(ptys);
-            cg.methodInterfaceParams_.erase(key);
-            for (size_t i = 0; i < m.params.size(); ++i) {
-                auto* nt = m.params[i].type
-                    ? dynamic_cast<const NamedType*>(m.params[i].type.get()) : nullptr;
-                if (!nt) continue;
-                bool builtinIface = false;
-                for (const auto& ai2 : BuiltinRegistry::get().auraiInterfaces())
-                    if (ai2 && ai2->name == nt->name) { builtinIface = true; break; }
-                if (cg.interfaceNames_.contains(nt->name) || builtinIface)
-                    cg.methodInterfaceParams_[key].emplace_back(i, nt->name);
-            }
-        }
-    }
-
-    // ============================================================
-    // 本地函数（row 1,2,3,4,6,9,15,16,17）
-    // ============================================================
-    for (const auto& [name, f] : self.funcs) {
-        // 16. declaredFunNames_（main → aura_main）
-        cg.declaredFunNames_.insert(name == "main" ? "aura_main" : name);
-        // 1. coroutineFunctions_
-        if (f.sig.isCoroutine) cg.coroutineFunctions_.insert(name);
-        // 2/3. F 家族（closureReturn 分类）
-        if (f.closureReturn == ClosureReturnKind::GcUClosure)
-            cg.gcUClosureReturningFns_.insert(name);
-        if (f.closureReturn == ClosureReturnKind::AliasTransparent)
-            cg.aliasRetTransparentFns_.insert(name);
-        // 4. fnDefaultArgs_（仅当有默认值才建键，与旧 DeclFun 同）
-        if (anyDefaultParam(f.sig)) cg.fnDefaultArgs_[name] = paramDefaultsOf(f.sig);
-        // 6. fnParamCppTypes_：用 ParamFact::typeAst + 既有 mapType（保持裸泛型名 T 等
-        //    旧拼写；mapSemType 会把未绑定泛型折叠成 auto，不适用于旧表值）
-        {
-            std::vector<std::string> ptys;
-            ptys.reserve(f.sig.params.size());
-            for (const auto& p : f.sig.params)
-                ptys.push_back(p.typeAst ? cg.mapType(*p.typeAst) : "");
-            cg.fnParamCppTypes_[name] = std::move(ptys);
-        }
-        // 17. fnParamTypeExprs_
-        {
-            std::vector<const TypeExpr*> ptes;
-            ptes.reserve(f.sig.params.size());
-            for (const auto& p : f.sig.params) ptes.push_back(p.typeAst);
-            cg.fnParamTypeExprs_[name] = std::move(ptes);
-        }
-        // 9. fnInterfaceParams_（函数；旧 AST 判据，含内置泛型接口 Iterator/Comparable）
-        if (const auto ips = ifaceParamsFromTypeAst(f.sig); !ips.empty())
-            cg.fnInterfaceParams_[name] = ips;
-        // 15. fnThrows_（旧表对每个函数都建槽，值 = throws 的 OR）
-        {
-            bool& slot = cg.fnThrows_[name];
-            slot = slot || f.sig.throws;
-        }
-    }
-
-    // ============================================================
-    // 本地方法 / 构造器 / 接口方法（row 1,5,7,10,11,12,13,14,15；接口方法另含 row 7/10）
-    // ============================================================
-    for (const auto& mf : self.methods) {
-        if (mf.decl) {
-            const MethodDecl& md = *mf.decl;
-            // 1. 协程：旧固定点对所有 MethodDecl（含构造器）按 receiverType.name 登记
-            if (mf.sig.isCoroutine)
-                cg.coroutineFunctions_.insert(md.receiverType + "." + md.name);
-            // 11. recordMethods_（非构造器；receiver 原文拼写 → 方法名）
-            if (!md.isConstructor && !md.receiverType.empty())
-                cg.recordMethods_[md.receiverType].insert(md.name);
-            // 15. fnThrows_（构造器不入；旧表对每个非构造器方法建槽）
-            if (!md.isConstructor) {
-                bool& slot = cg.fnThrows_[md.receiverType + "." + md.name];
-                slot = slot || mf.sig.throws;
-            }
-            // 5. methodDefaultArgs_（有默认值才建键；构造器键 = receiverType）
-            if (anyDefaultParam(mf.sig)) {
-                const std::string key = md.isConstructor
-                    ? md.receiverType : (md.receiverType + "." + md.name);
-                cg.methodDefaultArgs_[key] = paramDefaultsOf(mf.sig);
-            }
-            // 6/7. 形参 C++ 类型（构造器入 fnParamCppTypes_[receiverType]；方法入
-            //      methodParamCppTypes_[receiverType.name]）
-            std::vector<std::string> ptys;
-            ptys.reserve(mf.sig.params.size());
-            for (const auto& p : mf.sig.params)
-                ptys.push_back(p.typeAst ? cg.mapType(*p.typeAst) : "");
-            if (md.isConstructor) {
-                cg.fnParamCppTypes_[md.receiverType] = ptys;
-                // 8. ctorTemplateParams_
-                cg.ctorTemplateParams_[md.receiverType] = mf.receiverTypeArgs;
-                // 9. 构造器接口形参入 fnInterfaceParams_[receiverType]（旧 AST 判据）
-                cg.fnInterfaceParams_.erase(md.receiverType);
-                if (const auto ips = ifaceParamsFromTypeAst(mf.sig); !ips.empty())
-                    cg.fnInterfaceParams_[md.receiverType] = ips;
-            } else {
-                const std::string key = md.receiverType + "." + md.name;
-                cg.methodParamCppTypes_[key] = ptys;
-                // 10. methodInterfaceParams_（旧 AST 判据，含内置泛型接口）
-                cg.methodInterfaceParams_.erase(key);
-                if (const auto ips = ifaceParamsFromTypeAst(mf.sig); !ips.empty())
-                    cg.methodInterfaceParams_[key] = ips;
-            }
-            // 12/13. 显式 impl（本地收集）：非空 implInterface 且非泛型 receiver
-            if (!md.implInterface.empty() && md.receiverTypeArgs.empty()) {
-                std::vector<std::string> argCpp;
-                for (auto& ta : md.implTypeArgs)
-                    argCpp.push_back(ta ? cg.mapType(*ta) : "???");
-                cg.interfaceImplementations_[md.receiverType][md.implInterface] = std::move(argCpp);
-                cg.recordMethodIface_[md.receiverType][md.name] = md.implInterface;
-            }
-        } else if (mf.ifaceDefaultDecl) {
-            // 接口方法（局部接口）：旧 genInterfaceDecl 对所有方法（纯虚/默认/CppBridge）
-            //   注册 methodParamCppTypes_ / methodInterfaceParams_（键 接口名.方法名）。
-            // 1. 接口默认方法协程
-            if (mf.hasDefaultBody && mf.sig.isCoroutine)
-                cg.coroutineFunctions_.insert(mf.receiverSpelling + "." + mf.sig.name);
-            const std::string key = mf.receiverSpelling + "." + mf.sig.name;
-            std::vector<std::string> ptys;
-            ptys.reserve(mf.sig.params.size());
-            for (const auto& p : mf.sig.params)
-                ptys.push_back(p.typeAst ? cg.mapType(*p.typeAst) : "");
-            cg.methodParamCppTypes_[key] = std::move(ptys);
-            cg.methodInterfaceParams_.erase(key);
-            if (const auto ips = ifaceParamsFromTypeAst(mf.sig); !ips.empty())
-                cg.methodInterfaceParams_[key] = ips;
-        }
-    }
-
-    // 14. adapterImplDeclared_（仅本地 owner：self.impls 均为 ownerPath==self）
-    for (const auto& im : self.impls) {
-        if (!im.implDecl || im.ownerPath != selfPath) continue;
-        const MethodDecl& md = *im.implDecl;
-        if (cg.ifaceMethodHasAdapterImpl(md.implInterface, md.name))
-            cg.adapterImplDeclared_.insert(md.receiverType + "." + md.name);
-    }
-
-    // 本地方法键集合（旧 collectImportedMethodIfaceParams 的 localMethods：
-    //   程序里所有 MethodDecl 的 receiverType+"."+name —— 含构造器）
-    std::set<std::string> localMethodKeys;
-    for (const auto& mf : self.methods)
-        if (mf.decl) localMethodKeys.insert(mf.decl->receiverType + "." + mf.decl->name);
-
-    // ============================================================
-    // 导入侧（row 9/10 导入合并、row 13 导入条目、row 19）
-    // ============================================================
-    for (const auto& edge : view.imports()) {
+    // 导入收集（view.imports() 顺序；summary ImplFact）
+    for (const auto& edge : view_->imports()) {
         if (edge.isBuiltin || edge.targetPath.empty()) continue;
         const ModuleSummary* dm = summaryOfPath(edge.targetPath);
         if (!dm) continue;
         const std::string prefix = edge.alias.empty() ? std::string() : edge.alias + "::";
-
-        // 9. 导入函数接口形参（旧 collectImportedFnIfaceParams：只并非别名 import）
-        if (edge.alias.empty()) {
-            for (const auto& [fnName, ff] : dm->funcs) {
-                if (!dm->isExported(ff.isPublic)) continue;
-                if (cg.declaredFunNames_.contains(fnName)) continue;   // 本模块同名优先
-                for (size_t i = 0; i < ff.sig.params.size(); ++i)
-                    if (!ff.sig.params[i].ifaceSpelling.empty())
-                        cg.fnInterfaceParams_[fnName].emplace_back(
-                            i, ff.sig.params[i].ifaceSpelling);
-            }
-        }
-
-        // 10. 导入方法接口形参（旧 collectImportedMethodIfaceParams：所有 import 带前缀）
-        {
-            std::set<std::string> seenCanon;   // 旧导出表按 canonicalName 去重（别名类型同一键）
-            for (const auto& [tname, tf] : dm->types) {
-                if (!dm->isExported(tf.isPublic)) continue;
-                if (!isRecordOrEnumFact(tf)) continue;
-                std::string canon = tname;
-                if (tf.type) {
-                    if (auto* r = dynamic_cast<const RecordSemType*>(tf.type.get());
-                        r && !r->canonicalName.empty())
-                        canon = r->canonicalName;
-                    else if (auto* e = dynamic_cast<const EnumSemType*>(tf.type.get()))
-                        canon = !e->canonicalName.empty() ? e->canonicalName : e->name;
-                }
-                if (!seenCanon.insert(canon).second) continue;
-                for (const MethodFact* mfp :
-                     dm->methodsOf(SymbolKey{dm->id.path, tname})) {
-                    if (!mfp || mfp->isConstructor || mfp->hasDefaultBody || !mfp->decl) continue;
-                    const std::string key = canon + "." + mfp->sig.name;
-                    const std::string fullKey = prefix + key;
-                    if (localMethodKeys.contains(fullKey) || localMethodKeys.contains(key))
-                        continue;   // 本模块同名方法优先
-                    for (size_t i = 0; i < mfp->sig.params.size(); ++i)
-                        if (!mfp->sig.params[i].ifaceSpelling.empty())
-                            cg.methodInterfaceParams_[fullKey].emplace_back(
-                                i, mfp->sig.params[i].ifaceSpelling);
-                }
-            }
-        }
-
-        // 13（导入条目）/ 19. importedImplMethodIface_ + importedImplAdapters_
         for (const ImplFact& im : dm->impls) {
             if (!im.implDecl) continue;
             const std::string ifaceSpelling =
@@ -644,15 +612,41 @@ void CgModuleEnv::initFromSummary(const ModuleView& view, CodeGenerator& cg) {
             if (ifaceSpelling.empty()) continue;
             std::vector<std::string> argCpp;
             for (auto& ta : im.implDecl->implTypeArgs)
-                argCpp.push_back(ta ? cg.mapType(*ta) : "???");
+                argCpp.push_back(ta && cg_ ? cg_->mapType(*ta) : "???");
             const std::vector<std::string> recSpellings = implRecordSpellings(*dm, im.record);
-            for (const std::string& rs : recSpellings) {
-                const std::string recKey = prefix + rs;
-                cg.interfaceImplementations_[recKey][ifaceSpelling] = argCpp;
-                // feature-24 批 5：importedImplMethodIface_/importedImplAdapters_ 已删除
-                //   （消费点改走 summary MethodFact::implIface + env_.adapterRef）。
-            }
+            for (const std::string& rs : recSpellings)
+                put(prefix + rs, ifaceSpelling, argCpp);
         }
+    }
+
+    for (const auto& [recKey, ifaces] : table) {
+        for (const auto& [ifaceSpelling, argCpp] : ifaces)
+            flat.push_back(ImplEntry{recKey, ifaceSpelling, argCpp});
+    }
+    return flat;
+}
+
+bool CgModuleEnv::implEntryExists(const std::string& recordKey,
+                                  const std::string& ifaceSpelling) const {
+    for (const auto& e : implEntries())
+        if (e.recordKey == recordKey && e.ifaceSpelling == ifaceSpelling) return true;
+    return false;
+}
+
+// ============================================================
+// 初始化（feature-24 批 6：旧表 1–18 删除后只剩视角绑定 + 生成期 declaredFunNames_）
+// ============================================================
+
+void CgModuleEnv::initFromSummary(const ModuleView& view, CodeGenerator& cg) {
+    view_ = &view;
+    cg_ = &cg;
+    xmod_ = cg.xmod_;
+
+    // 生成期状态 declaredFunNames_（保留项；由 self.funcs 派生，main → aura_main）
+    cg.declaredFunNames_.clear();
+    for (const auto& [name, f] : view.self().funcs) {
+        (void)f;
+        cg.declaredFunNames_.insert(name == "main" ? "aura_main" : name);
     }
 }
 

@@ -52,7 +52,7 @@ void CodeGenerator::genMatchStmt(std::ostream& cpp, const MatchStmt& stmt,
         //   导出表补 `aura_mod_x::`。
         //   R-4 不受影响：**判据**仍用原始名 `enumRawName` / `tp->typeName`，前缀只加在
         //   C++ 产出侧；本单元声明的 enum 仍产出裸名 ⇒ 产物逐字不变。
-        enumCppName = enumCppShellName(*en);
+        enumCppName = env_.enumShellName(*en);
     } else if (auto* u = dynamic_cast<const UnionSemType*>(mt)) {
 
         for (auto& v : u->variants) {

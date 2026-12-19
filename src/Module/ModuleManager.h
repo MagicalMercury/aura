@@ -11,9 +11,6 @@
 
 #include "../AST/Stmt.h"
 #include "../Diag/DiagnosticEngine.h"
-#include "../Sema/ImplRec.h"   // feature-21 P8（P1-8）：ModuleExports::impls 的载体
-#include "../Sema/SemType.h"
-#include "../Sema/Symbol.h"
 
 #include <memory>
 #include <filesystem>   // bug-109：fsPath / pathString 桥（非 ASCII 路径）
@@ -24,49 +21,10 @@
 namespace Aura {
 
 // ============================================================
-// FuncExport — 一个导出函数的签名
+// feature-24 批 6：旧 `ModuleExports` / `FuncExport` 导出表已删除 —— 模块元信息统一由
+// `src/Metadata/ModuleSummary`（经 `CrossModuleContext`/`ModuleView`）承载；`ModuleInfo`
+// 不再持有旧导出表字段（main 在 Sema 后把 summary 发布进 xmod）。
 // ============================================================
-struct FuncExport {
-    std::vector<SymParam> params;
-    std::unique_ptr<SemType> returnType;
-    bool throws = false;
-    const struct WhereClause* where = nullptr;   // feature-21 Phase 7：跨模块函数的泛型约束
-};
-
-// ============================================================
-// ModuleExports — 一个模块的导出表
-// ============================================================
-struct ModuleExports {
-    std::string nsName;                                            // C++ 命名空间
-    std::unordered_map<std::string, std::unique_ptr<SemType>> types; // 类型名 → SemType
-    std::unordered_map<std::string, FuncExport> funcs;             // 函数名 → 签名
-    std::unordered_map<std::string, FuncExport> ctors;             // 构造函数名 → 签名
-    // record 方法导出：record canonicalName（本地未限定）→ 方法签名。
-    // 供导入模块合入方法表（importedMethods_），否则跨模块 record 方法调用在
-    // Sema 查不到方法 → 被 bug-01 的 E013 误伤（跨模块已注册方法调用必须放行）。
-    std::unordered_map<std::string, std::vector<InterfaceSemType::MethodSig>> methods;
-    // ---- feature-21 P8（P1-8）：跨模块泛型 type 的 where + 显式 impl ----
-    // `typeWhere`：类型名 → 泛型约束（指针指向依赖模块 AST，编译期常驻；只读安全）。
-    std::unordered_map<std::string, const WhereClause*> typeWhere;
-    // `typeParams`：类型名 → 泛型形参表（跨模块 `Grid<Q>` 的 applyTypeArgs/where 检查
-    // 依赖它；缺此字段时导入侧 Symbol::typeParams 为空 ⇒ 实参不替换、where 静默跳过）。
-    std::unordered_map<std::string, std::vector<std::string>> typeParams;
-    // `impls`：recordKey → 显式 impl（ImplRec 只存 AST 指针）。
-    std::unordered_map<std::string, std::vector<ImplRec>> impls;
-    // ---- bug-159（2026-12-12）：函数名 → [(形参下标, 接口名)] ----
-    // 调用点据此把 **record 实参**装箱成该接口的视图（`<ns>::<Rec><Iface>::view(...)`）。
-    // 口径与 CodeGen 的本地填充 `DeclFun.cpp` 的 `fnInterfaceParams_` 逐字同构：
-    // 形参声明类型是接口（用户接口 ∪ `interfaces.aurai` 内置接口）时登记。
-    // ⚠️ **纯新增字段**：既有字段语义与填充点一律不动（同模块填充仍在 DeclFun，
-    //    本字段只补「跨模块函数从来进不了那张表」的缺口）。
-    std::unordered_map<std::string, std::vector<std::pair<size_t, std::string>>> funcIfaceParams;
-    // ---- bug-160（2026-12-12）：**方法**侧的同款表 ----
-    // 键 = `<Rec canonicalName>.<methodName>`（导出侧 record 名不含模块前缀，导入侧按别名归一）。
-    // 口径与 CodeGen 本地填充 `DeclFun.cpp` 的 `regIface(methodInterfaceParams_,
-    // decl.receiverType + "." + decl.name)` 逐字同构（形参类型是用户接口 ∪ 内置接口）。
-    // ⚠️ 纯新增字段；`funcIfaceParams` 与它互不替代（函数 / 方法两条调用链）。
-    std::unordered_map<std::string, std::vector<std::pair<size_t, std::string>>> methodIfaceParams;
-};
 
 // ============================================================
 // ImportInfo — 一条 import 语句的解析结果
@@ -147,9 +105,6 @@ struct ModuleInfo {
 
     // AST 常驻内存（§4.1 一次解析，编译阶段直接使用）
     std::unique_ptr<Program> ast;
-
-    // 本模块的导出表（SemAnalyzer 分析后填充）
-    ModuleExports exports;
 };
 
 // ============================================================

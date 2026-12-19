@@ -21,7 +21,7 @@ std::string CodeGenerator::genMemberAccess(const MemberAccessExpr& e, FunctionGe
             // bug-151：壳名要补**非别名 import** 的模块前缀 —— 裸 `Color::Red` 在本单元
             //   命名空间里不可见（`aura_mod_lib::Color` 才是真名）。`importedTypeCppName`
             //   对跨模块 enum 不补 `*`（壳是值类型），本模块类型返回空串 ⇒ 逐字节不变。
-            const std::string shellNs = importedTypeCppName(id->name);
+            const std::string shellNs = env_.bareTypeCppName(id->name);
             const std::string shell = shellNs.empty() ? safeName(id->name) : shellNs;
             return shell + "::" + enumVariantCppName(id->name, e.member);
         }

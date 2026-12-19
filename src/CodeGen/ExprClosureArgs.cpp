@@ -3,7 +3,6 @@
 #include "../Sema/SemType.h"
 // bug-149：别名 import 成员值的判据要读导入模块的导出函数/构造器（批 4 起从 summary/ModuleView 查询）
 //（CodeGen.h 对 ModuleExports 只有前置声明 ⇒ 必须拿到完整定义，与 CodeGen.cpp 同源）。
-#include "../Module/ModuleManager.h"
 #include <algorithm>
 #include <functional>
 #include <sstream>
@@ -809,7 +808,7 @@ std::string CodeGenerator::genFnRefCallableObjValue(const ASTNode& init, Functio
     if (auto* id = dynamic_cast<const Identifier*>(&init)) {
         if (declaredFunNames_.contains(id->name)) { sp.kind = 1; sp.fnCppName = id->name; }
         else if (registeredTypes_.contains(id->name)) { sp.kind = 2; sp.fnCppName = id->name; }
-        else if (std::string ctorNs = importedCtorNs(id->name); !ctorNs.empty()) {
+        else if (std::string ctorNs = env_.bareCtorNs(id->name); !ctorNs.empty()) {
             // ---- bug-155：**非别名 import 的构造器作为值**必须走 kind2（`_ctor` 工厂）----
             //   必须排在 `importedSymbolNs` **之前**：构造器的名字同时出现在
             //   `exports->ctors` 与 `exports->types`（`importExports` 对非别名把 ctor 信息
@@ -822,7 +821,7 @@ std::string CodeGenerator::genFnRefCallableObjValue(const ASTNode& init, Functio
             sp.fnNs = ctorNs;
             sp.fnCppName = id->name;
         }
-        else if (std::string impNs = importedSymbolNs(id->name); !impNs.empty()) {
+        else if (std::string impNs = env_.bareSymbolNs(id->name); !impNs.empty()) {
             // bug-147 遗留（函数值取值的第 2 层）：**非别名 import** 导出的具名函数
             //   作为值被取用（`let g: fun(int)->int = double`）—— 上面的两个分支只认
             //   本模块声明（`declaredFunNames_` / `registeredTypes_`），跨模块函数名落到
@@ -898,7 +897,7 @@ std::string CodeGenerator::genFnRefCallableObjValue(const ASTNode& init, Functio
         if (!isRecordMethodValue(*ro, ma->member)) return "";
         sp.kind = 3;
         sp.expr = genExpr(*ma->object, false, c);
-        sp.recvCppType = recordCppName(ro->canonicalName) + "*";
+        sp.recvCppType = env_.recordClassName(ro->canonicalName) + "*";
         sp.member = ma->member;
     } else {
         return "";
@@ -1033,7 +1032,7 @@ std::string CodeGenerator::genErasedInitValue(const ASTNode& init,
                     // 方法值：receiver 表达式 + 指针类型
                     sp.kind = 3;
                     sp.expr = genExpr(*ma->object, false, c);
-                    sp.recvCppType = recordCppName(ro->canonicalName) + "*";
+                    sp.recvCppType = env_.recordClassName(ro->canonicalName) + "*";
                     sp.member = ma->member;
                     sp.expr = genCallableObjValueWrap(sp, &c);
                     sp.kind = 0;

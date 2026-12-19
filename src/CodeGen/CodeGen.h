@@ -38,22 +38,8 @@ struct ListSemType;
 // feature-20（enum）批 3：enum 类型真源类型（成员表 enumTypes_ / enumTypeOf）
 struct EnumSemType;
 
-// ============================================================
-// 跨模块缺陷族 145/146/147（本批）：依赖模块的导出符号表
-// ------------------------------------------------------------
-// Sema 端**早已**产出全部所需元信息（`ModuleExports`：types / funcs / ctors /
-//   methods / typeWhere / typeParams / impls），但 CodeGen 侧的 `CodeGenImport`
-//   只有 path/alias/modName/nsName/artifactKey —— **拿不到符号表** ⇒ 三个下游后果：
-//   · bug-147 非别名 import 的符号归属丢失 ⇒ 生成裸名 `twice(3)`（g++ 找不到）
-//   · bug-146 跨模块构造：别名形态生成 `lib->C(7)`；非别名形态 Sema 侧 ctor 丢失
-//   · bug-145 跨模块 `impl Stringer/Comparable` 不可见 ⇒ `str(p)` 退化成 `string_of(bool)`
-// ⇒ 只加一个**只读指针**把管道打通（不复制符号表，不改变所有权）。
-// 生命周期：`ModuleManager` 持有 `ModuleInfo::exports`，整次编译期常驻；
-//   与 `impls`/`typeWhere` 存 AST 指针**同一约定**（那些也是编译期常驻、只读）。
-// 并发：多文件模式下每个 `runCgModule` 任务只**读**依赖模块的 exports（Sema 阶段
-//   已全部写完），无写者 ⇒ 与 `mgr.modules()` 并发读同一安全级别。
-// ============================================================
-struct ModuleExports;
+// feature-24 批 6：旧导出表 `ModuleExports` 已删除（CodeGen 从 ModuleSummary/ModuleView 取数，
+//   跨模块查询统一经 CgModuleEnv）。GenerateOptions 是 generate 的唯一入口选项。
 struct GenerateOptions;   // feature-24 批 4：generate 选项对象（定义见本文件末尾，class CodeGenerator 之后）
 
 // ============================================================
@@ -143,18 +129,6 @@ struct CodeGenImport {
 };
 
 // ============================================================
-// CoroDecision — 协程判定结果
-//
-// plan §4.8: 编译器扫描函数体决定是否生成协程。
-//   Plain     → 普通 C++ 函数（直接返回 T）
-//   Coroutine → C++20 协程（返回 task<T>）
-// ============================================================
-enum class CoroDecision {
-    Plain,     // 无需挂起 → 普通函数
-    Coroutine, // 需要挂起 → task<T> + co_await/co_return
-};
-
-// ============================================================
 // TypeMapEntry — 一条类型映射记录
 //
 // plan §4.1: 类型映射规则表
@@ -175,69 +149,17 @@ struct TypeMapEntry {
 class CodeGenerator {
     friend class CgModuleEnv;   // feature-24 批 4：CgModuleEnv::initFromSummary 是旧表唯一派生点
 public:
-    // 跨模块函数默认参数：模块命名空间名 → (函数名 → 默认值表达式数组)（C5.4）
-    // AST 指针来自依赖模块 ModuleInfo.exports（常驻内存，多文件 CodeGen 并行只读）
-    // feature-24 批 5：`crossDefaults_` / `crossModuleParamSemTypes_` 两个过渡表已删
-    //   （消费点改走 env_.defaultsOf*/funcFact；类型别名/旧签名参数保留到批 6 一起清）。
-    using CrossModuleDefaults = std::map<std::string,
-        std::map<std::string, std::vector<const ASTNode*>>>;
-
-    // bug-06：跨模块函数形参 SemType：模块命名空间名 → (函数名 → 形参 SemType 指针数组)。
-    using CrossModuleParamSemTypes = std::map<std::string,
-        std::map<std::string, std::vector<const SemType*>>>;
-
     CodeGenerator(DiagnosticEngine& diag);
 
-    // -- 主入口 --
-    // 生成一个编译单元（.aura → .cpp/.h）
-    // crossDefaults: 跨模块函数默认参数表（C5.4，多文件模式由 main.cpp 构造）
-    // crossParamSemTypes: 跨模块函数形参 SemType 表（bug-06，main.cpp 与 crossDefaults
-    //   同源构造，供 isNs 分支回调包装/默认参数闭包物化）
-    //
-    // 🔴 **`metaCollector` 的门控契约**（2026-10-02 主 Agent 裁定，附实测）：
-    //    背景：feature-18 P3 把它作为**末位带默认值的参数**加入（`= nullptr`），结果
-    //    **9 个调用点里 4 个静默漏传** ⇒ 配上 `emitEntryFrame` 的硬报错 ⇒ **416 个单测转红**
-    //    （完整复盘见 `change.md §11.11`）。
-    //
-    //    **为什么保留默认值**（实测而非臆断）：C++ **不允许**「前面参数有默认值、后面参数没有」
-    //      —— `int f(int a, int b = 1, int c);` 是 ill-formed（g++：`default argument missing
-    //      for parameter 3`）。⇒ 要让本参数必填，就必须**删掉前面 8 个默认值** ⇒ 9 个位置参数
-    //      遍布 9 个调用点，可读性代价不可接受。⇒ **保留默认值，用契约 + 显式化 + 测试兜住。**
-    //
-    //    **取值（`MetadataSink`，见上方定义）**：
-    //      ① **`NullMetadata`** = 「我这一趟**不收集**元数据」—— **合法模式**，不是错误：
-    //         不发射元数据表 ⇒ **不注入帧/行号**（§11.11 的门控），产物与 feature-17 逐字一致。
-    //         ⚠️ **不能写 `nullptr`** —— `MetadataSink` 是强类型，裸 `nullptr` **不编译**
-    //            （主人 2026-10-02 裁定：让"不收集"具名可读，而不是一个像"漏传"的 `nullptr`）。
-    //      ② **`MetadataSink::collect(c)`** = 收集（`main.cpp` 两条产品路径 + 元数据用例）。
-    //      ③ **框架咽喉点显式化**：`test/framework/test_helpers.h` 的 `compileSource` 显式写
-    //         `NullMetadata` —— 411/416 个红的入口就是它。
-    //      ④ **禁止**再给本函数新增带默认值的参数：新增参数若参与**门控**，其默认值就是
-    //         下一个「静默漏传」；应改为参数对象 `GenerateOptions`。
-    //      ⑤ 本门控由**测试**兜底：`CodeGenFrame.NoCollector*` 用例显式断言「`NullMetadata`
-    //         不报错 且 产物零注入」。
-    [[nodiscard]] CompileUnit generate(const Program& program,
-                                        const std::string& moduleName = "main",
-                                        const std::vector<CodeGenImport>& imports = {},
-                                        const std::string& nsName = "",
-                                        const CodeGenConfig& config = {},
-                                        const CrossModuleDefaults& crossDefaults = {},
-                                        const CrossModuleParamSemTypes& crossParamSemTypes = {},
-                                        const std::string& sourcePath = "",
-                                        MetadataSink metaCollector = NullMetadata);  // ← feature-18 P3 新增（末位，§3.4(d)）
-
-    // feature-24 批 4（plan §5.4）：GenerateOptions 版主入口。
+    // -- 主入口（feature-24 批 6：GenerateOptions 成为唯一签名；旧 9 参重载已删除）--
     //   · `opts.xmod` 提供 `CrossModuleContext`（CodeGen 从 ModuleSummary/ModuleView 取数）；
-    //   · 旧签名重载保留（内部转 Options；批 6 删）。旧重载无 xmod ⇒ 本批无法派生 summary，
-    //     报内部错误（所有调用点已迁移到 Options）。
+    //   · `opts.metaCollector` 走 `MetadataSink`（`NullMetadata` = 不收集元数据，合法模式；
+    //     裸 `nullptr` 不编译；门控契约见 CgTypes.h）。
     [[nodiscard]] CompileUnit generate(const Program& program, const GenerateOptions& opts);
 
     // -- 协程判定入口 --
-    [[nodiscard]] CoroDecision decideCoro(const FunDecl& decl) const;
-    [[nodiscard]] CoroDecision decideCoro(const MethodDecl& decl) const;
-    // feature-12 批次 3 · 5.1b：接口默认方法体协程判定（体内含 sync/spawn → 须协程化）
-    [[nodiscard]] bool decideCoro(const BlockStmt& body) const;
-    // feature-24 批 5：`ifaceNameForMethod` 已删除（无调用者）。
+    // feature-24 批 6：旧 `decideCoro(FunDecl/MethodDecl/BlockStmt)` 与 `CoroDecision` 已删除；
+    //   具名函数/方法协程事实来自 ModuleSummary（`env_.isCoroutineFn/Method`）。
     // bug-78：闭包体挂起点扫描入口——复用 CoroScanner（io.async / channel send|receive /
     // 协程函数与协程闭包调用 / 嵌套闭包穿透），替代原 IoDetector 的「仅 io.xxx 语句」
     // 启发式，消除「调用其它协程闭包」「纯挂起表达式（无 io.xxx）」两类漏判。
@@ -715,15 +637,11 @@ private:
     // ------------------------------------------------------------
     // 🔴 批 6（B2）：跨模块（导入）enum 的装填（change.md §4.9.4-L18）
     //   `enumTypes_` / `declaredEnumNames_` 的既有来源是**本单元 AST 的 TypeDecl**
-    //   （CodeGen.cpp 第一遍）——而导入 enum 的 TypeDecl **不在**本单元的 `program.decls` 里
-    //   （`importExports` 只注入符号：SemAnalyzer.cpp:249-257）⇒ 本单元对它一无所知 ⇒
-    //   ① 类型标注按「未知类型 = 堆类型」映射（TypeMap.cpp:144-146 补 `*`）⇒ 值类型被当指针；
-    //   ② 形参标注被 `collectTParams` 当**泛型形参**（DeclTParams.cpp:57）⇒ 虚假 `template<typename X>`。
-    //   装填真源 = Sema 回填在**类型标注节点**上的 `EnumSemType`
-    //   （TypeResolver.cpp `resolveType` 的 enum 回填，与 `TypeDecl::inferredType` 同款一跳）。
-    //   键 = **源码限定名**（`namespacePrefix` 以 `.` 连接 + 名，如 `a.Color`）——即本单元
-    //   C++ 里写作 `a::Color` 的那个 Aura 侧写法的逐字形态（本地 enum 无前缀 ⇒ 不进本集）。
-    std::set<std::string> importedEnumNames_;
+    //   （CodeGen.cpp 第一遍）——导入 enum 的 TypeDecl 不在本单元 `program.decls` 里。
+    //   装填真源 = Sema 回填在**类型标注节点**上的 `EnumSemType`。
+    //   键 = **源码限定名**（`namespacePrefix` 以 `.` 连接 + 名，如 `a.Color`）。
+    //   feature-24 批 6：旧 `importedEnumNames_` 表已删除 —— 跨模块 enum 集合查询改走
+    //   `env_.isImportedEnumSpelling(qual)`（按需从导入 summary 派生）。
     // 单个标注 → 装填（幂等；不覆盖既有键）
     void registerImportedEnumAnnotation(const NamedType& n, const EnumSemType& en);
     // 递归（NamedType/ListType/RecordType/Tuple/Union/FunctionType）扫一个类型标注
@@ -791,27 +709,9 @@ private:
     void genIfaceAdapter(std::ostream& h, const std::string& recordName,
                          const InterfaceDecl& iface);
 
-    // ============================================================
-    // bug-171（2026-12-13）：适配器 C++ 名的**两个维度**（Lead 简报 §1.1）
-    // ------------------------------------------------------------
-    // out.md §4.1 只要求「名字拼接单源」（`<Rec><Iface>`）。但 171 暴露了**第二个维度**：
-    //   **归属模块** —— 适配器的生成模块 = **impl 声明所在模块**，而不是 record 的模块。
-    //   现状 `UnionBoxing.cpp:149` 用 `importedRecordNs(recName)`（record 的模块）算前缀
-    //   ⇒ 171 场景下把适配器名写成 `aura_mod_ct_lib::PtLocalShape`，而它实际由
-    //   `ct_s_main` 生成 ⇒ g++ `'aura_mod_ct_lib::PtLocalShape' has not been declared`。
-    // 两个维度必须同时由**同一处**给出（否则迟早各自漂移）：
-    //   · bare = `safeName(recordKey) + ifaceName`（既有拼接规则）
-    //   · ns   = 空 ⇒ 本模块（裸名即可；impl 在**本编译单元**声明）
-    //            非空 ⇒ 跨模块 impl（S3 形态），按 `importedRecordNs` 反查
-    struct AdapterName {
-        std::string bare;
-        std::string ns;
-        [[nodiscard]] std::string full() const {
-            return ns.empty() ? bare : (ns + "::" + bare);
-        }
-    };
-    [[nodiscard]] AdapterName ifaceAdapterCppName(const std::string& recordKey,
-                                                 const std::string& ifaceName) const;
+    // feature-24 批 6（D1）：原 bug-171 适配器名两维度查询迁入 CgModuleEnv
+    //   （`env_.adapterNameFor(recordKey, ifaceName)` → CgModuleEnv::AdapterName）；
+    //   旧 `AdapterName` / `ifaceAdapterCppName` 已删除。
 
     // bug-170（2026-12-13，外审 BUG-P）：**导入接口**版的适配器生成。
     //
@@ -1391,33 +1291,12 @@ private:
     std::set<std::string> interfaceNames_;
 
     // === 接口适配器（Interface 改造）===
-    // receiverType → 其 impl 的接口名 → 接口类型实参的 C++ 类型名列表（空 = 非泛型接口）
-    // 组合收集；键 = AST 接收者名，非泛型下与 C++ 类型名一致
-    std::map<std::string, std::map<std::string, std::vector<std::string>>> interfaceImplementations_;
+    // feature-24 批 6（D2）：旧 `interfaceImplementations_` / `recordMethods_` /
+    //   `recordMethodIface_` / `adapterImplDeclared_` 已删除 —— 查询改走 `env_` 的精确
+    //   等价派生查询（`implEntries` / `hasLocalRecordMethod` / `localRecordHasImpl` /
+    //   `adapterImplDeclaredFor`）。
     // 已生成适配器组合名缓存（record 名 + 接口名）
     std::set<std::string> ifaceAdapterCache_;
-    // receiverType → 非构造方法名集合（结构匹配组合收集 + 适配器默认方法转发判定）
-    std::map<std::string, std::set<std::string>> recordMethods_;
-    // ============================================================
-    // bug-171（2026-12-13，业主定稿 `out.md`）：**适配器单轨**的编译期映射
-    // ------------------------------------------------------------
-    // `recordKey → 方法名 → 接口名`。**调用点分派依据**：命中即表示「这个方法是某个接口的
-    //   impl 方法」，调用点必须发成 `Adapter::methodImpl(recv, args)`，而不是 record 成员调用。
-    // 键归一与 `interfaceImplementations_` **完全一致**（同一循环、同一 `m->receiverType`），
-    //   不另造第二套（项目纪律：同一语义单源）。
-    // 只登记**本模块有方法体**的 impl（`MethodDecl` 带 body）；跨模块 impl 的方法名导出属 S3。
-    // 与 `recordMethods_` 的分工：后者回答「record 有哪些方法名」（字段/方法同名判定仍需要），
-    //   本表回答「方法属于哪个接口」。
-    std::map<std::string, std::map<std::string, std::string>> recordMethodIface_;
-    // bug-171：适配器**实际声明过** `methodImpl` 的组合集（键 `recordKey + "." + methodName`）。
-    //   为什么需要：`genIfaceAdapter*` 会**跳过**某些接口方法（默认方法 / CppBridge /
-    //   `ifaceMethodHasFreeGeneric`——如 `apply(f: fun(U) -> U)`，`std::function<U(U)>` 无法
-    //   在视图里表达）⇒ 这些方法**没有** `Impl` 声明。若 `genMethodDecl` 仍把它们发成单轨，
-    //   就得到「有定义无声明」⇒ g++ `no declaration matches`（实测踩到）。
-    //   时序**允许**：适配器在「第三遍 A 之后、第三遍 B 之前」生成，而方法定义/调用点都在
-    //   第三遍 B ⇒ 查询时本表已填好。
-    //   单轨的**唯一最终门槛** = `recordMethodIface_` 命中 **且** 本表含键。
-    std::set<std::string> adapterImplDeclared_;
     // ============================================================
     // A2（bug 5.1，2026-12-14）：适配器引用 trait 的两条状态
     // ------------------------------------------------------------
@@ -1475,34 +1354,11 @@ private:
     // 子树），对应 Sema 侧 substitute 在 TypeExpr 层的递归实现
     std::map<std::string, std::string> ifaceTypeMap_;
 
-    // 当前编译单元中已知的需要协程的函数名
-    std::set<std::string> coroutineFunctions_;
-
-    // ============================================================
-    // feature-18 收窄批 A1（2026-10-02）：可抛性索引（名字 → 是否可抛）
-    // ------------------------------------------------------------
-    // 用途：把批 3 的「全调用点注入」收窄为「只对**可抛调用**注入」
-    //   （`StmtGen.cpp` 的 `FirstCallLineScanner` 查本表决定「跳过 but 继续递归」）。
-    // 范式：照 `coroutineFunctions_`（同为「名字 → 属性」索引），键格式**严格同源**
-    //   （否则查不到 ⇒ 白付性能）：
-    //     · 函数 = 裸名（`FunDecl::name`）
-    //     · 方法 = `"ReceiverType.method"`（`MethodDecl::receiverType + "." + name`）
-    //       —— 与 coroutineFunctions_ / frameSeqOf_ 同键；构造器不入（与 genDecl 收集面一致）。
-    // 来源：同模块 AST 上**现成**的 `bool throws`（`src/AST/Stmt.h:344` FunDecl / `:428` MethodDecl）。
-    // 填充点：`CodeGen.cpp` 的 `generate()`（协程判定固定点迭代之后、第三遍生成之前）。
-    //
-    // 🔴 **查询语义（保守原则，简报 §3-A1 / change.md §11.13.3 红线）**：
-    //      **不在表中 ⇒ 视为可抛（注入）**。失效方向必须是「多注入」（白付性能），
-    //      **绝不能**是「漏注入」（traceback 静默少一行）。
-    //      不在表中的典型来源：内建函数（`str` / `int` / `float` / `some` …）、
-    //      函数值调用（Callable 变量）、**跨模块调用**（本批不做跨模块可抛性传递，
-    //      尽管 `ModuleExports::funcs[].throws` 已存在 ⇒ 需新增跨模块表 + setter，
-    //      见收窄批回报 §2「跨模块如何处置」）。
-    // ⚠️ 同名多载：**任一可抛即视为可抛**（填充时取或，见 CodeGen.cpp）—— 保守取并集。
-    std::map<std::string, bool> fnThrows_;
+    // feature-24 批 6（D2）：旧 `coroutineFunctions_` / `fnThrows_` 表已删除 ——
+    //   协程事实走 `env_.isCoroutineFn/Method`；可抛性走 `env_.localFuncThrows` /
+    //   `env_.localMethodThrows`（仅本模块条目；miss 由调用方按「可抛」保守处理）。
     // feature-12 批次 3 · 5.1b：用户接口 + 内置接口的全集（第二遍协程判定/调用点
-    // 反查共用）。原为 genProgram 局部变量，提升为成员供
-    // ifaceNameForMethod 使用（含 interfaces.aurai 的 Stringer/Comparable/Iterator）。
+    // 反查共用；genIfaceAdapter / ifaceMethodHasAdapterImpl 消费）。
     std::vector<const InterfaceDecl*> allIfaces_;
     std::set<std::string> coroClosureNames_;  // let 绑定的协程闭包名
     // feature-07 Step 4（B1/B2）：CallableObj 新路径协程闭包信号。
@@ -1548,16 +1404,8 @@ private:
     // 登记时机：funSignature（第三遍 A，**全部声明**阶段，早于 B 遍所有函数体生成）
     // → 查询点在 StmtLet（B 遍）必命中 → **零生成顺序依赖**（GLM 的核心诉求）。
     //
-    //   gcUClosureReturningFns_：签名降 auto（isGenClosureRet）**且函数体内有
-    //     「return <FunExpr>」** 的函数名集合 —— 这些函数调用点返回 F 产物
-    //     （__GcUClosure_N<...>*），let 须走 F 登记 + decltype 根化。
-    //   aliasRetTransparentFns_：签名降 auto 但**体内无 FunExpr 返回**（形参透传，
-    //     如 `fun pick(f: Transform<T>) -> Transform<T> { return f }`）——这些函数
-    //     调用点返回的是**形参承载的 CallableObj**（非 F 产物），let 须按
-    //     CallableObj 静态类型根化（mapSemType），不可按 F 处理。
-    //     ⚠️ 实测依据：`pick` 产物为裸 `return f;`（auto），非 __GcUClosure。
-    std::set<std::string> gcUClosureReturningFns_;
-    std::set<std::string> aliasRetTransparentFns_;
+    //   feature-24 批 6（D2）：旧 `gcUClosureReturningFns_` / `aliasRetTransparentFns_`
+    //   表已删除 —— F 家族分类改走 `env_.isGcUClosureReturning` / `env_.isAliasRetTransparent`。
     // F 对象的捕获槽名 → 实例化 C++ 类型。F 闭包体生成期由 genGcUClosure 填充，
     // 供嵌套调用点判定「捕获的函数值是否为 F 对象」而发射
     // __c_h.get()->cap_x->operator()(args)（而非 invoke）。
@@ -2034,65 +1882,10 @@ private:
     CgModuleEnv env_;
     const meta::CrossModuleContext* xmod_ = nullptr;
 
-    // bug-147：非别名 import 的**符号归属**查询 —— 名字 `name` 属于某个非别名
-    //   import 的导出表 ⇒ 返回该 import 的 C++ 命名空间名（`aura_mod_<mod>`），
-    //   调用点据此生成 `ns::name`；本模块符号 / 别名 import / 无归属 ⇒ 返回空串。
-    //   ⚠️ 优先级（简报 §2.1）：本模块符号 > 别名 import（`alias.name` 显式）> 非别名。
-    //     本模块判定只覆盖**声明级**集合（函数/类型/接口/内建泛型名）——
-    //     与「局部变量遮蔽导入函数」这一形态的边界见实现处注释。
-    [[nodiscard]] std::string importedSymbolNs(const std::string& name) const;
-
-    // bug-146（非别名形态）：**跨模块构造**查询 —— `name` 是某个非别名 import 的
-    //   导出构造函数名（= 依赖模块的 record 名，且该 record 有显式构造函数）⇒ 返回该
-    //   import 的 C++ 命名空间名，调用点据此生成 `ns::C_ctor(...)`；
-    //   本模块 record（本地构造优先）/ 别名 import / 非构造名 ⇒ 空串。
-    [[nodiscard]] std::string importedCtorNs(const std::string& name) const;
-
-    // bug-147（类型名）：非别名 import 导出的**裸类型名** → 完整 C++ 类型名
-    //   （`aura_mod_lib::C*`；跨模块 enum 是值类型 ⇒ 不补 `*`）。
-    //   本模块未声明才返回非空；否则返回空串 ⇒ 调用点保持既有生成（逐字节不变）。
-    //   ⚠️ 实现放在 CodeGen.cpp —— 那里 **且仅那里** 持有 `ModuleExports` 的完整定义
-    //      （CodeGen.h 只有前向声明），避免每个 TypeMap/Expr* 编译单元都去 include
-    //      ModuleManager.h。
-    [[nodiscard]] std::string importedTypeCppName(const std::string& name) const;
-
-    // bug-147 遗留（接口类型名·L3）：跨模块 record 的 C++ 命名空间名（`aura_mod_<mod>`）。
-    //   输入是 Sema 侧 canonicalName（别名 import = `alias::Rec`；非别名 = 裸 `Rec`）；
-    //   返回空串 = 本模块 record（`genRecordToViewIIFE` 据此保持既有生成，产物逐字节不变）。
-    //   用途：record → 接口视图物化的适配器符号（`<ns>::<Rec><Iface>::view`）住在依赖
-    //   模块命名空间里，必须由本查询把 canonicalName 翻成 C++ 名。
-    [[nodiscard]] std::string importedRecordNs(const std::string& recName) const;
-
-    // bug-155：record 的 `canonicalName` → 可在 **header 与 impl 两侧**都合法的 C++ 类名。
-    //   唯一职责：把**非别名** import 的裸 canonicalName（`Box` / `Box<int32_t>`）补成
-    //   `aura_mod_lib::Box` / `aura_mod_lib::Box<int32_t>`；其余原样返回：
-    //     · 含 `::` 的一律不动 —— 别名形态是 `lib::Box`，而 `namespace lib = aura_mod_x;`
-    //       只生成在 **.cpp**（CodeGen.cpp:430-435）⇒ header 里不可见，也不能再补一层；
-    //     · 本模块 record（`importedRecordNs` 返回空）⇒ 逐字节不变。
-    //   ⚠️ 这是 record 名的**唯一加工点**：`mapSemType` 的 Record 分支与
-    //      `genLetStmt` 的无标注声明都必须走它（历史上两处各写 `canonicalName + "*"`，
-    //      修一处漏一处 ⇒ 155 第二次实测仍出裸 `Box*`）。
-    [[nodiscard]] std::string recordCppName(const std::string& canonicalName) const;
-
-    // bug-168（2026-12-13，外审 BUG-J）：**enum 的 C++ 壳名**唯一加工点（与上面 recordCppName
-    //   对偶）。返回可直接出现在 C++ 里、且能在**本模块命名空间**解析的枚举壳名：
-    //     · 本模块声明的 enum ⇒ 裸 `safeName(canonicalName ?: name)`（产物逐字节不变）；
-    //     · 跨模块（导入）enum ⇒ `aura_mod_<mod>::Color`（非别名 import，经
-    //       `importedEnumNs` 查导出表）或 `declModule::Color`（别名 import，Sema 已填）。
-    //   🔴 为什么必须单源：改前 `mapSemType` 的 Enum 分支与 `StmtMatch` 的 tag 比较**各自**
-    //      用 `declModule` 拼前缀，而 `declModule` 只在**别名** import 时被
-    //      `qualifyRecordTypes` 填（SemAnalyzer.cpp:92，非别名时整体提前返回）
-    //      ⇒ 非别名 import 的枚举在两处都退化成裸 `Color`：
-    //        `_match_val._tag == Color::_Tag::Red` (bug-168)
-    //        `aura_rt::CallableObj<GcString*, Color>` (bug-169)
-    //   ⚠️ 命名带 `Shell`：`StmtMatch` 里有个局部变量就叫 `enumCppName`，同名成员函数会被
-    //      局部变量遮蔽（C++ 名字查找）⇒ 调用点全错。
-    [[nodiscard]] std::string enumCppShellName(const EnumSemType& en) const;
-
-    // bug-168 辅助：跨模块 enum 的 C++ 命名空间名（`aura_mod_<mod>`）；空串 = 本模块 enum。
-    //   形态与 `importedRecordNs` 逐条对齐（只把导出条目的类型判据从 RecordSemType 换成
-    //   EnumSemType）。
-    [[nodiscard]] std::string importedEnumNs(const std::string& enumName) const;
+    // feature-24 批 6（D1）：旧 9 个跨模块辅助（符号归属/构造命名空间/裸类型名/record 命名空间/
+    //   record 类名/enum 壳名/enum 命名空间/适配器全名/适配器名）已迁入 CgModuleEnv 单源查询
+    //   （`bareSymbolNs`/`bareCtorNs`/`bareTypeCppName`/`recordNsOf`/`recordClassName`/
+    //   `enumShellName`/`enumNsOf`/`implAdapterFullName`/`adapterNameFor`）。
 
     // bug-153：record 的成员是不是**方法**（而非字段）—— 方法值物化（kind3 `__mv_N`）的
     //   唯一判据，`genMemberAccess` / `genFnRefCallableObjValue` / `genErasedInitValue`
@@ -2113,21 +1906,11 @@ private:
     //   实现放 CodeGen.cpp：只有那里持有 `ModuleExports` 完整定义。
     [[nodiscard]] bool isImportedIfaceViewTypeName(const std::string& cppType) const;
 
-    // feature-24 批 4：原 `collectImportedImpls` 删除 —— 导入 impl 条目由
-    //   `CgModuleEnv::initFromSummary`（唯一派生点，从 summary ImplFact 派生）填充。
-    // bug-210（批 G）：跨模块 impl 方法直调的分派数据（依赖模块声明 impl 时适用）。
-    //   与 `recordMethodIface_` **分开存**（后者语义 =「本模块声明了 impl 方法体」，
-    //   ifaceAdapterCppName / genRecordToViewIIFE / 适配器生成守卫都靠它判「适配器在本模块」）。
-    //   键归一与 interfaceImplementations_ 同构：`alias::recordKey` / 裸 `recordKey`。
-    //   值 = 方法名 → 接口名（依赖模块 implInterface 原文；依赖模块自己的接口是裸名）。
-    // feature-24 批 5：`importedImplMethodIface_` / `importedImplAdapters_`（批 4 过渡表）
-    //   已删除 —— 消费点（ExprMethodCall impl 直调、ExprClosureArgs 方法值）改由
-    //   summary MethodFact::implIface + env_.adapterRef（adapterOwner/adapterCppName）查询。
-    // bug-210：跨模块 impl 方法适配器的 C++ 全名（`<record 的模块 ns>::<Rec><Iface>`）。
-    [[nodiscard]] std::string importedImplAdapterCppName(const std::string& recordKey,
-                                                         const std::string& ifaceName) const;
-    // feature-24 批 4：原 `collectImportedFnIfaceParams` / `collectImportedMethodIfaceParams`
-    //   删除 —— 导入函数/方法接口形参表由 `CgModuleEnv::initFromSummary` 从导入 summary 派生。
+    // feature-24 批 5/6：导入 impl 相关旧表（`importedImplMethodIface_` /
+    //   `importedImplAdapters_`）与旧 `importedImplAdapterCppName` 辅助均已删除 ——
+    //   消费点走 summary MethodFact::implIface + env_.adapterRef / env_.implAdapterFullName。
+    // feature-24 批 4：原 `collectImportedImpls` / `collectImportedFnIfaceParams` /
+    //   `collectImportedMethodIfaceParams` 已删除 —— 由 CgModuleEnv 单源派生。
 
     // channel 类型变量名集合（用于 genMethodCall 的 co_await 判定和 genForStmt 展开）
     std::set<std::string> channelVarNames_;
@@ -2135,9 +1918,8 @@ private:
     // record struct 的字段名集合（key = struct name），用于检测方法名与字段名冲突
     std::unordered_map<std::string, std::set<std::string>> structFieldNames_;
 
-    // 函数名 → 其接口类型参数的位置（用于 genCallExpr 中自动包装闭包为 InterfaceFunc）
-    // 第一层 map: 函数名 → pair(参数索引, 接口类型名)
-    std::map<std::string, std::vector<std::pair<size_t, std::string>>> fnInterfaceParams_;
+    // feature-24 批 6（D3）：旧 fnInterfaceParams_ 表已删除 —— 接口形参位置统一走
+    //   env_.funcIfaceParams / env_.methodIfaceParams（本地/导入/内置同一出口）。
 
     // 函数名 → 其 FunctionType 参数的位置（用于 genCallExpr 中包装裸 lambda 为 std::function）
     std::map<std::string, std::vector<std::pair<size_t, std::string>>> fnCallbackParams_;
@@ -2150,37 +1932,11 @@ private:
     // 实例化点（receiver 代换只替换 receiverTypeArgs 的 T），只能靠 g++ 从其他实参推导。
     std::map<std::string, std::vector<std::pair<size_t, std::string>>> methodCallbackParams_;
 
-    // G1：函数名 → 形参 C++ 类型名列表（长度 = 形参总数）。供 genCallExpr 判定
-    // Optional/Union 形参并装箱（make_optional / make_variant）；与 fnInterfaceParams_
-    // 同机制，在 genFunDecl A 遍注册（调用点可能先于定义生成）。构造函数形参表也
-    // 注册于此（键 = 记录名，genCallExpr isCtor 分支的 calleeName = 记录名）。
-    std::map<std::string, std::vector<std::string>> fnParamCppTypes_;
-
-    // bug-18：记录名 → ctor 模板参数名列表（decl.receiverTypeArgs，声明顺序）。
-    // 供 instantiateCtorParamCpp 替换形参 C++ 类型中的裸泛型名（如 Optional<T> 的 T）为
-    // 调用点已知的 receiver 具体类型实参。与 fnParamCppTypes_ 同机制在 A 遍注册。
-    std::map<std::string, std::vector<std::string>> ctorTemplateParams_;
-
-    // G1：方法键 "ReceiverType.methodName" → 形参 C++ 类型名列表（与 methodDefaultArgs_
-    // 键机制一致，含接口视图方法：接口名.methodName 由 genInterfaceDecl 注册）。
-    // 供 genMethodCall 判定 Optional/Union 形参并装箱。
-    std::map<std::string, std::vector<std::string>> methodParamCppTypes_;
-
-    // G3：方法键 "ReceiverType.methodName" → 接口形参位置（idx, 接口名）。与
-    // methodParamCppTypes_ 同键机制（record 方法由 genMethodDecl、接口方法由
-    // genInterfaceDecl 注册）。供 genMethodCall 判定 record 实参直传接口视图形参时
-    // 做 record→view 转换（gcConstruct 适配器 + ::view，对照 genCallExpr 的
-    // fnInterfaceParams_）；视图变量实参透传不二次包装。
-    std::map<std::string, std::vector<std::pair<size_t, std::string>>> methodInterfaceParams_;
-
-    // 函数名 → 默认值表达式指针数组（长度 = 形参总数；nullptr = 无默认值）
-    // 同模块函数调用点补默认实参（C5.1）；AST 指针来自本模块 Program，生命周期安全
-    std::map<std::string, std::vector<const ASTNode*>> fnDefaultArgs_;
-
-    // 函数名 → 形参类型表达式列表（长度 = 形参总数）。genFunDecl A 遍注册
-    // （调用点可能先于定义生成）。供调用点补默认参数闭包时从已传实参推导函数
-    // 模板泛型绑定（M3：useT(inc:<T>, v:T, ...) 调用 useT(5,10) → T=int32_t）。
-    std::map<std::string, std::vector<const TypeExpr*>> fnParamTypeExprs_;
+    // feature-24 批 6（D3）：旧 `fnParamCppTypes_` / `ctorTemplateParams_` /
+    //   `methodParamCppTypes_` / `methodInterfaceParams_` / `fnDefaultArgs_` /
+    //   `fnParamTypeExprs_` / `methodDefaultArgs_` 表已删除 —— 统一走 env_ 查询
+    //   （funcParamCppTypes / ctorParamCppTypes / methodParamCppTypes / funcIfaceParams /
+    //    methodIfaceParams / defaultsOf* / defaultsOfMethod）。
 
     // M3：调用点补默认参数闭包时，闭包参数/返回类型中引用的函数模板泛型名 → 调用点
     // 物化后的 C++ 具体类型（如 T → "int32_t"）。仅函数默认参数补全路径设置（方法
@@ -2189,9 +1945,6 @@ private:
     // 据其生成普通 lambda（[](int32_t x)->int32_t），避免模板 lambda 无法向具体
     // std::function<int(int)> 函数模板形参推导匹配（g++ no matching / couldn't deduce）。
     std::map<std::string, std::string> defaultArgMaterializedTypes_;
-
-    // 方法键 "ReceiverType.methodName" / ctor 键 "ReceiverType" → 默认值表达式数组（C5.3）
-    std::map<std::string, std::vector<const ASTNode*>> methodDefaultArgs_;
 
     // feature-24 批 5：`crossDefaults_` / `crossModuleParamSemTypes_` 已删除（消费点
     //   改走 env_.defaultsOf*/funcFact；GeneratesOptions 的两个过渡字段同步删除）。
