@@ -16,7 +16,7 @@ namespace Aura {
 
 // 「=== 1. 捕获分析（复用 IdRefCollector + DeclaredCollector） ===」
 // 收集闭包体引用的自由变量；heap 变量捕获在此 error() 报错（行为同原实现）。
-CodeGenerator::ClosureCaptureInfo
+ClosureCaptureInfo
 CodeGenerator::collectClosureCaptures(const FunExpr& e, FunctionGenContext& c) {
     std::set<std::string> allRefs;
     IdRefCollector idCol(allRefs);
@@ -47,12 +47,12 @@ CodeGenerator::collectClosureCaptures(const FunExpr& e, FunctionGenContext& c) {
         if (declared.contains(name))     continue;
         if (paramNames.contains(name))   continue;
         if (builtins.contains(name))     continue;
-        if (registeredTypes_.contains(name)) continue;
+        if (C.types.registeredTypes_.contains(name)) continue;
         // 内置函数（some/none/str/range/Iterator 等）不捕获——调用点直转 runtime
         if (BuiltinRegistry::get().hasFunctionName(name)) continue;
 
-        auto it = registeredTypes_.find(name);
-        if (it != registeredTypes_.end() && it->second) {
+        auto it = C.types.registeredTypes_.find(name);
+        if (it != C.types.registeredTypes_.end() && it->second) {
             error(e, "cannot capture heap-allocated variable '" + name +
                   "' in closure (not yet supported)");
             continue;
@@ -68,8 +68,8 @@ CodeGenerator::collectClosureCaptures(const FunExpr& e, FunctionGenContext& c) {
 
 // 「=== 2. 泛型分析（plan12 统一方案） ===」
 // 收集闭包自身模板参数 / 仅返回类型泛型 / FunctionType 回调形参，
-// 并按 ctx().tParams 与 defaultArgMaterializedTypes_ 剔除外层已声明泛型。
-CodeGenerator::ClosureGenericInfo
+// 并按 ctx().tParams 与 C.syms.defaultArgMaterializedTypes_ 剔除外层已声明泛型。
+ClosureGenericInfo
 CodeGenerator::analyzeClosureGenerics(const FunExpr& e, FunctionGenContext& c) {
     std::set<std::string> genericParams;
     for (auto& p : e.params)
@@ -137,11 +137,11 @@ CodeGenerator::analyzeClosureGenerics(const FunExpr& e, FunctionGenContext& c) {
     // 再为闭包声明 `typename T` 将遮蔽外层 template<...>（g++ -Wtemplate-body error）。
     // 外层参数由外层声明、闭包直接引用即可，故从三个泛型集合中剔除；闭包自身新泛型
     // （不在 ctx().tParams 中，如 make_adder 的 T / 闭包独立 U）仍正常声明。
-    // 同时剔除 M3 调用点已物化的默认参数闭包泛型名（defaultArgMaterializedTypes_）：
+    // 同时剔除 M3 调用点已物化的默认参数闭包泛型名（C.syms.defaultArgMaterializedTypes_）：
     // 物化后闭包按具体类型生成普通 lambda（[](int32_t x)->int32_t），不得再声明模板
     // 参数——模板 lambda 无法向具体 std::function<int(int)> 函数模板形参推导匹配。
     std::vector<std::string> excludeNames = c.tParams;
-    for (const auto& g : defaultArgMaterializedTypes_ | std::views::keys) excludeNames.push_back(g);
+    for (const auto& g : C.syms.defaultArgMaterializedTypes_ | std::views::keys) excludeNames.push_back(g);
     for (auto& tp : excludeNames) {
         genericParams.erase(tp);
         returnOnlyGenerics.erase(tp);

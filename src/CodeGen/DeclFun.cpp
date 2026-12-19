@@ -12,53 +12,53 @@ namespace Aura {
 // ============================================================
 
 void CodeGenerator::clearVarTrackingState() {
-    valueTypeVarNames_.clear();
-    stringVarNames_.clear();
-    gcRootTypes_.clear();
-    viewRootVarNames_.clear();
-    viewRootTypes_.clear();
-    anyValueVarNames_.clear();   // D13：Any 变量名集合（函数级隔离）
+    C.types.valueTypeVarNames_.clear();
+    C.syms.stringVarNames_.clear();
+    C.syms.gcRootTypes_.clear();
+    C.syms.viewRootVarNames_.clear();
+    C.syms.viewRootTypes_.clear();
+    C.syms.anyValueVarNames_.clear();   // D13：Any 变量名集合（函数级隔离）
     // bug-134：这两个集合同样是「当前函数体」作用域的类型身份信号
     // （needAwait 判定 / isFunValueCall 排除 / 挂起点扫描都只作用于当前函数），
     // 函数级隔离必须与上面 7 个集合一致，否则跨函数同名会误判形态。
-    closureTaskVars_.clear();
-    coroClosureNames_.clear();
+    C.syms.closureTaskVars_.clear();
+    C.syms.coroClosureNames_.clear();
 }
 
 void CodeGenerator::registerParamTracking(const Param& p) {
     if (!p.type) return;
     std::string ptype = mapType(*p.type);
-    // string 参数 → stringVarNames_
+    // string 参数 → C.syms.stringVarNames_
     if (ptype.find("aura_rt::GcString*") != std::string::npos)
-        stringVarNames_.insert(p.name);
-    // 接口参数 → valueTypeVarNames_（引用用 . 不是 ->）
+        C.syms.stringVarNames_.insert(p.name);
+    // 接口参数 → C.types.valueTypeVarNames_（引用用 . 不是 ->）
     if (auto* nt = dynamic_cast<const NamedType*>(p.type.get()))
-        if (interfaceNames_.contains(nt->name))
-            valueTypeVarNames_.insert(p.name);
-    // 值类型 NamedType → valueTypeVarNames_（registeredTypes_ 非堆 / BuiltinRegistry 非堆）
+        if (C.types.interfaceNames_.contains(nt->name))
+            C.types.valueTypeVarNames_.insert(p.name);
+    // 值类型 NamedType → C.types.valueTypeVarNames_（C.types.registeredTypes_ 非堆 / BuiltinRegistry 非堆）
     if (auto* nt = dynamic_cast<const NamedType*>(p.type.get()))
-        if ((registeredTypes_.contains(nt->name) && !registeredTypes_[nt->name])
+        if ((C.types.registeredTypes_.contains(nt->name) && !C.types.registeredTypes_[nt->name])
             || (BuiltinRegistry::get().findType(nt->name) != nullptr
                 && !BuiltinRegistry::get().isHeapType(nt->name)))
-            valueTypeVarNames_.insert(p.name);
+            C.types.valueTypeVarNames_.insert(p.name);
 }
 
 void CodeGenerator::registerRawParamTracking(const Param& p) {
     if (!p.type) return;
     const std::string ptype = mapParamType(*p.type);
     if (isIfaceViewTypeName(ptype)) {
-        valueTypeVarNames_.insert(p.name);
-        viewRootVarNames_.insert(p.name);
-        viewRootTypes_[p.name] = "decltype(" + safeName(p.name) + "_raw)";
+        C.types.valueTypeVarNames_.insert(p.name);
+        C.syms.viewRootVarNames_.insert(p.name);
+        C.syms.viewRootTypes_[p.name] = "decltype(" + safeName(p.name) + "_raw)";
     } else if (auto* nt = dynamic_cast<const NamedType*>(p.type.get())) {
-        if (interfaceNames_.contains(nt->name))
-            valueTypeVarNames_.insert(p.name);
+        if (C.types.interfaceNames_.contains(nt->name))
+            C.types.valueTypeVarNames_.insert(p.name);
     }
     if (isGcPointerType(ptype)) {
         const std::string varName = safeName(p.name);
         // feature-15 S9-C2/S9-C3（形态统一 + 判据归一）：形参/接收者已是 `FrameSlot<T>` 薄句柄
         //   （带 `.get()`，与 let 变量同形态）⇒ 登记类型表即可；类型表是唯一判据。
-        gcRootTypes_[varName] = "decltype(" + varName + "_raw)";
+        C.syms.gcRootTypes_[varName] = "decltype(" + varName + "_raw)";
     }
 }
 
@@ -72,18 +72,18 @@ void CodeGenerator::genFunDecl(std::ostream& h, std::ostream& cpp,
         if (const meta::FuncFact* f = env_.funcFact(decl.name)) return f->sig.ioSync;
         return false;
     }();
-    IoSyncScope ioSyncScope(*this, fnIoSync);
+    IoSyncScope ioSyncScope(C, fnIoSync);
 
     // bug-184：函数层 C++ 名作用域（= 形参层）。
     //   Aura：形参属 `checkFunBody` 的 Function 层，函数体 `checkBlock` 再开一层（两层）；
     //   C++：形参与函数体首层是同一个函数作用域（一层）⇒ 体首层同名 `let` 会遮蔽形参。
     //   ⇒ 形参**保留原名**（本层首次出现，且签名/registerRawParamTracking 全按原名走），
     //     体首层同名 `let` 才在 genBlock 的块层里拿到 `<名>_1`。
-    CgNameScopeGuard cgFnScope(*this);
+    CgNameScopeGuard cgFnScope(C);
     for (const auto& cgp : decl.params) registerCgName(cgp.name);
     // A2（bug 5.1）：缓存本声明的 `where` 子句 —— 泛型体里的 `T.method()` 需要据此判定
     //   `T impl <I>`（适配器引用 trait 的调用形态）。RAII：所有早退路径自动恢复。
-    DeclWhereScope whereScope(*this, decl.where.get());
+    DeclWhereScope whereScope(C, decl.where.get());
 
     std::vector<std::string> tparams = collectFunTParams(decl);
     // feature-15 S3a-6：ctx 声明**上移**（原在下方 funSignature 之前）——tParams 现是
@@ -117,26 +117,26 @@ void CodeGenerator::genFunDecl(std::ostream& h, std::ostream& cpp,
     //   无 Guard：c 显式传给 genBlock/genStmt。
 
     // 注册回调类型参数（必须在 declarationsOnly return 之前，确保其他函数闭包体可见）
-    fnCallbackParams_.erase(decl.name);
+    C.syms.fnCallbackParams_.erase(decl.name);
     // feature-24 批 4：fnInterfaceParams_ / fnParamCppTypes_ / fnParamTypeExprs_ /
     //   fnDefaultArgs_ / gcUClosureReturningFns_ / aliasRetTransparentFns_ 的注册已收敛到
-    //   CgModuleEnv::initFromSummary（唯一派生点）——此处只保留生成期状态 fnCallbackParams_。
+    //   CgModuleEnv::initFromSummary（唯一派生点）——此处只保留生成期状态 C.syms.fnCallbackParams_。
     for (size_t i = 0; i < decl.params.size(); ++i) {
         // 仅当函数本身是模板时，才注册回调包装（需要模板参数 T, U 在作用域内）
         if (!tparams.empty() && decl.params[i].type) {
             if (auto* ft = dynamic_cast<const FunctionType*>(decl.params[i].type.get())) {
-                fnCallbackParams_[decl.name].emplace_back(i, mapType(*ft));
+                C.syms.fnCallbackParams_[decl.name].emplace_back(i, mapType(*ft));
             } else if (auto* nt = dynamic_cast<const NamedType*>(decl.params[i].type.get())) {
                 // 根因 B：NamedType 类型别名形参（Transform<int>/Transform<T>）同样注册
                 // 回调——此前仅认内联 FunctionType，NamedType 不注册 → genCallExpr 查表
                 // 不命中 → 裸 lambda 直传模板形参无法推导。仅模板类型别名
-                // （typeAliasTemplateParams_ 命中）+ 非堆（registeredTypes_ 为 false，
+                // （C.types.typeAliasTemplateParams_ 命中）+ 非堆（C.types.registeredTypes_ 为 false，
                 // 函数/联合类型别名；record 恒堆非回调）才注册：mapType 产出
                 // "Transform<int>"/"Transform<T>"，genCallExpr 用其构造 std::function
                 // （using 别名直接构造，等价 std::function<T(T)>），T 从实参 lambda 推导。
-                if (typeAliasTemplateParams_.contains(nt->name)) {
-                    if (auto rt = registeredTypes_.find(nt->name); rt != registeredTypes_.end() && !rt->second)
-                        fnCallbackParams_[decl.name].emplace_back(i, mapType(*decl.params[i].type));
+                if (C.types.typeAliasTemplateParams_.contains(nt->name)) {
+                    if (auto rt = C.types.registeredTypes_.find(nt->name); rt != C.types.registeredTypes_.end() && !rt->second)
+                        C.syms.fnCallbackParams_[decl.name].emplace_back(i, mapType(*decl.params[i].type));
                 }
             }
         }
@@ -151,16 +151,16 @@ void CodeGenerator::genFunDecl(std::ostream& h, std::ostream& cpp,
         return;
     }
 
-    valueTypeVarNames_.clear();
-    stringVarNames_.clear();
-    gcRootTypes_.clear();
-    viewRootVarNames_.clear();
-    viewRootTypes_.clear();
-    anyValueVarNames_.clear();   // D13：Any 变量名集合（函数级隔离）
-    const auto savedCallableObjVars = callableObjVars_;   // feature-06：函数级快照（尾部恢复）
-    ioInScope_ = false;
+    C.types.valueTypeVarNames_.clear();
+    C.syms.stringVarNames_.clear();
+    C.syms.gcRootTypes_.clear();
+    C.syms.viewRootVarNames_.clear();
+    C.syms.viewRootTypes_.clear();
+    C.syms.anyValueVarNames_.clear();   // D13：Any 变量名集合（函数级隔离）
+    const auto savedCallableObjVars = C.syms.callableObjVars_;   // feature-06：函数级快照（尾部恢复）
+    C.fn.ioInScope_ = false;
     for (auto& p : decl.params) {
-        if (p.name == "io") ioInScope_ = true;   // #46：形参名即生成的 C++ 变量名
+        if (p.name == "io") C.fn.ioInScope_ = true;   // #46：形参名即生成的 C++ 变量名
         registerParamTracking(p);
         registerRawParamTracking(p);
         // feature-06：函数类型形参（Sema FuncSemType——含 NamedType 函数别名 /
@@ -169,7 +169,7 @@ void CodeGenerator::genFunDecl(std::ostream& h, std::ostream& cpp,
         //（旧 fn(args) std::function 调用形态退役；未注册前别名/auto 形参因未
         // handle 化而直呼 CallableObj 指针 → 坏 C++）
         if (isFunctionTypedParam(p))
-            callableObjVars_.insert(safeName(p.name));
+            C.syms.callableObjVars_.insert(safeName(p.name));
     }
 
     // 模板函数或 auto 返回（泛型闭包）→ 体放入头文件（跨模块可见）
@@ -181,7 +181,7 @@ void CodeGenerator::genFunDecl(std::ostream& h, std::ostream& cpp,
             collectTParams(*ft, retGen);
             needsHeader = !retGen.empty();
         } else if (auto* nt = dynamic_cast<const NamedType*>(decl.returnType.get())) {
-            needsHeader = typeAliasTemplateParams_.contains(nt->name);
+            needsHeader = C.types.typeAliasTemplateParams_.contains(nt->name);
         }
     }
     std::ostream& out = needsHeader
@@ -191,7 +191,7 @@ void CodeGenerator::genFunDecl(std::ostream& h, std::ostream& cpp,
     out << tprefix << sig << " {\n";
     // feature-15 S6-B1（change.md §6.6）：进入本函数帧 —— 必须在**形参根化之前**构造，
     //   使 G1 新形态的 `_rf_<id>` 已声明（构造时 push 外层上下文 + 发声明，析构恢复）。
-    FrameIdGuard _fg(*this, out);
+    FrameIdGuard _fg(C, out);
     // C3.2 的「Optional 元素类型」（ret.elem）现由 fillReturnCtx 在 funSignature 内统一设置
     // Bug B 修复：函数体入口为堆类型参数生成 GcRootHandle 包装
     // 签名形如 `Tree<T>* node_raw`，此处生成 `GcRootHandle<decltype(node_raw)> node(node_raw);`
@@ -206,7 +206,7 @@ void CodeGenerator::genFunDecl(std::ostream& h, std::ostream& cpp,
             // feature-15 S9-C2（形态统一）：形参 = FrameSlot 薄句柄（与 let 变量同形态）。
             //   S9-C7：旧轨的 GcRootHandle 分支已删除。
             out << "  aura_rt::FrameSlot<decltype(" << varName << "_raw)> " << varName
-                << "(_rf_" << currentFrameId_ << ", " << varName << "_raw);\n";
+                << "(_rf_" << C.fn.currentFrameId_ << ", " << varName << "_raw);\n";
         } else if (isIfaceViewTypeName(ptype)) {
             out << "  aura_rt::ViewRoot<decltype(" << varName << "_raw)> "
                 << varName << "(" << varName << "_raw);\n";
@@ -216,18 +216,18 @@ void CodeGenerator::genFunDecl(std::ostream& h, std::ostream& cpp,
             out << "  aura_rt::GcRootHandle<aura_rt::GcObject*> _any_p_" << varName
                 << "(" << varName << ".v.p);\n";
             // D13：登记 Any 变量名 —— 闭包捕获时 desc 走 anySlotOffsets（kind-aware）
-            anyValueVarNames_.insert(varName);
+            C.syms.anyValueVarNames_.insert(varName);
         }
     }
     // ---- 🔴 feature-18 P4a 批 2（A7a，change.md §3.2 / §3.1.3）：函数体入口注入逻辑栈帧 ----
     // 位置 = 形参 for 循环闭合 `}` 之后、`genBlock` 之前（**不是**循环体内的 `}` —— 照那插
     //   会每个形参生成一个 FrameGuard ⇒ 变量重复定义 + 帧重复 push）。
     // 编号：全局 index 在 MetaMerger::finalize() 才分配（晚于本注入点）⇒ 注入
-    //   (throwSiteModuleIdx_, frameSeqOf_[decl.name]) 二元组，运行期由 aura_rt::meta::symbolIndexAt 换算。
+    //   (C.fn.throwSiteModuleIdx_, C.fn.frameSeqOf_[decl.name]) 二元组，运行期由 aura_rt::meta::symbolIndexAt 换算。
     // ⚠️ 只在真函数体路径注入（decl.body 非空才 genBlock）；A 遍 declarationsOnly 已在
     //   `:163-165` 早退，不触及本行 ⇒ R3（不得插到 declarationsOnly 路径上）。
     // 批 D（D4，2026-12-14，缺陷 8.11）：运行期调用深度守卫 —— **无条件**注入（与
-    //   emitEntryFrame 的 FrameGuard 是两套独立设施：后者被 metaCollector_ 门控且逻辑栈
+    //   emitEntryFrame 的 FrameGuard 是两套独立设施：后者被 C.mod.metaCollector_ 门控且逻辑栈
     //   只有 256 容量；本守卫的 TLS 计数/阈值见 runtime/logical_stack.h）。放在函数体
     //   入口（形参包装之后、genBlock 之前），RAII 析构在正常返回与异常展开路径都回退。
     if (decl.body) {
@@ -265,8 +265,8 @@ void CodeGenerator::genFunDecl(std::ostream& h, std::ostream& cpp,
     // 局部量），不存在跨函数残留的成员状态；函数级隔离另由上方 funcGuard 的
     // 入口清零/出口恢复接管。
     clearVarTrackingState();
-    callableObjVars_ = savedCallableObjVars;   // feature-06：函数级恢复（防泄漏到后续函数）
-    ioInScope_ = false;   // #46：函数级复位（防泄漏到后续函数）
+    C.syms.callableObjVars_ = savedCallableObjVars;   // feature-06：函数级恢复（防泄漏到后续函数）
+    C.fn.ioInScope_ = false;   // #46：函数级复位（防泄漏到后续函数）
     fctx.ret.elem.clear();   // feature-15 S3a-1：原成员出口清空
 }
 
@@ -397,7 +397,7 @@ std::string CodeGenerator::funSignature(const FunDecl& decl,
         bool isGenericFT = (dynamic_cast<const FunctionType*>(decl.returnType.get()) && !check.empty());
         bool isAlias = false;
         if (auto* nt = dynamic_cast<const NamedType*>(decl.returnType.get()))
-            isAlias = typeAliasTemplateParams_.contains(nt->name);
+            isAlias = C.types.typeAliasTemplateParams_.contains(nt->name);
         isGenClosureRet = isGenericFT || isAlias;
     }
 
@@ -422,7 +422,7 @@ std::string CodeGenerator::funSignature(const FunDecl& decl,
 
     // feature-06（阶段 B）：记录具名函数解析后 C++ 返回类型（genLetStmt 判别
     // 函数调用初始化器值形态：CallableObj<...>* = CallableObj 值 / auto = 泛型工厂）
-    declaredFunRetTypes_[decl.name] = retType;
+    C.syms.declaredFunRetTypes_[decl.name] = retType;
 
     sig << (isCoro ? "aura_rt::task<" + retType + ">" : retType);
     sig << " " << fn << "(";
@@ -459,11 +459,11 @@ void CodeGenerator::genMethodDecl(std::ostream& h, std::ostream& cpp,
                                    bool declarationsOnly) {
     // bug-184：方法层 C++ 名作用域（同 genFunDecl 说明）：形参保留原名并占据本层，
     //   方法体首层的同名 `let` 由 genBlock 的块层拿到 `<名>_1`。
-    CgNameScopeGuard cgMethScope(*this);
+    CgNameScopeGuard cgMethScope(C);
     for (const auto& cgp : decl.params) registerCgName(cgp.name);
     // A2（bug 5.1）：方法体同样可能引用泛型 where（`fun (self Foo) f<U>(...) where { U impl I }`）；
     //   与 genFunDecl 同一机制（RAII）。构造器没有 where 约束 ⇒ 一致地设为 nullptr。
-    DeclWhereScope whereScope(*this, decl.where.get());
+    DeclWhereScope whereScope(C, decl.where.get());
     // feature-24 批 5：`#Io{ sync = true }` 函数级 io 同步（summary MethodFact::sig.ioSync；
     //   构造器同理，查不到 false）。genConstructor 分支同样覆盖 —— 入口 RAII。
     const bool methIoSync = [this, &decl]() {
@@ -476,13 +476,13 @@ void CodeGenerator::genMethodDecl(std::ostream& h, std::ostream& cpp,
             return mf->sig.ioSync;
         return false;
     }();
-    IoSyncScope ioSyncScope(*this, methIoSync);
+    IoSyncScope ioSyncScope(C, methIoSync);
 
     // feature-24 批 4：methodDefaultArgs_ / fnParamCppTypes_（构造器）/
     //   methodParamCppTypes_ / ctorTemplateParams_ / fnInterfaceParams_ / methodInterfaceParams_
     //   的全部注册已收敛到 CgModuleEnv::initFromSummary（唯一派生点）；此处只保留
-    //   生成期状态（fnCallbackParams_ / methodCallbackParams_）。
-    // bug-07：方法 FunctionType 形参回调注册（仿函数侧 fnCallbackParams_ 先例）。
+    //   生成期状态（C.syms.fnCallbackParams_ / C.syms.methodCallbackParams_）。
+    // bug-07：方法 FunctionType 形参回调注册（仿函数侧 C.syms.fnCallbackParams_ 先例）。
     // 仅模板方法 + 参数 FunctionType 含"非 receiver 泛型名"（方法自身裸泛型 U）才注册。
     // receiver 泛型区分信号：T ∈ receiverTypeArgs（如 Box<T>::useCb(v:T, cb:fun(T)->T)）
     // 的形参不注册/不包装（t8/GenericRecordMethodDefaultArgsFilled 回归——receiver 已
@@ -490,7 +490,7 @@ void CodeGenerator::genMethodDecl(std::ostream& h, std::ostream& cpp,
     // 方法自身新泛型 U（∉ receiverTypeArgs，如 apply(f:fun(U)->U)）才注册。注册键 =
     // "ReceiverType.methodName"（genMethodCall 查询键 methodDefKey 归一化后匹配）。
     if (!decl.isConstructor) {
-        methodCallbackParams_.erase(decl.receiverType + "." + decl.name);
+        C.syms.methodCallbackParams_.erase(decl.receiverType + "." + decl.name);
         std::vector<std::string> mtparams = collectMethodTParams(decl);
         if (!mtparams.empty()) {
             std::set<std::string> recvGen(decl.receiverTypeArgs.begin(),
@@ -504,14 +504,14 @@ void CodeGenerator::genMethodDecl(std::ostream& h, std::ostream& cpp,
                     for (auto& g : pGen)
                         if (!recvGen.contains(g)) { hasNonRecv = true; break; }
                     if (hasNonRecv)
-                        methodCallbackParams_[decl.receiverType + "." + decl.name]
+                        C.syms.methodCallbackParams_[decl.receiverType + "." + decl.name]
                             .emplace_back(i, mapType(*decl.params[i].type));
                 }
             }
         }
     }
     // Phase 3-⑥ 根因 B（构造侧）：构造函数 NamedType 类型别名回调形参注册进
-    // fnCallbackParams_[receiverType]（仿 G3 fnInterfaceParams_ 的 ctor 分支，genCallExpr
+    // C.syms.fnCallbackParams_[receiverType]（仿 G3 fnInterfaceParams_ 的 ctor 分支，genCallExpr
     // isCtor 分支 calleeName = 记录名查表即命中）。仅模板构造函数（collectMethodTParams
     // 非空，如 B<T> 的 receiverTypeArgs T）+ NamedType 非堆模板类型别名（Transform 函数/
     // 联合类型别名）才注册：`B(f: Transform<T>)` 传裸闭包时调用点包装
@@ -520,7 +520,7 @@ void CodeGenerator::genMethodDecl(std::ostream& h, std::ostream& cpp,
     // 转换即可（t8 实测；且注册键 ReceiverType.methodName 对泛型 receiver 的调用点
     // canonicalName 含类型实参无法匹配）。
     if (decl.isConstructor) {
-        fnCallbackParams_.erase(decl.receiverType);
+        C.syms.fnCallbackParams_.erase(decl.receiverType);
         std::vector<std::string> ctparams = collectMethodTParams(decl);
         if (!ctparams.empty()) {
             for (size_t i = 0; i < decl.params.size(); ++i) {
@@ -529,14 +529,14 @@ void CodeGenerator::genMethodDecl(std::ostream& h, std::ostream& cpp,
                     // FunctionType 同样注册回调（仿函数侧 genFunDecl L123-125）；仅模板
                     // 构造（collectMethodTParams 非空，U ∈ 方法模板参数）才注册。
                     if (auto* ft = dynamic_cast<const FunctionType*>(decl.params[i].type.get())) {
-                        fnCallbackParams_[decl.receiverType].emplace_back(i, mapType(*ft));
+                        C.syms.fnCallbackParams_[decl.receiverType].emplace_back(i, mapType(*ft));
                         continue;
                     }
                     if (auto* nt = dynamic_cast<const NamedType*>(decl.params[i].type.get())) {
-                        if (!typeAliasTemplateParams_.contains(nt->name)) continue;
-                        auto rt = registeredTypes_.find(nt->name);
-                        if (rt != registeredTypes_.end() && !rt->second)
-                            fnCallbackParams_[decl.receiverType].emplace_back(i, mapType(*decl.params[i].type));
+                        if (!C.types.typeAliasTemplateParams_.contains(nt->name)) continue;
+                        auto rt = C.types.registeredTypes_.find(nt->name);
+                        if (rt != C.types.registeredTypes_.end() && !rt->second)
+                            C.syms.fnCallbackParams_[decl.receiverType].emplace_back(i, mapType(*decl.params[i].type));
                     }
                 }
             }
@@ -569,7 +569,7 @@ void CodeGenerator::genMethodDecl(std::ostream& h, std::ostream& cpp,
                     break;
                 }
         }
-        declaredMethodRetTypes_[decl.receiverType + "." + decl.name] = declaredRet;
+        C.syms.declaredMethodRetTypes_[decl.receiverType + "." + decl.name] = declaredRet;
     }
     if (decl.isConstructor) {
         if (declarationsOnly) {
@@ -646,33 +646,33 @@ void CodeGenerator::genMethodDecl(std::ostream& h, std::ostream& cpp,
     clearVarTrackingState();
 
     // ============================================================
-    // 🔴 R-1（GLM 终审）：生成期**硬失败** —— `enumTypes_` 装填时序的兜底
+    // 🔴 R-1（GLM 终审）：生成期**硬失败** —— `C.types.enumTypes_` 装填时序的兜底
     // ============================================================
     // 判据：`decl.receiverType` 命中【已声明的 enum】（AST 侧真源 = 第一遍收集的
-    //   `declaredEnumNames_`，§4.4-⑨ 改动 2），**却**查不到 `enumTypes_`（Sema 结果真源）。
+    //   `C.types.declaredEnumNames_`，§4.4-⑨ 改动 2），**却**查不到 `C.types.enumTypes_`（Sema 结果真源）。
     //   ⇒ 这只可能是**装填晚于本轮生成**（§4.8 Step 0 要拦的就是它）。
     // 为什么必须**硬失败**、不得静默：静默的后果不是「少个 const」而是**走错整条通路**——
     //   接收者会被当成既有「record 指针接收者」⇒ ①无条件设 `_this`、产
     //   `aura_rt::GcRootHandle<Color*> _this(this, …)`（把 enum 值当 GC 对象的**错误根**
     //   + `self` 生成 `_this.get()` 而 `_this` 语义已错）；②值接收者的入口拷贝不注入
     //   ⇒ 体内 `self == Color.Red` 变**指针与值比较** ⇒ 坏 C++。
-    // 判据来源的正当性：`declaredEnumNames_` 只在**声明级**判「Sema 数据是否已到」，与 E-1
+    // 判据来源的正当性：`C.types.declaredEnumNames_` 只在**声明级**判「Sema 数据是否已到」，与 E-1
     //   删掉的 `enumTypeNames_`（表达式级变体访问判定 ⇒ 影子变量误判面）用途正交；
     //   它不参与任何生成决策，唯一产出是硬报错。
     // 落笔后**立即 return**：错误已报，本方法不该再产任何 C++。
-    if (declaredEnumNames_.contains(decl.receiverType) && !enumTypes_.contains(decl.receiverType)) {
+    if (C.types.declaredEnumNames_.contains(decl.receiverType) && !C.types.enumTypes_.contains(decl.receiverType)) {
         error(decl, "enum receiver '" + decl.receiverType + "' is declared but missing from the enum "
-              "SemType table (enumTypes_); internal ordering bug - the enum SemType map must be "
+              "SemType table (C.types.enumTypes_); internal ordering bug - the enum SemType map must be "
               "filled before generating any declaration (see change.md §4.8 Step 0)");
         return;
     }
 
     // 🔴 A-1 撤销（主人裁定 2026-10-14）：接收者是不是 **enum 壳**（值类型）？
-    //   窄守卫 = 只认 enum（`enumTypes_`）。**不得**放宽成 `isValueType(decl.receiverType)`：
+    //   窄守卫 = 只认 enum（`C.types.enumTypes_`）。**不得**放宽成 `isValueType(decl.receiverType)`：
     //   那个 API 对「接口默认方法 receiver（值视图，靠 `_self_root` 句柄）」等也返回 true
     //   ⇒ 会连带改掉既有语义。
     //   用途（本批收敛为两处）：①跳过 `_this` GC 句柄；②类外定义追加 ` const`。
-    const bool valueReceiver = enumTypes_.contains(decl.receiverType);
+    const bool valueReceiver = C.types.enumTypes_.contains(decl.receiverType);
 
     // 🔴 feature-20 批 3（报红 B3-4）：enum 接收者的 C++ 壳名必须过 `safeName`——壳头由
     //   `genEnumDecl` 用 `safeName(decl.name)` 生成（`enum type class` ⇒ `struct class_`），
@@ -688,21 +688,21 @@ void CodeGenerator::genMethodDecl(std::ostream& h, std::ostream& cpp,
     else recvFullType = env_.recordClassName(recvFullType);
 
     // 跟踪方法接收者 self 的类型
-    if (!decl.receiverTypeArgs.empty() || !registeredTypes_.contains(decl.receiverType) || registeredTypes_[decl.receiverType])
+    if (!decl.receiverTypeArgs.empty() || !C.types.registeredTypes_.contains(decl.receiverType) || C.types.registeredTypes_[decl.receiverType])
         ; // self 通常为指针类型
     else
-        valueTypeVarNames_.insert(decl.receiverName);
+        C.types.valueTypeVarNames_.insert(decl.receiverName);
 
-    auto savedCallableObjVars = callableObjVars_;   // feature-06：方法级快照（尾部恢复）
-    ioInScope_ = false;
+    auto savedCallableObjVars = C.syms.callableObjVars_;   // feature-06：方法级快照（尾部恢复）
+    C.fn.ioInScope_ = false;
     for (auto& p : decl.params) {
-        if (p.name == "io") ioInScope_ = true;   // #46：形参名即生成的 C++ 变量名
+        if (p.name == "io") C.fn.ioInScope_ = true;   // #46：形参名即生成的 C++ 变量名
         registerParamTracking(p);
         registerRawParamTracking(p);
         // feature-06：函数类型形参注册（见 genFunDecl 同款注释——方法体/闭包体直呼
         // fn(args) → fn->invoke(fn, args)）
         if (isFunctionTypedParam(p))
-            callableObjVars_.insert(safeName(p.name));
+            C.syms.callableObjVars_.insert(safeName(p.name));
     }
 
     // bug-173：方法位不做 A1 返回位特化（理由见 genMethodDecl 同位处注释）
@@ -734,16 +734,16 @@ void CodeGenerator::genMethodDecl(std::ostream& h, std::ostream& cpp,
 
     // 检测方法名与 receiver 的字段名是否冲突，冲突时加 _fun 后缀
     std::string methodCppName = safeName(decl.name);
-    auto fnIt = structFieldNames_.find(decl.receiverType);
-    if (fnIt != structFieldNames_.end() && fnIt->second.contains(methodCppName))
+    auto fnIt = C.types.structFieldNames_.find(decl.receiverType);
+    if (fnIt != C.types.structFieldNames_.end() && fnIt->second.contains(methodCppName))
         methodCppName += "_fun";
 
     // 协程方法：签名包 aura_rt::task<ret>（对照函数侧 funSignature L739）。
     // NoneType → void（task<void> 有 return_void()，task<NoneType> 没有）；auto（泛型
-    // 闭包返回）保持 auto，与 struct 内声明（pendingMethods_ 收集）一致。
+    // 闭包返回）保持 auto，与 struct 内声明（C.types.pendingMethods_ 收集）一致。
     std::string sigRet = retType;
     // 方法 NoneType 返回 → void（无条件，对齐函数侧 funSignature:272；非协程方法签名
-    // 也统一为 void，与声明侧 CodeGen.cpp pendingMethods_ 一致——否则 NoneType 签名 +
+    // 也统一为 void，与声明侧 CodeGen.cpp C.types.pendingMethods_ 一致——否则 NoneType 签名 +
     // 体末无 return 走到 non-void 末尾 → GCC ud2 → SIGILL 0xC00000DD）
     if (sigRet == "aura_rt::NoneType") sigRet = "void";
     if (isCoro && sigRet != "auto") {
@@ -828,7 +828,7 @@ void CodeGenerator::genMethodDecl(std::ostream& h, std::ostream& cpp,
 
     out << tprefix << sig << " {\n";
     // feature-15 S6-B1（change.md §6.6）：进入本方法帧（必须早于 `_this` / 形参根化）。
-    FrameIdGuard _fg(*this, out);
+    FrameIdGuard _fg(C, out);
     mctx.receiverCppType = recvFullType;   // bug-24：**两路都保留**——值接收者的嵌套闭包捕获仍走
                                               //  cap_recv 槽（槽值取 receiverThisSourceExpr()；无句柄
                                               //  上下文时它返回 "this" = 壳对象地址，语义正确）。
@@ -840,7 +840,7 @@ void CodeGenerator::genMethodDecl(std::ostream& h, std::ostream& cpp,
         //      访问器、不存进壳）⇒ 拷贝只搬一个 tag，无 GC 指针、无别名面。
         //   ③ **不设** `ctx().receiverName` / `ctx().methodThisHandle`（沿用硬约束 (a) 的守卫）
         //      ⇒ `genIdentifier` 对 `self` 落到 `safeName(e.name)` = `self`，正好命中本局部副本；
-        //      `self.m()` / `self.f` 的 `.` 由**既有**值类型登记（上方 valueTypeVarNames_）覆盖。
+        //      `self.m()` / `self.f` 的 `.` 由**既有**值类型登记（上方 C.types.valueTypeVarNames_）覆盖。
         out << "  const " << recvFullType << " " << safeName(decl.receiverName) << " = *this;\n";
     } else {
         mctx.receiverName = decl.receiverName;
@@ -855,8 +855,8 @@ void CodeGenerator::genMethodDecl(std::ostream& h, std::ostream& cpp,
         // bug-171：单轨的 `methodImpl` 是**静态成员**（没有隐式 this）⇒ 帧槽绑显式参数
         //   `__owner`；方法体里 `self` 仍解析成 `_this.get()` ⇒ body 零改动。
         out << "  aura_rt::FrameSlot<" << recvFullType << "*> _this(_rf_"
-            << currentFrameId_ << ", " << (adapterTrack ? "__owner" : "this") << ");\n";
-        gcRootTypes_["_this"] = recvFullType + "*";
+            << C.fn.currentFrameId_ << ", " << (adapterTrack ? "__owner" : "this") << ");\n";
+        C.syms.gcRootTypes_["_this"] = recvFullType + "*";
     }
     // Bug B 同步修复：方法体入口为堆类型参数生成 GcRootHandle 包装
     // 签名形如 `Tree<T>::map(Tree<U>* node_raw)`，此处生成 `GcRootHandle<decltype(node_raw)> node(node_raw);`
@@ -871,7 +871,7 @@ void CodeGenerator::genMethodDecl(std::ostream& h, std::ostream& cpp,
             // feature-15 S9-C2（形态统一）：方法形参同 genFunDecl —— FrameSlot 薄句柄
             //   S9-C7：旧轨的 GcRootHandle 分支已删除。
             out << "  aura_rt::FrameSlot<decltype(" << varName << "_raw)> " << varName
-                << "(_rf_" << currentFrameId_ << ", " << varName << "_raw);\n";
+                << "(_rf_" << C.fn.currentFrameId_ << ", " << varName << "_raw);\n";
         } else if (isIfaceViewTypeName(ptype)) {
             out << "  aura_rt::ViewRoot<decltype(" << varName << "_raw)> "
                 << varName << "(" << varName << "_raw);\n";
@@ -881,7 +881,7 @@ void CodeGenerator::genMethodDecl(std::ostream& h, std::ostream& cpp,
             out << "  aura_rt::GcRootHandle<aura_rt::GcObject*> _any_p_" << varName
                 << "(" << varName << ".v.p);\n";
             // D13：登记 Any 变量名 —— 闭包捕获时 desc 走 anySlotOffsets（kind-aware）
-            anyValueVarNames_.insert(varName);
+            C.syms.anyValueVarNames_.insert(varName);
         }
     }
     // ---- 🔴 feature-18 P4a 批 2（A7b，change.md §3.2）：方法体入口注入逻辑栈帧 ----
@@ -916,8 +916,8 @@ void CodeGenerator::genMethodDecl(std::ostream& h, std::ostream& cpp,
     mctx.methodThisHandle.clear();
     out << "}\n\n";
     clearVarTrackingState();
-    callableObjVars_ = savedCallableObjVars;   // feature-06：方法级恢复（防泄漏到后续函数）
-    ioInScope_ = false;   // #46：方法级复位（防泄漏到后续函数）
+    C.syms.callableObjVars_ = savedCallableObjVars;   // feature-06：方法级恢复（防泄漏到后续函数）
+    C.fn.ioInScope_ = false;   // #46：方法级复位（防泄漏到后续函数）
     mctx.ret.elem.clear();   // feature-15 S3a-1：原成员出口清空
 }
 
@@ -927,7 +927,7 @@ void CodeGenerator::genMethodDecl(std::ostream& h, std::ostream& cpp,
 
 void CodeGenerator::genConstructor(std::ostream& cpp, const MethodDecl& decl) {
     // bug-184：构造器层 C++ 名作用域（同 genFunDecl 说明）。
-    CgNameScopeGuard cgCtorScope(*this);
+    CgNameScopeGuard cgCtorScope(C);
     for (const auto& cgp : decl.params) registerCgName(cgp.name);
 
     // 默认参数表已在 genMethodDecl A 遍收集（methodDefaultArgs_[receiverType]）
@@ -969,20 +969,20 @@ void CodeGenerator::genConstructor(std::ostream& cpp, const MethodDecl& decl) {
     // 模板构造函数：体放入头文件（跨模块可见）
     std::ostream& out = tparams.empty()
         ? static_cast<std::ostream&>(cpp)
-        : *headerStream_;
+        : *C.out.headerStream_;
 
     out << tprefix << sig << " {\n";
     // 批 D（D4）：构造器入口同样无条件注入调用深度守卫（与 genFunDecl/genMethodDecl 同口径；
     //   构造器在 genMethodDecl :652-669 早退经 genConstructor 生成，故单独在此注入）。
     out << "  aura_rt::CallDepthGuard _cdg_" << static_cast<uint32_t>(decl.line) << ";\n";
     // feature-15 S6-B1（change.md §6.6）：进入本构造函数帧（必须早于 self/形参根化）。
-    FrameIdGuard _fg(*this, out);
+    FrameIdGuard _fg(C, out);
     // #52：ctor receiver self 包装为 GcRootHandle + 类型表注册——
     // (a) ctor 体字段赋值经 self.get()（字段初始化 alloc 触发 GC 不悬垂）；
     // (b) 闭包捕获 self 自动走 init-capture 分支（GcRootHandle<fullType*>(self.get(),
     //     Global)，ExprClosure 的 GC 根分支）——闭包逃逸存字段后 compact 安全；
     // (c) 嵌套闭包传播自动（类型表整个 ctor 生成期存活）。
-    // gcRootTypes_ 用 fullType+"*"（闭包作用域内 decltype(self_raw) 不可见）。
+    // C.syms.gcRootTypes_ 用 fullType+"*"（闭包作用域内 decltype(self_raw) 不可见）。
     // 注意：不设 ctx().receiverName（ctor 是静态工厂 X* X_ctor(...)，无 this，
     // 设了会把 self 误映射 this 坏 C++——预存在设计，保持）。
     std::string recvName = safeName(decl.receiverName);
@@ -991,13 +991,13 @@ void CodeGenerator::genConstructor(std::ostream& cpp, const MethodDecl& decl) {
     // feature-15 S9-C2（形态统一）：ctor self = FrameSlot 薄句柄（带 `.get()`）⇒ 登记类型表。
     //   S9-C7：旧轨的 GcRootHandle 分支已删除。
     out << "  aura_rt::FrameSlot<" << fullType << "*> " << recvName << "(_rf_"
-        << currentFrameId_ << ", " << recvName << "_raw);\n";
-    gcRootTypes_[recvName] = fullType + "*";
-    // #46：ctor 形参含 io（record 构造带 Io 形参）→ 体生成期间 ioInScope_ = true
-    ioInScope_ = false;
-    // feature-15 S1：ctor 函数体上下文（修 H1/H2）—— 不接管 ioInScope_（:973/:1001/:1016 自管）
+        << C.fn.currentFrameId_ << ", " << recvName << "_raw);\n";
+    C.syms.gcRootTypes_[recvName] = fullType + "*";
+    // #46：ctor 形参含 io（record 构造带 Io 形参）→ 体生成期间 C.fn.ioInScope_ = true
+    C.fn.ioInScope_ = false;
+    // feature-15 S1：ctor 函数体上下文（修 H1/H2）—— 不接管 C.fn.ioInScope_（:973/:1001/:1016 自管）
     // feature-15 终态 A：无 Guard —— c 是本构造函数栈上局部 ctx 对象。
-    const auto savedCtorCallableObjVars = callableObjVars_;   // feature-06：ctor 级快照（尾部恢复）
+    const auto savedCtorCallableObjVars = C.syms.callableObjVars_;   // feature-06：ctor 级快照（尾部恢复）
     // bug-69：ctor body 入口为堆类型/接口视图形参生成 GcRootHandle/ViewRoot 包装
     // （对照 genFunDecl / genMethodDecl 的形参包装循环）。ctor 形参未持根时，
     // ctor 体内 major GC（compact）移动对象 → 形参旧地址悬垂 → 写字段/解引用 UAF。
@@ -1012,7 +1012,7 @@ void CodeGenerator::genConstructor(std::ostream& cpp, const MethodDecl& decl) {
             // feature-15 S9-C2（形态统一）：ctor 形参同 genFunDecl —— FrameSlot 薄句柄
             //   S9-C7：旧轨的 GcRootHandle 分支已删除。
             out << "  aura_rt::FrameSlot<decltype(" << varName << "_raw)> " << varName
-                << "(_rf_" << currentFrameId_ << ", " << varName << "_raw);\n";
+                << "(_rf_" << C.fn.currentFrameId_ << ", " << varName << "_raw);\n";
         } else if (isIfaceViewTypeName(ptype)) {
             out << "  aura_rt::ViewRoot<decltype(" << varName << "_raw)> "
                 << varName << "(" << varName << "_raw);\n";
@@ -1022,17 +1022,17 @@ void CodeGenerator::genConstructor(std::ostream& cpp, const MethodDecl& decl) {
             out << "  aura_rt::GcRootHandle<aura_rt::GcObject*> _any_p_" << varName
                 << "(" << varName << ".v.p);\n";
             // D13：登记 Any 变量名 —— 闭包捕获时 desc 走 anySlotOffsets（kind-aware）
-            anyValueVarNames_.insert(varName);
+            C.syms.anyValueVarNames_.insert(varName);
         }
     }
     for (auto& p : decl.params) {
-        if (p.name == "io") ioInScope_ = true;
+        if (p.name == "io") C.fn.ioInScope_ = true;
         // feature-06：ctor 函数类型形参（fun(U)->U 等）注册为 CallableObj 值变量——
         // ctor 形参现已按 bug-69 加 _raw 并在入口包装为同名句柄，body 内直呼
         // f(args) 时 isFunValueCall 命中 → f->invoke(f, args)（否则 CallableObj 指针
         // 直呼坏 C++）
         if (isFunctionTypedParam(p))
-            callableObjVars_.insert(safeName(p.name));
+            C.syms.callableObjVars_.insert(safeName(p.name));
         // bug-69：注册形参根/视图跟踪 → body 内引用生成 `p.get()`（而非裸 p_raw）
         registerParamTracking(p);   // feature-15 S1：ctor 形参值类型身份（io 等）⇒ 体内用 `.` 而非 `->`
         registerRawParamTracking(p);
@@ -1042,8 +1042,8 @@ void CodeGenerator::genConstructor(std::ostream& cpp, const MethodDecl& decl) {
     out << "  return " << recvName << ".get();\n";
     out << "}\n\n";
     clearVarTrackingState();   // 清类型表等跟踪状态（既有调用，防 "self" 名泄漏到后续函数）
-    callableObjVars_ = savedCtorCallableObjVars;   // feature-06：ctor 级恢复
-    ioInScope_ = false;   // #46：ctor 级复位（防泄漏到后续函数）
+    C.syms.callableObjVars_ = savedCtorCallableObjVars;   // feature-06：ctor 级恢复
+    C.fn.ioInScope_ = false;   // #46：ctor 级复位（防泄漏到后续函数）
     cctx.tParams.clear();   // feature-15 S3a-6：ctor 出口复位（原成员已收编）
 }
 
@@ -1097,7 +1097,7 @@ void CodeGenerator::genMainEntry(std::ostream& cpp, const FunDecl& mainDecl,
     // 否则非协程 → aura_main 返回 void，直接调用（无挂起点，不需事件循环）。
     const bool mainIsCoro = env_.isCoroutineFn(mainDecl.name);
     // bug-36（B6）：判据只看 mainIsCoro（env_.isCoroutineFn ← summary/CoroAnalysis 的
-    //   按函数 fact），**不再**按 ioSync_ 直接调用。
+    //   按函数 fact），**不再**按 C.mod.ioSync_ 直接调用。
     //   feature-24 批 5：`#Io{ sync = true }` 已按函数落地（旧 `#io.sync = true` 指令在
     //   feature-21 Phase 1 移除）。`ioSync` 只豁免 main 内的 io 挂起；channel send/receive
     //   与协程函数/方法调用仍判协程（异步 channel 无同步版本、协程调用必须 co_await）⇒

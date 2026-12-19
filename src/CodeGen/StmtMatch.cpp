@@ -88,7 +88,7 @@ void CodeGenerator::genMatchStmt(std::ostream& cpp, const MatchStmt& stmt,
     // 改用按变体下标 is<I>() / get<I>() 的替代方案（feature-05 前全值路径为
     // std::holds_alternative + std::get，现已统一到与堆 Variant 同款 API）
     cpp << indentStr() << "{\n";
-    indentLevel_++;
+    C.out.indentLevel_++;
     if (isVariantPtr || isOptional) {
         // 与 genLetStmt L428-432 / genUnionBoxingImpl L189-190 对齐：Ref 模式（T& 构造）
         // GC compact 经 ptr_ref_ 直接更新 _match_val 变量本身，后续 _match_val->... 拼接零改动
@@ -96,7 +96,7 @@ void CodeGenerator::genMatchStmt(std::ostream& cpp, const MatchStmt& stmt,
         // feature-15 S7-B2（G2 B 类点 #26）：`_match_val` 直接登记帧槽。
         //   该句柄是纯 RAII 根（0 处 `.get()` 消费，分支体全部走 `_match_val`）
         //   ⇒ 只 add、不声明 `_match_rh`。S9-C7：旧轨分支已删除。
-        writeLine(cpp, "_rf_" + std::to_string(currentFrameId_)
+        writeLine(cpp, "_rf_" + std::to_string(C.fn.currentFrameId_)
                   + ".add((aura_rt::GcObject**)&_match_val);");
     } else {
         // 全值 ValueVariant / 普通类型：无 GC 指针跨栈窗口，保持现状 auto&&（避免拷贝）
@@ -198,7 +198,7 @@ void CodeGenerator::genMatchStmt(std::ostream& cpp, const MatchStmt& stmt,
         const auto& [pattern, body] = stmt.cases[i];
         std::string branchIntro = (i > 0) ? "} else " : "";
         // P2b：本 case 临时注册的视图分支变量名（接口视图分支 ViewRoot 绑定，
-        // 分支体生成完毕后 viewRootVarNames_.erase 移除，见循环末尾）
+        // 分支体生成完毕后 C.syms.viewRootVarNames_.erase 移除，见循环末尾）
         std::string viewTmpVar;
 
         if (auto* tp = dynamic_cast<const TypePattern*>(pattern.get())) {
@@ -231,9 +231,9 @@ void CodeGenerator::genMatchStmt(std::ostream& cpp, const MatchStmt& stmt,
                                     + " aura_rt::ViewRoot<" + cppType + "> " + varName + "("
                                     + varName + "_raw, aura_rt::GcRootScope::ThreadLocal);";
                             // 分支体内访问 varName 走 .get()：临时注册，分支体结束后移除
-                            viewRootVarNames_.insert(varName);
+                            C.syms.viewRootVarNames_.insert(varName);
                             // 视图是值类型（成员访问用 "."，genMethodCall 靠此判定）
-                            valueTypeVarNames_.insert(varName);
+                            C.types.valueTypeVarNames_.insert(varName);
                             viewTmpVar = varName;
                         } else {
                             // 步骤 4：值拷贝到独立栈变量 +（堆指针变体）GcRootHandle Ref 模式包裹
@@ -250,7 +250,7 @@ void CodeGenerator::genMatchStmt(std::ostream& cpp, const MatchStmt& stmt,
                                 //   模板实参仍是 `decltype(<rawName>)`（rawName 声明照旧）。
                                 binding += " " + rootHandleDeclText("decltype(" + rawName + ")",
                                                                     varName, rawName) + ";";
-                                gcRootTypes_[varName] = "decltype(" + rawName + ")";
+                                C.syms.gcRootTypes_[varName] = "decltype(" + rawName + ")";
                                 gcTmpVars.push_back(varName);
                             } else {
                                 // 值类型变体：仅拷贝（无 GC 指针，无需包裹）
@@ -271,13 +271,13 @@ void CodeGenerator::genMatchStmt(std::ostream& cpp, const MatchStmt& stmt,
                     if (isIfaceViewTypeName(elemCppType)) {
                         // 接口/Iterator 视图元素（Optional<Greetable> / Optional<Iterator<int>>）：
                         // 与 variant 接口视图分支（L2083-2095）一致用 ViewRoot 包裹——
-                        // 视图是值类型（成员访问用 "."，genMethodCall 靠 valueTypeVarNames_ 判定），
+                        // 视图是值类型（成员访问用 "."，genMethodCall 靠 C.types.valueTypeVarNames_ 判定），
                         // 分支体内 alloc 后 .get() 重建视图取最新 self（GcRootHandle 不能包裹视图值）
                         binding = "auto " + varName + "_raw = _match_val->unwrap();"
                                 + " aura_rt::ViewRoot<" + elemCppType + "> " + varName + "("
                                 + varName + "_raw, aura_rt::GcRootScope::ThreadLocal);";
-                        viewRootVarNames_.insert(varName);
-                        valueTypeVarNames_.insert(varName);
+                        C.syms.viewRootVarNames_.insert(varName);
+                        C.types.valueTypeVarNames_.insert(varName);
                         viewTmpVar = varName;
                     } else if (elemIsHeap) {
                         std::string rawName = varName + "_raw";
@@ -286,7 +286,7 @@ void CodeGenerator::genMatchStmt(std::ostream& cpp, const MatchStmt& stmt,
                         binding = "auto " + rawName + " = _match_val->unwrap();"
                                 + " " + rootHandleDeclText("decltype(" + rawName + ")",
                                                            varName, rawName) + ";";
-                        gcRootTypes_[varName] = "decltype(" + rawName + ")";
+                        C.syms.gcRootTypes_[varName] = "decltype(" + rawName + ")";
                         gcTmpVars.push_back(varName);
                     } else {
                         // 值元素：仅拷贝（无 GC 指针，无需包裹）
@@ -339,7 +339,7 @@ void CodeGenerator::genMatchStmt(std::ostream& cpp, const MatchStmt& stmt,
                     binding = "auto&& " + safeName(tp->varName) + " = _match_val;";
             }
             cpp << indentStr() << branchIntro << "if (" << cond << ") {\n";
-            indentLevel_++;
+            C.out.indentLevel_++;
             if (!binding.empty()) writeLine(cpp, binding);
         } else if (dynamic_cast<const ConstantPattern*>(pattern.get())
                    || dynamic_cast<const GroupPattern*>(pattern.get())) {
@@ -359,11 +359,11 @@ void CodeGenerator::genMatchStmt(std::ostream& cpp, const MatchStmt& stmt,
             }
             if (cond.empty()) cond = "false";  // 防御：空分组
             cpp << indentStr() << branchIntro << "if (" << cond << ") {\n";
-            indentLevel_++;
+            C.out.indentLevel_++;
         } else {
             // wildcard 落在 else 分支
             cpp << indentStr() << branchIntro << "{\n";
-            indentLevel_++;
+            C.out.indentLevel_++;
         }
 
         if (body) {
@@ -377,24 +377,24 @@ void CodeGenerator::genMatchStmt(std::ostream& cpp, const MatchStmt& stmt,
             }
         }
 
-        // P2b：接口视图分支的临时 viewRootVarNames_ 注册，分支体生成完毕后移除
+        // P2b：接口视图分支的临时 C.syms.viewRootVarNames_ 注册，分支体生成完毕后移除
         // （嵌套闭包捕获 varName 的分支体内仍能查到，走 genFunExpr 的 Global 转换）
         if (!viewTmpVar.empty()) {
-            viewRootVarNames_.erase(viewTmpVar);
-            valueTypeVarNames_.erase(viewTmpVar);
+            C.syms.viewRootVarNames_.erase(viewTmpVar);
+            C.types.valueTypeVarNames_.erase(viewTmpVar);
         }
         // 步骤 4/5：清理本分支临时注册的 GC 根类型（S9-C3 起只持类型表）
         for (auto& v : gcTmpVars) {
-            gcRootTypes_.erase(v);
+            C.syms.gcRootTypes_.erase(v);
         }
         gcTmpVars.clear();
 
-        indentLevel_--;
+        C.out.indentLevel_--;
     }
 
     // 关闭最后一个 if/else 分支
     cpp << indentStr() << "}\n";
-    indentLevel_--;
+    C.out.indentLevel_--;
     cpp << indentStr() << "}\n";
 }
 

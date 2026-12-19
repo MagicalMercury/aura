@@ -220,14 +220,14 @@ std::string CodeGenerator::instantiateCtorParamCpp(
 // 与 instantiateCtorParamCpp 同款机制：用调用点已知的 receiver 具体类型实参替换形参
 // C++ 类型中的裸泛型名。具体值源 = receiver 实例化 canonicalName（recvTypeKey，如
 // "Box<int32_t>"、"Box<aura_rt::Array<int32_t>*>"、"Box<Point>"）中提取的 <...> 实参
-// （splitCppTemplateArgs 复用），按位置匹配 typeAliasTemplateParams_[recvDeclName] 的
+// （splitCppTemplateArgs 复用），按位置匹配 C.types.typeAliasTemplateParams_[recvDeclName] 的
 // receiver 泛型形参名。
 std::string CodeGenerator::instantiateMethodParamCpp(
     const std::string& recvDeclName,
     const std::string& paramCpp,
     const std::string& recvTypeKey) {
-    const auto it = typeAliasTemplateParams_.find(recvDeclName);
-    if (it == typeAliasTemplateParams_.end() || it->second.empty()) return paramCpp;
+    const auto it = C.types.typeAliasTemplateParams_.find(recvDeclName);
+    if (it == C.types.typeAliasTemplateParams_.end() || it->second.empty()) return paramCpp;
     const auto& tpNames = it->second;
     // 形参不含任何 receiver 泛型形参名（纯具体类型，如 Optional<Point>）→ 无需实例化
     bool hasBare = false;
@@ -276,7 +276,7 @@ std::string CodeGenerator::genCallExpr(const CallExpr& e, bool isCoroutine,
 
     // feature-06（阶段 C）：erased/union 调用——callee 为 CallableErased 值
     //（Callable 变量 / [Callable] 元素索引等）。信号：Identifier 变量 C++ 类型为
-    // CallableErased*（gcRootTypes_），或非 Identifier callee 的 inferredType 为
+    // CallableErased*（C.syms.gcRootTypes_），或非 Identifier callee 的 inferredType 为
     // CallableSemType。参数按实参自身类型打包进 CallArg，返回按 e.inferredType 拆箱。
     // Sema 已静态检查（C4a 三态：erased 期望回流/单签名/union 匹配）→ 此处只生成。
     bool erasedCallee = false;
@@ -306,7 +306,7 @@ std::string CodeGenerator::genCallExpr(const CallExpr& e, bool isCoroutine,
         std::string calleeExpr = genExpr(*e.callee, isCoroutine, c);
         // feature-20 批 8（bug-108）：载荷携带实参 SemType（`ErasedCallArg::sem`）——
         // genErasedInvoke 的装/拆箱判据（isEnumValueSemType）由它驱动，不看 C++ 名。
-        std::vector<CodeGenerator::ErasedCallArg> a;
+        std::vector<ErasedCallArg> a;
         for (auto& arg : e.args) {
             std::string cppTy = (arg && arg->inferredType)
                 ? mapSemType(*arg->inferredType) : "";
@@ -324,7 +324,7 @@ std::string CodeGenerator::genCallExpr(const CallExpr& e, bool isCoroutine,
     //   `make_channel` 走 `gc_tryAlloc`（Channel 派生 GcObject + 元素块 `ChannelBuf<T>`）。
     //   模板实参串与逗号形态**逐字不变**，只有构造形态改变。
     if (calleeName == "channel") {
-        std::string targ = expectedTemplateArgs_.empty() ? "int32_t" : expectedTemplateArgs_[0];
+        std::string targ = C.fn.expectedTemplateArgs_.empty() ? "int32_t" : C.fn.expectedTemplateArgs_[0];
         std::string cap = e.args.empty() ? "0" : genExpr(*e.args[0], isCoroutine, c);
         return "aura_rt::make_channel<" + targ + ">(" + cap + ")";
     }
@@ -332,15 +332,15 @@ std::string CodeGenerator::genCallExpr(const CallExpr& e, bool isCoroutine,
     // some(v)/none()：Optional 构造（C++ CTAD 推导 T）
     if (calleeName == "some" && e.args.size() == 1) {
         // #1：显式 Optional<X> 目标下的 some()（genOptionalTargetInit 设置
-        // optionalTargetElem_，覆盖条件表达式/传参等非 let 形态）→ 按目标元素
+        // C.fn.optionalTargetElem_，覆盖条件表达式/传参等非 let 形态）→ 按目标元素
         // 装箱（接口视图+record → record→view；其余显式模板参数）；
         // 无目标元素 → 保持 CTAD（普通 some() 行为不变）。嵌套 some() 时
-        // optionalTargetElem_ 已被调用方临时清空（防二次装箱）。
-        if (!optionalTargetElem_.empty()) {
-            std::string elem = optionalTargetElem_;
-            optionalTargetElem_.clear();   // 实参内再嵌套 some() → 恢复 CTAD
+        // C.fn.optionalTargetElem_ 已被调用方临时清空（防二次装箱）。
+        if (!C.fn.optionalTargetElem_.empty()) {
+            std::string elem = C.fn.optionalTargetElem_;
+            C.fn.optionalTargetElem_.clear();   // 实参内再嵌套 some() → 恢复 CTAD
             std::string result = genOptionalBoxByElem(elem, *e.args[0], isCoroutine, c);
-            optionalTargetElem_ = elem;
+            C.fn.optionalTargetElem_ = elem;
             return result;
         }
         return "aura_rt::make_optional(" + genExpr(*e.args[0], isCoroutine, c) + ")";
@@ -415,8 +415,8 @@ std::string CodeGenerator::genCallExpr(const CallExpr& e, bool isCoroutine,
                     std::string enumArg = argExprs[0];
                     if (enumArg.find("co_await") != std::string::npos) {
                         const std::string tmp = "_estrn"
-                            + std::to_string(enumStrHoistCounter_++);
-                        hoistPrefixPending_ += "auto " + tmp + " = (" + enumArg + ");\n";
+                            + std::to_string(C.fn.enumStrHoistCounter_++);
+                        C.out.hoistPrefixPending_ += "auto " + tmp + " = (" + enumArg + ");\n";
                         enumArg = tmp;
                     }
                     std::string expr = "[](const " + shell
@@ -498,11 +498,11 @@ std::string CodeGenerator::genCallExpr(const CallExpr& e, bool isCoroutine,
 
     bool isCtor = false;
 
-    if (!calleeName.empty() && registeredTypes_.contains(calleeName) && registeredTypes_[calleeName]) {
+    if (!calleeName.empty() && C.types.registeredTypes_.contains(calleeName) && C.types.registeredTypes_[calleeName]) {
         bool hasUserCtor = false;
         isCtor = true;
         // 检查是否有用户定义的构造函数
-        for (auto& d : pendingMethods_) {
+        for (auto& d : C.types.pendingMethods_) {
             if (d.receiverType == calleeName && d.methodName.empty())  // won't match
                 hasUserCtor = true;
         }
@@ -534,7 +534,7 @@ std::string CodeGenerator::genCallExpr(const CallExpr& e, bool isCoroutine,
     // 泛型构造函数模板参数：
     // ① N2 调用点显式类型实参 B<int>(...) 最优先（targs 来源=显式实参，mapType 映射
     //    int→int32_t、Point→Point*，与声明侧 B_ctor<T> 的 T 一致）；
-    // ② 其次用 let/const 类型标注的显式模板实参（expectedTemplateArgs_，genLetStmt
+    // ② 其次用 let/const 类型标注的显式模板实参（C.fn.expectedTemplateArgs_，genLetStmt
     //    从 `let b: B<int>` 填充）——覆盖"构造形参不含 receiver 泛型 T"的有参/零参
     //    构造（B_ctor<int32_t>(closure)）：collectMethodTParams 使 B_ctor 模板化
     //    （T 来自 receiverTypeArgs），T 不出现在 C++ 形参时 g++ 无法推导，必须显式给出；
@@ -554,11 +554,11 @@ std::string CodeGenerator::genCallExpr(const CallExpr& e, bool isCoroutine,
             targs += targValues.back();
         }
         targs += '>';
-    } else if (isCtor && !expectedTemplateArgs_.empty()) {
+    } else if (isCtor && !C.fn.expectedTemplateArgs_.empty()) {
         targs = "<";
-        for (size_t i = 0; i < expectedTemplateArgs_.size(); ++i) {
+        for (size_t i = 0; i < C.fn.expectedTemplateArgs_.size(); ++i) {
             if (i > 0) targs += ", ";
-            targValues.push_back(expectedTemplateArgs_[i]);
+            targValues.push_back(C.fn.expectedTemplateArgs_[i]);
             targs += targValues.back();
         }
         targs += '>';
@@ -585,20 +585,20 @@ std::string CodeGenerator::genCallExpr(const CallExpr& e, bool isCoroutine,
     bool needSyncDrive = false;   // bug-104（B7）：非协程上下文中的协程调用 ⇒ 就地同步驱动
     if (!isCtor) {
         // feature-07 Step 4（B1）：新路径协程闭包变量（task 形态 CallableObj）以
-        // closureTaskVars_ 为 needAwait 信号源。⚠️ 必须用 calleeName（裸标识符名，L267-269）
+        // C.syms.closureTaskVars_ 为 needAwait 信号源。⚠️ 必须用 calleeName（裸标识符名，L267-269）
         // 而非 calleeExpr：根化变量的 calleeExpr == "c.get()"，与登记键
         // safeName(decl.name) == "c" 恒不命中（复审 P5）。
         // feature-24 批 5（A1）：协程事实来自 summary（ModuleView；本地/导入统一）。
         bool isCoroCall = env_.isCoroutineFn(calleeExpr)
-                       || coroClosureNames_.contains(calleeExpr)
-                       || (!calleeName.empty() && closureTaskVars_.contains(calleeName));
+                       || C.syms.coroClosureNames_.contains(calleeExpr)
+                       || (!calleeName.empty() && C.syms.closureTaskVars_.contains(calleeName));
         if (isCoroutine) {
             // feature-14 P2（§3.5 隐式 future）：sync 块内不再「调用点立即 co_await」——
             // 调用只返回 lazy task，真正的等待由消费点（genExpr 对 future 变量做 co_await）
             // 兑现。块外保持现状（change.md §8.3 约束 1：f14 与 feature-17 的分界线）。
             // ⚠️ 范围：本判据只关掉「等待」，不关掉「调用」——实参与 callee 物化路径
             //    （genGcRootedArgs / IIFE 包装）照旧生成。
-            needAwait = isCoroCall && (!isDeferredCoroutineCall(c) || forceCoroAwaitOnErrorProp_);
+            needAwait = isCoroCall && (!isDeferredCoroutineCall(c) || C.fn.forceCoroAwaitOnErrorProp_);
         } else {
             // bug-104（B7）：**非协程上下文**（典型 = `sync thread { spawn {...} }` 的
             // 线程 body：普通 lambda，禁止 co_await；submit 的 std::function<void()>
@@ -616,7 +616,7 @@ std::string CodeGenerator::genCallExpr(const CallExpr& e, bool isCoroutine,
     //   泛型接口 typeAst 回退；本地/导入函数与构造器同一出口）。
     const auto ifaceParams = calleeName.empty() ? std::vector<std::pair<size_t, std::string>>{}
                                                 : env_.funcIfaceParams(calleeName);
-    auto cbIt = fnCallbackParams_.find(calleeName);
+    auto cbIt = C.syms.fnCallbackParams_.find(calleeName);
     std::vector<std::string> argExprs;
     // G3：被 record→view / XFunc 转换的实参 idx → 视图类型标记（genGcRootedArgs
     // 据此走视图值分支，不生成 GcRootHandle<视图> 坏根；见 makeIfaceViewMarker）
@@ -679,7 +679,7 @@ std::string CodeGenerator::genCallExpr(const CallExpr& e, bool isCoroutine,
                     arg = "[&]() -> auto {\n"
                           + iifeScopeGuardStmt("    ")
                           + "    " + recCpp + "* _ar = (" + arg + ");\n"
-                          + (g2 ? ("    _rf_" + std::to_string(currentFrameId_)
+                          + (g2 ? ("    _rf_" + std::to_string(C.fn.currentFrameId_)
                                    + ".add((aura_rt::GcObject**)&_ar);\n")
                                 // ⚠️ 死分支（`g2` 恒 true，S9-C7 已删旧轨）：这里同样用
                                 //   `recCpp` 而非裸 `recName` —— 否则旧轨复活时 `_ah` 与
@@ -714,12 +714,12 @@ std::string CodeGenerator::genCallExpr(const CallExpr& e, bool isCoroutine,
                     break;
                 }
             }
-        // feature-06（阶段 B）：回调形参（fnCallbackParams_ 消费点，B2d）——闭包实参
+        // feature-06（阶段 B）：回调形参（C.syms.fnCallbackParams_ 消费点，B2d）——闭包实参
         // 已是 CallableObj 派生/基指针（genFunExpr 新路径产物，签名具体或含外层模板
         // 参数），形参为 CallableObj<T,T>* 时 g++ 从实参静态类型直接推导 T——
         // 旧 std::function<...>(lambda) 包装退役（bug-07 双分支机制单路径化）。
         // 表保留：仍需标记哪些形参是函数类型（注释性 + 兼容查询）。
-        if (cbIt != fnCallbackParams_.end()) {
+        if (cbIt != C.syms.fnCallbackParams_.end()) {
             for (auto& [idx, ftStr] : cbIt->second) {
                 if (idx == i) {
                     // 旧路径闭包（泛型/协程等，lambda 值）无法向 CallableObj 形参推导，
@@ -856,22 +856,22 @@ std::string CodeGenerator::genCallExpr(const CallExpr& e, bool isCoroutine,
         if (hasFunDefault && !isCtor) {
             collectDefaultArgGenericMap(calleeName, e.args, materialized, c);
             if (!materialized.empty()) {
-                savedMat = defaultArgMaterializedTypes_;
-                defaultArgMaterializedTypes_ = materialized;
+                savedMat = C.syms.defaultArgMaterializedTypes_;
+                C.syms.defaultArgMaterializedTypes_ = materialized;
             }
         }
         for (size_t k = e.args.size(); k < defaults.size(); ++k) {
             if (!defaults[k]) continue;
             argExprs.push_back(genExpr(*defaults[k], isCoroutine, c));
         }
-        if (!materialized.empty()) defaultArgMaterializedTypes_ = savedMat;
+        if (!materialized.empty()) C.syms.defaultArgMaterializedTypes_ = savedMat;
     }
 
     // feature-06（B3a）：函数值调用判别——CallableObj 值须经 __invoke 槽接线
     // （f.get()->invoke(f.get(), args...)），具名函数/内建/协程闭包/ctor 保持直呼。
     // 判别信号：calleeExpr 为 GcRootHandle 解引用（.get() 尾缀，FunctionType 值变量/
     // 形参均经 isHeapSemType/GC 指针判定被根化）且非具名函数/内建/协程闭包名；
-    // 或 callee 名注册在 callableObjVars_（函数类型形参 / for-in 元素——feature-06
+    // 或 callee 名注册在 C.syms.callableObjVars_（函数类型形参 / for-in 元素——feature-06
     // 形参注册：未 handle 化的 CallableObj 指针形参裸名直呼须 invoke 化）；
     // 或 calleeExpr 为 CallableObj 闭包捕获槽（__c->cap_f，捕获函数值槽——body 内
     // 直呼捕获的函数值须 invoke 槽接线）。
@@ -891,12 +891,12 @@ std::string CodeGenerator::genCallExpr(const CallExpr& e, bool isCoroutine,
         && !funcTypeHasOwnUnboundGeneric(
                static_cast<const FuncSemType*>(e.callee->inferredType), &c.tParams);
     bool isFunValueCall = !isCtor && !calleeName.empty()
-        && !declaredFunNames_.contains(calleeName)
+        && !C.mod.declaredFunNames_.contains(calleeName)
         && !BuiltinRegistry::get().hasFunctionName(calleeName)
-        && !coroClosureNames_.contains(calleeName)
+        && !C.syms.coroClosureNames_.contains(calleeName)
         && ((calleeExpr.size() >= 6
              && calleeExpr.compare(calleeExpr.size() - 6, 6, ".get()") == 0)
-            || callableObjVars_.contains(calleeName)
+            || C.syms.callableObjVars_.contains(calleeName)
             || calleeIsClosureSlot);
     // 元素取出的函数值与上述「裸名/句柄」形态同走 invoke 接线
     isFunValueCall = isFunValueCall || calleeIsElementAccess;
@@ -905,18 +905,18 @@ std::string CodeGenerator::genCallExpr(const CallExpr& e, bool isCoroutine,
     // feature-12 批次 1（方案 F）：GcUClosure 调用形态分支
     // F 对象没有 invoke 槽（operator() 是成员函数模板）——绝不可落
     // isFunValueCall 的 f.get()->invoke(...) 形态（编译期即炸）。
-    //   A. 变量调用：calleeName ∈ uClosureVars_ → f.get()->operator()(args)
+    //   A. 变量调用：calleeName ∈ C.syms.uClosureVars_ → f.get()->operator()(args)
     //   B. 槽调用：calleeExpr 前缀 __c_h.get()->cap_ 且槽类型含
     //      "__GcUClosure" → __c_h.get()->cap_x->operator()(args)
     // 注意：显式模板实参形态需 `template` 消歧符
     //（探针 7 坑 1）——本分支恒不发射显式实参（隐式推导足够）。
     bool calleeIsGcUClosure = false;
     if (!isCtor) {
-        if (!calleeName.empty() && uClosureVars_.contains(calleeName)) {
+        if (!calleeName.empty() && C.syms.uClosureVars_.contains(calleeName)) {
             calleeIsGcUClosure = true;
         } else if (calleeExpr.rfind("__c_h.get()->cap_", 0) == 0
                    || calleeExpr.rfind("__c->cap_", 0) == 0) {
-            // 缺口 2 修复：currentClosureSlotTypes_ 的 key 是完整槽名（cap_g），
+            // 缺口 2 修复：C.syms.currentClosureSlotTypes_ 的 key 是完整槽名（cap_g），
             // 必须做【精确前缀剥除】——先去掉访问前缀，剩下的整体即槽名。
             // 原实现用 rfind("cap_") 取尾巴，在表达式含其它 "cap_" 子串
             //（如嵌套 this->cap_x->cap_y）时会切出错名，静默漏判 → 退回 invoke 炸。
@@ -927,8 +927,8 @@ std::string CodeGenerator::genCallExpr(const CallExpr& e, bool isCoroutine,
                 slotKey = slotKey.substr(kSlotPfxA.size());
             else if (slotKey.rfind(kSlotPfxB, 0) == 0)
                 slotKey = slotKey.substr(kSlotPfxB.size());
-            auto it = currentClosureSlotTypes_.find(slotKey);
-            if (it != currentClosureSlotTypes_.end()
+            auto it = C.syms.currentClosureSlotTypes_.find(slotKey);
+            if (it != C.syms.currentClosureSlotTypes_.end()
                 && it->second.find("__GcUClosure") != std::string::npos)
                 calleeIsGcUClosure = true;
         }
@@ -961,9 +961,9 @@ std::string CodeGenerator::genCallExpr(const CallExpr& e, bool isCoroutine,
     // C4d）。判别：callee 为根化 record 值（Sema 已挂 inferredType=RecordSemType，
     // 且 record 必有 invoke——无 invoke 的 record 变量调用已被 Sema 拦截）。
     bool isRecordFunctorCall = !isCtor && !calleeName.empty()
-        && !declaredFunNames_.contains(calleeName)
+        && !C.mod.declaredFunNames_.contains(calleeName)
         && !BuiltinRegistry::get().hasFunctionName(calleeName)
-        && !coroClosureNames_.contains(calleeName)
+        && !C.syms.coroClosureNames_.contains(calleeName)
         && e.callee && e.callee->inferredType
         && dynamic_cast<const RecordSemType*>(e.callee->inferredType) != nullptr;
     // feature-07 Step 3（G6 双读窗口加固，change.md §8 风险表第 9 行）：
@@ -1000,7 +1000,7 @@ std::string CodeGenerator::genCallExpr(const CallExpr& e, bool isCoroutine,
             if (isHeapSemType(ty, &c.tParams) && !isIfaceView(ty)) { anyHeapArg = true; break; }
         }
         if (!anyHeapArg || forceCalleeGuard) {
-            const int hid = calleeGuardCounter_++;
+            const int hid = C.fn.calleeGuardCounter_++;
             calleeGuardEmitted = true;
             // 单表达式形态（可嵌入 co_return / let / 实参等任意表达式位置）：
             // 实参作为 lambda 调用实参在**调用点**先求值，callee 在 lambda 体内

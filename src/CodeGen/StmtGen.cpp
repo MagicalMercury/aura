@@ -173,8 +173,8 @@ void CodeGenerator::genBlock(std::ostream& cpp, const BlockStmt& block,
     // ⚠️ 为什么不复用 ctx().futureVars：它只跟踪「此刻活跃的 future」（消费点即 clear），
     //    而块尾驱动需要「本块声明过的全部」（驱动幂等，已消费的重复驱动无害）。
     //    二者语义不同，故并行维护。
-    futureBlockStack_.push_back(FutureBlockFrame{});
-    futureBlockStack_.back().opensScope = opensScope;
+    C.fn.futureBlockStack_.push_back(FutureBlockFrame{});
+    C.fn.futureBlockStack_.back().opensScope = opensScope;
 
     // bug-184：块层 C++ 名作用域 —— 与 `opensScope` **严格对齐**。
     //   裸块（opensScope=false）不生成 `{}`，块内声明在本层可见、在 C++ 里提升到外层
@@ -191,18 +191,18 @@ void CodeGenerator::genBlock(std::ostream& cpp, const BlockStmt& block,
     //     `while` 循环每轮 add 都会让 slots_ 单调增长。
     //   · 判据传**完整掩码**（不是某一组）：只要有任一组开启，块内就可能出现 add。
     //   S9-C7：旧轨已删，块守卫只取决于「本块确实开了 C++ 作用域」+「本帧已发声明」。
-    const bool needGuard = opensScope && frameEmitted_;
+    const bool needGuard = opensScope && C.fn.frameEmitted_;
     if (needGuard) {
-        cpp << indentStr() << "aura_rt::RootFrame::Scope _rfScope_" << nextBlockId_++
-            << "(_rf_" << currentFrameId_ << ");\n";
+        cpp << indentStr() << "aura_rt::RootFrame::Scope _rfScope_" << C.fn.nextBlockId_++
+            << "(_rf_" << C.fn.currentFrameId_ << ");\n";
     }
 
     for (auto& s : block.stmts) {
         if (s) genStmt(cpp, *s, isCoroutine, c);
     }
 
-    FutureBlockFrame frame = std::move(futureBlockStack_.back());
-    futureBlockStack_.pop_back();
+    FutureBlockFrame frame = std::move(C.fn.futureBlockStack_.back());
+    C.fn.futureBlockStack_.pop_back();
 
     // bug-184：块层名作用域出栈（与上面的 `if (opensScope) pushCgNameScope()` 成对；
     //   块内语句已全部生成完，此处之后再无引用本块声明的代码）。
@@ -218,8 +218,8 @@ void CodeGenerator::genBlock(std::ostream& cpp, const BlockStmt& block,
         // 裸块（genStmt 的 BlockStmt 分支）不生成 `{}` → 其声明提升到外层作用域，
         // 驱动必须压到外层块尾（change.md §3.5 铁律 2）→ 名字并入外层帧。
         if (!frame.names.empty()) {
-            if (futureBlockStack_.empty()) return;   // 防御：宁可不驱动也不生成非法 co_await
-            auto& outer = futureBlockStack_.back().names;
+            if (C.fn.futureBlockStack_.empty()) return;   // 防御：宁可不驱动也不生成非法 co_await
+            auto& outer = C.fn.futureBlockStack_.back().names;
             for (auto& n : frame.names) {
                 if (std::ranges::find(outer, n) == outer.end())
                     outer.push_back(n);
@@ -249,7 +249,7 @@ void CodeGenerator::genStmt(std::ostream& cpp, const Stmt& stmt,
     //    的 guard 同源。理由：① 无 collector ⇒ 无帧被 push（`emitEntryFrame` 已 return）⇒
     //    本注入是纯噪音；② **它会改变生成码文本** ⇒ 在不注入 collector 的编译路径上
     //    （`test_helpers.h:135` 的 `compileSource`）**打破大量既有产物断言**。
-    if (metaCollector_) {
+    if (C.mod.metaCollector_) {
         int callLine = firstCallLineOfStmt(stmt, env_);
         if (callLine > 0)
             writeLine(cpp, "aura_rt::setFrameLine(" + std::to_string(callLine) + ");");

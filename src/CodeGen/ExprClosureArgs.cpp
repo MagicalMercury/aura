@@ -230,10 +230,10 @@ std::string CodeGenerator::namedFnCppName(const std::string& auraName) const {
 
 bool CodeGenerator::calleeVarIsErased(const std::string& calleeName) const {
     // safeName 可能已被调用方转好；此处兼容 raw name 查询（genIdentifier 内部用 safeName）
-    // feature-15 S9-C3：判据统一到 `gcRootTypes_`（原名字集判定与下面的类型查表完全重复，已合并）
+    // feature-15 S9-C3：判据统一到 `C.syms.gcRootTypes_`（原名字集判定与下面的类型查表完全重复，已合并）
     auto isErased = [this](const std::string& n) {
-        const auto it = gcRootTypes_.find(n);
-        return it != gcRootTypes_.end() && it->second == "aura_rt::CallableErased*";
+        const auto it = C.syms.gcRootTypes_.find(n);
+        return it != C.syms.gcRootTypes_.end() && it->second == "aura_rt::CallableErased*";
     };
     return isErased(calleeName) || isErased(safeName(calleeName));
 }
@@ -278,11 +278,11 @@ std::string CodeGenerator::genErasedWrap(const ErasedWrapSpec& spec) {
     std::string base = "aura_rt::CallableObj<" + retCpp
         + (paramCpp.empty() ? "" : ", " + erasedJoin(paramCpp, ", ")) + ">";
     std::string basePtr = base + "*";   // CallableObj 值 = GC 堆指针
-    const int n = static_cast<int>(erasedCounter_++);
+    const int n = static_cast<int>(C.fn.erasedCounter_++);
 
     std::ostringstream oss;
     oss << "[&]() -> aura_rt::CallableErased* {\n";
-    indentLevel_++;
+    C.out.indentLevel_++;
 
     // ---- 1. target 值保护（alloc 窗口）----
     // kind3：receiver 句柄（cap_recv 填槽源）
@@ -312,7 +312,7 @@ std::string CodeGenerator::genErasedWrap(const ErasedWrapSpec& spec) {
             + std::to_string(n);
         wrapperHandle = "__wo_" + std::to_string(n);
         oss << indentStr() << "struct " << wrapperCls << " final : " << base << " {\n";
-        indentLevel_++;
+        C.out.indentLevel_++;
         if (spec.kind == 3) {
             oss << indentStr() << spec.recvCppType << " cap_recv;\n";
             oss << indentStr() << "static " << retCpp << " __invoke(" << base
@@ -320,7 +320,7 @@ std::string CodeGenerator::genErasedWrap(const ErasedWrapSpec& spec) {
             for (size_t i = 0; i < paramCpp.size(); ++i)
                 oss << ", " << paramCpp[i] << " a" << i;
             oss << ") {\n";
-            indentLevel_++;
+            C.out.indentLevel_++;
             oss << indentStr() << "auto* __c = static_cast<" << wrapperCls << "*>(__self);\n";
             oss << indentStr() << (retCpp == "void" ? "" : "return ")
                 << "__c->cap_recv->" << safeName(spec.member) << "(";
@@ -329,11 +329,11 @@ std::string CodeGenerator::genErasedWrap(const ErasedWrapSpec& spec) {
                 oss << "a" << i;
             }
             oss << ");\n";
-            indentLevel_--;
+            C.out.indentLevel_--;
             oss << indentStr() << "}\n";
             oss << indentStr()
                 << "static const aura_rt::TypeDescriptor& desc() {\n";
-            indentLevel_++;
+            C.out.indentLevel_++;
             oss << indentStr()
                 << "static const size_t _ptrs[] = { offsetof(" << wrapperCls
                 << ", cap_recv) };\n";
@@ -341,7 +341,7 @@ std::string CodeGenerator::genErasedWrap(const ErasedWrapSpec& spec) {
                 << "static const aura_rt::TypeDescriptor d = { sizeof(" << wrapperCls
                 << "), 1, _ptrs };\n";
             oss << indentStr() << "return d;\n";
-            indentLevel_--;
+            C.out.indentLevel_--;
             oss << indentStr() << "}\n";
         } else {
             // 零捕获：转发具名函数 / 构造器
@@ -350,7 +350,7 @@ std::string CodeGenerator::genErasedWrap(const ErasedWrapSpec& spec) {
             //   `let k = lib.Box` 的 C++ 转发名是 `lib::Box_ctor`（依赖模块为 record 生成
             //   静态工厂，与调用形态 `lib.Box(7)` → `lib::Box_ctor(7)` 同源，
             //   见 ExprMethodCall.cpp:1006-1012）。kind2 原只由本模块 record 名命中
-            //   （`registeredTypes_`），`fnNs` 恒空 ⇒ 加前缀是纯扩展、零回归。
+            //   （`C.types.registeredTypes_`），`fnNs` 恒空 ⇒ 加前缀是纯扩展、零回归。
             //   （注：别名 ctor 值目前在 Sema 侧还不可达 —— 符号被抢占，见 bug-152；
             //    本处改动是让 CodeGen 面在 Sema 修好后无需二次改动。）
             const std::string nsFwd = spec.fnNs.empty() ? "" : spec.fnNs + "::";
@@ -362,7 +362,7 @@ std::string CodeGenerator::genErasedWrap(const ErasedWrapSpec& spec) {
             for (size_t i = 0; i < paramCpp.size(); ++i)
                 oss << ", " << paramCpp[i] << " a" << i;
             oss << ") {\n";
-            indentLevel_++;
+            C.out.indentLevel_++;
             oss << indentStr() << "(void)__self;\n";
             oss << indentStr() << (retCpp == "void" ? "" : "return ")
                 << fwd << "(";
@@ -371,19 +371,19 @@ std::string CodeGenerator::genErasedWrap(const ErasedWrapSpec& spec) {
                 oss << "a" << i;
             }
             oss << ");\n";
-            indentLevel_--;
+            C.out.indentLevel_--;
             oss << indentStr() << "}\n";
             oss << indentStr()
                 << "static const aura_rt::TypeDescriptor& desc() {\n";
-            indentLevel_++;
+            C.out.indentLevel_++;
             oss << indentStr()
                 << "static const aura_rt::TypeDescriptor d = { sizeof(" << wrapperCls
                 << "), 0, nullptr };\n";
             oss << indentStr() << "return d;\n";
-            indentLevel_--;
+            C.out.indentLevel_--;
             oss << indentStr() << "}\n";
         }
-        indentLevel_--;
+        C.out.indentLevel_--;
         oss << indentStr() << "};\n";
         // 分配 + 句柄化 + 填槽
         oss << indentStr() << "auto* __o_" << n << " = aura_rt::gc_alloc_callable<"
@@ -398,11 +398,11 @@ std::string CodeGenerator::genErasedWrap(const ErasedWrapSpec& spec) {
     // ---- 3. adapt 载体 struct（__erased_N::__adapt）----
     std::string adaptCls = "__erased_" + std::to_string(n);
     oss << indentStr() << "struct " << adaptCls << " {\n";
-    indentLevel_++;
+    C.out.indentLevel_++;
     oss << indentStr()
         << "static aura_rt::CallArg __adapt(aura_rt::CallableErased* __e, "
            "const aura_rt::CallArg* __v, size_t __n) {\n";
-    indentLevel_++;
+    C.out.indentLevel_++;
     // 校验：argc + 逐参 kind
     oss << indentStr() << "if (__n != " << paramCpp.size();
     for (size_t i = 0; i < paramCpp.size(); ++i)
@@ -433,9 +433,9 @@ std::string CodeGenerator::genErasedWrap(const ErasedWrapSpec& spec) {
     }
     call += ')';
     oss << indentStr() << erasedRetToCallArg(retCpp, call, retIsEnum, retIsInlineU, retViewBox) << "\n";
-    indentLevel_--;
+    C.out.indentLevel_--;
     oss << indentStr() << "}\n";
-    indentLevel_--;
+    C.out.indentLevel_--;
     oss << indentStr() << "};\n";
 
     // ---- 4. make_erased ----
@@ -450,7 +450,7 @@ std::string CodeGenerator::genErasedWrap(const ErasedWrapSpec& spec) {
         "static_cast<aura_rt::GcObject*>(" + targetExpr + "))";
     oss << indentStr() << "return aura_rt::make_erased(&" << adaptCls
         << "::__adapt, " << sigId << ", " << uint64_t_cast << ");\n";
-    indentLevel_--;
+    C.out.indentLevel_--;
     oss << indentStr() << "}()";
     return oss.str();
 }
@@ -483,13 +483,13 @@ std::string CodeGenerator::genCallableObjValueWrap(const ErasedWrapSpec& spec,
         paramCpp.push_back(p ? mapSemType(*p) : "auto");
     const std::string base = "aura_rt::CallableObj<" + retCpp
         + (paramCpp.empty() ? "" : ", " + erasedJoin(paramCpp, ", ")) + ">";
-    const int n = static_cast<int>(erasedCounter_++);
+    const int n = static_cast<int>(C.fn.erasedCounter_++);
     const std::string cls = (spec.kind == 3 ? "__mv_" : spec.kind == 2 ? "__ctorref_" : "__fnval_")
         + std::to_string(n);
 
     std::ostringstream oss;
     oss << "[&]() -> " << base << "* {\n";
-    indentLevel_++;
+    C.out.indentLevel_++;
     std::string recvHandle;
     if (spec.kind == 3) {
         recvHandle = "__cr_" + std::to_string(n);
@@ -499,14 +499,14 @@ std::string CodeGenerator::genCallableObjValueWrap(const ErasedWrapSpec& spec,
             << "> " << recvHandle << "(__rv_" << n << ");\n";
     }
     oss << indentStr() << "struct " << cls << " final : " << base << " {\n";
-    indentLevel_++;
+    C.out.indentLevel_++;
     if (spec.kind == 3) {
         oss << indentStr() << spec.recvCppType << " cap_recv;\n";
         oss << indentStr() << "static " << retCpp << " __invoke(" << base << "* __self";
         for (size_t i = 0; i < paramCpp.size(); ++i)
             oss << ", " << paramCpp[i] << " a" << i;
         oss << ") {\n";
-        indentLevel_++;
+        C.out.indentLevel_++;
         oss << indentStr() << "auto* __c = static_cast<" << cls << "*>(__self);\n";
         // ============================================================
         // bug-171（2026-12-13）：impl 方法的方法体住在 `Adapter::methodImpl` 里
@@ -545,16 +545,16 @@ std::string CodeGenerator::genCallableObjValueWrap(const ErasedWrapSpec& spec,
             oss << "a" << i;
         }
         oss << ");\n";
-        indentLevel_--;
+        C.out.indentLevel_--;
         oss << indentStr() << "}\n";
         oss << indentStr() << "static const aura_rt::TypeDescriptor& desc() {\n";
-        indentLevel_++;
+        C.out.indentLevel_++;
         oss << indentStr() << "static const size_t _ptrs[] = { offsetof(" << cls
             << ", cap_recv) };\n";
         oss << indentStr() << "static const aura_rt::TypeDescriptor d = { sizeof(" << cls
             << "), 1, _ptrs };\n";
         oss << indentStr() << "return d;\n";
-        indentLevel_--;
+        C.out.indentLevel_--;
         oss << indentStr() << "}\n";
     } else {
         // bug-149：kind2 同样带 `fnNs::`（别名 import 的构造器值 = `lib::Box_ctor`），
@@ -566,7 +566,7 @@ std::string CodeGenerator::genCallableObjValueWrap(const ErasedWrapSpec& spec,
         for (size_t i = 0; i < paramCpp.size(); ++i)
             oss << ", " << paramCpp[i] << " a" << i;
         oss << ") {\n";
-        indentLevel_++;
+        C.out.indentLevel_++;
         oss << indentStr() << "(void)__self;\n";
         // bug-186：返回位 `Any` 被 A1 特化时，转发调用的结果要先**装箱**成 Any 值
         //   再返回（`fwd` 是特化后的 `int32_t f`，直接 return 会 from int 到 Any 编译失败）。
@@ -580,17 +580,17 @@ std::string CodeGenerator::genCallableObjValueWrap(const ErasedWrapSpec& spec,
         oss << indentStr() << (retCpp == "void" ? "" : "return ")
             << (anyRetInner && c ? genAnyBoxing(*anyRetInner, callExpr, *c) : callExpr)
             << ";\n";
-        indentLevel_--;
+        C.out.indentLevel_--;
         oss << indentStr() << "}\n";
         oss << indentStr() << "static const aura_rt::TypeDescriptor& desc() {\n";
-        indentLevel_++;
+        C.out.indentLevel_++;
         oss << indentStr() << "static const aura_rt::TypeDescriptor d = { sizeof(" << cls
             << "), 0, nullptr };\n";
         oss << indentStr() << "return d;\n";
-        indentLevel_--;
+        C.out.indentLevel_--;
         oss << indentStr() << "}\n";
     }
-    indentLevel_--;
+    C.out.indentLevel_--;
     oss << indentStr() << "};\n";
     // 分配 + （kind3）填槽。零捕获形态分配后无二次 alloc，直接返回；
     // kind3 填槽后 cap_recv 由槽 desc 追踪，句柄在返回后析构无碍（无后续 alloc）。
@@ -598,7 +598,7 @@ std::string CodeGenerator::genCallableObjValueWrap(const ErasedWrapSpec& spec,
     if (spec.kind == 3)
         oss << indentStr() << "__o->cap_recv = " << recvHandle << ".get();\n";
     oss << indentStr() << "return static_cast<" << base << "*>(__o);\n";
-    indentLevel_--;
+    C.out.indentLevel_--;
     oss << indentStr() << "}()";
     // feature-07 Step 4（C6/C7 配合）：本函数产出的也是同形 [&]() -> CallableObj<…>*
     // 值（initIsNewClosure 会命中）。原「回填基类类型成员以防 stale 值」的信号族
@@ -663,8 +663,8 @@ std::string CodeGenerator::iteratorElemCppOf(const SemType* iteratorType,
         std::string bare = elem;
         if (!bare.empty() && bare.back() == '*') bare.pop_back();
         if (isIdentWord(bare) && !known.contains(elem)
-            && !registeredTypes_.contains(bare)
-            && !interfaceNames_.contains(bare))
+            && !C.types.registeredTypes_.contains(bare)
+            && !C.types.interfaceNames_.contains(bare))
             return {};
     }
     return elem;
@@ -688,10 +688,10 @@ std::string CodeGenerator::genErasedInvoke(
     // 批 10（bug-192，L1）：期望返回类型是接口视图 ⇒ 拆箱走 `<View>Box`（非视图 ⇒ 空串）。
     const std::string retViewBox = ifaceViewBoxCppOf(retCpp);
 
-    const int n = static_cast<int>(erasedCounter_++);
+    const int n = static_cast<int>(C.fn.erasedCounter_++);
     std::ostringstream oss;
     oss << "[&]() -> " << retCpp << " {\n";
-    indentLevel_++;
+    C.out.indentLevel_++;
     oss << indentStr() << "aura_rt::GcRootHandle<aura_rt::CallableErased*> __ce_"
         << n << "(" << calleeText << ");\n";
     // Ptr 实参 → 句柄栈保护（调用窗口内 GC 安全）
@@ -779,7 +779,7 @@ std::string CodeGenerator::genErasedInvoke(
                                   isEnumValueSemType(retTy), isErasedInlineU(retTy), retViewBox) << ";\n";
     else
         oss << indentStr() << "(void)__r_" << n << ";\n";
-    indentLevel_--;
+    C.out.indentLevel_--;
     oss << indentStr() << "}()";
     return oss.str();
 }
@@ -806,8 +806,8 @@ std::string CodeGenerator::genFnRefCallableObjValue(const ASTNode& init, Functio
         }
     }
     if (auto* id = dynamic_cast<const Identifier*>(&init)) {
-        if (declaredFunNames_.contains(id->name)) { sp.kind = 1; sp.fnCppName = id->name; }
-        else if (registeredTypes_.contains(id->name)) { sp.kind = 2; sp.fnCppName = id->name; }
+        if (C.mod.declaredFunNames_.contains(id->name)) { sp.kind = 1; sp.fnCppName = id->name; }
+        else if (C.types.registeredTypes_.contains(id->name)) { sp.kind = 2; sp.fnCppName = id->name; }
         else if (std::string ctorNs = env_.bareCtorNs(id->name); !ctorNs.empty()) {
             // ---- bug-155：**非别名 import 的构造器作为值**必须走 kind2（`_ctor` 工厂）----
             //   必须排在 `importedSymbolNs` **之前**：构造器的名字同时出现在
@@ -824,7 +824,7 @@ std::string CodeGenerator::genFnRefCallableObjValue(const ASTNode& init, Functio
         else if (std::string impNs = env_.bareSymbolNs(id->name); !impNs.empty()) {
             // bug-147 遗留（函数值取值的第 2 层）：**非别名 import** 导出的具名函数
             //   作为值被取用（`let g: fun(int)->int = double`）—— 上面的两个分支只认
-            //   本模块声明（`declaredFunNames_` / `registeredTypes_`），跨模块函数名落到
+            //   本模块声明（`C.mod.declaredFunNames_` / `C.types.registeredTypes_`），跨模块函数名落到
             //   末尾 `return ""` ⇒ 调用方回退 `genExpr` ⇒ 得到**裸函数指针**
             //   `ns::double_`，而目标类型是 `CallableObj<sig>*` ⇒ g++ 报
             //   `cannot convert 'int32_t (*)(int32_t)' to 'CallableObj<int,int>*'`。
@@ -843,7 +843,7 @@ std::string CodeGenerator::genFnRefCallableObjValue(const ASTNode& init, Functio
         //   此前只认「record 方法值」（下面那个 RecordSemType 分支）⇒ 别名成员落到末尾
         //   `return ""`，调用方回退 genExpr ⇒ genMemberAccess 生成 `lib->double_`
         //   （Sema 修好类型后即可暴露的坏 C++，与 bug-147 §9.2 修的非别名形态同源）。
-        //   判据：object 是**生成期命名空间集合**里的名字（`importNsNames_`：别名或非别名
+        //   判据：object 是**生成期命名空间集合**里的名字（`C.mod.importNsNames_`：别名或非别名
         //   模块名，CodeGen.cpp:428-434）+ 该成员在该 import 的 exports 里确有函数/构造
         //   ⇒ 与 Sema（inferMemberAccess 的别名分支，产出 FuncSemType）合起来是双通道；
         //   `init.inferredType` 已在函数入口断言为 FuncSemType，影子变量不会进来。
@@ -857,7 +857,7 @@ std::string CodeGenerator::genFnRefCallableObjValue(const ASTNode& init, Functio
             //   与调用形态 `math.sqrt(9.0)` 生成的 C++ 名**逐字相同**（同一条 `::` 通路）。
             //   ⚠️ 必须先于下面「用户模块别名」的循环：那里以 `imp.exports` 非空为前提，
             //   builtin 的 exports 恒为 nullptr（`importExports` 不处理 builtin）。
-            for (const auto& imp : imports_) {
+            for (const auto& imp : C.mod.imports_) {
                 if (!imp.isBuiltin) continue;
                 if (mid->name != imp.modName && mid->name != imp.alias) continue;
                 sp.kind = 1;
@@ -865,8 +865,8 @@ std::string CodeGenerator::genFnRefCallableObjValue(const ASTNode& init, Functio
                 sp.fnCppName = ma->member;
                 return genCallableObjValueWrap(sp, &c);
             }
-            if (importNsNames_.contains(mid->name)) {
-                for (const auto& imp : imports_) {
+            if (C.mod.importNsNames_.contains(mid->name)) {
+                for (const auto& imp : C.mod.imports_) {
                     if (imp.isBuiltin || imp.alias != mid->name) continue;
                     // feature-24 批 4：查导入 summary 的导出函数/构造器（旧 exports->funcs/ctors）
                     if (env_.exportedFuncFromPath(imp.path, ma->member)) {
@@ -930,14 +930,14 @@ std::string CodeGenerator::genErasedInitValue(const ASTNode& init,
         if (sig) {
             if (auto* ce = dynamic_cast<const CallExpr*>(&init)) {
                 if (auto* cid = dynamic_cast<const Identifier*>(ce->callee.get())) {
-                    // s6-fix2：`registeredTypes_` 的键同时包含**函数名**（CodeGen.cpp 对每个
+                    // s6-fix2：`C.types.registeredTypes_` 的键同时包含**函数名**（CodeGen.cpp 对每个
                     // FunDecl 调 `registerTypeName(f->name, false)`）⇒ 裸 `contains` 会把
                     // `make_mapper()`（普通函数调用）误判成 functor record 构造，生成
                     // kind4 包装（`auto* __vr_N = (make_mapper())` + `make_mapper*` 类型 ⇒
                     // 坏 C++）。functor record 必须是**堆 record 名**（isHeap=true）；
                     // 函数/enum 登记为 false ⇒ 用它精确区分。
-                    auto rtIt = registeredTypes_.find(cid->name);
-                    if (rtIt != registeredTypes_.end() && rtIt->second) {
+                    auto rtIt = C.types.registeredTypes_.find(cid->name);
+                    if (rtIt != C.types.registeredTypes_.end() && rtIt->second) {
                         ErasedWrapSpec sp;
                         sp.kind = 4;
                         sp.expr = genExpr(init, false, c);
@@ -957,7 +957,7 @@ std::string CodeGenerator::genErasedInitValue(const ASTNode& init,
         // 排除：`let c2: Callable = c1` 是 Identifier（拷贝语义 → 透传）；返回 Callable 的
         // 调用其 CallableSemType 不带 origins（sig 为空）⇒ 不命中，同样透传。
         // ⚠️ 必须放在上方 functor（kind4）判定之后：`Adder(10)` 也是 CallExpr，但
-        //    registeredTypes_ 命中堆 record ⇒ 已提前返回。
+        //    C.types.registeredTypes_ 命中堆 record ⇒ 已提前返回。
         if (sig && dynamic_cast<const CallExpr*>(&init)) {
             ErasedWrapSpec sp;
             sp.kind = 0;
@@ -986,13 +986,13 @@ std::string CodeGenerator::genErasedInitValue(const ASTNode& init,
         sp.sig = useSig;
         // 具名函数名 / record 构造器名 / 方法值 → 派生 CallableObj 包装后直包（kind0）
         if (auto* id = dynamic_cast<const Identifier*>(&init)) {
-            if (declaredFunNames_.contains(id->name)) {
+            if (C.mod.declaredFunNames_.contains(id->name)) {
                 sp.kind = 1; sp.fnCppName = id->name;
                 sp.expr = genCallableObjValueWrap(sp, &c);
                 sp.kind = 0;
                 return genErasedWrap(sp);
             }
-            if (registeredTypes_.contains(id->name)) {
+            if (C.types.registeredTypes_.contains(id->name)) {
                 sp.kind = 2; sp.fnCppName = id->name;
                 sp.expr = genCallableObjValueWrap(sp, &c);
                 sp.kind = 0;
@@ -1007,7 +1007,7 @@ std::string CodeGenerator::genErasedInitValue(const ASTNode& init,
             //   ⇒ g++ `no matching function for call to
             //     'GcRootHandle<CallableObj<int,int>*>::GcRootHandle(int (*&)(int))'`
             //     （裸函数指针塞进「已是 CallableObj 值」的直包通道）。
-            //   根因：上面两个分支只认**本模块**声明（declaredFunNames_ / registeredTypes_），
+            //   根因：上面两个分支只认**本模块**声明（C.mod.declaredFunNames_ / C.types.registeredTypes_），
             //   跨模块导出函数落到本函数末尾的「其余函数值 → 直包」⇒ genExpr 给出裸名。
             //   修法（READMEs/05-functions.md:168「Callable 可容纳任何可调用值」）：
             //   在**现场**构造 CallableObj 实例（`__fnval_N::__invoke` 转发到

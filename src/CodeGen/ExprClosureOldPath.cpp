@@ -17,7 +17,7 @@ namespace Aura {
 //       · 类模板参数 = 【借用参数（批次 3 · 方案 D）】+ 捕获槽类型（恒具体）；
 //         闭包自身泛型 U 只住在成员函数模板 operator() 里。
 //       · struct 定义必须落在【文件作用域】（C++ 禁止局部类有成员函数模板），
-//         写入 closureHeaderStream_ 由 flushClosureHeader 并入 header。
+//         写入 C.out.closureHeaderStream_ 由 flushClosureHeader 并入 header。
 //       · impl 侧只留「gcConstruct<__GcUClosure_N<...>>() + 填槽 + 返回」。
 //   - 批次 2/3：三类排除形态（接口 receiver / callableParamIndices /
 //     funcTypeHasOwnUnboundGeneric）逐域迁出。
@@ -51,7 +51,7 @@ bool CodeGenerator::isFClosureDomain(const ClosureGenericInfo& gen,
     return false;
 }
 
-CodeGenerator::ClosureExprResult CodeGenerator::genGcUClosure(const FunExpr& e,
+ClosureExprResult CodeGenerator::genGcUClosure(const FunExpr& e,
                                          const ClosureCaptureInfo& cap,
                                          const ClosureGenericInfo& gen,
                                          bool /*needsMutable*/,
@@ -87,7 +87,7 @@ CodeGenerator::ClosureExprResult CodeGenerator::genGcUClosure(const FunExpr& e,
                  "DeclGen's default-method branch)");
     }
     // 唯一编号（确定性：按生成顺序递增，产物可逐字 diff）
-    const std::string cls = "__GcUClosure_" + std::to_string(gcUClosureCounter_++);
+    const std::string cls = "__GcUClosure_" + std::to_string(C.fn.gcUClosureCounter_++);
 
     // ---- 签名 C++ 类型（与 CallableObj 路径同源）----
     auto paramCppType = [&](const size_t pi) -> std::string {
@@ -143,9 +143,9 @@ CodeGenerator::ClosureExprResult CodeGenerator::genGcUClosure(const FunExpr& e,
     // bug-71：嵌套闭包捕获「外层闭包的捕获变量」——当前作用域内该名只以槽访问
     // 形式存在（__c_h.get()->cap_x）。返回该表达式串；空串 = 非嵌套情形。
     auto nestedSlotExpr = [&](const std::string& sn) -> std::string {
-        if (currentClosureCaptures_.empty()) return {};
-        const auto it = currentClosureCaptures_.find(sn);
-        return it == currentClosureCaptures_.end() ? std::string() : it->second;
+        if (C.syms.currentClosureCaptures_.empty()) return {};
+        const auto it = C.syms.currentClosureCaptures_.find(sn);
+        return it == C.syms.currentClosureCaptures_.end() ? std::string() : it->second;
     };
     if (needsThisCapture) {
         // receiver 槽：类型 = receiver C++ 类型（接口默认方法形态下为空——
@@ -158,20 +158,20 @@ CodeGenerator::ClosureExprResult CodeGenerator::genGcUClosure(const FunExpr& e,
         std::string sn = safeName(cn);
         const std::string nestedSrc = nestedSlotExpr(sn);
         // 递归自引用捕获（let 变量被自身闭包引用）→ 基类指针槽，IIFE 尾部自填
-        if (!currentLetName_.empty() && cn == currentLetName_) {
+        if (!C.fn.currentLetName_.empty() && cn == C.fn.currentLetName_) {
             slots.push_back({.auraKey = sn, .slotName = "cap_self", .cppType = "aura_rt::GcObject*", .initExpr = "nullptr"});
             continue;
         }
-        if (gcRootTypes_.count(cn) > 0) {
+        if (C.syms.gcRootTypes_.count(cn) > 0) {
             // GC 根变量：槽直接存指针（槽即 GC 追踪对象）
-            std::string gt = gcRootTypes_[cn];
+            std::string gt = C.syms.gcRootTypes_[cn];
             if (!nestedSrc.empty() && gt.rfind("decltype(", 0) == 0)
                 gt = "decltype(" + nestedSrc + ")";
             slots.push_back({.auraKey = sn, .slotName = "cap_" + sn, .cppType = gt,
                              .initExpr = nestedSrc.empty() ? sn + ".get()" : nestedSrc});
-        } else if (viewRootVarNames_.contains(cn)) {
+        } else if (C.syms.viewRootVarNames_.contains(cn)) {
             // 视图捕获（接口/迭代器视图值）：槽按值存 {fnPtr, self}，desc 复合偏移追踪
-            std::string vt = viewRootTypes_[cn];
+            std::string vt = C.syms.viewRootTypes_[cn];
             if (!nestedSrc.empty() && vt.rfind("decltype(", 0) == 0)
                 vt = "decltype(" + nestedSrc + ")";
             slots.push_back({.auraKey = sn, .slotName = "cap_" + sn, .cppType = vt,
@@ -183,7 +183,7 @@ CodeGenerator::ClosureExprResult CodeGenerator::genGcUClosure(const FunExpr& e,
         }
     }
     // ============================================================
-    // 第一段：struct 定义 → 写入 closureHeaderStream_（文件作用域）
+    // 第一段：struct 定义 → 写入 C.out.closureHeaderStream_（文件作用域）
     //   template <typename Cap0, ...>
     //   struct __GcUClosure_N : aura_rt::GcObject {
     //       Cap0 cap_0; ...
@@ -266,28 +266,28 @@ CodeGenerator::ClosureExprResult CodeGenerator::genGcUClosure(const FunExpr& e,
     //      `#include "meta.h"`（CodeGen.cpp:187）、External 模式首行 `#include "aura.meta.h"`
     //      （其中含 meta.h）⇒ 两模式均可见（R6 的真编译验证覆盖此点）。
     // 批 D（D4 补，2026-12-14）：F 域闭包 `operator()` 体首同样无条件注入调用深度守卫
-    //   （同 ④-a 的调用边界；不随 closureIsCoro / metaCollector_ 门控）。
+    //   （同 ④-a 的调用边界；不随 closureIsCoro / C.mod.metaCollector_ 门控）。
     hdr << indentStr() << "aura_rt::CallDepthGuard _cdga_"
         << static_cast<uint32_t>(e.line) << ";\n";
     if (closureIsCoro)
         emitAnonFrame(hdr, "closure", static_cast<uint32_t>(e.line), e);
-    closureHeaderStack_.emplace_back();
-    // ---- 闭包体生成（复用既有 body 上下文机制；捕获名经 currentClosureCaptures_
+    C.out.closureHeaderStack_.emplace_back();
+    // ---- 闭包体生成（复用既有 body 上下文机制；捕获名经 C.syms.currentClosureCaptures_
     //      映射为槽位访问 "this->cap_x"）----
     // 状态保存（与 CallableObj 路径同款 save/restore）
-    auto savedClosureThisHandle = currentClosureThisHandle_;
-    currentClosureThisHandle_.clear();   // receiver 由 cap_recv 槽承载
-    auto savedClosureCaptures = std::move(currentClosureCaptures_);
-    auto savedStringVars = stringVarNames_;
-    auto savedValueVars  = valueTypeVarNames_;
-    auto savedClosureRootTypes = gcRootTypes_;
-    auto savedViewRootVars = viewRootVarNames_;
-    auto savedViewRootTypes = viewRootTypes_;
+    auto savedClosureThisHandle = C.syms.currentClosureThisHandle_;
+    C.syms.currentClosureThisHandle_.clear();   // receiver 由 cap_recv 槽承载
+    auto savedClosureCaptures = std::move(C.syms.currentClosureCaptures_);
+    auto savedStringVars = C.syms.stringVarNames_;
+    auto savedValueVars  = C.types.valueTypeVarNames_;
+    auto savedClosureRootTypes = C.syms.gcRootTypes_;
+    auto savedViewRootVars = C.syms.viewRootVarNames_;
+    auto savedViewRootTypes = C.syms.viewRootTypes_;
     // feature-15 S3a-1：返回族整体快照（原 5 个散装 savedXxx）。
     // ⚠️ 必须在下方覆盖 ctx().ret 之前存 —— makeClosureReturnCtx 要读父值。
     auto savedRet = c.ret;
-    auto savedClosureCallableVars = callableObjVars_;
-    auto savedSlotTypes = std::move(currentClosureSlotTypes_);
+    auto savedClosureCallableVars = C.syms.callableObjVars_;
+    auto savedSlotTypes = std::move(C.syms.currentClosureSlotTypes_);
     auto savedClosureTParams = c.tParams;
     // feature-15 S3a-1：6 行散装赋值 → 1 次整体替换。
     // 末行原本还有 `if (cppType == "decltype(auto)") clear();` —— 第一步三元已把
@@ -297,17 +297,17 @@ CodeGenerator::ClosureExprResult CodeGenerator::genGcUClosure(const FunExpr& e,
     // 模板参数压栈（M4/M5：内层闭包引用外层泛型时复用外层模板参数）
     for (auto& g : ownGenerics) c.tParams.push_back(g);
 
-    int savedIndent = indentLevel_;
-    indentLevel_ = 2;                     // struct 内成员函数体缩进
-    closureBodyDepth_++;
+    int savedIndent = C.out.indentLevel_;
+    C.out.indentLevel_ = 2;                     // struct 内成员函数体缩进
+    C.fn.closureBodyDepth_++;
 
     // feature-15 S6-B1（change.md §6.6）：闭包体**必须**用 guard（四审 P0-2：帧 id 不得串到外层）。
-    FrameIdGuard _fg(*this, hdr);
+    FrameIdGuard _fg(C, hdr);
     // 捕获映射注册（body 内 genIdentifier：捕获变量 → "this->cap_x"）
-    currentClosureCaptures_.clear();
+    C.syms.currentClosureCaptures_.clear();
     for (auto& s : slots) {
-        currentClosureCaptures_[s.auraKey] = "this->" + s.slotName;
-        currentClosureSlotTypes_[s.slotName] = s.cppType;
+        C.syms.currentClosureCaptures_[s.auraKey] = "this->" + s.slotName;
+        C.syms.currentClosureSlotTypes_[s.slotName] = s.cppType;
     }
     // 参数跟踪注册 + GC 指针参数入口句柄包裹
     for (size_t pi = 0; pi < e.params.size(); ++pi) {
@@ -318,11 +318,11 @@ CodeGenerator::ClosureExprResult CodeGenerator::genGcUClosure(const FunExpr& e,
             hdr << indentStr() << "aura_rt::GcRootHandle<decltype(" << vn
                 << "_raw)> " << vn << "(" << vn
                 << "_raw, aura_rt::GcRootScope::ThreadLocal);\n";
-            gcRootTypes_[vn] = "decltype(" + vn + "_raw)";
+            C.syms.gcRootTypes_[vn] = "decltype(" + vn + "_raw)";
         }
         if (ptype.rfind("aura_rt::CallableObj<", 0) == 0 && !ptype.empty()
             && ptype.back() == '*')
-            callableObjVars_.insert(safeName(e.params[pi].name));
+            C.syms.callableObjVars_.insert(safeName(e.params[pi].name));
     }
     for (auto& st : e.body->stmts) {
         if (st) genStmt(hdr, *st, /*isCoroutine=*/closureIsCoro, c);
@@ -340,15 +340,15 @@ CodeGenerator::ClosureExprResult CodeGenerator::genGcUClosure(const FunExpr& e,
         if (cppRet != "void" && cppRet != "aura_rt::NoneType")
             hdr << indentStr() << "return {};\n";
     }
-    closureBodyDepth_--;
-    indentLevel_ = savedIndent;
+    C.fn.closureBodyDepth_--;
+    C.out.indentLevel_ = savedIndent;
     hdr << "    }\n";    // ---- desc()：捕获槽的有效指针字段（判据单点同源 genDeferredSelectExpr/viewSlotCoreCond）----
     std::vector<std::string> slotDescs;
     for (auto& s : slots)
         slotDescs.push_back(s.slotName + "|decltype(" + cls + "::" + s.slotName + ")");
     // 视图槽名集合（与 CallableObj 路径同款契约校验用）
     std::set<std::string> viewSlotNames;
-    for (auto& cn : viewRootVarNames_) { (void)cn; }
+    for (auto& cn : C.syms.viewRootVarNames_) { (void)cn; }
     for (auto& s : slots) {
         // 槽类型非 decltype 前缀且非视图名时不进视图集合（判定交给 traits）
         if (s.cppType.rfind("decltype(", 0) == 0) continue;
@@ -359,7 +359,7 @@ CodeGenerator::ClosureExprResult CodeGenerator::genGcUClosure(const FunExpr& e,
     std::vector<size_t> anySlotIdx;
     std::vector<std::string> ptrSlotDescs;
     for (size_t i = 0; i < slots.size(); ++i) {
-        if (anyValueVarNames_.contains(slots[i].auraKey)) anySlotIdx.push_back(i);
+        if (C.syms.anyValueVarNames_.contains(slots[i].auraKey)) anySlotIdx.push_back(i);
         else ptrSlotDescs.push_back(slotDescs[i]);
     }
     auto anySelectExpr = [&](auto&& self, size_t pos, size_t k) -> std::string {
@@ -416,35 +416,35 @@ CodeGenerator::ClosureExprResult CodeGenerator::genGcUClosure(const FunExpr& e,
     hdr << "};\n\n";
 
     // ---- 收尾：struct 定义写入 header 通道（嵌套「子先父后」）----
-    // 每个闭包在开始生成 struct 之前 push 一个空帧到 closureHeaderStack_；
+    // 每个闭包在开始生成 struct 之前 push 一个空帧到 C.out.closureHeaderStack_；
     // 生成期间遇到的嵌套（内层）闭包会把自身定义追加到【栈顶帧】（即本层的帧）；
     // 本层收尾时：取出栈顶帧（= 本层收集到的全部子定义），弹出，再输出
     // 「子定义 + 本层定义」。这样内层定义恒在外层之前（子先父后）。
-    // 无外层时（栈空）子定义直接进 closureHeaderStream_。
+    // 无外层时（栈空）子定义直接进 C.out.closureHeaderStream_。
     {
         std::string childDefs;
-        if (!closureHeaderStack_.empty()) {
-            childDefs = closureHeaderStack_.back();
-            closureHeaderStack_.pop_back();
+        if (!C.out.closureHeaderStack_.empty()) {
+            childDefs = C.out.closureHeaderStack_.back();
+            C.out.closureHeaderStack_.pop_back();
         }
         std::string selfAndChildren = childDefs + hdr.str();
-        if (closureHeaderStack_.empty()) {
-            closureHeaderStream_ += selfAndChildren;
+        if (C.out.closureHeaderStack_.empty()) {
+            C.out.closureHeaderStream_ += selfAndChildren;
         } else {
-            closureHeaderStack_.back() += selfAndChildren;
+            C.out.closureHeaderStack_.back() += selfAndChildren;
         }
     }
     // 状态恢复
-    currentClosureCaptures_ = std::move(savedClosureCaptures);
-    currentClosureThisHandle_ = savedClosureThisHandle;
-    stringVarNames_ = savedStringVars;
-    valueTypeVarNames_ = savedValueVars;
-    gcRootTypes_ = savedClosureRootTypes;
-    viewRootVarNames_ = savedViewRootVars;
-    viewRootTypes_ = savedViewRootTypes;
+    C.syms.currentClosureCaptures_ = std::move(savedClosureCaptures);
+    C.syms.currentClosureThisHandle_ = savedClosureThisHandle;
+    C.syms.stringVarNames_ = savedStringVars;
+    C.types.valueTypeVarNames_ = savedValueVars;
+    C.syms.gcRootTypes_ = savedClosureRootTypes;
+    C.syms.viewRootVarNames_ = savedViewRootVars;
+    C.syms.viewRootTypes_ = savedViewRootTypes;
     c.ret = std::move(savedRet);   // feature-15 S3a-1：返回族整体恢复
-    callableObjVars_ = savedClosureCallableVars;
-    currentClosureSlotTypes_ = std::move(savedSlotTypes);
+    C.syms.callableObjVars_ = savedClosureCallableVars;
+    C.syms.currentClosureSlotTypes_ = std::move(savedSlotTypes);
     c.tParams = savedClosureTParams;
 
     // ============================================================
@@ -469,7 +469,7 @@ CodeGenerator::ClosureExprResult CodeGenerator::genGcUClosure(const FunExpr& e,
             // 槽类型 = 类模板实参。⚠️ 必须在【文件作用域】可表达——禁止依赖任何
             // 函数局部名（缺口 1 根因：decltype(g) 里的 g 是 makeComp 的局部变量，
             // 而 struct 定义在文件作用域，g++ 直接报 undeclared）。
-            // 故：槽类型已知为具体 C++ 类型（gcRootTypes_ / viewRootTypes_ /
+            // 故：槽类型已知为具体 C++ 类型（C.syms.gcRootTypes_ / C.syms.viewRootTypes_ /
             // 显式槽，如 __GcUClosure_0*）→ 直接使用；仅当类型真的只能靠
             // decltype 表达（值捕获的局部名字）时才退回 decltype——
             // 此时该槽类型恒为「值」而非 GC 指针，且该形态下使用点也在同一函数内。
@@ -501,7 +501,7 @@ CodeGenerator::ClosureExprResult CodeGenerator::genGcUClosure(const FunExpr& e,
         instType += '>';
     }
     oss << "[&]() -> " << instType << "* {\n";
-    indentLevel_++;
+    C.out.indentLevel_++;
     oss << indentStr() << "auto* __o = aura_rt::gcConstruct<" << instType
         << ">(&" << instType << "::desc());\n";
     // 填槽窗口根化（G4 防御：槽 init 若含 GC 触发点，__o 不被回收）
@@ -510,12 +510,12 @@ CodeGenerator::ClosureExprResult CodeGenerator::genGcUClosure(const FunExpr& e,
     for (auto& s : slots)
         oss << indentStr() << "__o_h.get()->" << s.slotName << " = " << s.initExpr << ";\n";
     // 递归自引用槽自填（cap_self）
-    if (!currentLetName_.empty())
+    if (!C.fn.currentLetName_.empty())
         for (auto& s : slots)
             if (s.slotName == "cap_self")
                 oss << indentStr() << "__o_h.get()->cap_self = __o_h.get();\n";
     oss << indentStr() << "return __o_h.get();\n";
-    indentLevel_--;
+    C.out.indentLevel_--;
     oss << indentStr() << "}()";
 
     // F 形态信号（StmtLet 根化 / ExprCall 调用形态用）。isCoro 恒 false——

@@ -8,7 +8,7 @@
 //     · for 迭代变量 vs 循环体首层 `let`
 //     · 嵌套块同名 `let`（内层遮蔽外层）
 //   同名映射到同一 C++ 名时，内层声明**遮蔽**外层，于是
-//     ① 按名表（gcRootTypes_ / viewRootTypes_ …）被内层类型覆盖、块退出无恢复
+//     ① 按名表（C.syms.gcRootTypes_ / C.syms.viewRootTypes_ …）被内层类型覆盖、块退出无恢复
 //        ⇒ 外层后续引用按内层类型生成（错的 `.get()` / 错的根化）；
 //     ② `<var>_raw`、句柄对象等同名同址，C++ 语义即错。
 //   这与 bug-182 是同一缺陷的两侧：bug-182 在 **Sema** 拦截「同层重复声明」，
@@ -34,43 +34,43 @@ void CodeGenerator::pushCgNameScope() {
     //   一层（size==1），`popCgNameScope` 的栈底守卫（size>1 才弹）会把它当成 L0 永不
     //   弹出 ⇒ 该函数的形参名泄漏到全局层，后续同名 `let` 被误判冲突而改名。
     //   （实战：H5/G4 spawn 用例里 `bump` 的形参 `b` 泄漏，导致 `main` 的 `let b` 变 `b_1`。）
-    if (cgNameScopes_.empty()) cgNameScopes_.emplace_back();
-    cgNameScopes_.emplace_back();
+    // feature-24 批 9（S2）：逻辑抽出到 CgGuards.h 的共享 helper（CgNameScopeGuard 共用）。
+    cgPushNameScope(C);
 }
 
 void CodeGenerator::popCgNameScope() {
     // 栈底（全局层）永不出栈，见设计铁律 2。
-    if (cgNameScopes_.size() > 1) cgNameScopes_.pop_back();
+    cgPopNameScope(C);
 }
 
 void CodeGenerator::registerCgName(const std::string& auraName) {
-    if (cgNameScopes_.empty()) cgNameScopes_.emplace_back();
+    if (C.names.cgNameScopes_.empty()) C.names.cgNameScopes_.emplace_back();
     // 形参 / for 迭代变量 / 接收者：占据当前层但**保留原名**。
     //   它们在自己那层必然是首次出现，C++ 名 == safeName。
-    cgNameScopes_.back()[auraName] = safeName(auraName);
+    C.names.cgNameScopes_.back()[auraName] = safeName(auraName);
 }
 
 std::string CodeGenerator::declareCgName(const std::string& auraName) {
-    if (cgNameScopes_.empty()) cgNameScopes_.emplace_back();
+    if (C.names.cgNameScopes_.empty()) C.names.cgNameScopes_.emplace_back();
     const std::string base = safeName(auraName);
 
     // 从内向外查同名。当前层也查：Sema 已禁止同层重复声明（bug-182），
     //   真出现说明诊断缺失 ⇒ 按冲突处理（防御性，宁可生成 x_1 也不要坏 C++）。
     bool conflict = false;
-    for (auto it = cgNameScopes_.rbegin(); it != cgNameScopes_.rend(); ++it) {
+    for (auto it = C.names.cgNameScopes_.rbegin(); it != C.names.cgNameScopes_.rend(); ++it) {
         if (it->find(auraName) != it->end()) { conflict = true; break; }
     }
 
     std::string cppName = base;
     if (conflict) {
-        // `cgNameSeq_` 按 base 计数并**持久推进**（不回收）：同一 base 的第 k 次冲突
+        // `C.names.cgNameSeq_` 按 base 计数并**持久推进**（不回收）：同一 base 的第 k 次冲突
         // 得到 `base_k`。跳过已被任何层占用为 cppName 的候选（用户可能自己写了 `x_1`）。
-        int& n = cgNameSeq_[base];
+        int& n = C.names.cgNameSeq_[base];
         for (;;) {
             ++n;
             cppName = base + "_" + std::to_string(n);
             bool taken = false;
-            for (auto it = cgNameScopes_.rbegin(); it != cgNameScopes_.rend() && !taken; ++it) {
+            for (auto it = C.names.cgNameScopes_.rbegin(); it != C.names.cgNameScopes_.rend() && !taken; ++it) {
                 for (const auto& kv : *it) {
                     if (kv.second == cppName) { taken = true; break; }
                 }
@@ -79,13 +79,13 @@ std::string CodeGenerator::declareCgName(const std::string& auraName) {
         }
     }
 
-    cgNameScopes_.back()[auraName] = cppName;
+    C.names.cgNameScopes_.back()[auraName] = cppName;
     return cppName;
 }
 
 std::string CodeGenerator::resolveCgName(const std::string& auraName) const {
     // 从当前层向外：与 C++ 的遮蔽规则一致（最近一次声明生效）。
-    for (auto it = cgNameScopes_.rbegin(); it != cgNameScopes_.rend(); ++it) {
+    for (auto it = C.names.cgNameScopes_.rbegin(); it != C.names.cgNameScopes_.rend(); ++it) {
         auto f = it->find(auraName);
         if (f != it->end()) return f->second;
     }

@@ -16,13 +16,13 @@ void CodeGenerator::collectTParams(const TypeExpr& type, std::set<std::string>& 
     }
     if (auto* n = dynamic_cast<const NamedType*>(&type)) {
         // 🔴 批 6（B2）：该标注已被 Sema 回填 `EnumSemType` ⇒ **已知 enum 值类型**，与
-        //   本地 enum 同路径（本地 enum 由下方 L57 的 `registeredTypes_.contains(n->name)`
-        //   排除；导入 enum 不在 `registeredTypes_` 里，故必须在此显式排除）。
+        //   本地 enum 同路径（本地 enum 由下方 L57 的 `C.types.registeredTypes_.contains(n->name)`
+        //   排除；导入 enum 不在 `C.types.registeredTypes_` 里，故必须在此显式排除）。
         //   漏掉 ⇒ 标注被当**泛型形参**，产出虚假模板头
         //   （实测 `template<typename Color> … use(a::Color* c_raw);`）。
         //   v1 enum 无泛型实参 ⇒ 直接返回（不递归 typeArgs）。
         // 批 B（B1，2026-12-14）：除 enum 外，**Record / Interface** 也认 `inferredType`
-        //   —— 导入的 record/interface 不在本模块的 `registeredTypes_`/`interfaceNames_`
+        //   —— 导入的 record/interface 不在本模块的 `C.types.registeredTypes_`/`C.types.interfaceNames_`
         //   里（两者只收本模块），漏掉会把签名里的它们当泛型形参（实测伪
         //   `template<class Ifacy, class Rec>`）。`TypeResolver.cpp` 已把回填推广到这两类。
         //   真泛型 `GenericTypeRef` 走上面的早返回分支，不经过这里（无 inferredType）。
@@ -46,9 +46,9 @@ void CodeGenerator::collectTParams(const TypeExpr& type, std::set<std::string>& 
         //   需收集（根因 A 修复后 t3/t4 由根因 B 的 std::function 包装推导）；
         // - Pair<T,int>（已实例化 record）→ 其声明形参 A/B 不直接出现在 C++ 形参
         //   （Pair<T,int>*），收集 A/B 造成方法模板参数冗余 Runner<A,B,T>（t13）。
-        if (const auto aliasIt = typeAliasTemplateParams_.find(n->name); aliasIt != typeAliasTemplateParams_.end()) {
-            const auto rit = registeredTypes_.find(n->name);
-            if (const bool isRecord = rit != registeredTypes_.end() && rit->second; !isRecord && !argGen.empty()) {
+        if (const auto aliasIt = C.types.typeAliasTemplateParams_.find(n->name); aliasIt != C.types.typeAliasTemplateParams_.end()) {
+            const auto rit = C.types.registeredTypes_.find(n->name);
+            if (const bool isRecord = rit != C.types.registeredTypes_.end() && rit->second; !isRecord && !argGen.empty()) {
                 for (auto& tp : aliasIt->second) out.insert(tp);
             }
             return;
@@ -60,8 +60,8 @@ void CodeGenerator::collectTParams(const TypeExpr& type, std::set<std::string>& 
 
         // 无 typeArgs + 非已知类型名 → 是泛型参数（如 Pair<A,B> 中的 A/B）
         // feature-24 批 5（A6）：已知性统一走 `env_.isKnownTypeName`（self types +
-        //   visible imported types + 内置类型 + 内置接口），替代 registeredTypes_/
-        //   interfaceNames_/BuiltinRegistry 的手写组合；导入 record/interface 不再成为伪模板。
+        //   visible imported types + 内置类型 + 内置接口），替代 C.types.registeredTypes_/
+        //   C.types.interfaceNames_/BuiltinRegistry 的手写组合；导入 record/interface 不再成为伪模板。
         if (n->typeArgs.empty() && !env_.isKnownTypeName(n->name))
             out.insert(n->name);
         return;
@@ -118,9 +118,9 @@ std::vector<std::string> CodeGenerator::collectFunTParams(const FunDecl& decl) c
         } else if (auto* nt = dynamic_cast<const NamedType*>(decl.returnType.get())) {
             // 仅函数式类型别名（如 Pipeline<T> = fun(T)->T，非堆类型）跳过模板化
             // 堆类型（如 Tree<T>）保持模板参数
-            const auto it = registeredTypes_.find(nt->name);
-            if (typeAliasTemplateParams_.contains(nt->name)
-                && it != registeredTypes_.end() && !it->second)  // registered as non-heap
+            const auto it = C.types.registeredTypes_.find(nt->name);
+            if (C.types.typeAliasTemplateParams_.contains(nt->name)
+                && it != C.types.registeredTypes_.end() && !it->second)  // registered as non-heap
                 return {};
         }
         // bug-82：返回泛型函数类型时，若这些泛型名由形参的【函数类型】内部 <> 引入
@@ -149,7 +149,7 @@ bool CodeGenerator::isFuncAliasRet(const TypeExpr* retType) const {
     if (!nt) return false;
     // feature-24 批 5（B7）：函数式别名种类读 `TypeFact::aliasIsFunc`（本地/导入统一；
     //   别名限定名按 `ns.Name` 拼回再经 ModuleView 解析）。不再靠本地表
-    //   `registeredTypes_` + `typeAliasTemplateParams_` 的「非堆模板别名」组合。
+    //   `C.types.registeredTypes_` + `C.types.typeAliasTemplateParams_` 的「非堆模板别名」组合。
     std::string fullName = nt->name;
     if (!nt->namespacePrefix.empty()) {
         std::string prefix;
@@ -170,11 +170,11 @@ bool CodeGenerator::isFunctionTypedParam(const Param& p) const {
     // NamedType 非堆注册类型别名（Transform<T>/Transform = 函数式别名；含非模板别名
     // type Transform = fun(int)->int）：Sema 对形参类型标注的 inferredType 可能为空
     //（未走表达式推断），按别名注册表兜底。非堆注册类型仅函数/联合值别名——联合
-    // 形参不会作为 callee 直呼（Sema 拦截），注册无副作用（对照 fnCallbackParams_
-    // 的 NamedType 注册先例放开 typeAliasTemplateParams_ 限定，覆盖非模板别名）
+    // 形参不会作为 callee 直呼（Sema 拦截），注册无副作用（对照 C.syms.fnCallbackParams_
+    // 的 NamedType 注册先例放开 C.types.typeAliasTemplateParams_ 限定，覆盖非模板别名）
     if (auto* nt = dynamic_cast<const NamedType*>(pty)) {
-        const auto rit = registeredTypes_.find(nt->name);
-        if (rit != registeredTypes_.end() && !rit->second) return true;
+        const auto rit = C.types.registeredTypes_.find(nt->name);
+        if (rit != C.types.registeredTypes_.end() && !rit->second) return true;
     }
     return false;
 }

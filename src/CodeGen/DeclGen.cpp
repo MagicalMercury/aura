@@ -40,7 +40,7 @@ void CodeGenerator::genTypeDecl(std::ostream& h, std::ostream& cpp,
         genRecordStruct(h, cpp, decl.name, *rec, tparams);
         // 记录模板参数表（供后续 genLetStmt 等跳过模板类型的 canonicalName）
         if (!tparams.empty())
-            typeAliasTemplateParams_[decl.name] = tparams;
+            C.types.typeAliasTemplateParams_[decl.name] = tparams;
         return;
     }
 
@@ -60,7 +60,7 @@ void CodeGenerator::genTypeDecl(std::ostream& h, std::ostream& cpp,
 
     // 记录类型别名的模板参数（供后续 funSignature 生成 Name<T,U> 形式的返回类型）
     if (!tparams.empty())
-        typeAliasTemplateParams_[decl.name] = tparams;
+        C.types.typeAliasTemplateParams_[decl.name] = tparams;
 
     // 模板前缀
     if (!tparams.empty()) {
@@ -118,7 +118,7 @@ void CodeGenerator::genRecordStruct(std::ostream& h, std::ostream& cpp,
             anyFields.push_back(safeName(f.name));
         } else if (std::ranges::find(tparams, cppType) != tparams.end()) {
             // #54：未绑定泛型字段（val: T / val: <T>）→ mapType 产物为裸名（genRecordStruct
-            // 上下文 ifaceTypeMap_/defaultArgMaterializedTypes_ 为空，mapType 对泛型字段
+            // 上下文 C.types.ifaceTypeMap_/C.syms.defaultArgMaterializedTypes_ 为空，mapType 对泛型字段
             // 无论 NamedType 裸 T 还是 GenericTypeRef <T> 均返回裸名 T）。判定用
             // 「cppType ∈ tparams」而非 dynamic_cast<GenericTypeRef*>——TypeParser.cpp:29-39
             // 实证仅 `<T>` 语法产 GenericTypeRef，裸 T 是 NamedType，AST 判定恒 false。
@@ -132,9 +132,9 @@ void CodeGenerator::genRecordStruct(std::ostream& h, std::ostream& cpp,
     // feature-21 P8（B1）：登记声明体 + 字段投影（Aura 名 / GC 指针性）。
     //   isGcPointer 判据 = 与下方 ptrFields 同源（mapType 产物以 '*' 结尾）；
     //   接口视图（值类型含 self）**不算** GC 指针字段（is_gc_pointer=false，由 desc 子偏移管）。
-    //   ⚠️ 文档原在 genRecordStruct 内构造一次性 `MetaTypeRec`，实际落成 `recordFieldsOf_`
+    //   ⚠️ 文档原在 genRecordStruct 内构造一次性 `MetaTypeRec`，实际落成 `C.types.recordFieldsOf_`
     //      成员（与 change.md 1.7 的「为避免构造一次性 MetaTypeRec」注记一致）。
-    recordBodyOf_[name] = &body;
+    C.types.recordBodyOf_[name] = &body;
     {
         std::vector<FieldRec> fields;
         fields.reserve(body.fields.size());
@@ -146,10 +146,10 @@ void CodeGenerator::genRecordStruct(std::ostream& h, std::ostream& cpp,
             fr.isGcPointer = !ct.empty() && ct.back() == '*';
             fields.push_back(std::move(fr));
         }
-        recordFieldsOf_[name] = std::move(fields);
+        C.types.recordFieldsOf_[name] = std::move(fields);
     }
 
-    structFieldNames_[name] = fieldNames;
+    C.types.structFieldNames_[name] = fieldNames;
 
     emitPendingMethodDecls(h, name, fieldNames);   // 行为逐字等价（helper = 上面整段原样搬出）
 
@@ -167,14 +167,14 @@ void CodeGenerator::genRecordStruct(std::ostream& h, std::ostream& cpp,
 //   - 🔴 唯一新增（硬约束 (d)）：enum 壳接收者是**值语义** ⇒ 类内声明末尾追加 ` const`
 //     （否则在 `static const Color Red;` 上调方法生成 `Color::Red.hex()` ⇒
 //      "passing 'const Color' as 'this' argument discards qualifiers" ⇒ 坏 C++）。
-//     判据 = `enumTypes_`（窄守卫，仅 enum；**不得**用 isValueType，见 CodeGen.h 成员注释）。
+//     判据 = `C.types.enumTypes_`（窄守卫，仅 enum；**不得**用 isValueType，见 CodeGen.h 成员注释）。
 //   - `_fun` 改名对 enum 壳**不适用**（壳保留名冲突走生成期报错，见 DeclEnum.cpp 的
 //     checkShellMemberNameConflicts）——此处的 `fieldNames` 对壳恒为空集。
 // ============================================================
 void CodeGenerator::emitPendingMethodDecls(std::ostream& h, const std::string& recvName,
                                            const std::set<std::string>& fieldNames) {
-    const bool isEnumRecv = enumTypes_.contains(recvName);
-    for (auto& md : pendingMethods_) {
+    const bool isEnumRecv = C.types.enumTypes_.contains(recvName);
+    for (auto& md : C.types.pendingMethods_) {
         if (md.receiverType != recvName) continue;
         // 检测方法名与字段名冲突（C++ 不允许同名成员函数与成员变量）
         std::string cppMethodName = safeName(md.methodName);
@@ -327,7 +327,7 @@ void CodeGenerator::genInterfaceDecl(std::ostream& h,
             h << ") {\n";
             // bug-117（D1）：帧守卫在**函数体 `{` 之后**构造 ⇒ `_rf_<id>` 是方法体局部变量，
             //   接口视图 struct 不再含 RootFrame 成员（恢复可复制 + 布局回到 `{Fn..., self}`）。
-            FrameIdGuard _fg(*this, h);
+            FrameIdGuard _fg(C, h);
             // feature-12 批次 3（5.1）：接口默认方法 receiver 迁移。
             // 接口视图 this 是【栈上值类型】{fnPtr, self}，不能作 `T*` 指针槽
             //（闭包逃逸即悬垂）。故：
@@ -357,30 +357,30 @@ void CodeGenerator::genInterfaceDecl(std::ostream& h,
             ich.receiverName     = "self";
             ich.receiverCppType  = name;
             ich.methodThisHandle = "_self_root";
-            viewRootVarNames_.insert("self");
-            viewRootTypes_["self"] = name;
+            C.syms.viewRootVarNames_.insert("self");
+            C.syms.viewRootTypes_["self"] = name;
             // bug-84（B6）：接口默认方法体的「方法体氛围」补齐 —— 形参含 io 时置
-            // ioInScope_（与 genMethodDecl 的 DeclFun.cpp:684 同款）。此前该分支从不
+            // C.fn.ioInScope_（与 genMethodDecl 的 DeclFun.cpp:684 同款）。此前该分支从不
             // 设置 ⇒ 体内 spawn 报 "spawn requires an 'io' variable"（明明形参就有 io）。
             // 作用域仅覆盖本默认方法体：genBlock 之后立即复位。
             // feature-15 终态 A：无 Guard —— c 绑定 ich（栈上局部对象）。
             // feature-15 S1（S1-0 新发现）：接口默认方法形参的值类型身份登记
             for (const auto& p : m.params) registerParamTracking(p);
-            const bool savedIoInScope = ioInScope_;
+            const bool savedIoInScope = C.fn.ioInScope_;
             for (const auto& p : m.params)
-                if (p.name == "io") ioInScope_ = true;
+                if (p.name == "io") C.fn.ioInScope_ = true;
             // bug-184：接口默认方法体的 C++ 名作用域。
             //   ⚠️ 本入口**不经** genMethodDecl/genConstructor ⇒ 原先没有任何命名层，
             //      体内的 `let` 会登记到**全局层**且永久残留。H5 实测：`P.run` 的
             //      `let t = 1` 残留后，随后生成的 `f` 的 `let t` 被误判为冲突并改名
             //      `t_1`（产物漂移 md5 H5）。故此处显式开一层，形参（含 self）保留原名。
-            CgNameScopeGuard cgIfaceScope(*this);
+            CgNameScopeGuard cgIfaceScope(C);
             registerCgName("self");
             for (const auto& cgp : m.params) registerCgName(cgp.name);
             genBlock(h, *m.defaultBody, /*isCoroutine=*/ifaceCoro, c);
-            ioInScope_ = savedIoInScope;
-            viewRootVarNames_.erase("self");
-            viewRootTypes_.erase("self");
+            C.fn.ioInScope_ = savedIoInScope;
+            C.syms.viewRootVarNames_.erase("self");
+            C.syms.viewRootTypes_.erase("self");
             // 清理方法体生成残留的变量跟踪状态（与 genMethodDecl 末尾一致）
             clearVarTrackingState();
             h << "  }\n";
@@ -514,22 +514,22 @@ void CodeGenerator::genInterfaceDecl(std::ostream& h,
 // 接口视图结构体（genInterfaceDecl）在第三遍 A 生成，而用户 record struct 完整定义在
 // 第三遍 B 才输出——接口方法签名引用后置 record（如 interface Getter { get() -> Wrapper }
 // 且 Wrapper 声明在接口之后）时，视图结构体/闭包适配器的 `Wrapper*` 引用未声明类型 →
-// g++ 'Wrapper' was not declared。此处递归收集签名引用的用户堆 record（registeredTypes_
+// g++ 'Wrapper' was not declared。此处递归收集签名引用的用户堆 record（C.types.registeredTypes_
 // 命中且为堆；排除接口名/内置类型），输出 C++ 前向声明（指针引用只需前向声明）。
-// 泛型 record（Transform<T>）输出模板前向声明，参数列表取自 typeAliasTemplateParams_。
+// 泛型 record（Transform<T>）输出模板前向声明，参数列表取自 C.types.typeAliasTemplateParams_。
 void CodeGenerator::emitIfaceRecordForwardDecls(std::ostream& h,
                                                 const InterfaceDecl& decl) {
     std::set<std::string> emitted;
     auto emitFwd = [&](const TypeExpr* t, auto&& self) -> void {
         if (!t) return;
         if (auto* n = dynamic_cast<const NamedType*>(t)) {
-            // 用户堆 record 才需前向声明（registeredTypes_ true）；接口名/内置类型/
+            // 用户堆 record 才需前向声明（C.types.registeredTypes_ true）；接口名/内置类型/
             // 非 record 别名（isHeap false）跳过；跨模块（命名空间限定）暂不处理
-            auto rt = registeredTypes_.find(n->name);
-            if (n->namespacePrefix.empty() && rt != registeredTypes_.end() && rt->second
-                && !interfaceNames_.contains(n->name) && emitted.insert(n->name).second) {
-                auto tp = typeAliasTemplateParams_.find(n->name);
-                if (tp != typeAliasTemplateParams_.end() && !tp->second.empty()) {
+            auto rt = C.types.registeredTypes_.find(n->name);
+            if (n->namespacePrefix.empty() && rt != C.types.registeredTypes_.end() && rt->second
+                && !C.types.interfaceNames_.contains(n->name) && emitted.insert(n->name).second) {
+                auto tp = C.types.typeAliasTemplateParams_.find(n->name);
+                if (tp != C.types.typeAliasTemplateParams_.end() && !tp->second.empty()) {
                     h << "template<";
                     for (size_t i = 0; i < tp->second.size(); ++i) {
                         if (i > 0) h << ", ";
@@ -599,13 +599,13 @@ void CodeGenerator::emitIfaceAdapterRefTrait(
     //   在生成 SemType 版时 `iface.name` 是源码限定名 `lib.Shape`）→ trait 名/集合/回退
     //   比较都按裸名；未限定 bound 恒等（产物不变）。
     const std::string ifaceBare = adapterRefIfaceBare(ifaceName);
-    // 🔴 按需发射（见 `CodeGen.h` 的 `adapterRefNeededIfaces_`）：程序里没有泛型 `where`
+    // 🔴 按需发射（见 `CodeGen.h` 的 `C.types.adapterRefNeededIfaces_`）：程序里没有泛型 `where`
     //    引用该接口 ⇒ 一行都不发 ⇒ 既有产物逐字不变（md5 红线）。
-    if (!adapterRefNeededIfaces_.contains(ifaceBare)) return;
+    if (!C.types.adapterRefNeededIfaces_.contains(ifaceBare)) return;
     const std::string traitName = ifaceBare + "AdapterRef";
     // 🔴 主模板**每个接口只发一次**（同一接口可有多个 record 实现 ⇒ 多个特化、一个主模板）。
     //    集合同时是调用点的回退门槛（未发过的接口 ⇒ 泛型体内仍按成员调用）。
-    if (adapterRefIfaceEmitted_.insert(ifaceBare).second)
+    if (C.types.adapterRefIfaceEmitted_.insert(ifaceBare).second)
         h << "template<class R> struct " << traitName << ";\n";
     h << "template<> struct " << traitName << "<" << recCpp << "*> {\n";
     h << "  using type = " << adapterName << ";\n";
@@ -638,7 +638,7 @@ bool CodeGenerator::ifaceMethodHasAdapterImpl(const std::string& ifaceName,
     // ① 本模块 AST 接口（含 BuiltinRegistry 的 auraiInterfaces）。
     //    跳过判据与 `genIfaceAdapter` 的 `for (auto& m : iface.methods)` 循环**逐字同源**
     //    （DeclGen.cpp 的 `m.defaultBody || CppBridge || ifaceMethodHasFreeGeneric`）。
-    for (const auto* i : allIfaces_) {
+    for (const auto* i : C.types.allIfaces_) {
         if (!i || i->name != ifaceBare) continue;
         for (const auto& m : i->methods) {
             if (m.name != method) continue;
@@ -652,7 +652,7 @@ bool CodeGenerator::ifaceMethodHasAdapterImpl(const std::string& ifaceName,
     // ② 导入接口（`genIfaceAdapterFromSemType` 的产物面）：跳过判据同源（hasDefault / hasCppImpl）。
     //   feature-24 批 4：查导入 summary 的 Interface TypeFact + MethodFact（替代旧
     //   `exports->types` 的 InterfaceSemType 条目）。
-    for (const auto& imp : imports_) {
+    for (const auto& imp : C.mod.imports_) {
         if (imp.isBuiltin) continue;
         const meta::TypeFact* tf = env_.exportedTypeFromPath(imp.path, ifaceBare);
         if (!tf) continue;
@@ -677,7 +677,7 @@ void CodeGenerator::collectAdapterRefNeeded(const Decl& decl) {
     // feature-24 批 3.5（裁定 ①）：限定 bound（`T impl lib.Shape`）归一为裸名入库。
     std::function<void(const Bound&)> walk = [&](const Bound& b) {
         if (b.kind == Bound::Kind::Impl) {
-            adapterRefNeededIfaces_.insert(adapterRefIfaceBare(b.name));
+            C.types.adapterRefNeededIfaces_.insert(adapterRefIfaceBare(b.name));
             return;
         }
         if (b.kind == Bound::Kind::Pack)
@@ -758,7 +758,7 @@ void CodeGenerator::genIfaceAdapter(std::ostream& h,
     // 使容器/复合类型内嵌 T（Optional<T> / [T] / Iterator<T> / Transform<T> / Box2<T>）
     // 在 getFn 签名中递归实例化（对应 Sema 侧 substitute 在 TypeExpr 层的实现）。
     // 仅本函数作用域内有效（退出前恢复），不影响其余 CodeGen 对 T 的原样输出。
-    auto savedTypeMap = std::exchange(ifaceTypeMap_, tmap);
+    auto savedTypeMap = std::exchange(C.types.ifaceTypeMap_, tmap);
     // 内置 Iterator：适配器 GC 化（单继承 GcObject），owner 裸指针经 desc 扫描；
     // 视图 {nextFn, self} 分派到 `nextImpl(__owner)`（self 恒为适配器对象起始）
     // bug-171（2026-12-13）：本分支是 Iterator 的**特判**（不走 `iface.methods` 循环），
@@ -792,7 +792,7 @@ void CodeGenerator::genIfaceAdapter(std::ostream& h,
         h << "};\n\n";
         // A2（bug 5.1）：泛型 `where { T impl Iterator<...> }` 体内 `x.next()` 的延迟解析面。
         emitIfaceAdapterRefTrait(h, iface.name, recCpp, adapterName, {"next"});
-        ifaceTypeMap_ = std::move(savedTypeMap);
+        C.types.ifaceTypeMap_ = std::move(savedTypeMap);
         return;
     }
     // 非 Iterator 接口：适配器 GC 化（单继承 GcObject），owner 裸指针经 desc 扫描；
@@ -849,7 +849,7 @@ void CodeGenerator::genIfaceAdapter(std::ostream& h,
     h << "};\n\n";
     // A2（bug 5.1）：泛型 where 体内的适配器延迟解析面（方法面 = 上面实际发过 Impl 的那批）
     emitIfaceAdapterRefTrait(h, iface.name, recCpp, adapterName, refImplMethods);
-    ifaceTypeMap_ = std::move(savedTypeMap);
+    C.types.ifaceTypeMap_ = std::move(savedTypeMap);
 }
 
 // ============================================================
@@ -857,19 +857,19 @@ void CodeGenerator::genIfaceAdapter(std::ostream& h,
 //
 // 场景：本模块 `type Circ = { r: int }` + `fun (self Circ impl Shape) area()`，`Shape` 来自
 //   import。`interfaceImplementations_` 已登记（本地 impl），调用点发射
-//   `gcConstruct<CircShape>(&CircShape::desc(), _ar)`，但 `allIfaces_` 只装本模块 AST 接口
+//   `gcConstruct<CircShape>(&CircShape::desc(), _ar)`，但 `C.types.allIfaces_` 只装本模块 AST 接口
 //   + 内置接口 ⇒ 适配器从未生成 ⇒ g++ `'CircShape' was not declared in this scope`。
 //
 // 产物模板与 `genIfaceAdapter`（AST 版）**逐段同构**，差别只有两处来源：
 //   · 基类型（视图类型）：`mapSemType(InterfaceSemType)`（已含 `aura_mod_x::` 前缀与泛型实参）
 //   · 方法签名：`mapSemType(SemType)` + 裸泛型词替换（AST 版走 `mapIfaceType(TypeExpr)`）
-// 这也是为什么 170 必须**另开入口**而不能塞进 `allIfaces_`：导入接口在本单元没有 AST。
+// 这也是为什么 170 必须**另开入口**而不能塞进 `C.types.allIfaces_`：导入接口在本单元没有 AST。
 // ============================================================
 void CodeGenerator::genIfaceAdapterFromSemType(
         std::ostream& h, const std::string& recordName,
         const InterfaceSemType& iface,
         const std::vector<std::string>& ifaceTypeParams) {
-    // 内置接口（Iterator/Stringer/Comparable）在 `allIfaces_` 里已由 AST 版覆盖
+    // 内置接口（Iterator/Stringer/Comparable）在 `C.types.allIfaces_` 里已由 AST 版覆盖
     // （BuiltinRegistry::auraiInterfaces 装填）⇒ 本入口不重复处理。
     if (iface.name == "Iterator" || iface.name == "Stringer" || iface.name == "Comparable")
         return;

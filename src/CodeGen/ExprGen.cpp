@@ -112,8 +112,8 @@ bool CodeGenerator::isHeapSemType(const SemType* type,
 // feature-20 批 8（bug-108）isEnumValueSemType — enum（值语义壳）判定
 // ------------------------------------------------------------
 // 判据同源（**唯一**入口；调用点不得另造判据）：
-//   · 认的就是 `enumTypes_` 装填的那个对象类型 `EnumSemType`（CodeGen.cpp 第一遍
-//     `enumTypes_[t->name] = enumTypeOf(*t)`；批 6 的导入 enum 同款装填）⇒ 与批 3
+//   · 认的就是 `C.types.enumTypes_` 装填的那个对象类型 `EnumSemType`（CodeGen.cpp 第一遍
+//     `C.types.enumTypes_[t->name] = enumTypeOf(*t)`；批 6 的导入 enum 同款装填）⇒ 与批 3
 //     落地的值语义链**同一 hop**，非新判据；
 //   · 结论与 `isHeapSemType`（上方 L64）的**显式 enum 分支**（`EnumSemType ⇒ false`
 //     = 非堆 = 值类型）逐字一致；
@@ -179,11 +179,11 @@ bool CodeGenerator::funcTypeHasOwnUnboundGeneric(const FuncSemType* f,
                     for (auto& tp : *tParams)
                         if (tp == g->name) return false;
                 }
-                // feature-06：M3 调用点已物化的默认参数闭包泛型名（defaultArgMaterializedTypes_）
+                // feature-06：M3 调用点已物化的默认参数闭包泛型名（C.syms.defaultArgMaterializedTypes_）
                 // ——调用点补默认闭包实参时 T 已按实参推导为具体类型（mapType 直出
                 // int32_t），闭包按具体签名走 CallableObj 新路径（IIFE），不算"自有未
                 // 绑定泛型"（否则走旧路径裸 lambda → 无法向 CallableObj 形参推导，坏 C++）
-                if (defaultArgMaterializedTypes_.contains(g->name)) return false;
+                if (C.syms.defaultArgMaterializedTypes_.contains(g->name)) return false;
                 return true;
             }
             return false;   // 已物化（resolvedName 非空）——内部泛型词属 C++ 文本
@@ -323,7 +323,7 @@ std::string CodeGenerator::genExpr(const ASTNode& expr, bool isCoroutine,
                 //    （g++: "co_await cannot be used in a function with a deduced
                 //    return type"）。消费点直接返回 "co_await a" 会落进那个 IIFE。
                 //    → 用项目既有的 hoist 机制（genGcRootedArgs 的 outer 前缀同款，
-                //      CodeGen.h 的 hoistPrefixPending_ / flushHoistPrefix）把
+                //      CodeGen.h 的 C.out.hoistPrefixPending_ / flushHoistPrefix）把
                 //      `auto _awN = (co_await t);` 提升为语句，表达式位置只留变量名。
                 //
                 // ⚠️ 命名解析走 resolveFutureVar（源头变量名）而非原始名——别名形态
@@ -333,9 +333,9 @@ std::string CodeGenerator::genExpr(const ASTNode& expr, bool isCoroutine,
                 // 批 F（bug-203）：消费即注销块尾驱动（源头名）——否则「使用点 catch 住、
                 //   块尾再 co_await」会把同一次失败再抛一次，且第二次绕过使用点 try。
                 unregisterFutureForDrive(src);
-                std::string avName = "_aw" + std::to_string(awaitHoistCounter_++) + "_"
+                std::string avName = "_aw" + std::to_string(C.fn.awaitHoistCounter_++) + "_"
                                    + safeName(src);
-                hoistPrefixPending_ += "auto " + avName + " = (co_await "
+                C.out.hoistPrefixPending_ += "auto " + avName + " = (co_await "
                                      + safeName(src) + ");\n";
                 return avName;
             }
@@ -425,7 +425,7 @@ std::string CodeGenerator::genNoneLiteral() {
 // genIdentifier 的 receiver 分支只负责产出取值表达式，成员访问运算符由调用方
 // （genMethodCall / genFieldAccess）按本判定选择。
 bool CodeGenerator::receiverMapsToViewValue(const FunctionGenContext& c) const {
-    if (!currentClosureThisHandle_.empty()) return false;   // 闭包句柄 → 指针形态
+    if (!C.syms.currentClosureThisHandle_.empty()) return false;   // 闭包句柄 → 指针形态
     if (c.receiverName.empty()) return false;
     return isIfaceViewTypeName(c.receiverCppType);
 }
@@ -435,14 +435,14 @@ std::string CodeGenerator::genIdentifier(const Identifier& e, FunctionGenContext
     if (!c.receiverName.empty() && e.name == c.receiverName) {
         // feature-06（阶段 B）：CallableObj 闭包体内 receiver 映射——先查捕获槽
         // 映射（cap_recv 槽承载句柄，取槽值即最新地址），再落入旧句柄机制。
-        if (!currentClosureCaptures_.empty()) {
-            auto ccit = currentClosureCaptures_.find(safeName(e.name));
-            if (ccit != currentClosureCaptures_.end()) return ccit->second;
+        if (!C.syms.currentClosureCaptures_.empty()) {
+            auto ccit = C.syms.currentClosureCaptures_.find(safeName(e.name));
+            if (ccit != C.syms.currentClosureCaptures_.end()) return ccit->second;
         }
         // bug-24：闭包体引用 receiver → 经闭包句柄 "_this_root.get()" 解引用
         //（#56 统一后协程/非协程闭包均句柄捕获，此分支恒先于方法体分支）
-        if (!currentClosureThisHandle_.empty())
-            return currentClosureThisHandle_ + ".get()";
+        if (!C.syms.currentClosureThisHandle_.empty())
+            return C.syms.currentClosureThisHandle_ + ".get()";
         // #56：方法体直引 self → 入口句柄 "_this.get()"（GC 后取最新地址）。
         // feature-12 批次 3（5.1）：接口默认方法现也设 ctx().methodThisHandle
         //（"_self_root"），取值为视图值（视图恒定 {fnPtr, self}；self 由 ViewRoot
@@ -464,23 +464,23 @@ std::string CodeGenerator::genIdentifier(const Identifier& e, FunctionGenContext
     const std::string cppName = resolveCgName(e.name);
 
     // feature-06（阶段 B）：CallableObj 闭包体内捕获名映射——body 内经
-    // currentClosureCaptures_ 将捕获变量引用改为槽位访问（"__c->cap_x"）。
+    // C.syms.currentClosureCaptures_ 将捕获变量引用改为槽位访问（"__c->cap_x"）。
     // 在 receiver/句柄映射之后、gcRoot/ViewRoot 之前判定：新路径闭包体内捕获
     // 变量一律由槽承载（槽即 GC 追踪对象，无需再经 .get() 解引用）。
-    if (!currentClosureCaptures_.empty()) {
-        auto ccit = currentClosureCaptures_.find(name);
-        if (ccit != currentClosureCaptures_.end()) return ccit->second;
+    if (!C.syms.currentClosureCaptures_.empty()) {
+        auto ccit = C.syms.currentClosureCaptures_.find(name);
+        if (ccit != C.syms.currentClosureCaptures_.end()) return ccit->second;
     }
 
     // 已注册为 GC 根（类型表命中）的变量 → 生成 .get() 解引用
-    // feature-15 S9-C3：判据统一到 `gcRootTypes_`（原独立名字集已删，登记范围逐点一致）
-    if (gcRootTypes_.count(cppName) > 0) {
+    // feature-15 S9-C3：判据统一到 `C.syms.gcRootTypes_`（原独立名字集已删，登记范围逐点一致）
+    if (C.syms.gcRootTypes_.count(cppName) > 0) {
         return cppName + ".get()";
     }
 
     // ViewRoot 包裹的视图变量（接口视图/迭代器视图）→ .get() 重建视图
     // （GC compact 后 self 由 ViewRoot 内 GcRootHandle 更新为新地址）
-    if (viewRootVarNames_.contains(cppName)) {
+    if (C.syms.viewRootVarNames_.contains(cppName)) {
         return cppName + ".get()";
     }
 
@@ -503,8 +503,8 @@ std::string CodeGenerator::genIdentifier(const Identifier& e, FunctionGenContext
 std::string CodeGenerator::receiverThisSourceExpr(const FunctionGenContext& c) const {
     // 闭包体/spawn 体上下文：裸 this 不可见（lambda 只 init-capture 句柄），
     // 取外层闭包/物化句柄的最新地址作为内层句柄的源值
-    if (!currentClosureThisHandle_.empty())
-        return currentClosureThisHandle_ + ".get()";
+    if (!C.syms.currentClosureThisHandle_.empty())
+        return C.syms.currentClosureThisHandle_ + ".get()";
     // 方法体直引：裸 this 可能已因方法体内前置 GC compact 悬垂（#56 主修复动机），
     // 取方法入口句柄（GC 会更新其内部值）为源——顺带消除「spawn/闭包定义前已 GC」
     // 的捕获悬垂隐患
@@ -602,12 +602,12 @@ std::string CodeGenerator::genListExpr(const ListExpr& e, bool isCoroutine, Func
         // 提取列表元素类型（ctx().ret.cppType 形如 "aura_rt::Array<X>*" → X），生成
         // aura_rt::Array<X>::make(0)。修复泛型方法体 `return []` 被 ctx().tParams[0]
         // 兜底生成 Array<T>::make(0)（与返回类型 Array<Transform<T>>* 不匹配）的坏 C++。
-        // 仅 return 上下文生效（inReturnValueCtx_，genReturnStmt RAII 置位）：非 return 场景
+        // 仅 return 上下文生效（C.fn.inReturnValueCtx_，genReturnStmt RAII 置位）：非 return 场景
         // （无标注 let/实参/字段初始化）不得用返回类型替换现状 ctx().tParams 兜底，
         // 否则破坏 A==U 取巧通过的现状用例（repro_aeqU 守回归）。X 非空且不含 "auto" 才用
         // （auto 返回/协程 task 兜底/多态闭包签名被守卫拒绝，回退 ctx().tParams[0]）。
         // 提取 = 首 '<' 后 / 末 '>' 前（仿 StmtLet.cpp 空列表修复，任意嵌套深度成立）。
-        if (inReturnValueCtx_ && c.ret.cppType.find("aura_rt::Array<") == 0) {
+        if (C.fn.inReturnValueCtx_ && c.ret.cppType.find("aura_rt::Array<") == 0) {
             const std::string& retCpp = c.ret.cppType;
             size_t rs = retCpp.find('<');
             if (size_t re = retCpp.rfind('>'); rs != std::string::npos && re != std::string::npos && re > rs) {
@@ -795,7 +795,7 @@ std::string CodeGenerator::genListExpr(const ListExpr& e, bool isCoroutine, Func
     }
 
     // 生成唯一的列表临时变量名
-    int idx = listCounter_++;
+    int idx = C.fn.listCounter_++;
     std::string var = "_list_" + std::to_string(idx);
 
     // IIFE：将多行语句包装为单个表达式
@@ -812,7 +812,7 @@ std::string CodeGenerator::genListExpr(const ListExpr& e, bool isCoroutine, Func
     const bool g2 = true;   // S9-C7: 旧轨已删，G2 恒生效
     const std::string listHandle = g2 ? std::string("_raw") : (var + ".get()");
     if (g2)
-        oss << "    _rf_" << currentFrameId_ << ".add((aura_rt::GcObject**)&_raw);\n";
+        oss << "    _rf_" << C.fn.currentFrameId_ << ".add((aura_rt::GcObject**)&_raw);\n";
     else
         oss << "    aura_rt::GcRootHandle<decltype(_raw)> " << var << "(_raw, aura_rt::GcRootScope::ThreadLocal);\n";
     // 每个元素：预求值并用 GcRootHandle 保护（防止 append 内部 alloc 触发 GC 回收临时值）
@@ -843,7 +843,7 @@ std::string CodeGenerator::genListExpr(const ListExpr& e, bool isCoroutine, Func
             //   生成期展开 ⇒ 直线代码，运行期每元素只 add 一次）。旧轨逐字保留句柄。
             const std::string eh = "_eh" + std::to_string(idx) + "_" + std::to_string(i);
             (void)eh;   // S9-C7: 旧轨分支已删，名字保留以维持既有编号
-            oss << "    _rf_" << currentFrameId_ << ".add((aura_rt::GcObject**)&" << vi << ");\n";
+            oss << "    _rf_" << C.fn.currentFrameId_ << ".add((aura_rt::GcObject**)&" << vi << ");\n";
             oss << "    " << listHandle << "->append(" << vi << ");\n";
         } else if (deferred) {
             std::string hi = "_eh" + std::to_string(idx) + "_" + std::to_string(i);
@@ -851,7 +851,7 @@ std::string CodeGenerator::genListExpr(const ListExpr& e, bool isCoroutine, Func
             oss << "    if constexpr (std::is_convertible_v<decltype(" << vi << "), aura_rt::GcObject*>) {\n";
             // feature-15 S7-B4（G2 点 #11）：保护分支内的根化改走帧槽；`else` 分支不登记
             //   （与旧轨一致，消除 GcRootHandle<int> 假根）。S9-C7：旧轨分支已删除。
-            oss << "        _rf_" << currentFrameId_ << ".add((aura_rt::GcObject**)&" << vi << ");\n";
+            oss << "        _rf_" << C.fn.currentFrameId_ << ".add((aura_rt::GcObject**)&" << vi << ");\n";
             oss << "        " << listHandle << "->append(" << vi << ");\n";
             oss << "    } else {\n";
             oss << "        " << listHandle << "->append(" << vi << ");\n";
@@ -900,10 +900,10 @@ std::string CodeGenerator::genRecordExpr(const RecordExpr& e, bool isCoroutine, 
     //   `aura_mod_ct_lib::Pt* p_raw = gc_alloc<aura_mod_ct_lib::Pt>(…)`（bug-158 修过）。
     // 修法：本函数的类型名同样过 `recordCppName`（**单源**，不另写未限定路径）。
     //   `recordCppName` 对「canonicalName 已含 `::`」（别名 import 的 `lib::Pt`）原样返回，
-    //   对本模块 record（`registeredTypes_` 命中）也原样返回 ⇒ 既有产物逐字节不变。
+    //   对本模块 record（`C.types.registeredTypes_` 命中）也原样返回 ⇒ 既有产物逐字节不变。
     // ============================================================
     if (std::string recType = env_.recordClassName(getCanonical()); !recType.empty()) {
-        int idx = recordAllocCounter_++;
+        int idx = C.fn.recordAllocCounter_++;
         std::string var = "_rec_" + std::to_string(idx);
         std::ostringstream oss;
         oss << "[&]() -> " << recType << "* {\n";
@@ -916,7 +916,7 @@ std::string CodeGenerator::genRecordExpr(const RecordExpr& e, bool isCoroutine, 
         const bool g2 = true;   // S9-C7: 旧轨已删，G2 恒生效
         const std::string recHandle = g2 ? std::string("_raw") : (var + ".get()");
         if (g2)
-            oss << "    _rf_" << currentFrameId_ << ".add((aura_rt::GcObject**)&_raw);\n";
+            oss << "    _rf_" << C.fn.currentFrameId_ << ".add((aura_rt::GcObject**)&_raw);\n";
         else
             oss << "    aura_rt::GcRootHandle<decltype(_raw)> " << var << "(_raw, aura_rt::GcRootScope::ThreadLocal);\n";
         for (auto& f : e.fields) {
@@ -934,7 +934,7 @@ std::string CodeGenerator::genRecordExpr(const RecordExpr& e, bool isCoroutine, 
                 //   运行期每字段只 add 一次；IIFE 退出统一 truncate）。旧轨逐字保留句柄。
                 const std::string fvN = "_fv_" + safeName(f.name);
                 if (g2) {
-                    oss << "    _rf_" << currentFrameId_ << ".add((aura_rt::GcObject**)&" << fvN << ");\n";
+                    oss << "    _rf_" << C.fn.currentFrameId_ << ".add((aura_rt::GcObject**)&" << fvN << ");\n";
                     oss << "    " << recHandle << "->" << safeName(f.name) << " = " << fvN << ";\n";
                 } else {
                     oss << "    aura_rt::GcRootHandle<decltype(_fv_" << safeName(f.name)
@@ -951,7 +951,7 @@ std::string CodeGenerator::genRecordExpr(const RecordExpr& e, bool isCoroutine, 
                 // feature-15 S7-B4（G2 点 #14）：保护分支内改走帧槽；`else` 分支不登记
                 //   （与旧轨一致，消除 GcRootHandle<int> 假根）。旧轨逐字保留句柄。
                 if (g2) {
-                    oss << "        _rf_" << currentFrameId_ << ".add((aura_rt::GcObject**)&" << fv << ");\n";
+                    oss << "        _rf_" << C.fn.currentFrameId_ << ".add((aura_rt::GcObject**)&" << fv << ");\n";
                     oss << "        " << recHandle << "->" << safeName(f.name) << " = " << fv << ";\n";
                 } else {
                     oss << "        aura_rt::GcRootHandle<decltype(" << fv << ")> " << fh
@@ -1223,7 +1223,7 @@ std::string CodeGenerator::genAnyElemListExpr(const ListExpr& e, bool isCoroutin
         }
         boxes.push_back(genAnyBoxing(*inner, v, c));
     }
-    const int idx = listCounter_++;
+    const int idx = C.fn.listCounter_++;
     const std::string var = "_alist_" + std::to_string(idx);
     std::ostringstream oss;
     oss << "[&]() -> aura_rt::Array<aura_rt::reflect::Any>* {\n";
@@ -1235,7 +1235,7 @@ std::string CodeGenerator::genAnyElemListExpr(const ListExpr& e, bool isCoroutin
     const bool g2 = true;   // S9-C7: 旧轨已删，G2 恒生效
     const std::string anyListHandle = g2 ? std::string("_raw") : (var + ".get()");
     if (g2)
-        oss << "    _rf_" << currentFrameId_ << ".add((aura_rt::GcObject**)&_raw);\n";
+        oss << "    _rf_" << C.fn.currentFrameId_ << ".add((aura_rt::GcObject**)&_raw);\n";
     else
         oss << "    aura_rt::GcRootHandle<decltype(_raw)> " << var
             << "(_raw, aura_rt::GcRootScope::ThreadLocal);\n";
@@ -1247,7 +1247,7 @@ std::string CodeGenerator::genAnyElemListExpr(const ListExpr& e, bool isCoroutin
         // feature-15 S7-B4（G2 点 #16）：根化改走帧槽（槽指向 `vi.v.p`；无独立消费点，
         //   与 S7-B2 #20 同款纯 RAII 根）。旧轨逐字保留句柄。
         if (g2)
-            oss << "    _rf_" << currentFrameId_ << ".add((aura_rt::GcObject**)&" << vi << ".v.p);\n";
+            oss << "    _rf_" << C.fn.currentFrameId_ << ".add((aura_rt::GcObject**)&" << vi << ".v.p);\n";
         else
             oss << "    aura_rt::GcRootHandle<aura_rt::GcObject*> _aer" << idx << "_" << i
                 << "(" << vi << ".v.p);\n";
@@ -1280,7 +1280,7 @@ std::string CodeGenerator::genAnyListConvertExpr(const SemType* srcElem,
                                                  const std::string& srcExpr,
                                                  FunctionGenContext& c) {
     if (!srcElem || srcExpr.empty()) return "";
-    const int idx = listCounter_++;
+    const int idx = C.fn.listCounter_++;
     const std::string src = "_asrc_" + std::to_string(idx);
     const std::string dst = "_adst_" + std::to_string(idx);
     const std::string iv  = "_ai" + std::to_string(idx);
@@ -1335,9 +1335,9 @@ void CodeGenerator::registerAnyPackingSite(const SemType& t) {
     if (n.empty() || n == "Any" || n == "void") return;
     if (needsContainerRow(t)) {
         bool dup = false;
-        for (const SemType* s : anyPackingSites_)
+        for (const SemType* s : C.mod.anyPackingSites_)
             if (s && anyTypeNameOf(*s) == n) { dup = true; break; }
-        if (!dup) anyPackingSites_.push_back(&t);   // 生命周期：AST / AnySemType::inner 持有，长存
+        if (!dup) C.mod.anyPackingSites_.push_back(&t);   // 生命周期：AST / AnySemType::inner 持有，长存
     }
     if (auto* l = dynamic_cast<const ListSemType*>(&t)) {
         if (l->elementType) registerAnyPackingSite(*l->elementType);
@@ -1367,9 +1367,9 @@ uint32_t CodeGenerator::containerKindOf(const SemType& t) {
 }
 
 std::string CodeGenerator::qualAuraNameOf(const std::string& name) const {
-    if (sourceFile_.empty()) return name;
+    if (C.mod.sourceFile_.empty()) return name;
     std::error_code ec;
-    const auto stem = std::filesystem::path(sourceFile_).stem().string();
+    const auto stem = std::filesystem::path(C.mod.sourceFile_).stem().string();
     (void)ec;
     return stem.empty() ? name : (stem + "." + name);
 }
@@ -1420,8 +1420,8 @@ void CodeGenerator::fillInstanceFields(const SemType& t, MetaTypeRec& rec) {
 }
 
 void CodeGenerator::collectContainerTypes_() {
-    if (!metaCollector_) return;
-    for (const SemType* s : anyPackingSites_) {
+    if (!C.mod.metaCollector_) return;
+    for (const SemType* s : C.mod.anyPackingSites_) {
         if (!s) continue;
         const std::string name = anyTypeNameOf(*s);
         if (name.empty() || name == "void" || name == "T") continue;   // 未绑定泛型不产生行（P1-3）
@@ -1439,7 +1439,7 @@ void CodeGenerator::collectContainerTypes_() {
             if (!rs->isTuple && rs->canonicalName.find('<') != std::string::npos)
                 fillInstanceFields(*s, rec);
         }
-        metaCollector_->collectContainerType(std::move(rec));
+        C.mod.metaCollector_->collectContainerType(std::move(rec));
     }
 }
 

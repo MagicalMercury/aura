@@ -10,7 +10,7 @@ namespace Aura {
 //
 // bug-78：闭包体「是否含挂起点」判定（genFunExpr 的 closureIsCoro 用）。
 // 复用 CoroScanner（与具名函数/方法同源判据），并注入闭包侧信号集：
-//   - closureTaskVars_ / coroClosureNames_：调用其它协程闭包（co_await d(...)）
+//   - C.syms.closureTaskVars_ / C.syms.coroClosureNames_：调用其它协程闭包（co_await d(...)）
 //   - channel send/receive、io.async 方法：纯挂起表达式（体内无 io.xxx 语句）
 //   - 嵌套 FunExpr 穿透：外层闭包体内定义的协程闭包，其挂起点传播至外层
 //     （CoroScanner::visit(FunExpr) 已递归扫描闭包体）
@@ -35,8 +35,8 @@ bool CodeGenerator::closureBodyIsCoro(const BlockStmt& body) const {
             return !en->name.empty() && env_.isCoroutineMethod(en->name, m);
         return false;
     };
-    meta::CoroScanner scanner(std::move(lk), ioSync_, /*skipClosureBody=*/false,
-                              &closureTaskVars_, &coroClosureNames_);
+    meta::CoroScanner scanner(std::move(lk), C.mod.ioSync_, /*skipClosureBody=*/false,
+                              &C.syms.closureTaskVars_, &C.syms.coroClosureNames_);
     return scanner.scan(body);
 }
 

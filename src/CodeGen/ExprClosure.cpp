@@ -8,7 +8,7 @@
 namespace Aura {
 
 // 回调包装辅助：SemType 是否"完全具体"（可安全映射为 C++ 类型，无未解析泛型/错误）。
-// 泛型函数调用点（fnCallbackParams_ 仅对模板函数注册）的 ftStr 形如 std::function<T(T)>，
+// 泛型函数调用点（C.syms.fnCallbackParams_ 仅对模板函数注册）的 ftStr 形如 std::function<T(T)>，
 // 含未绑定泛型变量，在非泛型调用点无 T 作用域 → 生成代码编译失败；
 // 实参推断的 FuncSemType（双向推断已将 T 代换为具体类型）可给出 std::function<int(int)>。
 bool CodeGenerator::semTypeIsConcrete(const SemType* t) {
@@ -81,7 +81,7 @@ std::string CodeGenerator::genGcRootedArgs(
     // 但协程是懒启动（initial_suspend=suspend_always），恢复执行时引用已析构的临时对象 → 悬垂。
     // 因此非堆参数必须在 IIFE 外声明（auto 值拷贝），生命周期跨越 co_await。
     // 堆参数仍留在 IIFE 内（配 GcRootHandle，GC compact 后自动更新指针）。
-    int hid = argHandleCounter_++;
+    int hid = C.fn.argHandleCounter_++;
     std::ostringstream outer;  // 协程调用时，非堆参数声明到 IIFE 外
     std::ostringstream inner;  // IIFE 内：堆参数 + 非协程非堆参数
     inner << "[&]() -> auto {\n";
@@ -89,7 +89,7 @@ std::string CodeGenerator::genGcRootedArgs(
     //   本 IIFE 体内含 #1/#2/#4 三个 G2 点（`_h{hid}_{i}`，含 if constexpr 延迟分支）。
     inner << iifeScopeGuardStmt("    ");
     // feature-15 S7-B2（G2 B 类点 #1）：outer 堆实参（`argIsAwait` 分支）的根化改走帧槽。
-    //   该 `_h{hid}_{i}` 声明写进 `outer` 缓冲，经 hoistPrefixPending_ 落到**所在语句之前**
+    //   该 `_h{hid}_{i}` 声明写进 `outer` 缓冲，经 C.out.hoistPrefixPending_ 落到**所在语句之前**
     //   （语句级）⇒ 与 #17 同款可切；`buildCall` 的消费点按 `outerFrameSlot[i]` 分流
     //   （新 = 裸名 `_a{hid}_{i}`，旧 = `_h{hid}_{i}.get()`）。旧轨 g2=false ⇒ 逐字不变。
     const bool g2 = true;   // S9-C7: 旧轨已删，G2 恒生效
@@ -108,7 +108,7 @@ std::string CodeGenerator::genGcRootedArgs(
                 outer << "auto " << vi << " = (" << argExpr << ");\n";
                 if (g2) {
                     // #1 新分支：值拷贝仍是裸变量，改登记帧槽（不声明 `_h{hid}_{i}`）
-                    outer << "_rf_" << currentFrameId_
+                    outer << "_rf_" << C.fn.currentFrameId_
                           << ".add((aura_rt::GcObject**)&" << vi << ");\n";
                     outerFrameSlot[i] = true;
                 } else {
@@ -123,7 +123,7 @@ std::string CodeGenerator::genGcRootedArgs(
                 //   （IIFE 自带 Scope ⇒ 退出即清槽；产物直线代码，运行期每实参只 add 一次）。
                 //   消费点由 `outerFrameSlot[i]` 收口成裸名；旧轨逐字保留句柄声明。
                 if (g2) {
-                    inner << "    _rf_" << currentFrameId_
+                    inner << "    _rf_" << C.fn.currentFrameId_
                           << ".add((aura_rt::GcObject**)&" << vi << ");\n";
                     outerFrameSlot[i] = true;
                 } else {
@@ -238,7 +238,7 @@ std::string CodeGenerator::genGcRootedArgs(
         //   每个 deferred 实参在生成期展开成一条直线 add）。`else` 分支不登记（与旧轨一致，
         //   消除 GcRootHandle<int> 假根）。旧轨逐字保留句柄声明。
         if (g2)
-            s << "        _rf_" << currentFrameId_ << ".add((aura_rt::GcObject**)&"
+            s << "        _rf_" << C.fn.currentFrameId_ << ".add((aura_rt::GcObject**)&"
               << vi << ");\n";
         else
             s << "        aura_rt::GcRootHandle<decltype(" << vi << ")> " << hi
@@ -259,9 +259,9 @@ std::string CodeGenerator::genGcRootedArgs(
     // 统一落盘——消除 let/return 把多语句串拼入表达式的坏 C++，且覆盖全部嵌套深度
     //（实参链/if 条件/二元操作数等任何最终落到语句输出的位置）。outer 变量作用域
     // 从「表达式内」提升为「所在语句前的协程函数体局部」（生命周期等价或更强），
-    // 变量名由 argHandleCounter_ 保证唯一，无遮蔽。GcRootHandle/ViewRoot 前缀同样
+    // 变量名由 C.fn.argHandleCounter_ 保证唯一，无遮蔽。GcRootHandle/ViewRoot 前缀同样
     // 落盘后位于协程函数体内、跨挂起存于协程帧，符合原跨 co_await 保护设计。
-    if (!outer.str().empty()) hoistPrefixPending_ += outer.str();
+    if (!outer.str().empty()) C.out.hoistPrefixPending_ += outer.str();
     return awaitPrefix + inner.str();
 }
 
@@ -285,13 +285,13 @@ void CodeGenerator::collectMaterializedFromType(
         });
     };
     // 是否为已注册 Aura 类型名（内置/用户 record/接口）。bug-61：Stringer/Comparable
-    // 等内置接口仅存于 BuiltinRegistry::auraiInterfaces()（不在 registeredTypes_/
-    // interfaceNames_/findType 中）——漏查会把具体 Optional<Stringer> 形参元素误判为
-    // 待绑定泛型形参名 → fnCallMat 裸词替换坏 C++（用户接口 Greeter 命中 interfaceNames_
+    // 等内置接口仅存于 BuiltinRegistry::auraiInterfaces()（不在 C.types.registeredTypes_/
+    // C.types.interfaceNames_/findType 中）——漏查会把具体 Optional<Stringer> 形参元素误判为
+    // 待绑定泛型形参名 → fnCallMat 裸词替换坏 C++（用户接口 Greeter 命中 C.types.interfaceNames_
     // 不受影响，实证根因）。与 collectMaterializedFromSemType 的 isRegisteredName 对齐。
     auto isRegisteredAuraName = [this](const std::string& nm) -> bool {
-        if (registeredTypes_.contains(nm)) return true;
-        if (interfaceNames_.contains(nm)) return true;
+        if (C.types.registeredTypes_.contains(nm)) return true;
+        if (C.types.interfaceNames_.contains(nm)) return true;
         if (BuiltinRegistry::get().findType(nm)) return true;
         for (auto& ai : BuiltinRegistry::get().auraiInterfaces())
             if (ai->name == nm) return true;
@@ -401,7 +401,7 @@ void CodeGenerator::collectDefaultArgGenericMap(
 
 // bug-06：跨模块默认参数闭包物化——与 collectMaterializedFromType 对称的 SemType 版本
 // （跨模块函数只有 SymParam.type（SemType），无 TypeExpr 可用；fnParamTypeExprs_/
-// fnCallbackParams_ 仅注册本模块函数）。从「形参 SemType + 调用点实参 SemType」递归
+// C.syms.fnCallbackParams_ 仅注册本模块函数）。从「形参 SemType + 调用点实参 SemType」递归
 // 推导泛型绑定（泛型名 → 具体 C++ 类型），供 genMethodCall isNs 分支的默认参数补全。
 // ctx().tParams 中的外层模板参数名不物化（由外层声明提供，闭包直接引用即可）。
 void CodeGenerator::collectMaterializedFromSemType(
@@ -440,8 +440,8 @@ void CodeGenerator::collectMaterializedFromSemType(
     };
     // 是否为已注册类型名（内置/用户/接口）——元素为具体注册名时无需绑定（防误替换）
     auto isRegisteredName = [this](const std::string& name) {
-        if (registeredTypes_.contains(name)) return true;
-        if (interfaceNames_.contains(name)) return true;
+        if (C.types.registeredTypes_.contains(name)) return true;
+        if (C.types.interfaceNames_.contains(name)) return true;
         if (BuiltinRegistry::get().findType(name)) return true;
         for (auto& ai : BuiltinRegistry::get().auraiInterfaces())
             if (ai->name == name) return true;
@@ -590,9 +590,8 @@ std::string CodeGenerator::mapSemTypeKeepGeneric(const SemType& semType) {
 //     · cppType          = void / decltype(auto) ⇒ ""（无固定返回类型）
 //     · coroTaskRetCpp   = 协程闭包**保留父值**（B3：co_return 特判需内层返回类型）；
 //                          非协程闭包清空
-// ⚠️ 返回类型必须写限定的 CodeGenerator::ReturnGenCtx —— 嵌套类型用作 out-of-line
-//    定义的 leading return type 时，类作用域不在查找范围内（S2-1 的同类坑）。
-CodeGenerator::ReturnGenCtx CodeGenerator::makeClosureReturnCtx(const FunExpr& e,
+// ⚠️ 返回类型写命名空间级 ReturnGenCtx（批 9/S1 起纯类型迁入 CgTypes.h）
+ReturnGenCtx CodeGenerator::makeClosureReturnCtx(const FunExpr& e,
                                                  const std::string& retCppType,
                                                  bool closureIsCoro,
                                                  const ReturnGenCtx& parent) {
@@ -606,7 +605,7 @@ CodeGenerator::ReturnGenCtx CodeGenerator::makeClosureReturnCtx(const FunExpr& e
     return r;
 }
 
-CodeGenerator::ClosureExprResult CodeGenerator::genFunExpr(const FunExpr& e, bool isCoroutine, FunctionGenContext& c) {
+ClosureExprResult CodeGenerator::genFunExpr(const FunExpr& e, bool isCoroutine, FunctionGenContext& c) {
     if (!e.body) return {"[]{}", {}};
 
     // 检测闭包体内是否包含 io.xxx 调用 — 若有则在协程上下文中生成协程 lambda
@@ -618,7 +617,7 @@ CodeGenerator::ClosureExprResult CodeGenerator::genFunExpr(const FunExpr& e, boo
     // bug-78：改用 closureBodyIsCoro（CoroScanner 同源判据 + 闭包信号集），替代原
     // IoDetector::scan 的「仅 io.xxx 语句」启发式——后者漏判「调用其它协程闭包」与
     // 「纯挂起表达式（无 io.xxx）」两类形态，导致 __invoke 非 task 但 body 含 co_await。
-    const bool closureIsCoro = isCoroutine && !ioSync_ && !outerRetIsFunction
+    const bool closureIsCoro = isCoroutine && !C.mod.ioSync_ && !outerRetIsFunction
                          && closureBodyIsCoro(*e.body);
 
     // === 1. 捕获分析（提取到 collectClosureCaptures） ===
@@ -655,15 +654,15 @@ CodeGenerator::ClosureExprResult CodeGenerator::genFunExpr(const FunExpr& e, boo
         //（视图捕获改走新路径视图值槽；其依赖的 compact globalRoots_ 重定位面收窄）。
         std::set<std::string> viewCaptures;
         for (auto& cn : captures)
-            if (viewRootVarNames_.contains(cn)) viewCaptures.insert(cn);
+            if (C.syms.viewRootVarNames_.contains(cn)) viewCaptures.insert(cn);
         // feature-12 批次 3（5.1）：接口默认方法 receiver 也是【视图值】——
-        // DeclGen.cpp 默认方法分支把 "self" 注册进 viewRootVarNames_/viewRootTypes_，
+        // DeclGen.cpp 默认方法分支把 "self" 注册进 C.syms.viewRootVarNames_/C.syms.viewRootTypes_，
         // 但 receiver 不在 captures（needsThisCapture 单独承载），此处按需补入
         // viewCaptures，使 cap_recv 槽走视图值槽分支（ExprClosureCallableObj.cpp）。
-        if (needsThisCapture && viewRootVarNames_.contains(c.receiverName))
+        if (needsThisCapture && C.syms.viewRootVarNames_.contains(c.receiverName))
             viewCaptures.insert(c.receiverName);
-        const bool hasRecursiveCapture = !currentLetName_.empty()
-            && std::ranges::find(captures, currentLetName_) != captures.end();
+        const bool hasRecursiveCapture = !C.fn.currentLetName_.empty()
+            && std::ranges::find(captures, C.fn.currentLetName_) != captures.end();
         const auto* inferFst = dynamic_cast<const FuncSemType*>(e.inferredType);
         // 签名 C++ 可静态映射判定（CallableObj<...> 模板实参必须为合法 C++ 类型）：
         // 形参类型不可含 "auto"/未知占位（未标注且无 Sema 具体反推时兜底 "auto"——
@@ -685,7 +684,7 @@ CodeGenerator::ClosureExprResult CodeGenerator::genFunExpr(const FunExpr& e, boo
             if (cppMappable(pi).find("auto") != std::string::npos) { sigMappable = false; break; }
         // feature-07 Step 3：callableParamIndices（函数类型形参）不再走旧路径的
         // F&& 完美转发 + 转发 lambda——形参直接以 CallableObj<R, A...>* 承载
-        //（genFunExprCallableObj 参数注册 + callableObjVars_ 直调机制）。
+        //（genFunExprCallableObj 参数注册 + C.syms.callableObjVars_ 直调机制）。
         // 判断依据从「闭包自身泛型」剥离：hasGeneric 不再计入 callableParamIndices。
         // feature-07 Step 4: 协程闭包（closureIsCoro）不再排除——走新路径（__invoke 返回
         // aura_rt::task<T>）。签名可静态映射仍为前提（形参/返回类型均合法 C++ 类型）。

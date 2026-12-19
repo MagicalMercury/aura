@@ -62,7 +62,7 @@ std::string CodeGenerator::enumUnderlyingType(const EnumSemType& en) {
 //   ⚠️ 批 3 实施口径（报红 B3-1，见报告）：CodeGen 侧**没有** SemAnalyzer / symtab 通路
 //      （`generate()` 形参被 feature-18 锁定、不含 SemAnalyzer；`symtab_` 是 SemAnalyzer 的
 //      private 成员）⇒ 「从 `Symbol::type` 装填」落地为「Sema 把同一个 `EnumSemType`
-//      回填到 `TypeDecl::inferredType`，CodeGen 第一遍据此装填 `enumTypes_`」——
+//      回填到 `TypeDecl::inferredType`，CodeGen 第一遍据此装填 `C.types.enumTypes_`」——
 //      即 §4.4-⑨「SemType 获取约定」(a) 的主路径，对象身份与 `Symbol::type` 逐字相同。
 const EnumSemType* CodeGenerator::enumTypeOf(const TypeDecl& decl) {
     if (!decl.inferredType) return nullptr;
@@ -76,7 +76,7 @@ const EnumSemType* CodeGenerator::enumTypeOf(const TypeDecl& decl) {
 //   · 导入模块的 `TypeDecl` **不在**本单元的 `program.decls` 里 —— `importExports`
 //     （SemAnalyzer.cpp:249-257）只把类型注入**符号表**（`symtab_.defineGlobal`），
 //     依赖模块的 AST 归它自己的编译单元 ⇒ CodeGen 第一遍扫 `TypeDecl` 时**看不到**导入 enum；
-//   · ⇒ `enumTypes_` / `declaredEnumNames_` 只含本模块声明的 enum（原文口径如此），
+//   · ⇒ `C.types.enumTypes_` / `C.types.declaredEnumNames_` 只含本模块声明的 enum（原文口径如此），
 //     本单元里所有「该名字是不是 enum ⇒ 值类型」的判定对它恒为 false。
 // 真源：Sema 把 `EnumSemType`（符号表持有的同一对象）回填到**类型标注节点**
 //   `NamedType::inferredType`（TypeResolver.cpp 的 resolveType enum 回填）——
@@ -97,12 +97,12 @@ void CodeGenerator::registerImportedEnumAnnotation(const NamedType& n, const Enu
     if (n.namespacePrefix.empty()) return;              // 本地/裸名：第一遍 TypeDecl 已登记
     const std::string qual = codegenQualifiedAuraTypeName(n);
     // feature-24 批 4：`importedEnumNames_` 改由 CgModuleEnv::initFromSummary 从导入 summary
-    //   的 Enum TypeFact 派生（源码限定拼写）；本扫描只保留生成期状态（declaredEnumNames_/
-    //   enumTypes_）的装填。
-    // `declaredEnumNames_` 的 R-1 判据只看 `decl.receiverType`（裸名，无 `.`）⇒ 限定名登记无副作用；
+    //   的 Enum TypeFact 派生（源码限定拼写）；本扫描只保留生成期状态（C.types.declaredEnumNames_/
+    //   C.types.enumTypes_）的装填。
+    // `C.types.declaredEnumNames_` 的 R-1 判据只看 `decl.receiverType`（裸名，无 `.`）⇒ 限定名登记无副作用；
     // 用途 = 本单元里该标注已经**声明级**可认出「是 enum」（与本地 enum 同一形态进入两张表）。
-    declaredEnumNames_.insert(qual);
-    enumTypes_.emplace(qual, &en);                      // 幂等：不覆盖本模块同名键
+    C.types.declaredEnumNames_.insert(qual);
+    C.types.enumTypes_.emplace(qual, &en);                      // 幂等：不覆盖本模块同名键
 }
 
 bool CodeGenerator::isImportedEnumTypeName(const NamedType& n) const {
@@ -271,7 +271,7 @@ void CodeGenerator::emitBoundValueAccessors(std::ostream& h, std::ostream& cpp,
         //      为 RecordExpr 只说明书写形态，不说明元素堆性）。
         const SemType* vt = v.valueType.get();
         if (!vt) {
-            diag_.error(decl.line, decl.col,
+            C.diag.error(decl.line, decl.col,
                         "codegen: enum variant '" + v.name + "' has no SemType for its bound value "
                         "(internal: Sema did not fill EnumVariantSem::valueType; see change.md §4.8 Step 0)");
             continue;
@@ -286,7 +286,7 @@ void CodeGenerator::emitBoundValueAccessors(std::ostream& h, std::ostream& cpp,
         //      （兜底是 GcObject*），属死代码，只会误导后来者。
         if (auto* rs = dynamic_cast<const RecordSemType*>(vt)) {
             if (!rs->isTuple && rs->canonicalName.empty()) {
-                diag_.error(decl.line, decl.col,
+                C.diag.error(decl.line, decl.col,
                             "codegen: enum variant '" + v.name + "' has an anonymous record bound value "
                             "(RecordSemType.canonicalName is empty); name the record type (see change.md §4.7 E1)");
                 continue;
@@ -294,7 +294,7 @@ void CodeGenerator::emitBoundValueAccessors(std::ostream& h, std::ostream& cpp,
         }
         if (cppTy.empty() || cppTy.rfind("/* unknown_", 0) == 0) {
             // mapSemType 的兜底产物是注释形态（TypeMap.cpp:678）⇒ 绝不落到生成文本里
-            diag_.error(decl.line, decl.col,
+            C.diag.error(decl.line, decl.col,
                         "codegen: enum variant '" + v.name + "' has unmappable bound value type '"
                         + vt->toString() + "' (mapSemType produced no C++ type)");
             continue;
@@ -369,7 +369,7 @@ void CodeGenerator::checkShellMemberNameConflicts(const TypeDecl& decl, const En
         const std::string cn = enumVariantCppName(decl.name, v.name);
         auto ins = singletonOwner.emplace(cn, v.name);
         if (!ins.second && ins.first->second != v.name) {
-            diag_.error(decl.line, decl.col,
+            C.diag.error(decl.line, decl.col,
                         "codegen: enum '" + decl.name + "' variants '" + ins.first->second
                         + "' and '" + v.name + "' both map to the C++ singleton name '" + cn
                         + "' (same-name-variant rename suffix '_v'); rename one of the variants");
@@ -378,7 +378,7 @@ void CodeGenerator::checkShellMemberNameConflicts(const TypeDecl& decl, const En
         if (!en.plainInt)                                               // ⑥ 仅形态 2 有关联值访问器
             reserved.insert("_val_" + safeName(v.name));                //    （名字加工必须与
     }                                                                   //     emitBoundValueAccessors 同源）
-    for (auto& md : pendingMethods_) {
+    for (auto& md : C.types.pendingMethods_) {
         if (md.receiverType != decl.name) continue;
         if (std::string cn = safeName(md.methodName); reserved.contains(cn)) {
             // 批 5（T3）：诊断位置 —— 此前恒为 `0:0`（无行列）。位置真源优先级：
@@ -386,7 +386,7 @@ void CodeGenerator::checkShellMemberNameConflicts(const TypeDecl& decl, const En
             //      setNodePos 给出）；② 缺失（0）时回退到宿主 enum 的 TypeDecl 行列。
             int line = md.declLine, col = md.declCol;
             if (line <= 0) { line = decl.line; col = decl.col; }
-            diag_.error(line, col,
+            C.diag.error(line, col,
                 "codegen: enum method '" + md.methodName
                 + "' collides with the generated enum shell member '" + cn
                 + "' (reserved: _tag / _Tag / operator== / operator!= / variant singleton names"
@@ -408,9 +408,9 @@ void CodeGenerator::genEnumDecl(std::ostream& h, std::ostream& cpp,
     const EnumSemType* en = enumTypeOf(decl);
     if (!en) {
         // 防御（Step 0 准入 gate 已在前置拦截；此处兜底不产坏 C++）
-        diag_.error(decl.line, decl.col,
+        C.diag.error(decl.line, decl.col,
                     "codegen: internal: enum '" + decl.name + "' has no EnumSemType "
-                    "(enumTypes_ not filled before generation; see change.md §4.8 Step 0)");
+                    "(C.types.enumTypes_ not filled before generation; see change.md §4.8 Step 0)");
         return;
     }
     const std::string under = enumUnderlyingType(*en);

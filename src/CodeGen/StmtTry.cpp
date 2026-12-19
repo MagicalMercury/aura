@@ -34,7 +34,7 @@ void CodeGenerator::genTryCatchStmt(std::ostream& cpp,
     const std::string cv = safeName(stmt.catchVar);
 
     cpp << indentStr() << "{\n";
-    indentLevel_++;
+    C.out.indentLevel_++;
 
     // ① 承装槽 + 6 个 Ref 模式根化句柄
     //    Ref 模式绑定 `_tk_hold` 的**成员地址**：compact 时 GC 原位改写这些字段，
@@ -51,14 +51,14 @@ void CodeGenerator::genTryCatchStmt(std::ostream& cpp,
     writeLine(cpp, "aura_rt::Error _tk_hold{};");
     // feature-15 S9-A（方案 C 的 5 槽帧根化）：帧根表路径 —— 6 个成员地址直接登记进当前帧
     //（裸名 + `_rf_N.add((aura_rt::GcObject**)&…)`，与 StmtSync 的 emitU5ErrDecls 同款）。
-    // `_rf_N` 取自当前块帧上下文（FrameIdGuard 维护的 currentFrameId_）；本函数把声明
-    // 直接写进调用方流（不另开缓冲），故帧声明必在同一流且在前 ⇒ 判据只需 `frameEmitted_`
+    // `_rf_N` 取自当前块帧上下文（FrameIdGuard 维护的 C.fn.currentFrameId_）；本函数把声明
+    // 直接写进调用方流（不另开缓冲），故帧声明必在同一流且在前 ⇒ 判据只需 `C.fn.frameEmitted_`
     //（S9-C7 起旧轨已删）；不成立则退回旧式句柄，绝不生成裸 `_rf_` 引用。
     // ⚠️ 同样必须带 `RootFrame::Scope`：`_tk_hold` 是块作用域变量，块退出后帧槽里会留
     //    悬垂栈地址；Scope 析构 truncate 回块首 mark，与旧轨 6 个 GcRootHandle 的
     //    析构注销语义对齐。
-    if (frameEmitted_) {
-        const std::string rf = "_rf_" + std::to_string(currentFrameId_);
+    if (C.fn.frameEmitted_) {
+        const std::string rf = "_rf_" + std::to_string(C.fn.currentFrameId_);
         writeLine(cpp, "aura_rt::RootFrame::Scope _rfScope_tk(" + rf + ");");
         writeLine(cpp, rf + ".add((aura_rt::GcObject**)&_tk_hold.kind);");
         writeLine(cpp, rf + ".add((aura_rt::GcObject**)&_tk_hold.message);");
@@ -77,14 +77,14 @@ void CodeGenerator::genTryCatchStmt(std::ostream& cpp,
 
     // ② try 体：**原地**生成（isCoroutine 原样透传 ⇒ try 内 co_await / sync 块合法）
     writeLine(cpp, "try {");
-    indentLevel_++;
+    C.out.indentLevel_++;
     // feature-14 U5：try 体在 `try {` 之内 → opensScope=true。
     if (stmt.tryBody) genBlock(cpp, *stmt.tryBody, isCoroutine, c, /*opensScope=*/true);
-    indentLevel_--;
+    C.out.indentLevel_--;
 
     // ③ catch handler：只做值拷贝 + 置标志（**禁止**在此生成 co_await）
     writeLine(cpp, "} catch (const aura_rt::Error& _e) {");
-    indentLevel_++;
+    C.out.indentLevel_++;
     writeLine(cpp, "_tk_hold.kind = _e.kind; _tk_hold.message = _e.message; _tk_hold.extra = _e.extra;");
     writeLine(cpp, "_tk_hold.file = _e.file; _tk_hold.line = _e.line; _tk_hold.stack = _e.stack;");
     // bug-189：path 是 Error 的 GC 指针成员 ⇒ **必须**与上面 6 个字段同步搬运。
@@ -94,20 +94,20 @@ void CodeGenerator::genTryCatchStmt(std::ostream& cpp,
     //      `_errorPtrFields`）——将来给 Error 加字段时三处一起改。
     writeLine(cpp, "_tk_hold.path = _e.path;");
     writeLine(cpp, "_tk_err = true;");
-    indentLevel_--;
+    C.out.indentLevel_--;
     writeLine(cpp, "}");
 
     // ④ catchBody：在正常流程分支中生成（可含 co_await）
     cpp << indentStr() << "if (_tk_err) {\n";
-    indentLevel_++;
+    C.out.indentLevel_++;
     writeLine(cpp, "auto& " + cv + " = _tk_hold;");
-    valueTypeVarNames_.insert(cv);
+    C.types.valueTypeVarNames_.insert(cv);
     if (stmt.catchBody) genBlock(cpp, *stmt.catchBody, isCoroutine, c, /*opensScope=*/true);
-    valueTypeVarNames_.erase(cv);
-    indentLevel_--;
+    C.types.valueTypeVarNames_.erase(cv);
+    C.out.indentLevel_--;
     cpp << indentStr() << "}\n";
 
-    indentLevel_--;
+    C.out.indentLevel_--;
     cpp << indentStr() << "}\n";
 }
 

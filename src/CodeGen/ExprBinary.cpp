@@ -10,7 +10,7 @@ namespace Aura {
 namespace {
 // bug-100（B7）：`+` 字符串链的**纯结构**链长（不调 genExpr、无副作用）。
 //   `collectStringChain` 会对每个叶子调 genExpr（协程调用实参会生成 co_await
-//   物化并递增 argHandleCounter_）；链长 < 3 时其产物被丢弃 ⇒ 同一协程调用被
+//   物化并递增 C.fn.argHandleCounter_）；链长 < 3 时其产物被丢弃 ⇒ 同一协程调用被
 //   求值两次（副作用重复）。故先用本函数量长度，>=3 才真正收集。
 int stringChainLen(const BinaryExpr& e) {
     int leftLen = 1;
@@ -76,7 +76,7 @@ bool CodeGenerator::isStringExprInChain(const std::string& s) const {
             return in.substr(0, in.size() - 6);
         return in;
     };
-    return stringVarNames_.contains(stripGet(s));
+    return C.syms.stringVarNames_.contains(stripGet(s));
 }
 
 // ============================================================
@@ -188,8 +188,8 @@ std::string CodeGenerator::genBinaryExpr(const BinaryExpr& e, bool isCoroutine,
                 return s.substr(0, s.size() - 6);
             return s;
         };
-        if (!leftIsStr && stringVarNames_.contains(stripGet(left))) leftIsStr = true;
-        if (!rightIsStr && stringVarNames_.contains(stripGet(right))) rightIsStr = true;
+        if (!leftIsStr && C.syms.stringVarNames_.contains(stripGet(left))) leftIsStr = true;
+        if (!rightIsStr && C.syms.stringVarNames_.contains(stripGet(right))) rightIsStr = true;
 
         // 兜底：基于 Sema 推断类型识别 string（最可靠）
         // 覆盖从函数参数、字段赋值等路径流入的 string 变量，
@@ -207,14 +207,14 @@ std::string CodeGenerator::genBinaryExpr(const BinaryExpr& e, bool isCoroutine,
         // 放宽触发条件：leftIsStr || rightIsStr（链中可含 int/bool/double）
         // 非 string 节点用 GcString::from 包装
         // 🔴 bug-100（B7）：**只有确实要脱糖时才收集链** —— collectStringChain 会对每个
-        //    叶子调 genExpr（协程调用实参 ⇒ 生成 co_await 物化 / argHandleCounter_ 递增），
+        //    叶子调 genExpr（协程调用实参 ⇒ 生成 co_await 物化 / C.fn.argHandleCounter_ 递增），
         //    链长 < 3 时这些产物被丢弃 ⇒ 同一协程调用被求值两次（副作用重复执行；实测
         //    `str(bump(a))` 生成两份 co_await，第二份是死值）。故先纯结构量链长。
         if ((leftIsStr || rightIsStr) && stringChainLen(e) >= 3) {
             auto chain = collectStringChain(e, isCoroutine, c);
             if (chain.size() >= 3 && isStringExprInChain(chain[0])) {
                 // 用 IIFE + GcRootHandle 包裹每个参数，compact 移动对象后自动更新指针
-                int hid = argHandleCounter_++;
+                int hid = C.fn.argHandleCounter_++;
                 // feature-15 S7-B4（G2 点 #5）：concat 多参实参的根化改走帧槽
                 //   （IIFE 自带 Scope；`chain` 长度是生成期展开 ⇒ 产物直线代码，
                 //   运行期每个实参只 add 一次）。消费点 `_h{hid}_{i}.get()` ↔ 裸名同源收口。
@@ -230,7 +230,7 @@ std::string CodeGenerator::genBinaryExpr(const BinaryExpr& e, bool isCoroutine,
                     result += "auto _a" + std::to_string(hid) + "_" + std::to_string(i)
                             + " = " + expr + ";";
                     if (g2)
-                        result += "_rf_" + std::to_string(currentFrameId_)
+                        result += "_rf_" + std::to_string(C.fn.currentFrameId_)
                                 + ".add((aura_rt::GcObject**)&_a" + std::to_string(hid)
                                 + "_" + std::to_string(i) + ");";
                     else
@@ -275,14 +275,14 @@ std::string CodeGenerator::genBinaryExpr(const BinaryExpr& e, bool isCoroutine,
         // bug-70：与 `+` 分支对齐的两层兜底——仅靠生成文本子串会漏判「双字符串变量」
         // 形态（genExpr(Identifier) 只产 `v.get()`，不含 make_string/concat/... 子串），
         // 落到 L239 裸指针比较 → 内容相等的动态字符串判 false（静默错误结果）。
-        // 第一层：stringVarNames_ 查表（strip `.get()` 后）；第二层：Sema 推断 string 兜底。
+        // 第一层：C.syms.stringVarNames_ 查表（strip `.get()` 后）；第二层：Sema 推断 string 兜底。
         auto stripGet70 = [](const std::string& s) -> std::string {
             if (s.size() > 6 && s.substr(s.size() - 6) == ".get()")
                 return s.substr(0, s.size() - 6);
             return s;
         };
-        if (!leftIsStr && stringVarNames_.contains(stripGet70(left))) leftIsStr = true;
-        if (!rightIsStr && stringVarNames_.contains(stripGet70(right))) rightIsStr = true;
+        if (!leftIsStr && C.syms.stringVarNames_.contains(stripGet70(left))) leftIsStr = true;
+        if (!rightIsStr && C.syms.stringVarNames_.contains(stripGet70(right))) rightIsStr = true;
 
         auto isStringSemType70 = [](const SemType* type) -> bool {
             if (!type) return false;

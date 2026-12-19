@@ -193,7 +193,7 @@ std::string CodeGenerator::genRecordToViewIIFE(const std::string& expr,
     const std::string ahUse = g2 ? std::string("_ar") : std::string("_ah.get()");
     return "[&]() -> auto {\n" + iifeScopeGuardStmt("    ")
            + "    " + recCpp + "* _ar = (" + expr + ");\n"
-           + (g2 ? ("    _rf_" + std::to_string(currentFrameId_)
+           + (g2 ? ("    _rf_" + std::to_string(C.fn.currentFrameId_)
                     + ".add((aura_rt::GcObject**)&_ar);\n")
                  : ("    aura_rt::GcRootHandle<" + recName + "*> _ah(_ar);\n"))
            + "    auto* _ad = aura_rt::gcConstruct<" + adName
@@ -252,7 +252,7 @@ std::string CodeGenerator::genOptionalBoxIIFE(const std::string& elemCpp,
         valueExpr = genExpr(initExpr, isCoroutine, c);
     }
 
-    const int oid = unionBoxingCounter_++;
+    const int oid = C.fn.unionBoxingCounter_++;
     const std::string ov = "_ox" + std::to_string(oid);
     const std::string oh = "_ohx" + std::to_string(oid);
     // 容器元素：内层装箱结果必为 GC 堆指针（make_optional/make_variant 返回），外层
@@ -273,7 +273,7 @@ std::string CodeGenerator::genOptionalBoxIIFE(const std::string& elemCpp,
         //   genAnyElemListExpr 的元素根化同款契约）。旧轨已删（g2 恒真），不额外加分支。
         const bool anyVal = (elemCpp == "aura_rt::reflect::Any");
         if (g2)
-            oss << "    _rf_" << currentFrameId_ << ".add((aura_rt::GcObject**)&" << ov
+            oss << "    _rf_" << C.fn.currentFrameId_ << ".add((aura_rt::GcObject**)&" << ov
                 << (anyVal ? ".v.p" : "") << ");\n";
         else
             oss << "    aura_rt::GcRootHandle<decltype(" << ov << ")> " << oh
@@ -291,7 +291,7 @@ std::string CodeGenerator::genOptionalBoxIIFE(const std::string& elemCpp,
 // isHeapSemType(InterfaceSemType)=true 会生成 GcRootHandle<视图>（视图非指针）→ 编译失败。
 std::string CodeGenerator::genOptionalViewValueBox(const std::string& elemCpp,
                                                     const std::string& viewExpr) {
-    const int oid = unionBoxingCounter_++;
+    const int oid = C.fn.unionBoxingCounter_++;
     const std::string vv = "_ov" + std::to_string(oid);
     const std::string vr = "_ovr" + std::to_string(oid);
     std::ostringstream oss;
@@ -317,7 +317,7 @@ std::string CodeGenerator::genOptionalViewValueBox(const std::string& elemCpp,
 //   字段**值**这一侧露馅。
 //
 // 修法：复用既有的调用点实例化通道 `instantiateMethodParamCpp`（bug-05/bug-18 先例：
-//   从 recvTypeKey 的 `<…>` 取实参，按 `typeAliasTemplateParams_[declName]` 的泛型
+//   从 recvTypeKey 的 `<…>` 取实参，按 `C.types.typeAliasTemplateParams_[declName]` 的泛型
 //   形参名做**裸词**替换，replaceBareToken 防嵌套子串误替换）—— 不另写代入逻辑。
 //   取不到实例化键（匿名 record / 无 `<…>`）或字段不含泛型名 ⇒ 原样返回（零影响）。
 std::string CodeGenerator::instantiateRecordFieldElem(const SemType* recType,
@@ -460,14 +460,14 @@ std::string CodeGenerator::genOptionalBoxByElem(const std::string& elemCpp,
 //   - none()：make_none<elem>（P1-1 已修路径，保持）
 //   - 已是 Optional 值（Optional 变量 / 调用返回 Optional / 条件表达式）：不装箱
 //     （防二次装箱），返回其裸表达式；复合表达式（条件等）内的 some() 经
-//     optionalTargetElem_ 感知目标元素（genCallExpr some() 分支消费）
+//     C.fn.optionalTargetElem_ 感知目标元素（genCallExpr some() 分支消费）
 //   - 其余（裸值 / record 字面量）：genOptionalBoxByElem 装箱
 std::string CodeGenerator::genOptionalTargetInit(const ASTNode& init,
                                                   const std::string& elemCpp,
                                                   bool isCoroutine, FunctionGenContext& c) {
     if (elemCpp.empty()) return "";
-    const std::string savedElem = optionalTargetElem_;
-    optionalTargetElem_ = elemCpp;   // 复合初始化器内嵌 some() 感知目标元素
+    const std::string savedElem = C.fn.optionalTargetElem_;
+    C.fn.optionalTargetElem_ = elemCpp;   // 复合初始化器内嵌 some() 感知目标元素
 
     // G1 条件分支死角：ConditionalExpr 逐分支按目标元素装箱——Sema propagateCanonicalName
     // 会把顶层 inferredType 改写为 Optional（`let o: Optional<Point> = flag ? {..} : {..}`），
@@ -481,7 +481,7 @@ std::string CodeGenerator::genOptionalTargetInit(const ASTNode& init,
         const std::string el = cond->elseBranch
             ? genOptionalTargetInit(*cond->elseBranch, elemCpp, isCoroutine, c) : "";
         std::string result = "(" + genExpr(*cond->cond, isCoroutine, c) + " ? " + t + " : " + el + ")";
-        optionalTargetElem_ = savedElem;
+        C.fn.optionalTargetElem_ = savedElem;
         return result;
     }
 
@@ -494,7 +494,7 @@ std::string CodeGenerator::genOptionalTargetInit(const ASTNode& init,
             someArg = call->args[0].get();
     }
     if (someArg) {
-        optionalTargetElem_.clear();
+        C.fn.optionalTargetElem_.clear();
         result = genOptionalBoxByElem(elemCpp, *someArg, isCoroutine, c);
     } else if (isNoneCallExpr(init)) {
         result = "aura_rt::make_none<" + elemCpp + ">()";
@@ -505,7 +505,7 @@ std::string CodeGenerator::genOptionalTargetInit(const ASTNode& init,
         result = genOptionalBoxByElem(elemCpp, init, isCoroutine, c);
     }
 
-    optionalTargetElem_ = savedElem;
+    C.fn.optionalTargetElem_ = savedElem;
     return result;
 }
 
@@ -598,7 +598,7 @@ std::string CodeGenerator::genUnionBoxingImpl(
         expr = genExpr(init, isCoroutine, c);
     }
 
-    const int bid = unionBoxingCounter_++;
+    const int bid = C.fn.unionBoxingCounter_++;
     // none() 的推断类型（NoneSemType）会误判堆；NoneType 是 POD 值，无需 GcRootHandle
     bool initIsHeap = isHeapSemType(init.inferredType, &c.tParams) && !isNoneCallExpr(init);
     // make_none<X>() 返回 Optional<X>* 堆指针（make_variant 内 alloc 可能触发 GC），需保护
@@ -635,7 +635,7 @@ std::string CodeGenerator::genUnionBoxingImpl(
         const std::string bhxUse = g2v ? ("_bx" + std::to_string(bid))
                                        : ("_bhx" + std::to_string(bid) + ".get()");
         if (g2v)
-            oss << "    _rf_" << currentFrameId_ << ".add((aura_rt::GcObject**)&_bx" << bid << ");\n";
+            oss << "    _rf_" << C.fn.currentFrameId_ << ".add((aura_rt::GcObject**)&_bx" << bid << ");\n";
         else
             oss << "    aura_rt::GcRootHandle<decltype(_bx" << bid << ")> _bhx"
                 << bid << "(_bx" << bid << ");\n";

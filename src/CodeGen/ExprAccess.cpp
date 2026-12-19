@@ -82,7 +82,7 @@ std::string CodeGenerator::genMemberAccess(const MemberAccessExpr& e, FunctionGe
             std::string retType = fieldType ? mapSemType(*fieldType) : "void";
             std::ostringstream uout;
             uout << "[&]() -> " << retType << " {\n";
-            indentLevel_++;
+            C.out.indentLevel_++;
             // S7-B0：联合字段访问 IIFE 的清理守卫（旧轨返回空串 ⇒ 产物逐字不变）
             uout << iifeScopeGuardStmt(indentStr());
             std::string objExpr = genExpr(*e.object, false, c);
@@ -91,7 +91,7 @@ std::string CodeGenerator::genMemberAccess(const MemberAccessExpr& e, FunctionGe
                 // feature-15 S7-B4（G2 点 #6）：`_fa_v` 的根化改走帧槽（IIFE 自带 Scope）。
                 //   本句柄是**纯 RAII 根**（0 个消费点：下方访问全走裸变量 `_fa_v`）
                 //   ⇒ 只 add、不声明 `_fa_rh`。S9-C7：旧轨分支已删除。
-                uout << indentStr() << "_rf_" << currentFrameId_
+                uout << indentStr() << "_rf_" << C.fn.currentFrameId_
                      << ".add((aura_rt::GcObject**)&_fa_v);\n";
             }
             std::string acc = hasHeap ? "->" : ".";
@@ -109,7 +109,7 @@ std::string CodeGenerator::genMemberAccess(const MemberAccessExpr& e, FunctionGe
                      << safeName(e.member) << ";\n";
             } else {
                 uout << indentStr() << "switch (_fa_v" << acc << "index()) {\n";
-                indentLevel_++;
+                C.out.indentLevel_++;
                 for (size_t I : hit) {
                     uout << indentStr() << "case " << I << ": return _fa_v" << acc
                          << "get<" << I << ">()"
@@ -118,10 +118,10 @@ std::string CodeGenerator::genMemberAccess(const MemberAccessExpr& e, FunctionGe
                 }
                 uout << indentStr() << "default: throw aura_rt::make_type_error(\"TypeError: union ("
                      << u->toString() << ") active variant has no field '" << e.member << "'\");\n";
-                indentLevel_--;
+                C.out.indentLevel_--;
                 uout << indentStr() << "}\n";
             }
-            indentLevel_--;
+            C.out.indentLevel_--;
             uout << indentStr() << "}()";
             return uout.str();
         }
@@ -129,7 +129,7 @@ std::string CodeGenerator::genMemberAccess(const MemberAccessExpr& e, FunctionGe
     std::string obj = genExpr(*e.object, false, c);
     bool isPointer = true;
     if (auto* id = dynamic_cast<const Identifier*>(e.object.get())) {
-        if (valueTypeVarNames_.contains(id->name)) {
+        if (C.types.valueTypeVarNames_.contains(id->name)) {
             isPointer = false;
         }
     }
@@ -202,9 +202,9 @@ std::string CodeGenerator::genUnionDispatch(const MethodCallExpr& e,
     // GcRootHandle so compact rewrites it. All access goes through the handle
     // (one pack expansion only, matching G6 fixed form). co_await arguments
     // stay at the call site: C++20 forbids co_await in a deduced-return lambda.
-    const int dspHid = unionDispatchCounter_++;
+    const int dspHid = C.fn.unionDispatchCounter_++;
     out << "[&](auto&&... _as) -> " << retType << " {\n";
-    indentLevel_++;
+    C.out.indentLevel_++;
     // S7-B0：联合分派 IIFE（实参包）的清理守卫（旧轨返回空串 ⇒ 产物逐字不变）
     out << iifeScopeGuardStmt(indentStr());
     out << indentStr() << "auto&& _dsp_v" << dspHid << " = (" << obj << ");\n";
@@ -216,7 +216,7 @@ std::string CodeGenerator::genUnionDispatch(const MethodCallExpr& e,
     const std::string dspHandle = g2 ? ("_dsp_v" + std::to_string(dspHid))
                                      : ("_dsp_h" + std::to_string(dspHid) + ".get()");
     if (g2)
-        out << indentStr() << "_rf_" << currentFrameId_
+        out << indentStr() << "_rf_" << C.fn.currentFrameId_
             << ".add((aura_rt::GcObject**)&_dsp_v" << dspHid << ");\n";
     else
         out << indentStr() << "aura_rt::GcRootHandle<std::remove_reference_t<decltype(_dsp_v"
@@ -246,7 +246,7 @@ std::string CodeGenerator::genUnionDispatch(const MethodCallExpr& e,
     } else {
         // 多变体：switch 分派，default 抛 TypeError
         out << indentStr() << "switch (" << dspHandle << "->index()) {\n";
-        indentLevel_++;
+        C.out.indentLevel_++;
         for (size_t k : sups) {
             out << indentStr() << "case " << k << ": ";
             if (!retIsVoid) out << "return ";
@@ -260,10 +260,10 @@ std::string CodeGenerator::genUnionDispatch(const MethodCallExpr& e,
         }
         out << indentStr() << "default: throw aura_rt::make_type_error(\"TypeError: variant ("
             << u.toString() << ") active variant has no method '" << e.method << "'\");\n";
-        indentLevel_--;
+        C.out.indentLevel_--;
         out << indentStr() << "}\n";
     }
-    indentLevel_--;
+    C.out.indentLevel_--;
     out << indentStr() << "}(";
     for (size_t i = 0; i < argExprs.size(); ++i) {
         if (i > 0) out << ", ";
@@ -298,7 +298,7 @@ std::string CodeGenerator::genUnionIndexDispatch(const IndexExpr& e,
 
     std::ostringstream out;
     out << "[&]() -> " << retType << " {\n";
-    indentLevel_++;
+    C.out.indentLevel_++;
     out << indentStr() << "auto&& _dsp_v = (" << obj << ");\n";
     if (sups.size() == 1) {
         size_t I = sups[0];
@@ -308,16 +308,16 @@ std::string CodeGenerator::genUnionIndexDispatch(const IndexExpr& e,
             << idx << "];\n";
     } else {
         out << indentStr() << "switch (_dsp_v->index()) {\n";
-        indentLevel_++;
+        C.out.indentLevel_++;
         for (size_t k : sups) {
             out << indentStr() << "case " << k << ": return (*_dsp_v->get<" << k << ">())["
                 << idx << "];\n";
         }
         out << indentStr() << "default: throw aura_rt::make_type_error(\"TypeError: variant active variant has no index operator\");\n";
-        indentLevel_--;
+        C.out.indentLevel_--;
         out << indentStr() << "}\n";
     }
-    indentLevel_--;
+    C.out.indentLevel_--;
     out << indentStr() << "}()";
     return out.str();
 }
@@ -393,7 +393,7 @@ std::string CodeGenerator::genAssignExpr(const AssignExpr& e, bool isCoroutine, 
                 //     装箱；右值本身是动态 Any 值 ⇒ 透传（防双层装箱）；inferredType
                 //     缺失 ⇒ 透传（防御）。
                 // 惰性求值：只有「确实要装箱」时才调 genExpr（否则下方透传路径会再生成
-                // 一次，推进 erasedCounter_/awaitHoistCounter_ 等计数器、污染既有产物）。
+                // 一次，推进 C.fn.erasedCounter_/C.fn.awaitHoistCounter_ 等计数器、污染既有产物）。
                 if (mapSemType(*e.target->inferredType) == "aura_rt::reflect::Any") {
                     const SemType* inner = e.value->inferredType;
                     while (auto* ai = dynamic_cast<const AnySemType*>(inner))
@@ -438,13 +438,13 @@ std::string CodeGenerator::genAssignExpr(const AssignExpr& e, bool isCoroutine, 
         if (auto* binExpr = dynamic_cast<const BinaryExpr*>(e.value.get())) {
             if (binExpr->op == "+") {
                 if (auto* leftId = dynamic_cast<const Identifier*>(binExpr->left.get())) {
-                    // bug-184：本段以 **C++ 名** 比较与查表（`stringVarNames_` 在声明点由
+                    // bug-184：本段以 **C++ 名** 比较与查表（`C.syms.stringVarNames_` 在声明点由
                     //   `varName`＝cppName 登记）。直接取 `targetId->name`（Aura 原名）在
                     //   内层遮蔽改名后会生成 `s.get() = ...`，而真实声明是 `s_2`
                     //   ⇒ g++ `'s' is not captured`（used/4 实测）。
                     std::string targetBase = stripGet(resolveCgName(targetId->name));
                     if (std::string leftBase = stripGet(resolveCgName(leftId->name));
-                        targetBase == leftBase && stringVarNames_.contains(targetBase)) {
+                        targetBase == leftBase && C.syms.stringVarNames_.contains(targetBase)) {
                         std::string rightExpr = genExpr(*binExpr->right, isCoroutine, c);
                         // 用 GcRootHandle 保护 rightExpr 求值期间 targetBase.get() 的裸指针
                         std::vector<std::pair<std::string, const SemType*>> gcArgs;
@@ -462,9 +462,9 @@ std::string CodeGenerator::genAssignExpr(const AssignExpr& e, bool isCoroutine, 
     }
 
     // 如果目标变量是字符串类型且值使用了 concat，更新追踪
-    // Bug 修复：stripGet 后再查/插，保持 stringVarNames_ 的 key 一致（裸变量名）
+    // Bug 修复：stripGet 后再查/插，保持 C.syms.stringVarNames_ 的 key 一致（裸变量名）
     std::string targetBase = stripGet(target);
-    if (stringVarNames_.contains(targetBase)) {
+    if (C.syms.stringVarNames_.contains(targetBase)) {
         if (value.find("aura_rt::concat") == std::string::npos &&
             value.find("aura_rt::make_string") == std::string::npos &&
             value.find("aura_rt::intern_string") == std::string::npos) {
@@ -481,12 +481,12 @@ std::string CodeGenerator::genAssignExpr(const AssignExpr& e, bool isCoroutine, 
          value.find("aura_rt::make_string") != std::string::npos ||
          value.find("aura_rt::intern_string") != std::string::npos ||
          value.find("aura_rt::string_of") != std::string::npos)) {
-        stringVarNames_.insert(targetBase);
+        C.syms.stringVarNames_.insert(targetBase);
     }
     if (e.value->inferredType) {
         if (auto* p = dynamic_cast<const PrimSemType*>(e.value->inferredType)) {
             if (p->kind == PrimSemType::String)
-                stringVarNames_.insert(targetBase);
+                C.syms.stringVarNames_.insert(targetBase);
         }
     }
 
@@ -533,7 +533,7 @@ std::string CodeGenerator::genAssignExpr(const AssignExpr& e, bool isCoroutine, 
             }
             anyVal = passThrough ? value : genAnyBoxing(*inner, value, c);
         }
-        const int aid = anyAssignCounter_++;
+        const int aid = C.fn.anyAssignCounter_++;
         const std::string nv = "_anyv_" + std::to_string(aid);
         const std::string nf = "_anyf_" + std::to_string(aid);
         const std::string np = "_anyp_" + std::to_string(aid);
@@ -640,10 +640,10 @@ std::string CodeGenerator::genErrorPropagation(const ErrorPropagationExpr& e,
     //   仅对直接 CallExpr/MethodCallExpr 置位（不波及实参里的其它调用）。
     const bool directCall = dynamic_cast<const CallExpr*>(e.expr.get()) != nullptr
                          || dynamic_cast<const MethodCallExpr*>(e.expr.get()) != nullptr;
-    const bool savedForce = forceCoroAwaitOnErrorProp_;
-    if (directCall) forceCoroAwaitOnErrorProp_ = true;
+    const bool savedForce = C.fn.forceCoroAwaitOnErrorProp_;
+    if (directCall) C.fn.forceCoroAwaitOnErrorProp_ = true;
     std::string result = genExpr(*e.expr, isCoroutine, c);
-    forceCoroAwaitOnErrorProp_ = savedForce;
+    C.fn.forceCoroAwaitOnErrorProp_ = savedForce;
     return result;
 }
 

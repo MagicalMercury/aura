@@ -10,15 +10,15 @@ namespace Aura {
 // ============================================================
 
 void CodeGenerator::registerTypeName(const std::string& auraName, bool isHeap) {
-    registeredTypes_[auraName] = isHeap;
+    C.types.registeredTypes_[auraName] = isHeap;
 }
 
 bool CodeGenerator::isValueType(const std::string& auraName) const {
     // 先查 BuiltinRegistry
     if (auto* ti = Aura::BuiltinRegistry::get().findType(auraName))
         return !ti->isHeap;
-    const auto it = registeredTypes_.find(auraName);
-    if (it == registeredTypes_.end()) return false;
+    const auto it = C.types.registeredTypes_.find(auraName);
+    if (it == C.types.registeredTypes_.end()) return false;
     return !it->second;
 }
 
@@ -26,8 +26,8 @@ bool CodeGenerator::isHeapType(const std::string& auraName) const {
     // 先查 BuiltinRegistry
     if (auto* ti = Aura::BuiltinRegistry::get().findType(auraName))
         return ti->isHeap;
-    auto it = registeredTypes_.find(auraName);
-    if (it == registeredTypes_.end()) return false;
+    auto it = C.types.registeredTypes_.find(auraName);
+    if (it == C.types.registeredTypes_.end()) return false;
     return it->second;
 }
 
@@ -87,7 +87,7 @@ std::string CodeGenerator::ifaceViewBoxCppOf(const std::string& cppType) const {
     if (cppType.rfind("aura_rt::", 0) == 0)
         return isBuiltinIfaceViewCpp(cppType) ? ifaceViewBoxName(cppType) : "";
     // ① 本模块接口：视图由 genInterfaceDecl 生成 ⇒ box 紧随其后生成。
-    for (auto& in : interfaceNames_) {
+    for (auto& in : C.types.interfaceNames_) {
         if (cppType == in || cppType.rfind(in + "<", 0) == 0)
             return ifaceViewBoxName(cppType);
     }
@@ -130,10 +130,10 @@ bool CodeGenerator::isIfaceViewTypeName(const std::string& cppType) const {
     if (cppType.rfind("aura_rt::Comparable", 0) == 0
         && (cppType.size() == 19 || cppType[19] == '<'))
         return true;
-    for (auto& in : interfaceNames_) {
+    for (auto& in : C.types.interfaceNames_) {
         if (cppType == in || cppType.rfind(in + "<", 0) == 0) return true;
     }
-    // 内置接口（interfaces.aurai：Stringer/Comparable）不在 interfaceNames_（仅 program.decls 收集）
+    // 内置接口（interfaces.aurai：Stringer/Comparable）不在 C.types.interfaceNames_（仅 program.decls 收集）
     for (auto& i : BuiltinRegistry::get().auraiInterfaces()) {
         const std::string& in = i->name;
         if (in == "Iterator" || in == "Stringer" || in == "Comparable") continue;  // 已在上方处理
@@ -175,15 +175,15 @@ std::string CodeGenerator::mapReturnTypeCpp(const TypeExpr* type) {
 
 std::string CodeGenerator::mapType(const TypeExpr& type) {
     if (auto* n = dynamic_cast<const NamedType*>(&type)) {
-        // 泛型接口适配器上下文（ifaceTypeMap_ 非空）：裸泛型形参名（如 Optional<T> 的 T，
+        // 泛型接口适配器上下文（C.types.ifaceTypeMap_ 非空）：裸泛型形参名（如 Optional<T> 的 T，
         // TypeParser 将其解析为 NamedType）→ 替换为具体实参类型（tmap 值为完整 C++ 类型，
         // 如 "Point*"）。仅裸名（无 typeArgs）短路；Name<T> 走下方实例化路径，内部实参经
-        // mapType 递归时同样查 ifaceTypeMap_ → 容器/复合类型内嵌 T 被递归代换
+        // mapType 递归时同样查 C.types.ifaceTypeMap_ → 容器/复合类型内嵌 T 被递归代换
         if (n->typeArgs.empty()) {
-            if (auto it = ifaceTypeMap_.find(n->name); it != ifaceTypeMap_.end()) return it->second;
+            if (auto it = C.types.ifaceTypeMap_.find(n->name); it != C.types.ifaceTypeMap_.end()) return it->second;
             // M3：默认参数闭包物化——调用点补默认实参时裸泛型名（如闭包参数 x: T
             // 的 T，TypeParser 解析为 NamedType）已物化为具体类型 → 直接返回
-            if (auto mit = defaultArgMaterializedTypes_.find(n->name); mit != defaultArgMaterializedTypes_.end()) return mit->second;
+            if (auto mit = C.syms.defaultArgMaterializedTypes_.find(n->name); mit != C.syms.defaultArgMaterializedTypes_.end()) return mit->second;
         }
         // 有命名空间前缀时，先查全限定名（如 "sync.Channel"）是否在 BuiltinRegistry
         // 命中则直接取 cppType 并注入模板参数，避免后续 mapNamedType 只解析短名 "Channel"
@@ -212,7 +212,7 @@ std::string CodeGenerator::mapType(const TypeExpr& type) {
         //   本函数是「Aura 标注 → C++ 类型名」的唯一出口，也是下列 `*` 判定的消费点；
         //   函数体内的 `let x: a.Color = …` 标注不在 `generate()` 第一遍的可达范围内
         //   （体在生成期才遍历）⇒ 就地装填（幂等、窄守卫：仅带命名空间前缀的 enum 标注生效）。
-        //   本地 enum 走 `registeredTypes_`（第一遍 `TypeDecl`，非堆）⇒ 行为逐字不变。
+        //   本地 enum 走 `C.types.registeredTypes_`（第一遍 `TypeDecl`，非堆）⇒ 行为逐字不变。
         if (auto* en = dynamic_cast<const EnumSemType*>(n->inferredType))
             registerImportedEnumAnnotation(*n, *en);
 
@@ -344,12 +344,12 @@ std::string CodeGenerator::mapType(const TypeExpr& type) {
         // 的 Aura 名而非 mapType 的 C++ 产物（"int32_t" 等内置 C++ 名不在以 Aura 名
         // 为 key 的 BuiltinRegistry 中：int→"int32_t" 查 findType("int32_t") 落空 →
         // 误判未注册 → 全值 Union（int|None）被误判堆 Variant → 声明/装箱形态分裂
-        // 坏 C++）。Aura 名已注册（BuiltinRegistry / registeredTypes_ / interfaceNames_
+        // 坏 C++）。Aura 名已注册（BuiltinRegistry / C.types.registeredTypes_ / C.types.interfaceNames_
         // / aurai 接口）即具体类型不判裸；错误类型名同样保守判堆（无害）。
         auto isBareAuraName = [this](const std::string& nm) -> bool {
             if (nm.empty()) return false;
-            if (registeredTypes_.contains(nm)) return false;
-            if (interfaceNames_.contains(nm)) return false;
+            if (C.types.registeredTypes_.contains(nm)) return false;
+            if (C.types.interfaceNames_.contains(nm)) return false;
             if (BuiltinRegistry::get().findType(nm)) return false;
             for (auto& ai : BuiltinRegistry::get().auraiInterfaces())
                 if (ai->name == nm) return false;
@@ -393,9 +393,9 @@ std::string CodeGenerator::mapType(const TypeExpr& type) {
                 if (!heap) {
                     if (auto* n = dynamic_cast<const NamedType*>(v)) {
                         if (n->namespacePrefix.empty()) {
-                            // 用户接口（interfaceNames_）+ 内置接口（auraiInterfaces，
+                            // 用户接口（C.types.interfaceNames_）+ 内置接口（auraiInterfaces，
                             // 如 Stringer/Comparable，与 isIfaceViewTypeName 判定一致）
-                            bool isIface = interfaceNames_.contains(n->name);
+                            bool isIface = C.types.interfaceNames_.contains(n->name);
                             if (!isIface)
                                 for (auto& ai : BuiltinRegistry::get().auraiInterfaces())
                                     if (ai->name == n->name) { isIface = true; break; }
@@ -501,7 +501,7 @@ std::string CodeGenerator::finalizeCppElem(const std::string& elem) {
     // 也不加）→ 递归处理容器，叶子按既有 finalizeElem 判定：
     //   - 已带 '*' 指针（GcString* / 值类型指针）不动
     //   - 接口/Iterator 值视图不加 '*'
-    //   - registeredTypes_ 命中的堆 record 补 '*'
+    //   - C.types.registeredTypes_ 命中的堆 record 补 '*'
     // 与 mapSemType 的容器语义一致（Optional<[Point]> / Optional<Iterator<Point>>
     // / Optional<Optional<Point>> 内嵌 record 都要补 '*'）。
     if (elem.empty()) return elem;
@@ -551,8 +551,8 @@ std::string CodeGenerator::finalizeCppElem(const std::string& elem) {
     // 叶子
     if (elem.back() == '*') return elem;           // 已是指针（GcString*/值类型指针）不动
     if (isIfaceViewTypeName(elem)) return elem;    // 接口/Iterator 值视图不加 *
-    auto it = registeredTypes_.find(elem);
-    if (it != registeredTypes_.end() && it->second) return elem + "*";  // 堆 record → 补 *
+    auto it = C.types.registeredTypes_.find(elem);
+    if (it != C.types.registeredTypes_.end() && it->second) return elem + "*";  // 堆 record → 补 *
     return elem;
 }
 
@@ -575,8 +575,8 @@ std::string CodeGenerator::mapNamedType(const std::string& name) {
     }
 
     // 用户定义类型
-    auto it = registeredTypes_.find(name);
-    if (it != registeredTypes_.end()) {
+    auto it = C.types.registeredTypes_.find(name);
+    if (it != C.types.registeredTypes_.end()) {
         // 堆对象 → 返回指针类型
         if (it->second) {
             return name + "*";
@@ -585,14 +585,14 @@ std::string CodeGenerator::mapNamedType(const std::string& name) {
     }
 
     // 接口类型 → 保留原名（函数参数生成处做 const& 处理）
-    if (interfaceNames_.contains(name)) {
+    if (C.types.interfaceNames_.contains(name)) {
         return name;
     }
 
     // ---- bug-147（类型名）：非别名 import 的**裸类型名**归属 ----
     //   `import "lib.aura"`（无 `as`）后 Aura 允许裸名引用类型（`let c: C = …`），
     //   但 C++ 侧该类型住在 `aura_mod_lib` 里 ⇒ 不加前缀即 `'C' was not declared`。
-    //   ⚠️ 只在「本模块未声明」时到达此处（上面的 registeredTypes_ / interfaceNames_
+    //   ⚠️ 只在「本模块未声明」时到达此处（上面的 C.types.registeredTypes_ / C.types.interfaceNames_
     //      已先查）⇒ 本模块同名类型优先，符合简报 §2.1 的优先级。
     //   ⚠️ 别名 import 不参与（`alias.Type` 带 namespacePrefix，走 mapType 既有分支）。
     //   堆/值口径（record 补 `*`、enum 不补）与 mapType 的「跨模块类型都是堆指针」一致，
@@ -605,14 +605,14 @@ std::string CodeGenerator::mapNamedType(const std::string& name) {
 }
 
 std::string CodeGenerator::mapGenericRef(const GenericTypeRef& genericRef) {
-    // 泛型接口适配器上下文（ifaceTypeMap_ 非空）：<T> 泛型引用 → 具体实参类型
+    // 泛型接口适配器上下文（C.types.ifaceTypeMap_ 非空）：<T> 泛型引用 → 具体实参类型
     // （与 mapType NamedType 分支短路一致，覆盖 <T> 解析为 GenericTypeRef 的形态）
-    auto it = ifaceTypeMap_.find(genericRef.name);
-    if (it != ifaceTypeMap_.end()) return it->second;
+    auto it = C.types.ifaceTypeMap_.find(genericRef.name);
+    if (it != C.types.ifaceTypeMap_.end()) return it->second;
     // M3：默认参数闭包物化——调用点补默认实参时 <T> 泛型引用（GenericTypeRef 形态）
     // 已物化为具体类型（如 useT(inc:<T>,...) 调用 useT(5,10) → T → int32_t）
-    auto mit = defaultArgMaterializedTypes_.find(genericRef.name);
-    if (mit != defaultArgMaterializedTypes_.end()) return mit->second;
+    auto mit = C.syms.defaultArgMaterializedTypes_.find(genericRef.name);
+    if (mit != C.syms.defaultArgMaterializedTypes_.end()) return mit->second;
     // <A>, <T> → 直接映射为 C++ 模板参数名（A, T）
     return genericRef.name;
 }
@@ -684,9 +684,9 @@ std::string CodeGenerator::mapSemType(const SemType& semType) {
         // 兜底：error_type 泄漏到 CodeGen 会生成无效模板参数（如 Array</* error_type */>）→ C++ 错误。
         // 正常应被 Sema 的 containsErrorElement 拦截；此处报一次干净错误并返回安全占位，
         // 使 CodeGen 自身不崩溃、且 driver 检测到错误后不会调用 g++。
-        if (!reportedErrorType_) {
-            reportedErrorType_ = true;
-            diag_.error(0, 0, "codegen: unresolved 'error_type' reached code generation (missing Sema check); add an explicit type annotation");
+        if (!C.fn.reportedErrorType_) {
+            C.fn.reportedErrorType_ = true;
+            C.diag.error(0, 0, "codegen: unresolved 'error_type' reached code generation (missing Sema check); add an explicit type annotation");
         }
         return "int32_t";
     }
@@ -799,7 +799,7 @@ std::string CodeGenerator::mapSemType(const SemType& semType) {
         //   import 的接口在 Sema 侧名字仍是裸 `Shape`（`qualifyRecordTypes` 在
         //   alias 为空时整体提前返回）⇒ 这里必须像 record/enum 一样反查导出表。
         //   同一张表、同一判据：`importedTypeCppName` 对接口是**值视图**、不补 `*`
-        //   （TypeMap.cpp:197-204 的既有口径）。本模块接口由 `interfaceNames_` 命中 ⇒
+        //   （TypeMap.cpp:197-204 的既有口径）。本模块接口由 `C.types.interfaceNames_` 命中 ⇒
         //   返回空串 ⇒ 产物逐字节不变。
         else if (const std::string full = env_.bareTypeCppName(baseName); !full.empty())
             baseName = full;
@@ -835,8 +835,8 @@ std::string CodeGenerator::mapSemType(const SemType& semType) {
         // 闭包引用函数模板 T 时按调用点实参物化；与 mapType NamedType L74-75 /
         // mapGenericRef L390-391 行为统一。作用域由 genMethodCall isNs 默认参数补全
         // save-restore 限定，避免同名外层模板参数被误物化）
-        auto mit = defaultArgMaterializedTypes_.find(gs->name);
-        if (mit != defaultArgMaterializedTypes_.end()) return mit->second;
+        auto mit = C.syms.defaultArgMaterializedTypes_.find(gs->name);
+        if (mit != C.syms.defaultArgMaterializedTypes_.end()) return mit->second;
         // 未实例化的泛型：查 BuiltinRegistry 回退（如 sync.Channel → aura_rt::ThreadChannel*）
         if (auto* ti = BuiltinRegistry::get().findType(gs->name))
             return ti->cppType;

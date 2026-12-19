@@ -174,7 +174,7 @@ CgModuleEnv::ifaceParamsOf(const CallableFact& sig) const {
         bool builtinIface = false;
         for (const auto& ai : BuiltinRegistry::get().auraiInterfaces())
             if (ai && ai->name == nt->name) { builtinIface = true; break; }
-        if ((cg_ && cg_->interfaceNames_.contains(nt->name)) || builtinIface)
+        if ((cg_ && cg_->C.types.interfaceNames_.contains(nt->name)) || builtinIface)
             out.emplace_back(i, nt->name);
     }
     return out;
@@ -207,7 +207,7 @@ CgModuleEnv::methodIfaceParams(const std::string& recvSpelling,
                 bool builtinIface = false;
                 for (const auto& ai2 : BuiltinRegistry::get().auraiInterfaces())
                     if (ai2 && ai2->name == nt->name) { builtinIface = true; break; }
-                if ((cg_ && cg_->interfaceNames_.contains(nt->name)) || builtinIface)
+                if ((cg_ && cg_->C.types.interfaceNames_.contains(nt->name)) || builtinIface)
                     out.emplace_back(i, nt->name);
             }
             return out;
@@ -315,17 +315,17 @@ std::vector<std::string> CgModuleEnv::implTypeArgsOf(const std::string& recSpell
 std::string CgModuleEnv::bareSymbolNs(const std::string& name) const {
     if (name.empty() || !cg_) return {};
     // ① 本模块优先（声明级符号名；与旧实现同序）
-    if (cg_->declaredFunNames_.contains(name)) return {};
-    if (cg_->registeredTypes_.contains(name)) return {};
-    if (cg_->interfaceNames_.contains(name)) return {};
-    if (cg_->importNsNames_.contains(name)) return {};
+    if (cg_->C.mod.declaredFunNames_.contains(name)) return {};
+    if (cg_->C.types.registeredTypes_.contains(name)) return {};
+    if (cg_->C.types.interfaceNames_.contains(name)) return {};
+    if (cg_->C.mod.importNsNames_.contains(name)) return {};
     // 本模块 let 绑定的可调用值（闭包 / 方法值 / 协程闭包）——可能是具名调用，不能加导入前缀
-    if (cg_->closureTaskVars_.contains(name) || cg_->callableObjVars_.contains(name)
-        || cg_->uClosureVars_.contains(name) || cg_->gcULetVarNames_.contains(name)
-        || cg_->coroClosureNames_.contains(name))
+    if (cg_->C.syms.closureTaskVars_.contains(name) || cg_->C.syms.callableObjVars_.contains(name)
+        || cg_->C.syms.uClosureVars_.contains(name) || cg_->C.syms.gcULetVarNames_.contains(name)
+        || cg_->C.syms.coroClosureNames_.contains(name))
         return {};
     // ③ 非别名 import：命中即归属其命名空间（取第一个匹配，与旧实现同序）
-    for (const auto& imp : cg_->imports_) {
+    for (const auto& imp : cg_->C.mod.imports_) {
         if (imp.isBuiltin || !imp.alias.empty()) continue;
         if (exportedFuncFromPath(imp.path, name)) return imp.nsName;
         if (hasExportedCtorFromPath(imp.path, name)) return imp.nsName;
@@ -336,9 +336,9 @@ std::string CgModuleEnv::bareSymbolNs(const std::string& name) const {
 
 std::string CgModuleEnv::bareCtorNs(const std::string& name) const {
     if (name.empty() || !cg_) return {};
-    if (cg_->registeredTypes_.contains(name)) return {};   // 本模块 record 的构造优先
-    if (cg_->declaredFunNames_.contains(name)) return {};  // 本模块函数名同形（防御）
-    for (const auto& imp : cg_->imports_) {
+    if (cg_->C.types.registeredTypes_.contains(name)) return {};   // 本模块 record 的构造优先
+    if (cg_->C.mod.declaredFunNames_.contains(name)) return {};  // 本模块函数名同形（防御）
+    for (const auto& imp : cg_->C.mod.imports_) {
         if (imp.isBuiltin || !imp.alias.empty()) continue;
         if (hasExportedCtorFromPath(imp.path, name)) return imp.nsName;
     }
@@ -347,9 +347,9 @@ std::string CgModuleEnv::bareCtorNs(const std::string& name) const {
 
 std::string CgModuleEnv::bareTypeCppName(const std::string& name) const {
     if (name.empty() || !cg_) return {};
-    if (cg_->registeredTypes_.contains(name)) return {};   // 本模块类型优先
-    if (cg_->interfaceNames_.contains(name)) return {};
-    for (const auto& imp : cg_->imports_) {
+    if (cg_->C.types.registeredTypes_.contains(name)) return {};   // 本模块类型优先
+    if (cg_->C.types.interfaceNames_.contains(name)) return {};
+    for (const auto& imp : cg_->C.mod.imports_) {
         if (imp.isBuiltin || !imp.alias.empty()) continue;
         const TypeFact* tf = exportedTypeFromPath(imp.path, name);
         if (!tf) continue;
@@ -372,8 +372,8 @@ std::string CgModuleEnv::recordNsOf(const std::string& recName) const {
     // 泛型实例名（`Box<int32_t>`）在导出表里以基名登记
     std::string base = bare;
     if (const auto lt = base.find('<'); lt != std::string::npos) base = base.substr(0, lt);
-    if (cg_->registeredTypes_.contains(base) || cg_->registeredTypes_.contains(bare)) return {};
-    for (const auto& imp : cg_->imports_) {
+    if (cg_->C.types.registeredTypes_.contains(base) || cg_->C.types.registeredTypes_.contains(bare)) return {};
+    for (const auto& imp : cg_->C.mod.imports_) {
         if (imp.isBuiltin) continue;
         if (imp.alias != alias) continue;
         const TypeFact* tf = exportedTypeFromPath(imp.path, base);
@@ -403,8 +403,8 @@ std::string CgModuleEnv::enumNsOf(const std::string& enumName) const {
     }
     std::string base = bare;
     if (const auto lt = base.find('<'); lt != std::string::npos) base = base.substr(0, lt);
-    if (cg_->registeredTypes_.contains(base) || cg_->registeredTypes_.contains(bare)) return {};
-    for (const auto& imp : cg_->imports_) {
+    if (cg_->C.types.registeredTypes_.contains(base) || cg_->C.types.registeredTypes_.contains(bare)) return {};
+    for (const auto& imp : cg_->C.mod.imports_) {
         if (imp.isBuiltin) continue;
         if (imp.alias != alias) continue;
         const TypeFact* tf = exportedTypeFromPath(imp.path, base);
@@ -634,7 +634,7 @@ bool CgModuleEnv::implEntryExists(const std::string& recordKey,
 }
 
 // ============================================================
-// 初始化（feature-24 批 6：旧表 1–18 删除后只剩视角绑定 + 生成期 declaredFunNames_）
+// 初始化（feature-24 批 6：旧表 1–18 删除后只剩视角绑定 + 生成期 C.mod.declaredFunNames_）
 // ============================================================
 
 void CgModuleEnv::initFromSummary(const ModuleView& view, CodeGenerator& cg) {
@@ -642,11 +642,11 @@ void CgModuleEnv::initFromSummary(const ModuleView& view, CodeGenerator& cg) {
     cg_ = &cg;
     xmod_ = cg.xmod_;
 
-    // 生成期状态 declaredFunNames_（保留项；由 self.funcs 派生，main → aura_main）
-    cg.declaredFunNames_.clear();
+    // 生成期状态 C.mod.declaredFunNames_（保留项；由 self.funcs 派生，main → aura_main）
+    cg.C.mod.declaredFunNames_.clear();
     for (const auto& [name, f] : view.self().funcs) {
         (void)f;
-        cg.declaredFunNames_.insert(name == "main" ? "aura_main" : name);
+        cg.C.mod.declaredFunNames_.insert(name == "main" ? "aura_main" : name);
     }
 }
 

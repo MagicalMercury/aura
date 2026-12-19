@@ -15,7 +15,7 @@ namespace Aura {
 // 构造 & 主入口
 // ============================================================
 
-CodeGenerator::CodeGenerator(DiagnosticEngine& diag) : diag_(diag) {
+CodeGenerator::CodeGenerator(DiagnosticEngine& diag) : C(diag) {
 }
 
 // ============================================================
@@ -51,7 +51,7 @@ void CodeGenerator::clearFutureVar(const std::string& name, FunctionGenContext& 
 //   内层消费；别名链由调用方解好传入）。
 void CodeGenerator::unregisterFutureForDrive(const std::string& name) {
     if (name.empty()) return;
-    for (auto& frame : futureBlockStack_) {
+    for (auto& frame : C.fn.futureBlockStack_) {
         auto& names = frame.names;
         names.erase(std::remove(names.begin(), names.end(), name), names.end());
     }
@@ -62,13 +62,13 @@ void CodeGenerator::unregisterFutureForDrive(const std::string& name) {
 //
 // 登记 / 块尾驱动生成。与 registerFutureVar 的关系见 CodeGen.h 的注释：
 //   ctx().futureVars         = 此刻活跃（消费点即 clear）
-//   futureBlockStack_   = 本块声明过的全部（块尾驱动用）
+//   C.fn.futureBlockStack_   = 本块声明过的全部（块尾驱动用）
 // ============================================================
 
 void CodeGenerator::registerFutureForDrive(const std::string& name) {
     if (name.empty()) return;
-    if (futureBlockStack_.empty()) return;   // 防御：块外登记不产生驱动
-    auto& names = futureBlockStack_.back().names;
+    if (C.fn.futureBlockStack_.empty()) return;   // 防御：块外登记不产生驱动
+    auto& names = C.fn.futureBlockStack_.back().names;
     for (auto& n : names) if (n == name) return;   // 已登记（同名重声明）→ 幂等
     names.push_back(name);
 }
@@ -92,17 +92,17 @@ void CodeGenerator::genFutureDrive(std::ostream& cpp,
     //
     // ⚠️ 现在用 `Error _u5err<sfx>` 直存 + 5 个 Ref 句柄绑成员地址
     //    （非 optional ⇒ 成员地址恒有效 ⇒ 可安全绑 Ref 句柄）。
-    // ⚠️ 无 sync 上下文（u5ErrSuffix_ 为空：理论上仅 sync 块内会声明 future，
+    // ⚠️ 无 sync 上下文（C.fn.u5ErrSuffix_ 为空：理论上仅 sync 块内会声明 future，
     //    此处兜底为「裸驱动，不做异常包裹」，避免生成引用未声明变量的代码）。
-    std::string sfx = u5ErrSuffix_;
+    std::string sfx = C.fn.u5ErrSuffix_;
     if (!sfx.empty()) {
         writeLine(cpp, "try { co_await " + frame.names[0] + "; } catch (const aura_rt::Error& _u5e" +
                        sfx + ") {");
-        indentLevel_++;
+        C.out.indentLevel_++;
         writeLine(cpp, "if (!_u5has" + sfx + ") { _u5has" + sfx + " = true; _u5err" + sfx +
                        " = _u5e" + sfx + "; }");
         writeLine(cpp, R"(else { std::fprintf(stderr, "[aura_rt] additional sync error\n"); aura_rt::formatErrorStack(_u5e)" + sfx + "); }");
-        indentLevel_--;
+        C.out.indentLevel_--;
         writeLine(cpp, "}");
     } else {
         writeLine(cpp, "co_await " + frame.names[0] + ";");
@@ -111,11 +111,11 @@ void CodeGenerator::genFutureDrive(std::ostream& cpp,
         if (!sfx.empty()) {
             writeLine(cpp, "try { co_await " + frame.names[i] + "; } catch (const aura_rt::Error& _u5e" +
                            sfx + ") {");
-            indentLevel_++;
+            C.out.indentLevel_++;
             writeLine(cpp, "if (!_u5has" + sfx + ") { _u5has" + sfx + " = true; _u5err" + sfx +
                            " = _u5e" + sfx + "; }");
             writeLine(cpp, R"(else { std::fprintf(stderr, "[aura_rt] additional sync error\n"); aura_rt::formatErrorStack(_u5e)" + sfx + "); }");
-            indentLevel_--;
+            C.out.indentLevel_--;
             writeLine(cpp, "}");
         } else {
             writeLine(cpp, "co_await " + frame.names[i] + ";");
@@ -168,7 +168,7 @@ bool CodeGenerator::isRecordMethodValue(const RecordSemType& rec,
 //   `importedTypeCppName` 对接口不补 `*` ⇒ 形态正是 `ns::Iface`。
 bool CodeGenerator::isImportedIfaceViewTypeName(const std::string& cppType) const {
     if (cppType.empty()) return false;
-    for (const auto& imp : imports_) {
+    for (const auto& imp : C.mod.imports_) {
         if (imp.isBuiltin) continue;
         // 前缀有两种形态，必须都认：
         //   ① 非别名 import（以及 genRecordToViewIIFE 拼出的适配器名）走 `aura_mod_x::`；
@@ -205,7 +205,7 @@ bool CodeGenerator::isImportedIfaceTypeName(const NamedType& n) const {
     for (auto& ns : n.namespacePrefix) { auraFull += ns + "."; cppFull += ns + "::"; }
     auraFull += n.name;
     cppFull += n.name;
-    for (const auto& imp : imports_) {
+    for (const auto& imp : C.mod.imports_) {
         if (imp.isBuiltin || imp.alias.empty()) continue;
         if (auraFull != (imp.alias + "." + n.name) && cppFull != (imp.nsName + "::" + n.name))
             continue;
@@ -227,7 +227,7 @@ bool CodeGenerator::isImportedValueLikeTypeName(const NamedType& n) const {
     }
     auraFull += n.name;
     cppFull += n.name;
-    for (const auto& imp : imports_) {
+    for (const auto& imp : C.mod.imports_) {
         if (imp.isBuiltin) continue;
         if (auraFull != (imp.alias + "." + n.name)
             && cppFull != (imp.nsName + "::" + n.name))
@@ -283,54 +283,54 @@ CompileUnit CodeGenerator::generate(const Program& program, const GenerateOption
 
     // feature-24 批 4：GenerateOptions 必须带 xmod（summary 是 CodeGen 唯一事实来源）。
     if (!xmod_) {
-        diag_.error(0, 0, "internal error: GenerateOptions::xmod is required "
+        C.diag.error(0, 0, "internal error: GenerateOptions::xmod is required "
                           "(feature-24 batch 4: CodeGen derives module facts from ModuleSummary)");
         return CompileUnit{};
     }
     // self 路径：优先显式 selfPath（测试过渡用），否则 sourcePath（生产两条路径两者同值）。
     const std::string selfPath = !opts.selfPath.empty() ? opts.selfPath : sourcePath;
     if (!xmod_->summary(selfPath)) {
-        diag_.error(0, 0, "internal error: module summary is missing for '" + selfPath +
+        C.diag.error(0, 0, "internal error: module summary is missing for '" + selfPath +
                           "' (feature-24 batch 4: Sema must publish the self summary before CodeGen)");
         return CompileUnit{};
     }
     meta::ModuleView moduleView(*xmod_, selfPath);
 
-    sourceFile_ = sourcePath;     // feature-18 P2：Error.file 的真实来源
-    // ---- feature-18 P3 §3.5(a)：与 sourceFile_ 同处赋值 ----
-    nsName_          = nsName;    // §3.4(c)/V2：缓存的命名空间（genDecl 分派内没有 `unit`，只能用成员）
-    metaCollector_   = metaCollector;  // per-module 收集目标（线程私有）；NullMetadata = 本趟不收集 ⇒ 不注入帧/行号（§11.11 门控）
-    metaMode_        = config.metaMode;  // 🔴 O5：CodeGenerator 逐字段拷贝配置，**没有** config_ 成员
-    reflectUsed_     = config.reflectUsed;   // 🔵 feature-21 P5-6（§10）：运行期注解表 gate（显式成员，M13）
+    C.mod.sourceFile_ = sourcePath;     // feature-18 P2：Error.file 的真实来源
+    // ---- feature-18 P3 §3.5(a)：与 C.mod.sourceFile_ 同处赋值 ----
+    C.mod.nsName_          = nsName;    // §3.4(c)/V2：缓存的命名空间（genDecl 分派内没有 `unit`，只能用成员）
+    C.mod.metaCollector_   = metaCollector;  // per-module 收集目标（线程私有）；NullMetadata = 本趟不收集 ⇒ 不注入帧/行号（§11.11 门控）
+    C.mod.metaMode_        = config.metaMode;  // 🔴 O5：CodeGenerator 逐字段拷贝配置，**没有** config_ 成员
+    C.mod.reflectUsed_     = config.reflectUsed;   // 🔵 feature-21 P5-6（§10）：运行期注解表 gate（显式成员，M13）
     // feature-24 批 5：io 同步由函数级 `#Io{ sync = true }` 事实驱动（genFunDecl /
     //   genMethodDecl 按声明 RAII 设置）；配置不再有 ioSync 旋钮。
-    ioSync_ = false;
+    C.mod.ioSync_ = false;
     // feature-15 S6：帧级根表（逐字段拷贝；O5：无 config_ 成员）
     //   S9-C7：组位掩码已删，只剩恒真的总开关。
-    frameRoots_ = config.frameRoots;
+    C.mod.frameRoots_ = config.frameRoots;
     // 跨模块缺陷族 145/146/147：缓存本单元的 import 表（含 `exports` 只读指针）。
     //   `imports` 是形参，A 遍之后不再可达；三处修复点（ExprCall 的裸名归属、
     //   ExprMethodCall 的别名构造、本文件末尾的跨模块 impl 合入）都要查它。
-    imports_ = imports;
+    C.mod.imports_ = imports;
 
     CompileUnit unit;
     unit.moduleName = moduleName;
     unit.nsName     = nsName;
 
     std::ostringstream header, impl;
-    headerStream_ = &header;
-    implStream_   = &impl;
+    C.out.headerStream_ = &header;
+    C.out.implStream_   = &impl;
 
     // ---- feature-18 P3 §3.5(b)：External（多文件）模式注入 aura.meta.h ----
-    // 🔴 O5：用成员 `metaMode_`（`config_` **不存在** —— CodeGenerator 逐字段拷贝配置）。
+    // 🔴 O5：用成员 `C.mod.metaMode_`（`config_` **不存在** —— CodeGenerator 逐字段拷贝配置）。
     // ⚠️ 置于 `aura_rt.h` **之前**：§4.1-③ 断言「External ⇒ unit.header 以 aura.meta.h 开头」。
     // ⚠️ **P3 原记「单文件 unit.header 逐字不变」的红线已于 P4a 批 2 作废**（见下方 P4a 段）：
     //    A7 的帧注入对**泛型函数**（体入 header，`DeclFun.cpp:190 needsHeader = !tparams.empty()`）
     //    必然改写单文件 header ⇒ 该「逐字不变」前提**本身已被 P4a 打破**，与 include 无关。
     //    ⇒ 现有效红线为：`test_codegen_meta.cpp` 的 **② InlineModeHeaderUnchanged**
     //      （「注入 collector」vs「不注入」两侧 header **逐字节一致**）——
-    //      新增的 include 按 `metaMode_` 分支加 ⇒ **两侧同加 ⇒ 该断言仍成立**（批 2 已核）。
-    if (metaMode_ == CodeGenConfig::MetaMode::External) {
+    //      新增的 include 按 `C.mod.metaMode_` 分支加 ⇒ **两侧同加 ⇒ 该断言仍成立**（批 2 已核）。
+    if (C.mod.metaMode_ == CodeGenConfig::MetaMode::External) {
         header << "#include \"aura.meta.h\"\n";
     }
 
@@ -349,7 +349,7 @@ CompileUnit CodeGenerator::generate(const Program& program, const GenerateOption
     // ⚠️ 该行**推翻了**上方 `:160` 注释所记的「单文件 unit.header 逐字不变」前提（该前提未
     //   预见「体入 header 的泛型函数」这一形态 —— 属 change.md §3.2 / 简报的前提缺口，
     //   已在批 2 回报 §1/§6 报红）。meta.h 只含 extern 声明 + inline 函数 ⇒ 无 multiple definition。
-    if (metaMode_ != CodeGenConfig::MetaMode::External) {
+    if (C.mod.metaMode_ != CodeGenConfig::MetaMode::External) {
         header << "#include \"meta.h\"\n";
     }
 
@@ -390,7 +390,7 @@ CompileUnit CodeGenerator::generate(const Program& program, const GenerateOption
              } else {
                  impl << "namespace " << imp.modName << " = " << imp.nsName << ";\n";
              }
-             importNsNames_.insert(imp.modName);
+             C.mod.importNsNames_.insert(imp.modName);
          }
          if (!imp.alias.empty()) {
              // 有别名：生成别名（别名 ≠ 原名时）
@@ -406,7 +406,7 @@ CompileUnit CodeGenerator::generate(const Program& program, const GenerateOption
              //   非别名 import 不发（header 侧一律用真实 nsName；保持既有 header 逐字节不变）。
              header << "namespace " << imp.alias
                     << " = " << (imp.isBuiltin ? std::string("aura_rt::") + imp.path : imp.nsName) << ";\n";
-             importNsNames_.insert(imp.alias);
+             C.mod.importNsNames_.insert(imp.alias);
          }
      }
      if (!imports.empty()) impl << "\n";
@@ -429,7 +429,7 @@ CompileUnit CodeGenerator::generate(const Program& program, const GenerateOption
             registerTypeName(t->name, !isEnum);
             // 🔴 R-1：**已声明的 enum** 的 AST 侧真源（本遍顺带收集）。用途**仅一个**：
             //   `genMethodDecl` 的生成期硬失败——「该接收者是已声明的 enum 却查不到
-            //   `enumTypes_`」⇒ 装填时序错，直接 error。它**不参与任何生成决策**，
+            //   `C.types.enumTypes_`」⇒ 装填时序错，直接 error。它**不参与任何生成决策**，
             //   只看**声明级类型名**（`decl.receiverType` 恒是类型名，不是值名）⇒ 无静默错生成面。
             // 🔴 E-1：这里**不登记**任何「enum 名字集合」用于表达式级变体访问判定——
             //   `EnumName.VariantName` 的生成判定由 Sema 置位的 AST 标记承担
@@ -440,12 +440,12 @@ CompileUnit CodeGenerator::generate(const Program& program, const GenerateOption
             //   `TypeDecl::inferredType`，第一遍据此装填（对象身份 = `Symbol::type`）。
             //   **必须在第一遍结束前装满**（下方准入 gate 断言兜底）。
             if (isEnum) {
-                declaredEnumNames_.insert(t->name);
-                if (auto* en = enumTypeOf(*t)) enumTypes_[t->name] = en;
+                C.types.declaredEnumNames_.insert(t->name);
+                if (auto* en = enumTypeOf(*t)) C.types.enumTypes_[t->name] = en;
             }
         }
         if (auto* i = dynamic_cast<const InterfaceDecl*>(d.get()))
-            interfaceNames_.insert(i->name);
+            C.types.interfaceNames_.insert(i->name);
         if (auto* f = dynamic_cast<const FunDecl*>(d.get())) {
             registerTypeName(f->name, false);
         }
@@ -456,7 +456,7 @@ CompileUnit CodeGenerator::generate(const Program& program, const GenerateOption
     }
 
     // feature-24 批 4：旧表 1–19（含 recordMethods_ / interfaceImplementations_ /
-    //   recordMethodIface_ / declaredFunNames_ / coroutineFunctions_ / fnThrows_ 等）
+    //   recordMethodIface_ / C.mod.declaredFunNames_ / coroutineFunctions_ / fnThrows_ 等）
     //   不再在本遍或后续 AST 扫描中填充 —— 统一由 `env_.initFromSummary`（唯一派生点）
     //   从本模块 summary + 导入 summary 派生（见下方调用点）。
 
@@ -467,7 +467,7 @@ CompileUnit CodeGenerator::generate(const Program& program, const GenerateOption
     //   `TypeDecl` 归它自己的编译单元，`importExports` 只注入符号）。
     // 真源 = Sema 回填在**类型标注节点**上的 `EnumSemType`（TypeResolver.cpp 的 enum 回填，
     //   与 `TypeDecl::inferredType` 同款一跳）⇒ 本遍扫各 decl 的类型标注装填
-    //   `enumTypes_` / `declaredEnumNames_` / `importedEnumNames_`（键 = 源码限定名 `a.Color`）。
+    //   `C.types.enumTypes_` / `C.types.declaredEnumNames_` / `importedEnumNames_`（键 = 源码限定名 `a.Color`）。
     // 必须在本遍内完成：`mapType`（类型名映射）与 `collectTParams`（泛型形参收集）在生成期
     //   读 `importedEnumNames_`，晚一步 ⇒ 导入 enum 仍被当**堆类型**（补 `*`）与**泛型形参**。
     // ⚠️ 函数体内的 `let x: a.Color = …` 标注不在本遍可达范围内（体在生成期才遍历）⇒
@@ -488,10 +488,10 @@ CompileUnit CodeGenerator::generate(const Program& program, const GenerateOption
     }
 
     // ============================================================
-    // 🔴 Step 0（准入 gate；change.md §4.8 Step 0 / R-1）：`enumTypes_` 装填时序最小验证
+    // 🔴 Step 0（准入 gate；change.md §4.8 Step 0 / R-1）：`C.types.enumTypes_` 装填时序最小验证
     // ------------------------------------------------------------
     // 判据：遍历 `program.decls`，凡 `TypeDecl` 且 `dynamic_cast<const EnumTypeExpr*>`
-    //   非空者，断言 `enumTypes_.count(t->name) == 1`。缺失 ⇒ **装填晚于第一遍** ⇒
+    //   非空者，断言 `C.types.enumTypes_.count(t->name) == 1`。缺失 ⇒ **装填晚于第一遍** ⇒
     //   四项依赖同时失效（①值接收者窄守卫 a/b/d ②`emitPendingMethodDecls` 的 isEnumRecv
     //   const ③`genEnumDecl` 取 variant 表 ④`enumUnderlyingType` 底层宽度）。
     //   ⇒ 硬报错（不静默、不产坏 C++）；生成期硬失败兜底另见 `DeclFun::genMethodDecl`（R-1）。
@@ -501,20 +501,20 @@ CompileUnit CodeGenerator::generate(const Program& program, const GenerateOption
         auto* t = dynamic_cast<const TypeDecl*>(d.get());
         if (!t || !t->type) continue;
         if (!dynamic_cast<const EnumTypeExpr*>(t->type.get())) continue;
-        if (!enumTypes_.contains(t->name))
+        if (!C.types.enumTypes_.contains(t->name))
             error(*t, "enum '" + t->name + "' SemType is missing at the end of the first pass "
-                  "(enumTypes_ not filled before generation; internal ordering bug - "
+                  "(C.types.enumTypes_ not filled before generation; internal ordering bug - "
                   "see change.md §4.8 Step 0)");
     }
 
     // 适配器生成需遍历的接口集合 = 用户接口 + 内置接口（interfaces.aurai：Stringer/Comparable/Iterator）
-    allIfaces_.clear();
+    C.types.allIfaces_.clear();
     for (auto& d : program.decls) {
         if (auto* i = dynamic_cast<const InterfaceDecl*>(d.get()))
-            allIfaces_.push_back(i);
+            C.types.allIfaces_.push_back(i);
     }
     for (auto& i : BuiltinRegistry::get().auraiInterfaces())
-        allIfaces_.push_back(i.get());
+        C.types.allIfaces_.push_back(i.get());
 
     // feature-24 批 4：第二遍「协程判定固定点」、`fnThrows_` 填表与
     //   collectImportedImplAdapters 调用全部删除 —— 旧表 1–19 统一由下方
@@ -523,7 +523,7 @@ CompileUnit CodeGenerator::generate(const Program& program, const GenerateOption
     //   ImplFact + adapterOwner/ifaceMethodHasAdapterImpl）。
 
     // 第三遍：生成代码
-    // Phase 3-⑤：pendingMethods_ 收集（方法签名 mapType 映射）之前，先对所有函数/
+    // Phase 3-⑤：C.types.pendingMethods_ 收集（方法签名 mapType 映射）之前，先对所有函数/
     // 联合/命名类型别名执行 genTypeDecl（DeclGen.cpp:37）的 registerTypeName(name,
     // false) 覆盖，消除「别名在收集时为堆、在 genTypeDecl A 遍后才覆盖为非堆」的
     // 时序窗口——否则声明侧（genRecordStruct 内嵌方法签名）元素多 '*' 而定义侧
@@ -537,9 +537,9 @@ CompileUnit CodeGenerator::generate(const Program& program, const GenerateOption
                 registerTypeName(t->name, false);
         }
     }
-    // Phase 3-⑤b：pendingMethods_ 收集前预填充 typeAliasTemplateParams_（与
+    // Phase 3-⑤b：C.types.pendingMethods_ 收集前预填充 C.types.typeAliasTemplateParams_（与
     // genTypeDecl 相同的模板参数扫描）——否则 struct 内嵌方法声明的 isFuncAliasRet
-    // 判定（返回泛型函数类型别名 → auto，M1）在收集时因 typeAliasTemplateParams_
+    // 判定（返回泛型函数类型别名 → auto，M1）在收集时因 C.types.typeAliasTemplateParams_
     // 尚未填充（第三遍 A 的 genTypeDecl 才填充）而失效。
     for (auto& d : program.decls) {
         if (!d) continue;
@@ -558,13 +558,13 @@ CompileUnit CodeGenerator::generate(const Program& program, const GenerateOption
             }
         }
         if (!tp.empty())
-            typeAliasTemplateParams_[t->name] = tp;
+            C.types.typeAliasTemplateParams_[t->name] = tp;
     }
     // ============================================================
     // feature-24 批 4：旧表 1–19 的**唯一派生点**（change.md §5.1.1）
     // ------------------------------------------------------------
-    // 位置：第一遍类型名/接口名/枚举已注册、allIfaces_ 已装填（row 14/19 判据用）、
-    //   typeAliasTemplateParams_ 已预填充之后；pendingMethods_ 收集（读 coroutineFunctions_）
+    // 位置：第一遍类型名/接口名/枚举已注册、C.types.allIfaces_ 已装填（row 14/19 判据用）、
+    //   C.types.typeAliasTemplateParams_ 已预填充之后；C.types.pendingMethods_ 收集（读 coroutineFunctions_）
     //   与第三遍 A/B 之前。清空并重建全部旧表；生成期状态不动。
     // ============================================================
     env_.initFromSummary(moduleView, *this);
@@ -574,7 +574,7 @@ CompileUnit CodeGenerator::generate(const Program& program, const GenerateOption
     //   `env_.isCoroutineFn/Method`。
 
     // 先收集方法信息（供 genRecordStruct 嵌入声明）
-    pendingMethods_.clear();
+    C.types.pendingMethods_.clear();
     for (auto& d : program.decls) {
         if (isComptimeDecl(*d)) continue;   // feature-21：`#` 接收者方法不进 record 生成
         if (auto* m = dynamic_cast<const MethodDecl*>(d.get())) {
@@ -633,7 +633,7 @@ CompileUnit CodeGenerator::generate(const Program& program, const GenerateOption
                     for (auto& g : mtp)
                         if (!recvGen.contains(g)) pm.templateParams.push_back(g);
                 }
-                pendingMethods_.push_back(std::move(pm));
+                C.types.pendingMethods_.push_back(std::move(pm));
             }
         }
     }
@@ -667,7 +667,7 @@ CompileUnit CodeGenerator::generate(const Program& program, const GenerateOption
     }
     for (auto& d : program.decls) {
         if (!d) continue;
-        if (diag_.errorCount() > 10) break;  // 错误过多，停止生成
+        if (C.diag.errorCount() > 10) break;  // 错误过多，停止生成
         genDecl(header, impl, *d, unit, true);
     }
 
@@ -678,11 +678,11 @@ CompileUnit CodeGenerator::generate(const Program& program, const GenerateOption
     //   **它自己的模块**生成（impl 声明所在单元），本单元只做**查询**（str/比较/for-in
     //   的判定）绝不能重复生成：否则本模块 header 里出现 `struct lib::PtStringer`
     //   （本单元的 .h 没有 `namespace lib = …`，别名只在 .cpp 里）⇒ g++ 直接崩。
-    //   判据 =`registeredTypes_` 只登记**本模块**声明的类型（第一遍 registerTypeName）。
+    //   判据 =`C.types.registeredTypes_` 只登记**本模块**声明的类型（第一遍 registerTypeName）。
     // feature-24 批 6（D2）：旧 `interfaceImplementations_` / `recordMethodIface_` 已删 ——
     //   按需从 summary 派生（与旧表同键拼写、同 map 遍历序）。
     const auto implEntries = env_.implEntries();
-    for (auto* i : allIfaces_) {
+    for (auto* i : C.types.allIfaces_) {
         for (const auto& ie : implEntries) {
             if (ie.ifaceSpelling != i->name) continue;
             const std::string& rec = ie.recordKey;
@@ -691,25 +691,25 @@ CompileUnit CodeGenerator::generate(const Program& program, const GenerateOption
             const auto aref = env_.adapterRef(rec, i->name, "", false);
             const bool ownedHere = aref.resolved
                 ? aref.ownedHere
-                : (registeredTypes_.contains(rec) || env_.localRecordHasImpl(rec));
+                : (C.types.registeredTypes_.contains(rec) || env_.localRecordHasImpl(rec));
             if (!ownedHere) continue;
             std::string key = rec + i->name;
-            if (ifaceAdapterCache_.contains(key)) continue;
-            ifaceAdapterCache_.insert(key);
+            if (C.types.ifaceAdapterCache_.contains(key)) continue;
+            C.types.ifaceAdapterCache_.insert(key);
             genIfaceAdapter(header, rec, *i);
         }
     }
 
     // bug-170（2026-12-13，外审 BUG-P）：本地 record impl **导入接口**。
-    //   上面那圈只看 `allIfaces_`（本模块 AST 接口 + 内置接口），导入接口不在其中
+    //   上面那圈只看 `C.types.allIfaces_`（本模块 AST 接口 + 内置接口），导入接口不在其中
     //   ⇒ `genIfaceAdapter` 永不调用 ⇒ `CircShape` 未定义，而调用点照样发射
-    //   `gcConstruct<CircShape>`。这里补一圈，数据源 = `imports_` 的
+    //   `gcConstruct<CircShape>`。这里补一圈，数据源 = `C.mod.imports_` 的
     //   `exports->types` 里的 `InterfaceSemType` 条目（与 bug-168 的 `importedEnumNs`、
     //   bug-147 的接口导入同一张表）。
-    //   ⚠️ 归属判据**不变**：只处理**本模块声明的 record**（`registeredTypes_`）——
+    //   ⚠️ 归属判据**不变**：只处理**本模块声明的 record**（`C.types.registeredTypes_`）——
     //      导入 record 的适配器由它自己的模块生成；否则本单元 header 会写出
     //      `struct lib::PtShape`（而 `.h` 里没有 `namespace lib = …`）⇒ g++ 直接崩。
-    //   ⚠️ 重复生成由 `ifaceAdapterCache_` 挡住：本地同名接口在上面那圈已占键。
+    //   ⚠️ 重复生成由 `C.types.ifaceAdapterCache_` 挡住：本地同名接口在上面那圈已占键。
     for (const auto& ie : implEntries) {
         const std::string& rec = ie.recordKey;
         const std::string& ifaceName = ie.ifaceSpelling;
@@ -720,7 +720,7 @@ CompileUnit CodeGenerator::generate(const Program& program, const GenerateOption
         const auto aref = env_.adapterRef(rec, ifaceName, "", false);
         const bool ownedHere = aref.resolved
             ? aref.ownedHere
-            : (registeredTypes_.contains(rec) || env_.localRecordHasImpl(rec));
+            : (C.types.registeredTypes_.contains(rec) || env_.localRecordHasImpl(rec));
         if (!ownedHere) continue;
         // bug-209（批 G）：别名 import 的接口在本表里是源码限定名 `lib.Shape`
         //   （Parser 保留点号链），而 summary 的键是裸名 `Shape`。
@@ -730,8 +730,8 @@ CompileUnit CodeGenerator::generate(const Program& program, const GenerateOption
             ifaceMod = ifaceName.substr(0, dot);
             ifaceBare = ifaceName.substr(dot + 1);
         }
-        if (ifaceAdapterCache_.contains(rec + ifaceBare)) continue;
-        for (const auto& imp : imports_) {
+        if (C.types.ifaceAdapterCache_.contains(rec + ifaceBare)) continue;
+        for (const auto& imp : C.mod.imports_) {
             if (imp.isBuiltin) continue;
             // 非限定拼写（无点）只匹配非别名导入（别名 import 的接口源码拼写必带别名前缀）
             if (ifaceMod.empty() && !imp.alias.empty()) continue;
@@ -746,7 +746,7 @@ CompileUnit CodeGenerator::generate(const Program& program, const GenerateOption
                 || (tf->type
                     && dynamic_cast<const InterfaceSemType*>(tf->type.get()) != nullptr);
             if (!ifaceFact) continue;
-            ifaceAdapterCache_.insert(rec + ifaceBare);
+            C.types.ifaceAdapterCache_.insert(rec + ifaceBare);
             // 别名形态：SemType name = `lib.Shape`（与 Sema qualifyRecordTypes 同形，
             //   mapSemType 产 `lib::Shape`）；非别名形态 = 裸名。
             const std::string viewName = ifaceMod.empty() ? ifaceBare : ifaceName;
@@ -757,10 +757,10 @@ CompileUnit CodeGenerator::generate(const Program& program, const GenerateOption
     }
 
     // 第三遍 B：再生成所有定义
-    if (diag_.errorCount() <= 10) {
+    if (C.diag.errorCount() <= 10) {
         for (auto& d : program.decls) {
             if (!d) continue;
-            if (diag_.errorCount() > 10) break;
+            if (C.diag.errorCount() > 10) break;
             genDecl(header, impl, *d, unit, false);
         }
     }
@@ -771,7 +771,7 @@ CompileUnit CodeGenerator::generate(const Program& program, const GenerateOption
     //     record/fun 的**声明之后**（V3 位置试验：位置 P1 rc=1；本 splice 点在 B 遍定义之后 ⇒ P2/P3 形态）。
     //  ⚠️ 严格按 V3 实测的三行模板 + §9-V3-a 的 save/restore 权威清单。
     // ============================================================
-    if (metaCollector_) {
+    if (C.mod.metaCollector_) {
         // 🔴 O41-(g)（批 3）：**实际生成的 thunk 名字集合** —— 循环内每发射一个 thunk 就登记，
         //   循环之后用它剪枝 `symbols_`（见下方 `pruneUnmaterialized` 调用点）。
         //   ⚠️ 只在**确实写出签名行之后**才登记 ⇒ 与产物严格一一对应（由产物驱动，不可能分叉）。
@@ -795,7 +795,7 @@ CompileUnit CodeGenerator::generate(const Program& program, const GenerateOption
 
         // 🔴 O1：遍历**本地 collector**（线程私有）—— 不遍历共享容器、不依赖全局 index。
         FunctionGenContext metaCtx;   // 终态 A：meta 发射阶段的上下文（仅透传，无词法状态）
-        for (const MetaSymbolRec& rec : metaCollector_->symbols()) {   // 🔴 O6：引用（非指针）
+        for (const MetaSymbolRec& rec : C.mod.metaCollector_->symbols()) {   // 🔴 O6：引用（非指针）
             // ---- 反查该记录对应的 AST 声明（取 C++ 侧信息：函数名 / 接收者类型 / 方法名）----
             const FunDecl*    fd = nullptr;
             const MethodDecl* md = nullptr;
@@ -821,7 +821,7 @@ CompileUnit CodeGenerator::generate(const Program& program, const GenerateOption
             //   语言侧 v1 本就不支持 enum 的方法值一等化（§4.9.4-L7）⇒ **跳过**（不发 thunk）：
             //   表项随后被 `pruneUnmaterialized` 降级（`thunkName` 清空 ⇒ 渲染 `nullptr`、
             //   且不发 thunk 前置声明），与 `main` 同款 ⇒ 无悬空、无坏 C++。
-            if (md && enumTypes_.contains(md->receiverType)) continue;
+            if (md && C.types.enumTypes_.contains(md->receiverType)) continue;
 
             // ---- 构造签名（两个生成器共用的 `spec.sig`）----
             auto sig = std::make_unique<FuncSemType>();
@@ -886,7 +886,7 @@ CompileUnit CodeGenerator::generate(const Program& program, const GenerateOption
             //    `initIsNewClosure` 守卫 ⇒ 曾污染后续 `let f = <fun 值>` 的类型推导，
             //    故当年必须在此 save/restore 抑制副作用外溢。
             //    S2-3 起消费端只读 `ClosureProps`（初值表达式局部量），不再有跨调用的成员外溢。
-            //  · ⚠️⚠️ **绝不能** restore：`erasedCounter_`（V3 实测**非幂等**：两次调用产物文本不同）
+            //  · ⚠️⚠️ **绝不能** restore：`C.fn.erasedCounter_`（V3 实测**非幂等**：两次调用产物文本不同）
             //    —— restore 会让同一 thunk 体内两次调用产出**同名函数局部类 ⇒ 重定义**。必须保持单调。
 
             // ⚠️ 实测差异（见回报 §6）：change.md §3.5(d) 的代码块写 `cpp <<` —— 但**本函数
@@ -897,7 +897,7 @@ CompileUnit CodeGenerator::generate(const Program& program, const GenerateOption
             // 🔴 O41-(g)：**以产物为准**登记 —— 签名行已写出 ⇒ 本符号的 thunk 真实存在
             //   （后面所有 `continue` 都在此点之前 ⇒ 集合与产物一一对应）。
             emittedThunkNames.insert(rec.thunkName);
-            indentLevel_++;
+            C.out.indentLevel_++;
             std::string prod;   // ② 生成器产物（IIFE）
             if (md) {
                 // ① 接收者绑定（仅方法形态；契约 §0.4-③：非空 ⇒ 接收者在 recvOrNull[0]）
@@ -931,10 +931,10 @@ CompileUnit CodeGenerator::generate(const Program& program, const GenerateOption
                 impl << indentStr() << "(void)recv;\n";
                 impl << indentStr() << "return nullptr;\n";
             }
-            indentLevel_--;
+            C.out.indentLevel_--;
             impl << "}\n";
 
-            // ---- ② restore（**不含** `erasedCounter_` —— 见上方禁令）----
+            // ---- ② restore（**不含** `C.fn.erasedCounter_` —— 见上方禁令）----
             // feature-15 S2-3：闭包基类信号的 restore 已删除（理由见上方 ① 注释）。
         }
 
@@ -954,7 +954,7 @@ CompileUnit CodeGenerator::generate(const Program& program, const GenerateOption
         // ⚠️ **必须在 `finalize()` 之前**（下方 §3.5(e) 才 addModule + finalize；此刻全局 index
         //   尚未分配 ⇒ 剪枝不影响索引确定性）；且**只动本模块的 collector**（线程私有，零共享）。
         // ============================================================
-        metaCollector_->pruneUnmaterialized(emittedThunkNames);
+        C.mod.metaCollector_->pruneUnmaterialized(emittedThunkNames);
     }
 
     // 关闭命名空间（若有）
@@ -1001,9 +1001,9 @@ CompileUnit CodeGenerator::generate(const Program& program, const GenerateOption
     // ============================================================
     // feature-18 P3 §3.5(e)：类型收集（🔴 O8 补落点）+ `unit.metaImpl` 的生产点（🔴 O3 补）
     // ============================================================
-    if (metaCollector_) {
-        // ⚠️ 时机必须在 B 遍之后（`registeredTypes_` 会被 A/B 两遍填充）；此处即 generate() 末尾。
-        // 🔴 **批 2 实测（见回报 §6）**：`registeredTypes_` **混装了函数名**——
+    if (C.mod.metaCollector_) {
+        // ⚠️ 时机必须在 B 遍之后（`C.types.registeredTypes_` 会被 A/B 两遍填充）；此处即 generate() 末尾。
+        // 🔴 **批 2 实测（见回报 §6）**：`C.types.registeredTypes_` **混装了函数名**——
         //   `generate()` 的第一遍对每个 `FunDecl` 调 `registerTypeName(f->name, false)`
         //   （`CodeGen.cpp:203-206`，语义 =「非堆的具名值」）⇒ 直接遍历会把 `main` / `probe_fn`
         //   当成类型写进 `kTypeTable`（实测产物：`{ main, TypeKindBits::Record, ... }`）。
@@ -1014,47 +1014,47 @@ CompileUnit CodeGenerator::generate(const Program& program, const GenerateOption
             if (isComptimeDecl(*d)) continue;   // feature-21：`#fun` 名不得剔除同名用户类型
             if (auto* ff = dynamic_cast<const FunDecl*>(d.get())) fnNames.insert(ff->name);
         }
-        // 🔴 O27：`registeredTypes_` 实为 `std::unordered_map<std::string,bool>`（CodeGen.h:845）⇒
-        //   必须结构化绑定遍历（原写 `for (const auto* t : registeredTypes_)` **编不过**）。
-        for (const auto& [name, isHeap] : registeredTypes_) {
+        // 🔴 O27：`C.types.registeredTypes_` 实为 `std::unordered_map<std::string,bool>`（CodeGen.h:845）⇒
+        //   必须结构化绑定遍历（原写 `for (const auto* t : C.types.registeredTypes_)` **编不过**）。
+        for (const auto& [name, isHeap] : C.types.registeredTypes_) {
             if (fnNames.contains(name)) continue;   // 函数名不是类型（见上方注释）
             MetaTypeRec trec;
             trec.name = name;
             // 历史说明（保留可读性）：`kTypeRecord` / `kTypeHeap` 在本仓**不存在**（§3.1 的枚举是
             //   `TypeKindBits::Record = 1u << 0` 这类位值，且**没有 "Heap" 位**）⇒ 不得照抄。
             //   本循环的 kind 取值 =「enum 身份 ? Enum 位 : Record 位」（见下方分支）。
-            //   `registeredTypes_` 的 value 语义 ≈「是否堆类型」（`DeclFun.cpp:35`/`:143-144` 消费），
+            //   `C.types.registeredTypes_` 的 value 语义 ≈「是否堆类型」（`DeclFun.cpp:35`/`:143-144` 消费），
             //   但 `meta::TypeKindBits` **无 Heap 位** ⇒ 本阶段无处落（不臆造位），故下方显式丢弃。
             (void)isHeap;   // isHeap 仍不参与 kind 判定：本循环只回填「用户声明类型」
-            // enum 身份判据容器 = enumTypes_（第一遍 :257-260 装填；缺失由 Step 0 gate
+            // enum 身份判据容器 = C.types.enumTypes_（第一遍 :257-260 装填；缺失由 Step 0 gate
             //   :323-332 与 DeclFun::genMethodDecl 的硬失败兜底，见 v1 change.md:2311）。
             //   ⚠️ 不得用 isHeap 判：它在上一行被显式丢弃，且 enum 与 record 的 isHeap 语义不同源。
-            trec.kind = enumTypes_.contains(name) ? (1u << 9)    // TypeKindBits::Enum（meta.h:33）
+            trec.kind = C.types.enumTypes_.contains(name) ? (1u << 9)    // TypeKindBits::Enum（meta.h:33）
                                               : (1u << 0);   // TypeKindBits::Record
-            trec.nsName = nsName_;
+            trec.nsName = C.mod.nsName_;
             trec.descSymbol = "";      // 🔴 O11：基础投影阶段 desc 恒为空串（不解析 `_desc` 列）
             // feature-21 P8（B1/D11）：Aura 限定名 = 文件 stem + "." + 类型名（与编译期
             //   Evaluator.cpp:56-58 的 moduleNameOf 同口径：stem，不是 moduleName，不是别名）。
-            trec.auraQualifiedName = std::filesystem::path(sourceFile_).stem().string() + "." + name;
+            trec.auraQualifiedName = std::filesystem::path(C.mod.sourceFile_).stem().string() + "." + name;
             // feature-21 P8（D10）：泛型**声明**级 fields/methods/typeParams 全 0（布局随实参变化）。
-            trec.isGeneric = typeAliasTemplateParams_.contains(name);
+            trec.isGeneric = C.types.typeAliasTemplateParams_.contains(name);
             if (!trec.isGeneric) {
-                auto fit = recordFieldsOf_.find(name);
-                if (fit != recordFieldsOf_.end()) trec.fields = fit->second;
+                auto fit = C.types.recordFieldsOf_.find(name);
+                if (fit != C.types.recordFieldsOf_.end()) trec.fields = fit->second;
             }
             // ⚠️ 范围说明：`kTypeTable` 本阶段只含**用户声明类型**（内建/容器类型不收集 ——
             //   它们的 desc 是手写的，见 §1.1-B3）。
-            metaCollector_->collectType(std::move(trec));
+            C.mod.metaCollector_->collectType(std::move(trec));
 
             // ============================================================
             // feature-21 P8（D6，change.md 阶段 3 第 3.4 步）：enum 变体收集（形态 1/2）
             //
-            // 收集条件（F34/P1-新3）：**只遍历 `registeredTypes_`** ⇒ 导入 enum **不在**其中
+            // 收集条件（F34/P1-新3）：**只遍历 `C.types.registeredTypes_`** ⇒ 导入 enum **不在**其中
             //   （F34）⇒ 本模块不产导入 enum 的行（行由声明模块产，F33 探针实证 / D6）。
             // 形态 1：tag = intValue，无 payload（valueKind = 0）。
             // 形态 2：tag = 变体下标；关联值按 design §5.1 五行表分派（fillVariantPayload）。
             // ============================================================
-            if (auto et = enumTypes_.find(name); et != enumTypes_.end()) {
+            if (auto et = C.types.enumTypes_.find(name); et != C.types.enumTypes_.end()) {
                 const EnumSemType& en = *et->second;
                 for (size_t i = 0; i < en.variants.size(); ++i) {
                     const EnumVariantSem& v = en.variants[i];
@@ -1075,8 +1075,8 @@ CompileUnit CodeGenerator::generate(const Program& program, const GenerateOption
                         fillVariantPayload(vr, v, static_cast<uint32_t>(i));
                     }
                     // 3.5 的 `_valgetter_<V>` 定义落在本模块命名空间内（多文件 ⇒ 非空）。
-                    vr.getterNs = nsName_;
-                    metaCollector_->collectEnumVariant(std::move(vr));
+                    vr.getterNs = C.mod.nsName_;
+                    C.mod.metaCollector_->collectEnumVariant(std::move(vr));
                 }
             }
         }
@@ -1084,7 +1084,7 @@ CompileUnit CodeGenerator::generate(const Program& program, const GenerateOption
 
     // ============================================================
     // feature-21 P8（2.9）：容器/组合/泛型实例的 TypeInfo 行（kContainerTypeTable 的生产者）
-    // ⚠️ 顺序（§2.9）：类型收集（上方 registeredTypes_）→ collectContainerTypes_() →
+    // ⚠️ 顺序（§2.9）：类型收集（上方 C.types.registeredTypes_）→ collectContainerTypes_() →
     //   collectAnnotations → finalize()（容器行必须参与 finalize 的下标分配）。
     //   本函数只在本模块的 CodeGenerator 内跑 ⇒ 仍是无锁的线程私有收集。
     // ============================================================
@@ -1094,7 +1094,7 @@ CompileUnit CodeGenerator::generate(const Program& program, const GenerateOption
     // 🔵 feature-21 Phase 5（P5-6，change.md §8.3 / M14）：注解配对
     //
     // ⚠️ **M14 时序写死**：A 遍符号收集（`:859-` 的 `collectSymbol`）+ 类型收集（上方
-    //    `registeredTypes_` 循环）**之后**、`finalize()` **之前** —— 单文件 `finalize()` 在下方
+    //    `C.types.registeredTypes_` 循环）**之后**、`finalize()` **之前** —— 单文件 `finalize()` 在下方
     //    Inline 块内（`single.finalize()`），多文件在 `main.cpp` 主线程的汇总段。
     //    此刻 `MetaSymbolRec::index` / `MetaTypeRec::index` **仍未分配**（`collectAnnotations`
     //    只追加 `annotations`）；`renderTables` 之后才读 `index` 渲染 `kAnnotTable`。
@@ -1102,17 +1102,17 @@ CompileUnit CodeGenerator::generate(const Program& program, const GenerateOption
     //    `kSymbolTable` / `kTypeTable` 错位（静默错条目）。
     // ⚠️ 线程：per-module collector 是本模块线程私有 ⇒ 仍无锁（多文件并行安全）。
     // ============================================================
-    if (metaCollector_)
-        metaCollector_->collectAnnotations(metaCollector_->moduleKey(), config.annotations);
+    if (C.mod.metaCollector_)
+        C.mod.metaCollector_->collectAnnotations(C.mod.metaCollector_->moduleKey(), config.annotations);
 
     // §3.5(e)：Inline 模式且注入了 collector ⇒ 生产 metaImpl（复用 MetaMerger 的**单模块形态**，
     //   这样 emitTablesInline 只需一套签名 —— O1 的类设计天然支持）。
-    if (metaMode_ == CodeGenConfig::MetaMode::Inline && metaCollector_) {
+    if (C.mod.metaMode_ == CodeGenConfig::MetaMode::Inline && C.mod.metaCollector_) {
         MetaMerger single;
-        single.addModule(*metaCollector_);
+        single.addModule(*C.mod.metaCollector_);
         single.finalize(xmod_);   // feature-24 批 7（D5）：typeId 取统一 context（与 CT Type.id() 同源）
-        // 🔵 P5-6（M13）：`reflectUsed_` 下传（本模块的 gate；多文件走 main.cpp 的 emitMetaImpl）
-        unit.metaImpl = MetaEmit::emitTablesInline(single, reflectUsed_);   // 表定义段（自含 include + thunk 前置声明）
+        // 🔵 P5-6（M13）：`C.mod.reflectUsed_` 下传（本模块的 gate；多文件走 main.cpp 的 emitMetaImpl）
+        unit.metaImpl = MetaEmit::emitTablesInline(single, C.mod.reflectUsed_);   // 表定义段（自含 include + thunk 前置声明）
     }
     // External 模式：metaImpl 留空（表由 aura.meta.cpp 承载，见 §3.6b）
 
@@ -1200,24 +1200,24 @@ void CodeGenerator::genDecl(std::ostream& h, std::ostream& cpp,
     // ⚠️ **M10 插入点写死**：必须在下面 `if (isComptimeDecl(decl)) return;` **之前** ——
     //    `isComptimeDecl` 对 `MetaTypeDecl` 直接返回 true（`AST/Stmt.h:687`），放它之后
     //    ⇒ `#type` 永远到不了插入点（v4 的「`isComptimeDecl` 特判处」是错的）。
-    // ⚠️ 门控（审查 🔴-6）：仅 **A 遍**（`declarationsOnly`）+ 仅 **`reflectUsed_`** + 仅 **`pub`**
-    //    + `metaCollector_` 非空 —— 四项缺一不收集（零成本：无 import reflect 时产物逐字节不变）。
+    // ⚠️ 门控（审查 🔴-6）：仅 **A 遍**（`declarationsOnly`）+ 仅 **`C.mod.reflectUsed_`** + 仅 **`pub`**
+    //    + `C.mod.metaCollector_` 非空 —— 四项缺一不收集（零成本：无 import reflect 时产物逐字节不变）。
     // ⚠️ **K2：与同名 `type E` 不去重**（允许两条）：
     //    · `#type` 走本分支（`kind` 带 bit10 = CompileTime，`typeByName` 第一轮只认 bit10 ⇒ D31 优先）；
-    //    · 普通 `type E` 仍走 `generate()` 末尾按 `registeredTypes_` 的收集（kind = Record/Enum）。
+    //    · 普通 `type E` 仍走 `generate()` 末尾按 `C.types.registeredTypes_` 的收集（kind = Record/Enum）。
     //    多一条普通记录对 `kTypeCount` 无害（索引稳定、`#type` 在前），B7' 期望 `kind()=="type"`。
     // ⚠️ `kind` 写**等值字面量** `(1u << 10)` 而非 `aura_rt::meta::TypeKindBits::CompileTime`：
     //    `src/` **不 include runtime 头**（全仓零命中）⇒ 照 §8.5 的写法会「未声明」编不过；
     //    与下方 `rec.flags` 的 `1u << 0` / `1u << 1` 同款既有惯例（Y4 的位值见 `runtime/meta.h`）。
     // ============================================================
     if (auto* md = dynamic_cast<const MetaTypeDecl*>(&decl)) {
-        // 仅 A 遍 + 仅 reflectUsed + 仅 pub + metaCollector_ 非空（审查 🔴-6）
-        if (declarationsOnly && reflectUsed_ && md->isPublic && metaCollector_) {
+        // 仅 A 遍 + 仅 reflectUsed + 仅 pub + C.mod.metaCollector_ 非空（审查 🔴-6）
+        if (declarationsOnly && C.mod.reflectUsed_ && md->isPublic && C.mod.metaCollector_) {
             MetaTypeRec rec;
             rec.name = md->name;
             rec.kind = static_cast<uint32_t>(1u << 10);   // TypeKindBits::CompileTime（Y4：全限定枚举在 runtime/meta.h）
             rec.nsName = "";     // Y6：`#type` 无 C++ `_desc`（纯编译期声明）⇒ nsName 空；kTypeTable 的 desc = nullptr，GC 不追踪
-            metaCollector_->collectType(std::move(rec));
+            C.mod.metaCollector_->collectType(std::move(rec));
         }
         return;                                   // 其余 #type 仍跳过
     }
@@ -1240,11 +1240,11 @@ void CodeGenerator::genDecl(std::ostream& h, std::ostream& cpp,
         // ---- feature-18 P3 §3.5(c)：收集挂钩（**仅 A 遍** —— B 遍会重复；
         //      现成范式：类型声明在 A 遍生成、B 遍跳过，`CodeGen.cpp:487-489`）----
         // ⚠️ P3 原排除 `main` 的理由（**历史，已被 P4a 批 1 推翻**）：其 C++ 名是 `aura_main`
-        //    （`namedFnCppName` 不做该映射、`declaredFunNames_` 存的是 "aura_main"）⇒ 物化 thunk
+        //    （`namedFnCppName` 不做该映射、`C.mod.declaredFunNames_` 存的是 "aura_main"）⇒ 物化 thunk
         //    会生成对 `main` 的错误直呼；且 main 不是一等函数值。
         // 🔴 feature-18 P4a 批 1（A2，change.md §3.1.2 修法B / CP1c）：**main 也收集** ——
         //    理由：`genFunDecl` **会**为 main 走生成路径（`CodeGen.cpp:592-602` 还要据它产入口）
-        //    ⇒ 若 main 无 seq，P4a 的 `FrameGuard` 注入（批 2）在 `frameSeqOf_` 里**查不到编号**
+        //    ⇒ 若 main 无 seq，P4a 的 `FrameGuard` 注入（批 2）在 `C.fn.frameSeqOf_` 里**查不到编号**
         //    ⇒ 帧表缺 main 行、且其后编号整体错位（`kModuleBase + seq` 与全局 index 不再恒等）。
         //    · `isFrame = true`（帧表**要**有 main 行）；
         //    · `materialize` 列**走空占位**、**不生成 thunk**：main 的形参是 `io: Io`（非
@@ -1254,10 +1254,10 @@ void CodeGenerator::genDecl(std::ostream& h, std::ostream& cpp,
         //    · `name` 用 **"main"**（用户可见名，change.md §9-N3）；**不是** `aura_main`；
         //    · 构造器不动（`!m->isConstructor` 保留 —— change.md §3.1.2 缺口 D：构造器走
         //      `genConstructor` 早退，P4a 既不收集也不注入，留 P4b）。
-        if (declarationsOnly && metaCollector_) {
+        if (declarationsOnly && C.mod.metaCollector_) {
             MetaSymbolRec rec;
             rec.name    = f->name;                              // 裁定②：函数 = 裸名
-            rec.file    = sourceFile_;                          // 与 Error.file 同源
+            rec.file    = C.mod.sourceFile_;                          // 与 Error.file 同源
             rec.defLine = static_cast<uint32_t>(decl.line);     // §9-V1：ASTNode::line
             rec.kind    = 0;                                    // SymbolKind::Fn
             // flags：本阶段只定义两位（余位恒 0 —— §3.5(c)/O26-②）。
@@ -1268,7 +1268,7 @@ void CodeGenerator::genDecl(std::ostream& h, std::ostream& cpp,
             rec.flags   = (f->throws ? (1u << 0) : 0u)
                         | (env_.isCoroutineFn(f->name) ? (1u << 1) : 0u);
             rec.ownerName = "";                                 // 函数无 owner
-            rec.nsName    = nsName_;                            // 🔴 O26-①：genDecl 内 `unit` 被注释掉（B9）
+            rec.nsName    = C.mod.nsName_;                            // 🔴 O26-①：genDecl 内 `unit` 被注释掉（B9）
             rec.isFrame   = true;                               // §3.2.2：函数/方法恒进帧表
             // feature-21 P8（B1）：返回类型 + 形参表
             rec.returnTypeName = f->returnType ? auraTypeNameOf(*f->returnType) : std::string();
@@ -1283,12 +1283,12 @@ void CodeGenerator::genDecl(std::ostream& h, std::ostream& cpp,
                 pr.hasDefault = (p.defaultExpr != nullptr);
                 rec.params.push_back(std::move(pr));
             }
-            // 🔴 feature-18 P4a 批 1（A3，change.md §3.1.3）：把本模块 seq 记进 `frameSeqOf_`（B 遍注入查）。
+            // 🔴 feature-18 P4a 批 1（A3，change.md §3.1.3）：把本模块 seq 记进 `C.fn.frameSeqOf_`（B 遍注入查）。
             //   ⚠️ 键**必须**在 `std::move(rec)` **之前**取 —— `collectSymbol` 是**按值收**，
             //     move 之后调用方这份 `rec.name` 已是空串（而 `rec.seqInModule` 也仍是默认 0，
             //     **不能**用它代替返回值）。本键 == `rec.name` == `f->name`（函数 = 裸名）。
             const std::string symKey = rec.name;
-            frameSeqOf_[symKey] = metaCollector_->collectSymbol(std::move(rec));
+            C.fn.frameSeqOf_[symKey] = C.mod.metaCollector_->collectSymbol(std::move(rec));
         }
         genFunDecl(h, cpp, *f, declarationsOnly);
         return;
@@ -1297,17 +1297,17 @@ void CodeGenerator::genDecl(std::ostream& h, std::ostream& cpp,
         // ---- feature-18 P3 §3.5(c)：收集挂钩（仅 A 遍）----
         // ⚠️ 构造器不收集：其物化形态是 `kind=2`（`genCallableObjValueWrap` 的 `_ctor` 转发），
         //    与本批的 kind=0/1 模板不同；`change.md §3.5(c)` 未覆盖该形态（本批不涉及）。
-        if (declarationsOnly && metaCollector_ && !m->isConstructor) {
+        if (declarationsOnly && C.mod.metaCollector_ && !m->isConstructor) {
             MetaSymbolRec rec;
             rec.name    = m->receiverType + "." + m->name;      // 裁定②：方法 = ReceiverType.method
-            rec.file    = sourceFile_;
+            rec.file    = C.mod.sourceFile_;
             rec.defLine = static_cast<uint32_t>(decl.line);
             rec.kind    = 1;                                    // SymbolKind::Method
             rec.flags   = (m->throws ? (1u << 0) : 0u)
                         | (env_.isCoroutineMethod(m->receiverType, m->name)
                                ? (1u << 1) : 0u);
             rec.ownerName = m->receiverType;
-            rec.nsName    = nsName_;
+            rec.nsName    = C.mod.nsName_;
             rec.isFrame   = true;
             // feature-21 P8（B1）：方法同样带返回类型与形参表（kMethodTable 行要用）
             rec.returnTypeName = m->returnType ? auraTypeNameOf(*m->returnType) : std::string();
@@ -1322,7 +1322,7 @@ void CodeGenerator::genDecl(std::ostream& h, std::ostream& cpp,
             // 🔴 feature-18 P4a 批 1（A3，change.md §3.1.3）：同函数侧 —— 键 = `rec.name`
             //   （= `ReceiverType.method`）；同样必须在 `std::move(rec)` 之前取。
             const std::string symKey = rec.name;
-            frameSeqOf_[symKey] = metaCollector_->collectSymbol(std::move(rec));
+            C.fn.frameSeqOf_[symKey] = C.mod.metaCollector_->collectSymbol(std::move(rec));
         }
         genMethodDecl(h, cpp, *m, declarationsOnly);
         return;
@@ -1336,7 +1336,7 @@ void CodeGenerator::genDecl(std::ostream& h, std::ostream& cpp,
 void CodeGenerator::newline(std::ostream& os) { os << '\n'; }
 
 void CodeGenerator::indent(std::ostream& os) const {
-    for (int i = 0; i < indentLevel_; ++i) os << "    ";
+    for (int i = 0; i < C.out.indentLevel_; ++i) os << "    ";
 }
 
 void CodeGenerator::dedent(std::ostream&) { /* no-op */ }
@@ -1351,32 +1351,32 @@ void CodeGenerator::writeLine(std::ostream& os, const std::string& line) {
 }
 
 void CodeGenerator::flushHoistPrefix(std::ostream& os) {
-    if (hoistPrefixPending_.empty()) return;
+    if (C.out.hoistPrefixPending_.empty()) return;
     // 逐行补缩进落盘（outer 语句生成时未带 indent，保持与函数体缩进风格一致）
-    std::istringstream iss(hoistPrefixPending_);
+    std::istringstream iss(C.out.hoistPrefixPending_);
     std::string line;
     while (std::getline(iss, line)) {
         if (!line.empty()) indent(os);
         os << line << '\n';
     }
-    hoistPrefixPending_.clear();
+    C.out.hoistPrefixPending_.clear();
 }
 
 // feature-12 批次 1（方案 F）：把闭包 struct 定义写入 header（文件作用域）。
 // 调用时机：unit.header = header.str() 之前、命名空间已打开、B 遍已跑完。
-// 拼接顺序：closureHeaderStack_ 里每层是「该层收集到的定义（子先父后已就序）」，
+// 拼接顺序：C.out.closureHeaderStack_ 里每层是「该层收集到的定义（子先父后已就序）」，
 //           按栈序（外层在前）拼接即可——因为每层内部已保证子定义在其之前。
 void CodeGenerator::flushClosureHeader(std::ostream& header) {
-        if (closureHeaderStream_.empty()) return;
+        if (C.out.closureHeaderStream_.empty()) return;
     header << "\n    // ==== feature-12：泛型闭包（多态值形态）文件作用域定义 ====\n";
-    header << closureHeaderStream_;
-    if (closureHeaderStream_.back() != '\n') header << '\n';
-    closureHeaderStream_.clear();
-    closureHeaderStack_.clear();
+    header << C.out.closureHeaderStream_;
+    if (C.out.closureHeaderStream_.back() != '\n') header << '\n';
+    C.out.closureHeaderStream_.clear();
+    C.out.closureHeaderStack_.clear();
 }
 
 std::string CodeGenerator::indentStr() const {
-    return std::string(static_cast<size_t>(indentLevel_) * 4, ' ');
+    return std::string(static_cast<size_t>(C.out.indentLevel_) * 4, ' ');
 }
 
 std::string CodeGenerator::safeName(const std::string& name) {
@@ -1388,7 +1388,7 @@ std::string CodeGenerator::safeName(const std::string& name) {
 // ============================================================
 
 void CodeGenerator::error(const ASTNode& node, const std::string& msg) const {
-    diag_.error(node, "codegen: " + msg);
+    C.diag.error(node, "codegen: " + msg);
 }
 
 // ============================================================
@@ -1398,22 +1398,22 @@ void CodeGenerator::error(const ASTNode& node, const std::string& msg) const {
 void CodeGenerator::emitEntryFrame(std::ostream& out, const std::string& symKey,
                                    uint32_t defLine, const ASTNode& node) {
     // 🔴 **P4a 修正（2026-10-02，主 Agent 定位）：帧注入必须随 meta 收集门控。**
-    //    根因：`frameSeqOf_` 只在 A 遍「`declarationsOnly && metaCollector_`」时填充
-    //    （`CodeGen.cpp:737/767`）⇒ **`metaCollector_ == nullptr` 时它恒为空**。
+    //    根因：`C.fn.frameSeqOf_` 只在 A 遍「`declarationsOnly && C.mod.metaCollector_`」时填充
+    //    （`CodeGen.cpp:737/767`）⇒ **`C.mod.metaCollector_ == nullptr` 时它恒为空**。
     //    而本函数原先**无条件**查表并 `error(...)` ⇒ 在「不注入 collector」的编译路径上
     //    （`test/framework/test_helpers.h:135` 的 `compileSource` 用默认 `CodeGenConfig{}`）
     //    **每个函数都报错** ⇒ 实测 **416 个单测转红**（全量 `1419 / 1003 passed / 416 failed`）。
     //    ⚠️ `aurac` CLI 恒注入 collector ⇒ **掩盖了该缺陷**（批 2/3 的端到端验证因此未发现）。
     //    ✅ 语义：无元数据表 ⇒ 无 `kModuleBase`/`kSymbolTable` ⇒ **无帧编号可言** ⇒ 不注入
     //       （与 P3 §4.4 的「门控」语义一致：本特性随元数据表启用）。
-    if (!metaCollector_) return;
+    if (!C.mod.metaCollector_) return;
 
-    auto it = frameSeqOf_.find(symKey);
-    if (it == frameSeqOf_.end()) {
+    auto it = C.fn.frameSeqOf_.find(symKey);
+    if (it == C.fn.frameSeqOf_.end()) {
         // 🔴 R5（简报 §2）：**禁止静默跳过**。静默 = 该函数无帧 ⇒ Error.stack traceback
         //   断链，且「缺帧」不改变任何可观测行为 ⇒ **批 4 的单测无法发现**。
         //   此处记诊断错误 ⇒ main.cpp 的 `diag.hasErrors()` 判负 ⇒ 编译以非 0 退出。
-        error(node, "feature-18 frame injection: frameSeqOf_ has no seqInModule for symbol '"
+        error(node, "feature-18 frame injection: C.fn.frameSeqOf_ has no seqInModule for symbol '"
                     + symKey + "'（A 遍收集钩子未登记该符号）—— 帧注入失败，禁止静默继续");
         return;
     }
@@ -1423,7 +1423,7 @@ void CodeGenerator::emitEntryFrame(std::ostream& out, const std::string& symKey,
     // 编号二元组 (moduleIdx, seqInModule) 为编译期常量，运行期由 symbolIndexAt 换算成全局 index
     //   （= kModuleBase[moduleIdx] + seqInModule，runtime/meta.h:99-101）。
     out << "  aura_rt::FrameGuard _lsg_" << defLine
-        << "(aura_rt::meta::symbolIndexAt(" << throwSiteModuleIdx_ << "u, "
+        << "(aura_rt::meta::symbolIndexAt(" << C.fn.throwSiteModuleIdx_ << "u, "
         << it->second << "u), " << defLine << "u);\n";
 }
 
@@ -1439,13 +1439,13 @@ void CodeGenerator::emitAnonFrame(std::ostream& out, const std::string& kindName
     //   ⚠️ 门控必须**同时**覆盖「登记」与「发射」两件事 —— 只 gate 一侧会留下
     //      「登记了匿名帧却没有对应 kFrameCount 增量」或反之的错位。
     (void)node;
-    if (!metaCollector_) return;
+    if (!C.mod.metaCollector_) return;
 
     // 登记 + 取号（**同源**：同一个 `seq` 既进表、又进注入文本）
-    const uint32_t seq = metaCollector_->collectAnonFrame(
+    const uint32_t seq = C.mod.metaCollector_->collectAnonFrame(
         MetaAnonFrameRec{ "<" + kindName + "@" + std::to_string(defLine) + ">",
-                          sourceFile_, defLine });
-    ++anonFrameSeq_;   // 仅作本模块计数自证（登记序号以 collector 返回值为准）
+                          C.mod.sourceFile_, defLine });
+    ++C.fn.anonFrameSeq_;   // 仅作本模块计数自证（登记序号以 collector 返回值为准）
 
     // 注入形态（§3.1.4 N12 的运行时表达式形态 —— 匿名帧走**另一个区**的换算函数）：
     //     aura_rt::FrameGuard _lsga_<line>_<seq>(
@@ -1453,7 +1453,7 @@ void CodeGenerator::emitAnonFrame(std::ostream& out, const std::string& kindName
     // ⚠️ 命名空间必须写全 `aura_rt::meta::`（同 `symbolIndexAt`，见 :916 的教训）。
     // ⚠️ RAII：构造 pushFrame、析构 popFrame（异常路径亦配平）—— 与函数帧守卫同一机制。
     out << indentStr() << "aura_rt::FrameGuard _lsga_" << defLine << "_" << seq
-        << "(aura_rt::meta::anonFrameIndexAt(" << throwSiteModuleIdx_ << "u, "
+        << "(aura_rt::meta::anonFrameIndexAt(" << C.fn.throwSiteModuleIdx_ << "u, "
         << seq << "u), " << defLine << "u);\n";
 }
 
@@ -1461,27 +1461,27 @@ void CodeGenerator::emitAnonFrame(std::ostream& out, const std::string& kindName
 // feature-15 S6：帧级根表
 //
 // feature-15 S9-C7：旧轨开关（整程序关闭 + 逐组选择）已删除 ⇒ 帧根表是
-//   **唯一**路径，本函数无条件分配帧 id 并发声明（原 `frameRoots_`/`rootGroups_` 门控已移除）。
+//   **唯一**路径，本函数无条件分配帧 id 并发声明（原 `C.mod.frameRoots_`/`rootGroups_` 门控已移除）。
 // ============================================================
 
 void CodeGenerator::emitRootFrame(std::ostream& out) {
-    currentFrameId_ = nextFrameSeq_++;     // 分配新 id（由 FrameIdGuard 的析构负责恢复外层）
-    frameEmitted_   = true;
-    out << "  aura_rt::RootFrame _rf_" << currentFrameId_ << ";\n";
+    // feature-24 批 9（S2）：实现抽到 CgGuards.h 的共享 helper（FrameIdGuard 持 CgContext&，
+    //   不再持 CodeGenerator&；两者共用同一实现）。
+    cgEmitRootFrame(C, out);
 }
 
-CodeGenerator::FrameIdGuard::FrameIdGuard(CodeGenerator& g, std::ostream& out) : g_(g) {
+FrameIdGuard::FrameIdGuard(CgContext& C, std::ostream& out) : C(C) {
     // ① 保存外层帧上下文
-    g_.frameIdStack_.push_back(g_.currentFrameId_);
-    g_.frameEmittedStack_.push_back(g_.frameEmitted_ ? 1u : 0u);
+    C.fn.frameIdStack_.push_back(C.fn.currentFrameId_);
+    C.fn.frameEmittedStack_.push_back(C.fn.frameEmitted_ ? 1u : 0u);
     // ② 进入本帧：分配新 id 并发射声明（开关关闭 / 未选组时 emitRootFrame 置 frameEmitted_=false）
-    g_.emitRootFrame(out);
+    cgEmitRootFrame(C, out);
 }
 
-CodeGenerator::FrameIdGuard::~FrameIdGuard() {
+FrameIdGuard::~FrameIdGuard() {
     // ③ 恢复外层帧上下文（**必须**；否则外层后续 genBlock 会引用闭包内的 _rf_）
-    g_.currentFrameId_ = g_.frameIdStack_.back();           g_.frameIdStack_.pop_back();
-    g_.frameEmitted_   = g_.frameEmittedStack_.back() != 0; g_.frameEmittedStack_.pop_back();
+    C.fn.currentFrameId_ = C.fn.frameIdStack_.back();           C.fn.frameIdStack_.pop_back();
+    C.fn.frameEmitted_   = C.fn.frameEmittedStack_.back() != 0; C.fn.frameEmittedStack_.pop_back();
     // ⚠️ nextBlockId_ 与 nextFrameSeq_ **不复原**：全局唯一，便于读产物（P2-1）
 }
 
@@ -1490,19 +1490,19 @@ CodeGenerator::FrameIdGuard::~FrameIdGuard() {
 //   IIFE 的 lambda 体是独立 C++ 作用域，但生成时**完全不经 `genBlock`**（各生成点是手拼
 //   `"[&]() -> X* {"`），因此没有块级 `RootFrame::Scope`。若在里面 `_rf_.add(...)`，槽在 IIFE
 //   返回后仍留在外层帧 ⇒ 表达式位于循环中时每次求值累积一个槽 + 保住一个死对象。
-//   · 注入条件与 genBlock 守卫同款：本帧已发 `_rf_<id>`（frameEmitted_）；
+//   · 注入条件与 genBlock 守卫同款：本帧已发 `_rf_<id>`（C.fn.frameEmitted_）；
 //     否则返回空串 ⇒ 无帧上下文时不生成裸 `_rf_` 引用。
-//   · 帧归属：挂 `currentFrameId_`。IIFE 在闭包/spawn 体内时该值已由 FrameIdGuard 切到
+//   · 帧归属：挂 `C.fn.currentFrameId_`。IIFE 在闭包/spawn 体内时该值已由 FrameIdGuard 切到
 //     它自己的帧；在外层函数体内时就是外层帧 —— 两种情形都正确。
 //   · 语义等价性：IIFE 返回时 Scope 析构清槽 ⇒ `return _raw;` 返回的指针「返回后无根」。
 //     旧路径（`GcRootHandle` 在 IIFE 体内析构）同样如此 ⇒ 不是本批引入的新风险。
 // ============================================================
 std::string CodeGenerator::iifeScopeGuardStmt(const std::string& indent) {
-    // S9-C7: unconditional (the old G2 gate is gone; frameEmitted_ still decides).
-    if (!frameEmitted_) return "";
+    // S9-C7: unconditional (the old G2 gate is gone; C.fn.frameEmitted_ still decides).
+    if (!C.fn.frameEmitted_) return "";
     return indent + "aura_rt::RootFrame::Scope _rfScope_iife_"
-         + std::to_string(nextBlockId_++) + "(_rf_"
-         + std::to_string(currentFrameId_) + ");\n";
+         + std::to_string(C.fn.nextBlockId_++) + "(_rf_"
+         + std::to_string(C.fn.currentFrameId_) + ");\n";
 }
 
 // ============================================================
@@ -1514,7 +1514,7 @@ std::string CodeGenerator::iifeScopeGuardStmt(const std::string& indent) {
 // `FrameSlot<T> name(_rf_<id>, initExpr)` 在语义上与之**逐项对齐**：
 //   拷贝进 `value_` ↔ 拷贝进 `val_`；登记 `&value_` 到帧 ↔ 注册 `val_` 到线程局部链；
 //   `get()` 返回 `value_` ↔ `get()` 返回 `val_`。
-// ⇒ 产物侧唯一变化是**声明文本**：所有 `name.get()`、捕获槽类型串（`gcRootTypes_`）、
+// ⇒ 产物侧唯一变化是**声明文本**：所有 `name.get()`、捕获槽类型串（`C.syms.gcRootTypes_`）、
 //   spawn 的 Global 句柄转换、`StmtLet.cpp:916` 的「是否已根」判定**全部不变**。
 //
 // ⚠️ 模板实参必须与旧轨**同串**：`#28/#30/#38` 传的是 `decltype(<raw裸名>)`（如
@@ -1526,12 +1526,12 @@ std::string CodeGenerator::iifeScopeGuardStmt(const std::string& indent) {
 std::string CodeGenerator::rootHandleDeclText(const std::string& cppType,
                                               const std::string& name,
                                               const std::string& initExpr) const {
-    // S9-C7: the FrameSlot branch is the only one left. The `frameEmitted_` test is kept
+    // S9-C7: the FrameSlot branch is the only one left. The `C.fn.frameEmitted_` test is kept
     // because a frame-less context (rare, e.g. codegen without a RootFrame skeleton) still
     // must not reference an undeclared `_rf_N`.
-    if (frameEmitted_) {
+    if (C.fn.frameEmitted_) {
         return "aura_rt::FrameSlot<" + cppType + "> " + name + "(_rf_"
-             + std::to_string(currentFrameId_) + ", " + initExpr + ")";
+             + std::to_string(C.fn.currentFrameId_) + ", " + initExpr + ")";
     }
     return "aura_rt::GcRootHandle<" + cppType + "> " + name + "(" + initExpr
          + ", aura_rt::GcRootScope::ThreadLocal)";
@@ -1549,15 +1549,15 @@ std::string CodeGenerator::rootHandleDeclText(const std::string& cppType,
 // ⚠️ 三个硬约束（违反即引入悬垂，见 scripts/f15_s9_s8_step1_survey.md §2/§3）：
 //   ① **绝不能** `add(&this->cap_x)`：捕获值在 lambda 对象 / GC 堆闭包里，地址会被
 //      compact 搬移 ⇒ 必须先复制到 lambda 体的**栈局部**再登记（下方 slotDecls 正是这条）。
-//   ② 类型串用 `decltype(<捕获项>)`（lambda 体内可见）；不能用 `gcRootTypes_` 的
+//   ② 类型串用 `decltype(<捕获项>)`（lambda 体内可见）；不能用 `C.syms.gcRootTypes_` 的
 //      `decltype(<raw>)`（`<raw>` 是外层变量，lambda 体内不可见 ⇒ 坏 C++）。
-//   ③ 只在捕获源**确为 GC 根**时生效：自由变量看 `gcRootTypes_`；receiver 看
+//   ③ 只在捕获源**确为 GC 根**时生效：自由变量看 `C.syms.gcRootTypes_`；receiver 看
 //      `receiverSourceIsRooted()`（裸 `this` 的接口默认方法/视图上下文**保留 Global**）；
 //      viewRoot（复合偏移语义）与显式堆实参（临时值无外层变量持有）**保留 Global**。
 // ============================================================
 bool CodeGenerator::g4Enabled() const {
     // S9-C7: the G4 group bit is gone; gating is now just "we are inside a frame".
-    return frameEmitted_;
+    return C.fn.frameEmitted_;
 }
 
 std::string CodeGenerator::crossThreadCapName(const std::string& name) const {
@@ -1565,9 +1565,9 @@ std::string CodeGenerator::crossThreadCapName(const std::string& name) const {
 }
 
 bool CodeGenerator::g4SlotVar(const std::string& name) const {
-    // feature-15 S9-C3（判据迁移）：判据统一到类型表 `gcRootTypes_`（原独立名字集已删）——
+    // feature-15 S9-C3（判据迁移）：判据统一到类型表 `C.syms.gcRootTypes_`（原独立名字集已删）——
     //   两者登记范围逐点一致（S9-C3 阶段 1 门禁实证：6 样本 × 两轨产物 md5 全同）。
-    return g4Enabled() && gcRootTypes_.count(safeName(name)) > 0;
+    return g4Enabled() && C.syms.gcRootTypes_.count(safeName(name)) > 0;
 }
 
 std::string CodeGenerator::crossThreadSlotDecls(const std::vector<std::string>& names) const {
@@ -1576,11 +1576,11 @@ std::string CodeGenerator::crossThreadSlotDecls(const std::vector<std::string>& 
     for (auto& n : names) {
         const std::string cn = safeName(n);
         // 只有真 GC 根（外层 FrameSlot / GcRootHandle 持根）才帧槽化；
-        // viewRoot 走 viewRootVarNames_（不在类型表）⇒ 自动跳过，保留 Global。
+        // viewRoot 走 C.syms.viewRootVarNames_（不在类型表）⇒ 自动跳过，保留 Global。
         // feature-15 S9-C3：判据统一到类型表（原名字集已删，登记范围逐点一致）。
-        if (gcRootTypes_.count(cn) == 0) continue;
+        if (C.syms.gcRootTypes_.count(cn) == 0) continue;
         out += indentStr() + "aura_rt::FrameSlot<decltype(" + crossThreadCapName(cn) + ")> " + cn
-             + "(_rf_" + std::to_string(currentFrameId_) + ", " + crossThreadCapName(cn) + ");\n";
+             + "(_rf_" + std::to_string(C.fn.currentFrameId_) + ", " + crossThreadCapName(cn) + ");\n";
     }
     return out;
 }
@@ -1590,7 +1590,7 @@ bool CodeGenerator::receiverSourceIsRooted(const FunctionGenContext& c) const {
     // ② 方法入口句柄 `_this`（G1 裸针 + 外层帧槽）/`_this.get()`（有根）；
     // ③ 裸 `this` —— 接口默认方法 / 视图 this 上下文：`this` 是成员函数隐式指针，
     //    **没有任何句柄/帧槽持有它** ⇒ 窗口内无根 ⇒ 该上下文保留 Global。
-    return !currentClosureThisHandle_.empty() || !c.methodThisHandle.empty();
+    return !C.syms.currentClosureThisHandle_.empty() || !c.methodThisHandle.empty();
 }
 
 std::string CodeGenerator::spawnThisCaptureItem(const FunctionGenContext& c) const {
@@ -1603,7 +1603,7 @@ std::string CodeGenerator::spawnThisCaptureItem(const FunctionGenContext& c) con
 std::string CodeGenerator::spawnThisSlotDecl(const FunctionGenContext& c) const {
     if (g4Enabled() && receiverSourceIsRooted(c))
         return "aura_rt::FrameSlot<decltype(_sp_this_raw)> _sp_this_f(_rf_"
-             + std::to_string(currentFrameId_) + ", _sp_this_raw);";
+             + std::to_string(C.fn.currentFrameId_) + ", _sp_this_raw);";
     return "aura_rt::GcRootHandle<" + c.receiverCppType + "*> _sp_this_f(_sp_this.get(), "
            "aura_rt::GcRootScope::Global);";
 }
