@@ -17,7 +17,7 @@
 | 5 | 消费新事实 A1–A6/B6–B8 + `#Io{ sync = true }` 函数级 io 同步 | ✅ | `0ab5763` | `aura_tests` 2284/2284/0（2267+17：CodeGenIoSync 9、CodeGenCrossModule 8）；used 6/6；探针 A/B 1–9 通过；`#Io` CLI 单/多文件冒烟通过；非注释 exports 0 |
 | 6 | 删除收口（ModuleExports/旧表/API） | ✅ | `c5171d4` | `aura_tests` 2284/2284/0；used 6/6；example 全量 17 产物 A/B 与 c0e7823 逐字节一致；旧标识活跃代码 0 命中（仅注释） |
 | 7 | CT 统一（可见性/身份/编号/builtin/确定序） | ✅ | `36d452a` | `aura_tests` 2296/2296/0（+12）；used 6/6；test.aura md5 未变；example 全量 23 产物 A/B：5 同/18 异，差异仅 TypeInfo 末列 index/容器 0u（非 TypeInfo=0）；重复编译 18/18 一致 |
-| 8 | `#mod` 限定名 + C2 + D1 收尾 | ⏳ | — | — |
+| 8 | `#mod` 限定名 + C2 + D1 收尾 | ✅ | `a4542af` | `aura_tests` 2305/2305/0（+9：`test_mod_qualifier.cpp`）；used 6/6；test.aura md5 未变；example 全量 23 产物 A/B 与批 7 逐字节一致（23/23）；CLI `#lib.double(21)`/`#lib.T{...}`/`#reflect.type(#lib.T)`/`#const D = #lib.double(21)`/r2case2 均通过；既有断言改动 0 条（仅 11 文件 driver 补谓词后置调用） |
 | 9 | CodeGen 拆分 S1–S2 | ⏳ | — | — |
 | 10 | CodeGen 拆分 S3 | ⏳ | — | — |
 | 11 | S4 + 最终验收 | ⏳ | — | — |
@@ -29,7 +29,7 @@
 - 构建：`cmake --build build`、`cmake --build test/build`。
   - 测试驱动的 `buildAndRun` 已于 `79ebe06` 统一链接 `build/runtime/libaura_rt.a`（与 main.cpp 一致）；改 `runtime/` 后只需 `cmake --build build`（root 会重建 runtime）。批 0 的 14 假红根因（旧 `runtime/build/libaura_rt.a`）不再复现。
 - 运行：`PATH` 前置 `/c/msys64/ucrt64/bin`，`TEMP=TMP=D:/you/Aura/scripts/_tmp`，`./test/build/aura_tests.exe`。
-- **md5 基线（2026-12-18 主人裁定更新）**：旧的 md5 产物基线已由主人删除（体积过大；历史 `pass=4 fail=18` 不再作为验收闸门）。**以当前 HEAD 状态为新基线**：现 HEAD `36d452a`（批 7；批 6 基线 `c5171d4`）；`aura_tests` 2296/2296/0；`used 1..6` 6/6；`example/test.aura` md5 保持 `5f1760a5a360f4139d176434775abddd`。后续批验收 = 既有全量单测不红 + used 6/6 + 新增探针/断言；需要行为 A/B 时用 `git worktree` 在对应基线 HEAD（批 4 为 `82316c8`、批 5 为 `0ab5763`、批 6 为 `c5171d4`、批 7 为 `36d452a`）临时重建旧编译器，不落大体积产物基线。
+- **md5 基线（2026-12-18 主人裁定更新）**：旧的 md5 产物基线已由主人删除（体积过大；历史 `pass=4 fail=18` 不再作为验收闸门）。**以当前 HEAD 状态为新基线**：现 HEAD `a4542af`（批 8；批 7 基线 `36d452a`）；`aura_tests` 2305/2305/0；`used 1..6` 6/6；`example/test.aura` md5 保持 `5f1760a5a360f4139d176434775abddd`。后续批验收 = 既有全量单测不红 + used 6/6 + 新增探针/断言；需要行为 A/B 时用 `git worktree` 在对应基线 HEAD（批 4 为 `82316c8`、批 5 为 `0ab5763`、批 6 为 `c5171d4`、批 7 为 `36d452a`、批 8 为 `a4542af`）临时重建旧编译器，不落大体积产物基线。
 - `example/test.aura` md5 `5f1760a5a360f4139d176434775abddd`（禁止改变）。
 - used 1..6：`powershell -ExecutionPolicy Bypass -File scripts/f15_used_regression.ps1` → 6/6（批 4 实测 OK）。
 - 基线记录：`scripts/feature24_baseline.md`（含 2026-12-18 新基线段）；批测试输出：`scripts/_tmp/feature24_batch{0,1,2,3,35,36,4}_tests.txt`（历史 md5 记录仅作历史，旧基线已弃用）。
@@ -88,11 +88,21 @@
   - 测试：新增 `test/compile_time/test_visibility.cpp`、`test/compile_time/test_type_id.cpp`、`test/metadata/test_visibility_index.cpp`、`test/framework/ct_ctx.h`；既有断言更新（传递可见 fixture、`#Io` 源串加 `import io`、TypeInfo 夹具第 11 值、T42 Color 行 `6u`、rt `Entry{1u,1u}` 等，逐条见 worker notes §5）；用例 **2284 → 2296（+12）**。README 更新：`02-lexical.md`/`12-modules.md`/`17-compile-time.md`（编译期直接 import 可见性、`#Io` 需 `import io`）。
   - 验收（Lead 独立复跑 2026-12-19）：`cmake --build build`/`test/build`/`runtime/build` no work；`aura_tests` **2296/2296/0** rc=0；`used 1..6` **6/6**；`example/test.aura` md5 未变；A/B（旧 HEAD `c5171d4` worktree vs 当前，example 全量 18 源 → 23 产物：`test_import` 为目录）**5 同 / 18 异**，差异仅 TypeInfo 末列 `index` 与容器占位 `0u`（非 TypeInfo=0）；同输入重复编译 18/18 一致；`main.cpp` 无活跃 `modulesInternal()`；空 ctx 不回落旧扫描。
 
+- **批 8 契约（2026-12-19，`a4542af`）**：
+  - `#mod` 限定名（A11）：`MetaConstructExpr` 增 `qualifier`（末段 `typeName`；clone/ASTPrinter/AstWalk 同步）；Parser 共用 `Parser::lookaheadQualifiedMetaConstruct`（`ExprParser.cpp` 表达式位 + `DeclParser.cpp::parseMountPrefixes` 声明位；`{` 形态沿用 bug-157 语句头位置判据，`<...>{` 复用 `lookaheadTypeArgsBeforeRecord`）；形状分派：`#base.member(...)` → 目标模块 pub `#fun`（`DeclIndex::findByKey` + `visible`），`#base.member{...}`/`<...>{...}` → 目标模块 pub `#type` 构造，`#reflect.type(#base.member)` → 目标类型；`#base.member` 裸成员与 `#mod.CONST` 仍旧语义/不支持；`#a.b.T{}` 多段报 `nested qualified compile-time types are not supported`；内建 `#reflect` 优先（`import ... as reflect` 不劫持）；import 在后可工作。
+  - 解析单源：`CrossModuleContext::importedUserModulePath(from, base)`（用户模块边：alias 按声明序首个→非别名 moduleName）；`DeclIndex::context()`；`Evaluator`/`EvalPass` 经 `index_.context()` 取 ctx，不复制 import 表；`EvalPass::collectMounts` 对限定挂载前缀按同口径解析，`MountRecord::metaModulePath` 记 `#type` 来源模块。
+  - 新诊断文案（测试锁定）：`module '<base>' is not imported`、`module '<base>' has no exported compile-time function '<member>'`、`module '<base>' has no exported compile-time type '<spelled>'`、`'<spelled>' is not a compile-time constructible type`、`unknown type '#<spelled>'`、`compile-time type '<spelled>' cannot be used in runtime code`。
+  - C2：`EvalPass::runMetadata` 只 A+B；新增 `EvalPass::evaluatePredicatesForModule(modulePath)`（`ensureEvaluator`，只求 `rec.modulePath==modulePath`，结果仍只写 `byResults`）；`EvalPass::run()` 组合入口补调谓词保持 A+B+谓词+C；main 单文件在 `runMetadata` 后、多文件在全模块 A+B 后、AnnotatePass 前按 `orderedModules` 逐模块调用；测试 driver（11 文件）补一步。
+  - D1 残余：`SemAnalyzer` 增 `errorOriginModule_`/`ErrorOriginScope`，`error(...)` 在该 scope 下走 `reportOrigin`；`evaluateWhere/checkCallArgs/evaluateBound/callTypePredicate` 增 `whereModule/predModule`（`Symbol::originModule` 由 `ImportProjection` 从 fact origin 填）；`MetaMountChecker` 跨模块 `#type` where/字段类型来源归属；`#const`/decl 反射实参等仍按原路径。**未覆盖来源**（worker 记录）：导入 impl 的 `ImplRef::implDecl::implTypeArgs`、`InterfaceSemType::MethodSig::where`/`FuncSemType::where`（无来源模块字段）、`checkBound` 的 `byResults` 错误仍归挂载点；其余归批 8 已改点（见 worker notes）。
+  - 测试：新增 `test/compile_time/test_mod_qualifier.cpp`（9 用例：Parser 形状/限定求值/import 在后/as reflect/挂载前缀/负例/C2 单/多模块/D1 来源）；既有断言改动 **0 条**（仅 driver 补谓词调用；18 个旧 `by #f` 用例保持）。README `17-compile-time.md` 增 17.3.6 跨模块限定名。用例 **2296 → 2305（+9）**。
+  - 验收（Lead 独立复跑 2026-12-19）：`cmake --build build`/`test/build`/`runtime/build` no work；`aura_tests` **2305/2305/0** rc=0；`used 1..6` **6/6**；`example/test.aura` md5 未变；example 全量 23 产物与批 7 逐字节一致（**23/23**）；worker 另跑 CLI 冒烟（`#lib.double(21)`→r=43、`#lib.T{}`→d=42/id=6、`#const D = #lib.double(21)`→d=42、r2case2→1）；`evaluateMountPredicates` 活跃代码 0、`main.cpp` `modulesInternal` 仅注释；`runtime/` 未改。
+
 ## 4. 当前未提交/待提交
 
 - 批 4 已提交 `82316c8`（31 文件：新增 `src/CodeGen/CgModuleEnv.h`/`CgModuleEnv.cpp`/`CgTypes.h`、`test/framework/module_graph.h`；改 `src/CodeGen/{CodeGen.h,CodeGen.cpp,DeclEnum.cpp,DeclFun.cpp,DeclGen.cpp,ExprCall.cpp,ExprClosureArgs.cpp,ExprMethodCall.cpp}`、`src/main.cpp`、`test/framework/test_helpers.h`、13 个 codegen 测试驱动、4 个 compile_time 测试驱动）。未夹带 `gh_issue_sync.py` 重命名（仍在 index）。
 - 批 4 复核（2026-12-17 Lead 独立复跑）：`cmake --build build` / `cmake --build test/build` 成功（no work）；`aura_tests.exe` **2267/2267/0**；used 1..6 **6/6**；`src/CodeGen` 非注释 `exports` 命中 **0**（`CodeGenImport`+`exports` 源码 0）；`example/test.aura` md5 未变；旧产物字节对照：`box_local.cpp` md5 一致、`where2` 6 个产物全部 identical（`scripts/_tmp/b4smoke` vs `scripts/_tmp/b35probe`）。
 - GitHub 同步（2026-12-17）：feature 主文件 `status` 由 `implementing` 改为 `in_progress`（原值不在 `gh_issue_sync.py` 的 LIVE 集合，会被直接跳过）；`python gh_issue_sync.py --only feature-24 --apply` 更新 #78 正文与标签（`status:designing` → `status:in_progress`，新建该 label）；并贴进度评论 https://github.com/MagicalMercury/aura/issues/78#issuecomment-7807574422 。`-progress.md` 不被脚本同步（脚本明确跳过），进度摘要通过评论同步。
+- 批 8 已提交 `a4542af`（36 文件：新增 `test_mod_qualifier.cpp` + AST/Parser/CT/Sema/main/测试 driver + README；见 §3 批 8 契约；`runtime/` 未改）。
 - 批 7 已提交 `36d452a`（52 文件：新增 `DeclSymbols.*`/`BuiltinModules.*`/`ct_ctx.h`/3 个新测试 + src/CT/CodeGen/main、runtime 3 文件、测试、README；见 §3 批 7 契约）。
 - 批 6 已提交 `c5171d4`（27 文件：23 src 改 + 删 `src/Sema/ImplRec.h` + 3 test 改；纯清理零行为，见 §3 批 6 契约）。
 - 早期列出的未提交项（`CMakeLists.txt`/`test/CMakeLists.txt`/`test_main.cpp`/gtest marker、plan/feature/progress 等）已随 `c0e7823` 收纳；当前工作区除 `?? HANDOFF.md`（交接文件，不入提交）外干净。
@@ -101,8 +111,8 @@
 
 ## 5. 下一步（按序）
 
-1. **批 7 已完成并提交 `36d452a`**（CT 统一：可见性/typeId/builtin/C1 确定序；见 §3 批 7 契约；主人 2026-12-19 放行，Lead 独立复验通过）。
-2. 下一步：批 8（`#mod` 限定名 + C2 + D1 收尾）待主人放行后再派发；之后批 9–11 CodeGen 拆分与最终验收。
+1. **批 8 已完成并提交 `a4542af`**（`#mod` 限定名 + C2 谓词后置 + D1 残余；见 §3 批 8 契约；主人 2026-12-19 放行，Lead 独立复验通过）。
+2. 下一步：批 9（CodeGen 拆分 S1–S2，纯结构）已交 `f24-b7-impl`，待其完成+Lead 复验；之后批 10–11（S3/S4 + 最终验收）。
 3. 可选：GitHub feature-24 issue #78 的进度评论补到批 7（由主人决定）。
 
 ## 6. 关键文件索引（行号 2026-12-16/17）
@@ -114,5 +124,6 @@
 - 批 5 简报：`scripts/f24_b5_codegen_facts_brief.md`；批 5 worker notes：`scripts/f24_b5_worker_notes.md`；批 5 探针记录：`scripts/_tmp/feature24_batch5_probes.txt`（源 `scripts/_tmp/b5probe/`）
 - 批 6 简报：`scripts/f24_b6_impl_brief.md`；批 6 worker notes：`scripts/f24_b6_worker_notes.md`；批 6 A/B 产物：`scripts/_tmp/b6_ab/`（旧 HEAD c0e7823 worktree 已清理）
 - 批 7 简报：`scripts/f24_b7_impl_brief.md`；批 7 worker notes：`scripts/f24_b7_worker_notes.md`；批 7 A/B 产物：`scripts/_tmp/b7_ab/`（旧 HEAD c5171d4 worktree 已清理）
+- 批 8 简报：`scripts/f24_b8_impl_brief.md`；批 8 worker notes：`scripts/f24_b8_worker_notes.md`；批 8 A/B 产物：`scripts/_tmp/b8_lead_ab/`（与 `b7_ab/new` 对比 23/23 一致）
 - 批 3.6 简报：`scripts/f24_b36_where_bound_method_return_brief.md`；批 4 简报：`scripts/f24_b4_codegen_summary_brief.md`；批 4 worker notes：`scripts/f24_b4_worker_notes.md`；批 4 独立 md5 记录：`scripts/_tmp/feature24_batch4_md5.txt`；批 3.6 探针：`scripts/_tmp/lead_b36_probe/`；批 3 简报：`scripts/f24_b3_sema_brief.md`；批 1/2 简报：`scripts/f24_b1_metadata_brief.md`、`scripts/f24_b2_summary_brief.md`
 - 批 0 基线：`scripts/feature24_baseline.md`
