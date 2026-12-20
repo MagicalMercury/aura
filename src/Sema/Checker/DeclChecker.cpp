@@ -177,8 +177,14 @@ std::string SemAnalyzer::recordTypeKey(const std::string& receiverType) const {
         // enum（§4.4-④）：键 = 类型名。
         // 🔴 不改此处 ⇒ buildTypeMethods（:187 if (key.empty()) continue;）继续跳过、
         //    findRecordMethod 查不到 ⇒ enum 方法 / impl / 跨模块方法导出【全线静默失效】
-        if (auto* en = dynamic_cast<const EnumSemType*>(sym->type.get()))
+        if (auto* en = dynamic_cast<const EnumSemType*>(sym->type.get())) {
+            // 批 11-FIX：导入 enum 的 declModule 带模块限定（非别名 nsName / 别名 alias）——
+            //   方法表/impl 键须带同一限定，否则本地同名 enum 的方法会按裸 canonicalName
+            //   串到导入值上（identity 泄漏）。本模块 enum declModule 空 ⇒ 仍裸名。
+            if (!en->declModule.empty() && en->canonicalName.find("::") == std::string::npos)
+                return en->declModule + "::" + en->canonicalName;
             return en->canonicalName;
+        }
     }
     return "";   // 非 record 接收者（v1 接口仅支持 record 实现）
 }
@@ -527,6 +533,19 @@ void SemAnalyzer::verifyImplCompleteness(const Program& program) {
             if (!sym || sym->kind != SymKind::Interface) continue;  // 未找到接口 → 已报错
             // 本地 impl 的接收者规范名 = recordTypeKey(receiverType)（类型别名取底层名）
             auto tmIt = typeMethods_.find(recKey.name);
+            if (tmIt == typeMethods_.end()) {
+                // 批 11-FIX：本地给**导入 record** 声明 impl 时，recordTypeKey 返回导入投影的
+                //   规范名（非别名 `aura_mod_x::Pt` / 别名 `a::Pt`）⇒ typeMethods_ 的键带模块
+                //   前缀，与 recKey.name（本地名）字面不等 ⇒ 按身份键回退查找。
+                for (auto it = typeMethods_.begin(); it != typeMethods_.end(); ++it) {
+                    if (it->first.empty()) continue;
+                    std::string base = it->first;
+                    if (const auto lt = base.find('<'); lt != std::string::npos)
+                        base = base.substr(0, lt);
+                    const auto k = resolveTypeKey(base);
+                    if (k && *k == recKey) { tmIt = it; break; }
+                }
+            }
             for (auto& m : sym->interfaceMethods) {
                 if (m.hasDefault || m.hasCppImpl) continue;  // 默认方法 / C++ 桥接豁免
                 bool found = false;
@@ -665,7 +684,20 @@ void SemAnalyzer::declareDecl(const Decl& decl) {
             }
             // 用完整类型更新占位符
             auto* existing = symtab_.lookupGlobal(t->name);
-            if (existing) {
+            if (existing && existing->isImported) {
+                // 批 11-FIX：本地 TypeDecl 遮蔽同名导入类型（非别名 import）——全局层同名只留
+                //   一个符号 ⇒ 整体替换本地符号（isImported=false / isPublic / where 本地），
+                //   否则本模块 summary 会把本地类型当导入项跳过（builder 跳过 isImported）。
+                Symbol local;
+                local.kind = SymKind::TypeAlias;
+                local.name = t->name;
+                local.isPublic = t->isPublic;
+                local.where = t->where.get();
+                local.typeParams = t->typeParams;
+                local.type = std::move(resolved);
+                *existing = std::move(local);
+                existing = symtab_.lookupGlobal(t->name);
+            } else if (existing) {
                 existing->type = std::move(resolved);
                 // 泛型参数列表同步：接口方法签名前向占位注册的同名 TypeAlias（见
                 // TypeResolver.cpp forwardRegisterIfaceType）无 typeParams，此处补全，
@@ -879,7 +911,19 @@ void SemAnalyzer::declareEnumDecl(const TypeDecl& t) {
 
     // ---- (2) 回填 ----
     auto* existing = symtab_.lookupGlobal(t.name);
-    if (existing) existing->type = std::move(es);
+    if (existing && existing->isImported) {
+        // 批 11-FIX：本地 enum 遮蔽同名导入 enum（非别名 import）⇒ 整体替换为本地符号。
+        Symbol local;
+        local.kind = SymKind::TypeAlias;
+        local.name = t.name;
+        local.isPublic = t.isPublic;
+        local.where = t.where.get();
+        local.typeParams = t.typeParams;
+        local.type = std::move(es);
+        *existing = std::move(local);
+    } else if (existing) {
+        existing->type = std::move(es);
+    }
     // 🔴 feature-20 批 3（报红 B3-1）：把 `EnumSemType` 真源**回填到 AST**。
     //   CodeGen 侧**没有** SemAnalyzer / symtab 通路（`CodeGenerator::generate()` 的形参被
     //   feature-18 锁定、不含 SemAnalyzer；`symtab_` 是 SemAnalyzer 的 private 成员），

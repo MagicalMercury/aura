@@ -287,14 +287,15 @@ TEST(TypeProjector, ProjectsRecordEnumInterfaceAndValueExpr) {
         EXPECT_TRUE(pp != nullptr);
         if (pp) EXPECT_EQ(pp->resolvedName, "int32_t");
     }
-    // ---- 非别名 import（alias 空）：保留裸名（与旧行为一致） ----
+    // ---- 非别名 import（alias 空）：同样带目标模块 nsName 前缀（feature-24 批 11-FIX）----
+    //   修前保留裸名 ⇒ importer 本地同名类型遮蔽符号表时导入类型身份丢失（探针 p5）。
     {
         const meta::ImportBinding plain{"", libPath, false, ""};
         auto rec = mkRecord("Box");
         auto proj = meta::TypeProjector::project(*rec, plain, ctx);
         auto* pr = dynamic_cast<RecordSemType*>(proj.get());
         EXPECT_TRUE(pr != nullptr);
-        if (pr) EXPECT_EQ(pr->canonicalName, "Box");
+        if (pr) EXPECT_EQ(pr->canonicalName, "aura_mod_lib::Box");
 
         EnumSemType en;
         en.name = "Color";
@@ -302,14 +303,14 @@ TEST(TypeProjector, ProjectsRecordEnumInterfaceAndValueExpr) {
         auto projE = meta::TypeProjector::project(en, plain, ctx);
         auto* pe = dynamic_cast<EnumSemType*>(projE.get());
         EXPECT_TRUE(pe != nullptr);
-        if (pe) EXPECT_TRUE(pe->declModule.empty());
+        if (pe) EXPECT_EQ(pe->declModule, "aura_mod_lib");
 
         InterfaceSemType iface;
         iface.name = "Shape";
         auto projI = meta::TypeProjector::project(iface, plain, ctx);
         auto* pi = dynamic_cast<InterfaceSemType*>(projI.get());
         EXPECT_TRUE(pi != nullptr);
-        if (pi) EXPECT_EQ(pi->name, "Shape");
+        if (pi) EXPECT_EQ(pi->name, "aura_mod_lib.Shape");
 
         GenericSemType g;
         g.name = "Box";

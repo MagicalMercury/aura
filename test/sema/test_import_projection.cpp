@@ -682,3 +682,210 @@ TEST(SemaImportProjection, WhereBoundMethodGenericInterfaceArgMismatch) {
     EXPECT_FALSE(ok);
     EXPECT_SEMA_DIAG(diag, "argument type mismatch: expected 'int', got 'string'");
 }
+
+// ============================================================
+// 批 11-FIX（探针 p5，A7/A8 闭环）：非别名 import + 本模块同名类型
+//   修前：TypeProjector 只在别名 import 时给导入类型加模块前缀；非别名导入的
+//   RecordSemType.canonicalName 保持裸名 `Pt` ⇒ importer 本地同名 `Pt` 遮蔽符号表时，
+//   resolveTypeKey("Pt") 先命中本地类型 ⇒ 方法表/impl/接口身份全走本地（E013）。
+//   修后：投影名统一带目标 nsName（`aura_mod_modA::Pt` / `aura_mod_modA.Shape` /
+//   declModule=`aura_mod_modA`），身份不再丢，本地与导入类型方法互不串。
+// ============================================================
+TEST(SemaImportProjection, NonAliasedImportLocalSameNameRecordKeepsIdentity) {
+    auto dir = projTempDir();
+    writeProjFile(dir, "modA.aura",
+        "pub type Pt = { a: int }\n"
+        "pub fun (self Pt) only_a() -> int { return self.a }\n"
+        "pub fun mk_a() -> Pt { return Pt { a = 9 } }\n");
+    std::string entry = writeProjFile(dir, "modB.aura",
+        "import \"modA.aura\"\n"
+        "type Pt = { b: string }\n"
+        "fun (self Pt) only_b() -> string { return self.b }\n"
+        "fun main(io: Io) {\n"
+        "    let local: Pt = { b = \"x\" }\n"
+        "    let pa = mk_a()\n"
+        "    let r = pa.only_a()\n"
+        "    let l = local.only_b()\n"
+        "}\n");
+    DiagnosticEngine diag;
+    const bool ok = analyzeFile(entry, diag);
+    std::filesystem::remove_all(dir);
+    EXPECT_TRUE(ok);
+    EXPECT_NO_SEMA_ERRORS(diag);
+}
+
+TEST(SemaImportProjection, NonAliasedLocalRecordDoesNotSeeImportedMethod) {
+    auto dir = projTempDir();
+    writeProjFile(dir, "modA.aura",
+        "pub type Pt = { a: int }\n"
+        "pub fun (self Pt) only_a() -> int { return self.a }\n"
+        "pub fun mk_a() -> Pt { return Pt { a = 9 } }\n");
+    std::string entry = writeProjFile(dir, "modB.aura",
+        "import \"modA.aura\"\n"
+        "type Pt = { b: string }\n"
+        "fun main(io: Io) {\n"
+        "    let local: Pt = { b = \"x\" }\n"
+        "    let bad = local.only_a()\n"
+        "}\n");
+    DiagnosticEngine diag;
+    const bool ok = analyzeFile(entry, diag);
+    std::filesystem::remove_all(dir);
+    EXPECT_FALSE(ok);
+    EXPECT_SEMA_DIAG(diag, "has no method 'only_a'");
+}
+
+TEST(SemaImportProjection, NonAliasedImportedRecordDoesNotSeeLocalMethod) {
+    auto dir = projTempDir();
+    writeProjFile(dir, "modA.aura",
+        "pub type Pt = { a: int }\n"
+        "pub fun mk_a() -> Pt { return Pt { a = 9 } }\n");
+    std::string entry = writeProjFile(dir, "modB.aura",
+        "import \"modA.aura\"\n"
+        "type Pt = { b: string }\n"
+        "fun (self Pt) only_b() -> string { return self.b }\n"
+        "fun main(io: Io) {\n"
+        "    let pa = mk_a()\n"
+        "    let bad = pa.only_b()\n"
+        "}\n");
+    DiagnosticEngine diag;
+    const bool ok = analyzeFile(entry, diag);
+    std::filesystem::remove_all(dir);
+    EXPECT_FALSE(ok);
+    EXPECT_SEMA_DIAG(diag, "has no method 'only_b'");
+}
+
+TEST(SemaImportProjection, NonAliasedImportLocalSameNameEnumKeepsIdentity) {
+    auto dir = projTempDir();
+    writeProjFile(dir, "modA.aura",
+        "pub enum type Color = { Red = 1, Blue = 2 }\n"
+        "pub fun (self Color) code() -> int { return self == Color.Red ? 1 : 2 }\n"
+        "pub fun mk_c() -> Color { return Color.Red }\n");
+    std::string entry = writeProjFile(dir, "modB.aura",
+        "import \"modA.aura\"\n"
+        "enum type Color = { Green = 3 }\n"
+        "fun (self Color) local_code() -> int { return 3 }\n"
+        "fun main(io: Io) {\n"
+        "    let c = mk_c()\n"
+        "    let r = c.code()\n"
+        "    let lc = Color.Green\n"
+        "    let r2 = lc.local_code()\n"
+        "}\n");
+    DiagnosticEngine diag;
+    const bool ok = analyzeFile(entry, diag);
+    std::filesystem::remove_all(dir);
+    EXPECT_TRUE(ok);
+    EXPECT_NO_SEMA_ERRORS(diag);
+}
+
+TEST(SemaImportProjection, NonAliasedLocalEnumDoesNotSeeImportedMethod) {
+    auto dir = projTempDir();
+    writeProjFile(dir, "modA.aura",
+        "pub enum type Color = { Red = 1, Blue = 2 }\n"
+        "pub fun (self Color) code() -> int { return self == Color.Red ? 1 : 2 }\n"
+        "pub fun mk_c() -> Color { return Color.Red }\n");
+    std::string entry = writeProjFile(dir, "modB.aura",
+        "import \"modA.aura\"\n"
+        "enum type Color = { Green = 3 }\n"
+        "fun main(io: Io) {\n"
+        "    let lc = Color.Green\n"
+        "    let bad = lc.code()\n"
+        "}\n");
+    DiagnosticEngine diag;
+    const bool ok = analyzeFile(entry, diag);
+    std::filesystem::remove_all(dir);
+    EXPECT_FALSE(ok);
+    EXPECT_SEMA_DIAG(diag, "has no method 'code'");
+}
+
+TEST(SemaImportProjection, NonAliasedImportedEnumDoesNotSeeLocalMethod) {
+    auto dir = projTempDir();
+    writeProjFile(dir, "modA.aura",
+        "pub enum type Color = { Red = 1, Blue = 2 }\n"
+        "pub fun mk_c() -> Color { return Color.Red }\n");
+    std::string entry = writeProjFile(dir, "modB.aura",
+        "import \"modA.aura\"\n"
+        "enum type Color = { Green = 3 }\n"
+        "fun (self Color) local_code() -> int { return 3 }\n"
+        "fun main(io: Io) {\n"
+        "    let c = mk_c()\n"
+        "    let bad = c.local_code()\n"
+        "}\n");
+    DiagnosticEngine diag;
+    const bool ok = analyzeFile(entry, diag);
+    std::filesystem::remove_all(dir);
+    EXPECT_FALSE(ok);
+    EXPECT_SEMA_DIAG(diag, "has no method 'local_code'");
+}
+
+TEST(SemaImportProjection, NonAliasedImportLocalSameNameInterfaceKeepsIdentity) {
+    auto dir = projTempDir();
+    writeProjFile(dir, "modA.aura",
+        "pub interface Shape { area() -> int }\n"
+        "pub type Sq = { w: int }\n"
+        "pub fun (self Sq impl Shape) area() -> int { return self.w * self.w }\n"
+        "pub fun mk_sq() -> Sq { return Sq { w = 3 } }\n"
+        "pub fun use_shape(s: Shape) -> int { return s.area() }\n");
+    std::string entry = writeProjFile(dir, "modB.aura",
+        "import \"modA.aura\"\n"
+        "interface Shape { label() -> string }\n"
+        "type Local = { v: int }\n"
+        "fun (self Local impl Shape) label() -> string { return \"L\" }\n"
+        "fun main(io: Io) {\n"
+        "    let s = mk_sq()\n"
+        "    let r = use_shape(s)\n"
+        "    let l: Local = { v = 1 }\n"
+        "    let rl = l.label()\n"
+        "}\n");
+    DiagnosticEngine diag;
+    const bool ok = analyzeFile(entry, diag);
+    std::filesystem::remove_all(dir);
+    EXPECT_TRUE(ok);
+    EXPECT_NO_SEMA_ERRORS(diag);
+}
+
+TEST(SemaImportProjection, NonAliasedLocalInterfaceNotSatisfiedByImportedRecord) {
+    auto dir = projTempDir();
+    writeProjFile(dir, "modA.aura",
+        "pub interface Shape { area() -> int }\n"
+        "pub type Sq = { w: int }\n"
+        "pub fun (self Sq impl Shape) area() -> int { return self.w * self.w }\n"
+        "pub fun mk_sq() -> Sq { return Sq { w = 3 } }\n");
+    std::string entry = writeProjFile(dir, "modB.aura",
+        "import \"modA.aura\"\n"
+        "interface Shape { label() -> string }\n"
+        "fun localUse(s: Shape) -> string { return s.label() }\n"
+        "fun main(io: Io) {\n"
+        "    let s = mk_sq()\n"
+        "    let bad = localUse(s)\n"
+        "}\n");
+    DiagnosticEngine diag;
+    const bool ok = analyzeFile(entry, diag);
+    std::filesystem::remove_all(dir);
+    EXPECT_FALSE(ok);
+    EXPECT_SEMA_DIAG(diag, "argument type mismatch");
+}
+
+// 无本地同名接口时：标注侧构造的 InterfaceSemType（裸名 `Shape`）与导入投影名
+// （`aura_mod_modA.Shape`）必须按身份键判等价（Assignability 接口→接口分支）。
+TEST(SemaImportProjection, NonAliasedImportInterfaceAnnotationAssignableToProjected) {
+    auto dir = projTempDir();
+    writeProjFile(dir, "modA.aura",
+        "pub interface Shape { area() -> int }\n"
+        "pub type Sq = { w: int }\n"
+        "pub fun (self Sq impl Shape) area() -> int { return self.w * self.w }\n"
+        "pub fun mk_sq() -> Sq { return Sq { w = 3 } }\n"
+        "pub fun id_shape(s: Shape) -> Shape { return s }\n");
+    std::string entry = writeProjFile(dir, "modB.aura",
+        "import \"modA.aura\"\n"
+        "fun take(s: Shape) -> int { return s.area() }\n"
+        "fun main(io: Io) {\n"
+        "    let q: Shape = id_shape(mk_sq())\n"
+        "    let r = take(mk_sq())\n"
+        "    let n = q.area()\n"
+        "}\n");
+    DiagnosticEngine diag;
+    const bool ok = analyzeFile(entry, diag);
+    std::filesystem::remove_all(dir);
+    EXPECT_TRUE(ok);
+    EXPECT_NO_SEMA_ERRORS(diag);
+}

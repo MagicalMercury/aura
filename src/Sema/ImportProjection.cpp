@@ -92,6 +92,26 @@ std::optional<meta::SymbolKey> SemAnalyzer::resolveTypeKey(std::string_view spel
     return std::nullopt;
 }
 
+std::vector<std::string>
+SemAnalyzer::ifaceTypeParamsOfName(const std::string& ifaceName) const {
+    if (ifaceName.empty()) return {};
+    // 符号表命中优先（本地接口裸名 / 别名 `alias.Shape` / 内置接口）
+    if (const Symbol* s = symtab_.lookup(ifaceName); s && !s->typeParams.empty())
+        return s->typeParams;
+    // 批 11-FIX：非别名导入接口的投影名带 nsName 前缀（`aura_mod_x.Shape`）——符号表键是
+    //   裸名（或已被本地同名遮蔽）⇒ 经身份键回退 summary 的 TypeFact::typeParams。
+    if (xmod_) {
+        if (auto key = resolveTypeKey(ifaceName)) {
+            if (key->modulePath == modulePath_) {
+                if (const Symbol* s = symtab_.lookupGlobal(key->name)) return s->typeParams;
+            } else if (const meta::ModuleSummary* sum = xmod_->summary(key->modulePath)) {
+                if (const meta::TypeFact* tf = sum->type(key->name)) return tf->typeParams;
+            }
+        }
+    }
+    return {};
+}
+
 std::optional<meta::SymbolKey>
 SemAnalyzer::resolveImplRecordKey(const std::string& typeName) const {
     if (typeName.empty()) return std::nullopt;

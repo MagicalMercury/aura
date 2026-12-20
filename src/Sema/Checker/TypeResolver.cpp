@@ -517,7 +517,9 @@ void SemAnalyzer::declareInterface(const InterfaceDecl& i) {
             if (auto* g = dynamic_cast<const GenericSemType*>(existing->type.get()))
                 isFwdPlaceholder = (g->name == i.name);
         }
-        if (isFwdPlaceholder) *existing = std::move(sym);   // 覆盖前向占位符
+        // 批 11-FIX：导入符号（非别名 import 同名）被本地 interface 遮蔽时整体替换为本地符号
+        //   （isImported=false）——否则 summary builder 会跳过该符号（本地接口身份丢失/漏导出）。
+        if (isFwdPlaceholder || existing->isImported) *existing = std::move(sym);   // 覆盖前向占位符/导入占位
         else                  (void)symtab_.defineGlobal(std::move(sym));  // 同名冲突：忽略（现状一致）
     } else {
         (void)symtab_.defineGlobal(std::move(sym));

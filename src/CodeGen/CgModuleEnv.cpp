@@ -366,18 +366,30 @@ std::string CgModuleEnv::bareTypeCppName(const std::string& name) const {
 
 std::string CgModuleEnv::recordNsOf(const std::string& recName) const {
     if (recName.empty() || !C_) return {};
-    std::string alias, bare = recName;
-    if (const auto pos = recName.find("::"); pos != std::string::npos) {
-        alias = recName.substr(0, pos);
+    // 批 11-FIX：`::` 前缀只在模板实参之前切分（`aura_mod_x::Box<aura_mod_y::Pt>` 的
+    //   前缀 = `aura_mod_x`，不是模板实参里的 `::`）。
+    std::string prefix, bare = recName;
+    const auto ltAll = recName.find('<');
+    if (const auto pos = recName.find("::");
+        pos != std::string::npos && (ltAll == std::string::npos || pos < ltAll)) {
+        prefix = recName.substr(0, pos);
         bare = recName.substr(pos + 2);
     }
     // 泛型实例名（`Box<int32_t>`）在导出表里以基名登记
     std::string base = bare;
     if (const auto lt = base.find('<'); lt != std::string::npos) base = base.substr(0, lt);
-    if (C_->types.registeredTypes_.contains(base) || C_->types.registeredTypes_.contains(bare)) return {};
+    // 本模块类型优先——仅裸名（带前缀 = 导入限定名：`alias::` / 批 11-FIX 非别名 `nsName::`）
+    if (prefix.empty()
+        && (C_->types.registeredTypes_.contains(base) || C_->types.registeredTypes_.contains(bare)))
+        return {};
     for (const auto& imp : C_->mod.imports_) {
         if (imp.isBuiltin) continue;
-        if (imp.alias != alias) continue;
+        if (prefix.empty()) {
+            if (!imp.alias.empty()) continue;   // 裸名只匹配非别名 import
+        } else if (!(imp.alias == prefix || imp.nsName == prefix || imp.modName == prefix)) {
+            // 前缀：别名 / 目标 nsName（批 11-FIX 非别名投影）/ 模块名（与 CrossModuleContext::resolve 同口径）
+            continue;
+        }
         const TypeFact* tf = exportedTypeFromPath(imp.path, base);
         if (!tf) continue;
         const bool isRec = tf->kind == TypeFact::Kind::Record
@@ -398,17 +410,27 @@ std::string CgModuleEnv::recordClassName(const std::string& canonicalName) const
 
 std::string CgModuleEnv::enumNsOf(const std::string& enumName) const {
     if (enumName.empty() || !C_) return {};
-    std::string alias, bare = enumName;
-    if (const auto pos = enumName.find("::"); pos != std::string::npos) {
-        alias = enumName.substr(0, pos);
+    // 批 11-FIX：同 recordNsOf——前缀只在模板实参之前切分；带前缀（`alias::` / 非别名
+    //   `nsName::`）时不做本模块 registeredTypes_ 早退，前缀匹配 alias/nsName/modName。
+    std::string prefix, bare = enumName;
+    const auto ltAll = enumName.find('<');
+    if (const auto pos = enumName.find("::");
+        pos != std::string::npos && (ltAll == std::string::npos || pos < ltAll)) {
+        prefix = enumName.substr(0, pos);
         bare = enumName.substr(pos + 2);
     }
     std::string base = bare;
     if (const auto lt = base.find('<'); lt != std::string::npos) base = base.substr(0, lt);
-    if (C_->types.registeredTypes_.contains(base) || C_->types.registeredTypes_.contains(bare)) return {};
+    if (prefix.empty()
+        && (C_->types.registeredTypes_.contains(base) || C_->types.registeredTypes_.contains(bare)))
+        return {};
     for (const auto& imp : C_->mod.imports_) {
         if (imp.isBuiltin) continue;
-        if (imp.alias != alias) continue;
+        if (prefix.empty()) {
+            if (!imp.alias.empty()) continue;   // 裸名只匹配非别名 import
+        } else if (!(imp.alias == prefix || imp.nsName == prefix || imp.modName == prefix)) {
+            continue;
+        }
         const TypeFact* tf = exportedTypeFromPath(imp.path, base);
         if (!tf) continue;
         const bool isEnum = tf->kind == TypeFact::Kind::Enum
@@ -630,8 +652,22 @@ std::vector<CgModuleEnv::ImplEntry> CgModuleEnv::implEntries() const {
 
 bool CgModuleEnv::implEntryExists(const std::string& recordKey,
                                   const std::string& ifaceSpelling) const {
-    for (const auto& e : implEntries())
+    const auto entries = implEntries();
+    for (const auto& e : entries)
         if (e.recordKey == recordKey && e.ifaceSpelling == ifaceSpelling) return true;
+    // 批 11-FIX：导入 record 的 canonicalName 带模块前缀（`aura_mod_x::Fib`）与 implEntries
+    //   的展示拼写（本模块/非别名导入裸名、别名 `alias::name`）字形不同 ⇒ 带前缀时按解析
+    //   身份再比一次（裸名键的既有精确匹配行为不变）。
+    if (view_ && recordKey.find("::") != std::string::npos) {
+        const auto wantKey = view_->resolveTypeName(recordKey);
+        if (wantKey) {
+            for (const auto& e : entries) {
+                if (e.ifaceSpelling != ifaceSpelling) continue;
+                const auto ek = view_->resolveTypeName(e.recordKey);
+                if (ek && *ek == *wantKey) return true;
+            }
+        }
+    }
     return false;
 }
 

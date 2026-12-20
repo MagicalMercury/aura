@@ -318,8 +318,14 @@ bool SemAnalyzer::isAssignable(const SemType& target, const SemType& source) con
     if (auto* iface = dynamic_cast<const InterfaceSemType*>(&target)) {
         // 0. 接口视图 → 接口：同名接口视图值可直接透传（P1 视图按值传参，
         //    视图 { 方法Fn, self } 已由 let/参数构造，直接转发给同接口参数）
-        if (auto* si = dynamic_cast<const InterfaceSemType*>(&source))
-            return iface->name == si->name;
+        if (auto* si = dynamic_cast<const InterfaceSemType*>(&source)) {
+            if (iface->name == si->name) return true;
+            // 批 11-FIX：同一导入接口可能以「标注名（裸 `Shape` / 别名 `lib.Shape`）」与
+            //   「投影限定名（非别名 `aura_mod_x.Shape`）」两种形态出现 ⇒ 字面不等时按身份键比。
+            auto ta = resolveTypeKey(iface->name);
+            auto sa = resolveTypeKey(si->name);
+            return ta && sa && *ta == *sa;
+        }
         // 1. 闭包 → 单方法接口（现有路径保留）
         if (auto* func = dynamic_cast<const FuncSemType*>(&source)) {
             if (iface->methods.size() == 1) {

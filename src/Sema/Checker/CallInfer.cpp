@@ -957,13 +957,14 @@ std::unique_ptr<SemType> SemAnalyzer::inferMethodCall(const MethodCallExpr& e,
                     std::vector<std::string> sigGen;
                     for (auto& pt : m.paramTypes) collectGenericNames(pt.get(), sigGen);
                     collectGenericNames(m.returnType.get(), sigGen);
-                    const Symbol* ifaceSymFree = symtab_.lookup(iface->name);
+                    // 批 11-FIX：接口名可能带模块前缀（非别名导入投影 `aura_mod_x.Shape`）⇒
+                    // 泛型形参表走 ifaceTypeParamsOfName（符号表命不中时回退 summary）。
+                    const std::vector<std::string> ifaceParamsFree = ifaceTypeParamsOfName(iface->name);
                     std::vector<std::string> freeGen;
                     for (const auto& g : sigGen) {
-                        const bool inIfaceParams = ifaceSymFree
-                            && std::find(ifaceSymFree->typeParams.begin(),
-                                         ifaceSymFree->typeParams.end(), g)
-                                   != ifaceSymFree->typeParams.end();
+                        const bool inIfaceParams =
+                            std::find(ifaceParamsFree.begin(), ifaceParamsFree.end(), g)
+                                != ifaceParamsFree.end();
                         if (!inIfaceParams) freeGen.push_back(g);
                     }
                     if (!freeGen.empty()) {
@@ -991,14 +992,15 @@ std::unique_ptr<SemType> SemAnalyzer::inferMethodCall(const MethodCallExpr& e,
                     std::unique_ptr<SemType> substituted;
                     const SemType* checkFormal = formal;
                     if (formal && !iface->typeArgs.empty()) {
-                        auto* ifaceSym = symtab_.lookup(iface->name);
-                        if (ifaceSym && !ifaceSym->typeParams.empty()) {
+                        // 批 11-FIX：接口名可能带模块前缀（非别名导入投影）⇒ 经 helper 取形参表
+                        const std::vector<std::string> ifaceParamsSub = ifaceTypeParamsOfName(iface->name);
+                        if (!ifaceParamsSub.empty()) {
                             substituted = formal->clone();
-                            for (size_t k = 0; k < ifaceSym->typeParams.size()
+                            for (size_t k = 0; k < ifaceParamsSub.size()
                                  && k < iface->typeArgs.size(); ++k)
                                 if (iface->typeArgs[k])
                                     substituted = substitute(*substituted,
-                                                             ifaceSym->typeParams[k],
+                                                             ifaceParamsSub[k],
                                                              *iface->typeArgs[k]);
                             checkFormal = substituted.get();
                         }
@@ -1041,13 +1043,14 @@ std::unique_ptr<SemType> SemAnalyzer::inferMethodCall(const MethodCallExpr& e,
             // 有标注 isAssignable 误报 / 无标注 CodeGen 泄漏 Optional<T>。
             auto retType = m.returnType->clone();
             if (!iface->typeArgs.empty()) {
-                auto* ifaceSym = symtab_.lookup(iface->name);
-                if (ifaceSym && !ifaceSym->typeParams.empty()) {
-                    for (size_t k = 0; k < ifaceSym->typeParams.size()
+                // 批 11-FIX：接口名可能带模块前缀（非别名导入投影）⇒ 经 helper 取形参表
+                const std::vector<std::string> ifaceParamsRet = ifaceTypeParamsOfName(iface->name);
+                if (!ifaceParamsRet.empty()) {
+                    for (size_t k = 0; k < ifaceParamsRet.size()
                          && k < iface->typeArgs.size(); ++k)
                         if (iface->typeArgs[k])
                             retType = substitute(*retType,
-                                                 ifaceSym->typeParams[k],
+                                                 ifaceParamsRet[k],
                                                  *iface->typeArgs[k]);
                 }
             }
@@ -1073,9 +1076,17 @@ std::unique_ptr<SemType> SemAnalyzer::inferMethodCall(const MethodCallExpr& e,
         const std::vector<InterfaceSemType::MethodSig>* methods =
             enKey ? findMethodsByReceiver(*enKey) : nullptr;
         if (!methods) {
-            // 兼容回退：旧字符串键（本地 typeMethods_ / canonicalName）
-            if (auto it = typeMethods_.find(en->canonicalName); it != typeMethods_.end())
+            // 兼容回退：旧字符串键（本地 typeMethods_ / canonicalName）。
+            //   批 11-FIX：本地 enum（declModule 空）用裸 canonicalName；导入 enum 的本地补方法键
+            //   带 declModule 限定（与 buildTypeMethods / recordTypeKey 同源）⇒ 用限定键查，
+            //   避免本地同名 enum 的方法按裸名串到导入值上。
+            if (en->declModule.empty()) {
+                if (auto it = typeMethods_.find(en->canonicalName); it != typeMethods_.end())
+                    methods = &it->second;
+            } else if (auto it = typeMethods_.find(en->declModule + "::" + en->canonicalName);
+                       it != typeMethods_.end()) {
                 methods = &it->second;
+            }
         }
         if (methods) {
             for (auto& m : *methods) {

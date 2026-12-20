@@ -67,6 +67,11 @@ bool SemAnalyzer::analyze(const Program& program) {
     for (auto& d : program.decls) {
         if (auto* t = dynamic_cast<const TypeDecl*>(d.get()))
             localTypeDeclNames_.insert(t->name);
+        // 批 11-FIX：本地 interface 名也计入「本地类型名」——非别名 import 同名接口时
+        //   符号表里是导入符号（isImported=true，被本地声明覆写 interfaceMethods）⇒
+        //   resolveTypeKey 的裸名本地优先必须能命中本地键，否则本地接口身份被判给导入模块。
+        else if (auto* i = dynamic_cast<const InterfaceDecl*>(d.get()))
+            localTypeDeclNames_.insert(i->name);
     }
     enumImplIfaceRejected_.clear();   // E5：enum impl 拒绝去重表（每模块 analyze 一次）
     ioSyncDecls_.clear();             // feature-24 批 5：`#Io{ sync = true }` 函数级事实

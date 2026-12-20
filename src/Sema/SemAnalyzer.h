@@ -133,6 +133,10 @@ private:
     // 身份键解析：本地类型/接口 → {modulePath_, name}；内置接口 → {"builtin:interfaces", name}；
     // 导入/别名拼写 → xmod_->resolveTypeName；解析失败 → nullopt（不崩、不误匹配）。
     [[nodiscard]] std::optional<meta::SymbolKey> resolveTypeKey(std::string_view spelling) const;
+    // 接口类型名的泛型形参表（feature-24 批 11-FIX）：符号表命中优先（本地裸名 / 别名
+    //   `alias.Shape`）；非别名导入的投影名 `aura_mod_x.Shape` 符号表查不到 ⇒ 经身份键
+    //   回退 summary 的 TypeFact::typeParams。供接口方法调用点的泛型代换/自由泛型判定共用。
+    [[nodiscard]] std::vector<std::string> ifaceTypeParamsOfName(const std::string& ifaceName) const;
     // impl 记录键归一：先按 recordTypeKey 取底层 Record/Enum canonicalName（处理本地
     //   `type AliasP = P` 的别名形态），再 resolveTypeKey；导入 canonicalName `a::B` 走后者。
     [[nodiscard]] std::optional<meta::SymbolKey> resolveImplRecordKey(const std::string& typeName) const;

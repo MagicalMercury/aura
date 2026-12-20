@@ -1662,3 +1662,156 @@ TEST(CodeGenCrossModule, CrossModuleMethodContainerParamTypeRun) {
     }
     std::filesystem::remove_all(dir);
 }
+
+// ============================================================
+// 批 11-FIX（探针 p5，A7/A8 闭环）：非别名 import + 本模块同名 record 遮蔽
+//   修前：导入函数返回的 record canonicalName 为裸 `Pt`；importer 本地同名 `Pt` 遮蔽
+//   ⇒ 方法查找命中本地类型（Sema E013）；即使放行，CodeGen 也把导入值当本地 `Pt*`。
+//   修后：投影 canonicalName 带目标 nsName（`aura_mod_modA::Pt`）⇒ 本地/导入类型不混，
+//   `pa.only_a()` 指向 modA 类型并通过 g++ 链接运行。
+// ============================================================
+TEST(CodeGenCrossModule, NonAliasedImportLocalSameNameRecordIdentityRun) {
+    auto dir = cmfTempDir();
+    writeCmFile(dir, "modA.aura",
+        "pub type Pt = { a: int }\n"
+        "pub fun (self Pt) only_a() -> int { return self.a }\n"
+        "pub fun mk_a() -> Pt { return Pt { a = 9 } }\n");
+    std::string entry = writeCmFile(dir, "modB.aura",
+        "import \"modA.aura\"\n"
+        "type Pt = { b: string }\n"
+        "fun main(io: Io) {\n"
+        "    let local: Pt = { b = \"x\" }\n"
+        "    let pa = mk_a()\n"
+        "    io.println(local.b + \",\" + str(pa.only_a()))\n"
+        "}\n");
+    Aura::DiagnosticEngine diag;
+    auto units = compileModuleGraph(entry, diag);
+    EXPECT_FALSE(diag.hasErrors());
+    const Aura::CompileUnit* b = unitOf(units, "modB");
+    EXPECT_TRUE(b != nullptr);
+    if (b) {
+        // 导入值声明为 modA 类型、调 modA 的 mk_a 与 only_a；本地值仍是本地 `Pt`（互不混）
+        EXPECT_TRUE(has(b->impl, "aura_mod_modA::Pt* pa_raw = aura_mod_modA::mk_a();"));
+        EXPECT_TRUE(has(b->impl, "Pt* local_raw = "));
+        EXPECT_FALSE(has(b->impl, " Pt* pa_raw"));
+        EXPECT_FALSE(has(b->impl, "aura_mod_modA::Pt* local_raw"));
+        EXPECT_TRUE(has(b->impl, "->only_a()"));
+    }
+    const std::string outDir = cmfOutDir(dir, "cli");
+    const int genRc = cmfAurac(entry, outDir);
+    EXPECT_EQ(genRc, 0);
+    if (genRc == 0) {
+        int buildRc = -1, runRc = -1;
+        const std::string output = cmfCompileAndRun(outDir, buildRc, runRc);
+        if (buildRc != 0) {
+            aura_test::fail(__FILE__, __LINE__, "batch11-fix record g++ build failed; modB.cpp:\n"
+                + Aura::readFile(outDir + "/modB.aura.cpp"));
+        } else {
+            EXPECT_EQ(runRc, 0);
+            EXPECT_TRUE(has(output, "x,9"));
+        }
+    }
+    std::filesystem::remove_all(dir);
+}
+
+// ============================================================
+// 批 11-FIX：非别名 import + 本模块同名 enum 遮蔽
+//   declModule 同带目标 nsName（`aura_mod_modA`）⇒ 导入 enum 值的方法按 modA 身份查表；
+//   本地 enum 自有方法/变体不受影响。产物：导入值用 `aura_mod_modA::mk_c()`，壳名各归其主。
+// ============================================================
+TEST(CodeGenCrossModule, NonAliasedImportLocalSameNameEnumIdentityRun) {
+    auto dir = cmfTempDir();
+    writeCmFile(dir, "modA.aura",
+        "pub enum type Color = { Red = 1, Blue = 2 }\n"
+        "pub fun (self Color) code() -> int { return self == Color.Red ? 1 : 2 }\n"
+        "pub fun mk_c() -> Color { return Color.Red }\n");
+    std::string entry = writeCmFile(dir, "modB.aura",
+        "import \"modA.aura\"\n"
+        "enum type Color = { Green = 3 }\n"
+        "fun (self Color) local_code() -> int { return 3 }\n"
+        "fun main(io: Io) {\n"
+        "    let c = mk_c()\n"
+        "    let r = c.code()\n"
+        "    let lc = Color.Green\n"
+        "    let r2 = lc.local_code()\n"
+        "    io.println(str(r) + \",\" + str(r2))\n"
+        "}\n");
+    Aura::DiagnosticEngine diag;
+    auto units = compileModuleGraph(entry, diag);
+    EXPECT_FALSE(diag.hasErrors());
+    const Aura::CompileUnit* b = unitOf(units, "modB");
+    EXPECT_TRUE(b != nullptr);
+    if (b) {
+        EXPECT_TRUE(has(b->impl, "auto c = aura_mod_modA::mk_c();"));
+        EXPECT_TRUE(has(b->impl, "c.code()"));
+        EXPECT_TRUE(has(b->impl, "Color::Green"));
+        EXPECT_TRUE(has(b->impl, "lc.local_code()"));
+    }
+    const std::string outDir = cmfOutDir(dir, "cli");
+    const int genRc = cmfAurac(entry, outDir);
+    EXPECT_EQ(genRc, 0);
+    if (genRc == 0) {
+        int buildRc = -1, runRc = -1;
+        const std::string output = cmfCompileAndRun(outDir, buildRc, runRc);
+        if (buildRc != 0) {
+            aura_test::fail(__FILE__, __LINE__, "batch11-fix enum g++ build failed; modB.cpp:\n"
+                + Aura::readFile(outDir + "/modB.aura.cpp"));
+        } else {
+            EXPECT_EQ(runRc, 0);
+            EXPECT_TRUE(has(output, "1,3"));
+        }
+    }
+    std::filesystem::remove_all(dir);
+}
+
+// ============================================================
+// 批 11-FIX：非别名 import + 本模块同名 interface 遮蔽
+//   导入 record Sq 传导入接口形参 use_shape（modA Shape）：适配器/视图用 modA 类型；
+//   本地 interface Shape + 本地 Local impl 仍走本地壳 `LocalShape`。
+// ============================================================
+TEST(CodeGenCrossModule, NonAliasedImportLocalSameNameInterfaceIdentityRun) {
+    auto dir = cmfTempDir();
+    writeCmFile(dir, "modA.aura",
+        "pub interface Shape { area() -> int }\n"
+        "pub type Sq = { w: int }\n"
+        "pub fun (self Sq impl Shape) area() -> int { return self.w * self.w }\n"
+        "pub fun mk_sq() -> Sq { return Sq { w = 3 } }\n"
+        "pub fun use_shape(s: Shape) -> int { return s.area() }\n");
+    std::string entry = writeCmFile(dir, "modB.aura",
+        "import \"modA.aura\"\n"
+        "interface Shape { label() -> string }\n"
+        "type Local = { v: int }\n"
+        "fun (self Local impl Shape) label() -> string { return \"L\" }\n"
+        "fun main(io: Io) {\n"
+        "    let s = mk_sq()\n"
+        "    let l: Local = { v = 1 }\n"
+        "    io.println(str(use_shape(s)) + \",\" + l.label())\n"
+        "}\n");
+    Aura::DiagnosticEngine diag;
+    auto units = compileModuleGraph(entry, diag);
+    EXPECT_FALSE(diag.hasErrors());
+    const Aura::CompileUnit* b = unitOf(units, "modB");
+    EXPECT_TRUE(b != nullptr);
+    if (b) {
+        EXPECT_TRUE(has(b->impl, "aura_mod_modA::Sq* s_raw = aura_mod_modA::mk_sq();"));
+        EXPECT_TRUE(has(b->impl, "aura_mod_modA::use_shape("));
+        EXPECT_TRUE(has(b->impl, "aura_mod_modA::SqShape::view("));
+        EXPECT_TRUE(has(b->header, "LocalShape"));
+        EXPECT_TRUE(has(b->impl, "LocalShape::labelImpl("));
+    }
+    const std::string outDir = cmfOutDir(dir, "cli");
+    const int genRc = cmfAurac(entry, outDir);
+    EXPECT_EQ(genRc, 0);
+    if (genRc == 0) {
+        int buildRc = -1, runRc = -1;
+        const std::string output = cmfCompileAndRun(outDir, buildRc, runRc);
+        if (buildRc != 0) {
+            aura_test::fail(__FILE__, __LINE__, "batch11-fix interface g++ build failed; modB.cpp:\n"
+                + Aura::readFile(outDir + "/modB.aura.cpp"));
+        } else {
+            EXPECT_EQ(runRc, 0);
+            EXPECT_TRUE(has(output, "9,L"));
+        }
+    }
+    std::filesystem::remove_all(dir);
+}

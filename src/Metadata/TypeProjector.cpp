@@ -33,12 +33,27 @@ void projectGenericResolvedName(GenericSemType& g, const ImportBinding& bind,
     g.resolvedName = bind.alias + "::" + rn;
 }
 
+// feature-24 批 11-FIX（探针 p5，A7/A8 闭环）：导入投影的模块限定前缀。
+//   · 别名 import → 别名（既有形态 `alias::Pt` / `alias.Shape` / declModule=alias）；
+//   · 非别名 import → 目标模块的 nsName（`aura_mod_x::Pt` / `aura_mod_x.Shape` /
+//     declModule=`aura_mod_x`）。非别名同样必须带前缀：裸名会让导入类型在 importer 本地
+//     同名类型遮蔽符号表时被 `resolveTypeKey` 解析回本地类型（方法表/impl/接口身份错位）。
+//     nsName 前缀被 `CrossModuleContext::resolve` 按 ImportEdge::nsName 认回目标模块，
+//     且 C++ 侧合法（header 不为非别名 import 发 `namespace <modName>` 别名行）。
+std::string moduleQualifier(const ImportBinding& bind, const CrossModuleContext& ctx) {
+    if (!bind.alias.empty()) return bind.alias;
+    const ModuleSummary* sum = ctx.summary(bind.targetPath);
+    return sum ? sum->id.nsName : std::string();
+}
+
 void projectInPlace(SemType& t, const ImportBinding& bind, const CrossModuleContext& ctx) {
+    // 批 11-FIX：非别名 import 也以目标 nsName 作限定前缀（见 moduleQualifier）。
+    const std::string qualifier = moduleQualifier(bind, ctx);
     if (auto* rec = dynamic_cast<RecordSemType*>(&t)) {
         if (!rec->canonicalName.empty()
             && rec->canonicalName.find("::") == std::string::npos
-            && !bind.alias.empty()) {
-            rec->canonicalName = bind.alias + "::" + rec->canonicalName;
+            && !qualifier.empty()) {
+            rec->canonicalName = qualifier + "::" + rec->canonicalName;
         }
         for (auto& f : rec->fields)
             if (f.type) projectInPlace(*f.type, bind, ctx);
@@ -46,7 +61,7 @@ void projectInPlace(SemType& t, const ImportBinding& bind, const CrossModuleCont
     }
     if (auto* en = dynamic_cast<EnumSemType*>(&t)) {
         // B12/F-1：限定名只落 declModule，不动 canonicalName
-        if (en->declModule.empty()) en->declModule = bind.alias;   // 非别名 = 空
+        if (en->declModule.empty() && !qualifier.empty()) en->declModule = qualifier;
         if (en->bindingType) projectInPlace(*en->bindingType, bind, ctx);
         for (auto& v : en->variants) {
             if (v.valueType) projectInPlace(*v.valueType, bind, ctx);
@@ -79,8 +94,8 @@ void projectInPlace(SemType& t, const ImportBinding& bind, const CrossModuleCont
         return;   // where 指针保留（AST 常驻，不改）
     }
     if (auto* i = dynamic_cast<InterfaceSemType*>(&t)) {
-        if (!i->name.empty() && !hasModuleQualifier(i->name) && !bind.alias.empty())
-            i->name = bind.alias + "." + i->name;
+        if (!i->name.empty() && !hasModuleQualifier(i->name) && !qualifier.empty())
+            i->name = qualifier + "." + i->name;
         for (auto& a : i->typeArgs)
             if (a) projectInPlace(*a, bind, ctx);
         for (auto& m : i->methods) {
