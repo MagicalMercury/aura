@@ -99,5 +99,12 @@ fun main(io: Io) throws {
 - 来源：批 G bug-205 复现探针（Aura 层并发 GC 无法构造，被本条挡住，改用 C++ runtime 探针）
 
 ---
-**当前状态**：`2026-12-15` 登记（pending_fix；bug-205 探针顺带发现，Lead 裁定是否排批）
+**当前状态**：`2026-12-20` 复现确认仍 **pending_fix**（feature-24 收尾后 HEAD `12c1351` 快照 aurac 实测，只读排查）。
+
+## 7. 2026-12-20 只读排查更新（HEAD `12c1351` 快照 aurac；Lead）
+
+- 探针 `scripts/_tmp/lead_b217_218/b218/b205c.aura`（`sync { spawn (io: Io) { io.read_file(...) } }`，81 字节数据文件）：gen rc=0；exe 运行 30s 抛 `Unhandled error: [RuntimeError] sync: deadlock detected — tasks are still suspended after 30s ...` rc=1（`timeout 45` 未触发）。
+- 根因坐标确认：`runtime/task.cpp:92-94` `if (ready_.empty()) { processIocp(); }`（Win32 `processIocp` `:177-189`）；`runtime/builtin/sync_context.h:217` `co_await yield_now()`；`runtime/task.h:326-334` `yield_now` 把自己 `scheduleOnEventLoop` 排回 ready ⇒ `ready_` 恒非空 ⇒ IOCP 永不被轮询。
+- 修法方向（未实施）：方案 A = Win32 `EventLoop::run` 每轮都 poll IOCP（`ready_` 空时 1ms 阻塞、非空时零超时 poll；保留 `kGcWakeupKey` 伪完成包过滤与 `decPending()`）；方案 B = `wait_all` 让出不自旋成恒 ready（风险更高）。回归重点：bug-144 channel 互等、`sync thread`、`used 1..6`、`rt` 全类。
+- 分析记录：`scripts/f24_b217_b218_investigation.md`；探针 `scripts/_tmp/lead_b217_218/b218/`。
 **主人寄语**：这个可能会被feature19处理掉吗？想想还有没有别的方法？感觉这几个方案分别再性能、语义上不占优啊。

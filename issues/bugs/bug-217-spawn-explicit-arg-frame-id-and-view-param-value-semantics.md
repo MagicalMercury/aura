@@ -119,4 +119,11 @@ aura_rt::RootFrame _rf_2;                       // sync 域帧
 - 对照：`f206s.aura`（string 形参 + gc_force 正常 `s=hello-world`）；`f206any.aura`（Any 形参 Sema 报 `type 'Any' has no method 'as_int'`，另面）
 
 ---
-**当前状态**：`2026-12-15` 登记（pending_fix；批 G bug-206 探针补测发现，Lead 裁定是否排批）
+**当前状态**：`2026-12-20` 复现确认仍 **pending_fix**（feature-24 收尾后 HEAD `12c1351` 快照 aurac 实测，只读排查；另发现第 ③ 面：显式实参缺 record→view 转换）。
+
+## 7. 2026-12-20 只读排查更新（HEAD `12c1351` 快照 aurac；Lead）
+
+- **① 帧号**仍复现：`scripts/_tmp/lead_b217_218/b217/f206v.aura` build=1，`gen/f206v.cpp:140` `'_rf_3' was not declared`、`:142` `_rf_3.add`（IIFE 在 lambda 外）。根因坐标（现代码）：`src/CodeGen/StmtSpawn.cpp:139` `FrameIdGuard _fg(C, out)` 作用域覆盖到函数尾；实参 `:248` `genGcRootedArgs(gcArgs, out.str(), true, c)` 时当前帧号仍是 spawn lambda 帧。`genGcRootedArgs` 的 `iifeScopeGuardStmt`（`src/CodeGen/ExprClosure.cpp:95`）用 `C.fn.currentFrameId_` 拼 `_rfScope_iife_N(_rf_N)`。
+- **② 视图形参 valueType** 仍复现（独立形态）：`f206_viewvar.aura`（`let v: Shape = sq; spawn (sh: Shape){ sh.area() }(v)`）build=1，仅 `sh->area()` 错。根因坐标：`StmtSpawn.cpp` 形参循环只登记 `callableObjVars_`/屏蔽 `gcRootTypes_`，未登记 `C.types.valueTypeVarNames_`（对比 `CgDeclEmitter::registerRawParamTracking` `DeclFun.cpp:50-56`；`ExprMethodCall.cpp:618` 只认该表）。**不要加 `viewRootVarNames_`**（会生成 `sh.get()`；spawn 形参是裸 `Shape` 值结构体，根由 bug-206 的 `_rf.add(&sh.self)` 负责）。
+- **③ 新发现（原笔记未记）**：`f206v.aura` 还报 `:165` `no match for call to '(lambda) (Sq*&, aura_rt::Io&)'` —— 显式实参 `sq` 仍是 `Sq*`，**未做 record→接口视图的隐式转换**（`StmtSpawn.cpp:239-248` 的 `gcArgs` 仅 `genExpr` + `genGcRootedArgs`；普通调用点有 `genRecordToViewIIFE` 如 `StmtLet.cpp:839`）。修 217 时需一并处理（或另立条目）。
+- 完整记录：`scripts/f24_lead_b217_b218` 相关探针在 `scripts/_tmp/lead_b217_218/`，分析 `scripts/f24_b217_b218_investigation.md`。
