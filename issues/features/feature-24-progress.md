@@ -22,7 +22,7 @@
 | 10-A | CodeGen 拆分 S3 前半：5 子系统类化 | ✅ | `ec778b1` | `aura_tests` 2305/2305/0；used 6/6；test.aura md5 未变；example 全量 23 产物 A/B 与批 9 逐字节一致（23/23 零漂移）；三套构建 no work；纯结构（CgTypeSystem 41/CgNameScopes 5/CgDeclEmitter 36/CgStmtEmitter 48/CgExprEmitter 83 定义；CgContext 子系统指针 + 输出辅助；无 Impl） |
 | 10-B | CodeGen 拆分 S3 后半：Impl 门面 + 清理 | ✅ | `772561e` | `aura_tests` 2305/2305/0；used 6/6；test.aura md5 未变；example 全量 23 产物 A/B 与批 10-A 逐字节一致（23/23 零漂移）；三套构建 no work；CodeGen.h 86 行薄门面 + `unique_ptr<Impl>` + `CgImpl`/`CgPipeline`；`CodeGen.cpp` 已删 |
 | 11 | S4 残余清理（CoroDecide 归位 + include/注释）+ 探针/确定性/并发/31 项对照 | ✅ | `106ae7d` | `aura_tests` 2305/2305/0；used 6/6；test.aura md5 未变；example 23 产物 A/B 与批 10-B 逐字节一致；确定性两次构建 23/23；并发 8 进程×3 轮通过；探针 1–12 + 8b 完成（**p5 ⚠️ → 11-FIX**）；31 项对照 31✅（A7/A8 需按 11-FIX 回填） |
-| 11-FIX | A7/A8 遗漏：非别名 import + 本模块同名类型身份（探针 p5） | ⏳ 进行中 | — | 已派 `f24-b7-impl`（简报 `scripts/f24_b11_fix_p5_brief.md`）；根因：`TypeProjector::projectInPlace` 非别名 import 不限定 canonicalName/declModule/interface.name → importer 本地同名遮蔽时身份丢失 |
+| 11-FIX | A7/A8 遗漏：非别名 import + 本模块同名类型身份（探针 p5） | ✅ | `12c1351` | `aura_tests` **2317/2317/0**（+12：Sema 9、CodeGen 3；改既有断言 3 行=`test_type_projector.cpp` 非别名块）；used 6/6；test.aura md5 未变；example 23 产物 A/B 与批 11 零漂移；p5 修后 gen+build+run `x,9`；Record/Enum/Interface 三同型闭环 |
 | 11-验收 | 31 项对照回填 + 最终验收与文档收尾 | ⏳ | — | — |
 
 > 注：表中 md5 列为旧基线历史记录；2026-12-18 起旧 md5 基线已由主人删除，按当时 HEAD 状态为基线（批 4 `82316c8`；批 5 后为 `0ab5763`，见 §2）。
@@ -32,7 +32,7 @@
 - 构建：`cmake --build build`、`cmake --build test/build`。
   - 测试驱动的 `buildAndRun` 已于 `79ebe06` 统一链接 `build/runtime/libaura_rt.a`（与 main.cpp 一致）；改 `runtime/` 后只需 `cmake --build build`（root 会重建 runtime）。批 0 的 14 假红根因（旧 `runtime/build/libaura_rt.a`）不再复现。
 - 运行：`PATH` 前置 `/c/msys64/ucrt64/bin`，`TEMP=TMP=D:/you/Aura/scripts/_tmp`，`./test/build/aura_tests.exe`。
-- **md5 基线（2026-12-18 主人裁定更新）**：旧的 md5 产物基线已由主人删除（体积过大；历史 `pass=4 fail=18` 不再作为验收闸门）。**以当前 HEAD 状态为新基线**：现 HEAD `106ae7d`（批 11 清理；批 10-B 基线 `772561e`、批 10-A `ec778b1`、批 9 `50fc2e4`、批 8 `a4542af`、批 7 `36d452a`）；`aura_tests` 2305/2305/0；`used 1..6` 6/6；`example/test.aura` md5 保持 `5f1760a5a360f4139d176434775abddd`。后续批验收 = 既有全量单测不红 + used 6/6 + 新增探针/断言；需要行为 A/B 时用 `git worktree` 在对应基线 HEAD（批 4 为 `82316c8`、批 5 为 `0ab5763`、批 6 为 `c5171d4`、批 7 为 `36d452a`、批 8 为 `a4542af`）临时重建旧编译器，不落大体积产物基线。
+- **md5 基线（2026-12-18 主人裁定更新）**：旧的 md5 产物基线已由主人删除（体积过大；历史 `pass=4 fail=18` 不再作为验收闸门）。**以当前 HEAD 状态为新基线**：现 HEAD `12c1351`（批 11-FIX；批 11 清理 `106ae7d`、批 10-B `772561e`、批 10-A `ec778b1`、批 9 `50fc2e4`、批 8 `a4542af`、批 7 `36d452a`）；`aura_tests` 2305/2305/0；`used 1..6` 6/6；`example/test.aura` md5 保持 `5f1760a5a360f4139d176434775abddd`。后续批验收 = 既有全量单测不红 + used 6/6 + 新增探针/断言；需要行为 A/B 时用 `git worktree` 在对应基线 HEAD（批 4 为 `82316c8`、批 5 为 `0ab5763`、批 6 为 `c5171d4`、批 7 为 `36d452a`、批 8 为 `a4542af`）临时重建旧编译器，不落大体积产物基线。
 - `example/test.aura` md5 `5f1760a5a360f4139d176434775abddd`（禁止改变）。
 - used 1..6：`powershell -ExecutionPolicy Bypass -File scripts/f15_used_regression.ps1` → 6/6（批 4 实测 OK）。
 - 基线记录：`scripts/feature24_baseline.md`（含 2026-12-18 新基线段）；批测试输出：`scripts/_tmp/feature24_batch{0,1,2,3,35,36,4}_tests.txt`（历史 md5 记录仅作历史，旧基线已弃用）。
@@ -100,6 +100,14 @@
   - 测试：新增 `test/compile_time/test_mod_qualifier.cpp`（9 用例：Parser 形状/限定求值/import 在后/as reflect/挂载前缀/负例/C2 单/多模块/D1 来源）；既有断言改动 **0 条**（仅 driver 补谓词调用；18 个旧 `by #f` 用例保持）。README `17-compile-time.md` 增 17.3.6 跨模块限定名。用例 **2296 → 2305（+9）**。
   - 验收（Lead 独立复跑 2026-12-19）：`cmake --build build`/`test/build`/`runtime/build` no work；`aura_tests` **2305/2305/0** rc=0；`used 1..6` **6/6**；`example/test.aura` md5 未变；example 全量 23 产物与批 7 逐字节一致（**23/23**）；worker 另跑 CLI 冒烟（`#lib.double(21)`→r=43、`#lib.T{}`→d=42/id=6、`#const D = #lib.double(21)`→d=42、r2case2→1）；`evaluateMountPredicates` 活跃代码 0、`main.cpp` `modulesInternal` 仅注释；`runtime/` 未改。
 
+- **批 11-FIX 契约（2026-12-20，`12c1351`；行为修复 + 测试）**：
+  - 根因：`TypeProjector::projectInPlace` 只在 `bind.alias` 非空时加限定；非别名 import 导入类型保持裸名（Record `canonicalName`/Enum `declModule`/Interface `name`）→ importer 本地同名类型遮蔽时身份丢失（探针 p5，A7/A8 遗漏；旧基线也坏，既有缺陷）。
+  - 修法：非别名 import 统一用目标模块 `nsName` 作前缀（`aura_mod_x::Pt`；Enum `declModule=aura_mod_x`；Interface `name=aura_mod_x.Shape`，点号经 CodeGen 转 `::`）；别名形态与本地类型不变。`TypeProjector.cpp` `moduleQualifier()`。
+  - 配套（worker 修中发现并暴露）：① `DeclChecker::verifyImplCompleteness` 本地给导入 record 声明 impl 时 `typeMethods_` 键带前缀 → 按身份键回退；② 本地声明遮蔽同名导入符号时全局符号表整体替换为本地 `Symbol`（`isImported=false`；TypeDecl/Enum/Interface 三处），`localTypeDeclNames_` 纳入本地 InterfaceDecl 名；③ `ifaceTypeParamsOfName` 带前缀接口名回退 summary `typeParams`；④ Assignability 接口→接口字面不等时按 `resolveTypeKey` 身份比较；⑤ `CallInfer` 接口泛型/枚举方法表身份化；⑥ `recordTypeKey` 导入 enum 返回 `declModule::canonicalName`；⑦ `CgModuleEnv::{recordNsOf,enumNsOf,implEntryExists}` 认带 `::` 前缀（`::` 只在 `<` 前切分；带前缀跳过本地 `registeredTypes_` 早退；前缀匹配 alias/nsName/modName）。
+  - 测试：新增 12（Sema 9：`NonAliasedImportLocalSameName{Record,Enum,Interface}KeepsIdentity` + 反向不串用例；CodeGen 3：`NonAliasedImportLocalSameName{Record,Enum,Interface}IdentityRun`，运行 `x,9`/`1,3`/`9,L`）；既有断言改动 **3 行**（`test/metadata/test_type_projector.cpp` 非别名块 `"Box"`→`"aura_mod_lib::Box"`、`declModule.empty()`→`== "aura_mod_lib"`、`"Shape"`→`"aura_mod_lib.Shape"`——旧设计「非别名保留裸名」被本修复取代，理由已记 notes）；其余既有断言 0 改动。用例 2305 → **2317**。
+  - 遗留登记：`RecordSemType::equals` 仍结构等价；非别名 `GenericSemType::resolvedName` 未改（旧断言保持）；`MetaMountChecker::matchDeclaredType`/`expectedIsCtorRecordInstance`/`projectModule` 的 `recordMethodNames_` 裸名口径未改（现有测试全绿）。
+  - 验收（Lead 独立复跑 2026-12-20）：三套 build no work；`aura_tests` **2317/2317/0** rc=0；used 6/6；test.aura md5 未变；example 23 产物与 `scripts/_tmp/b11_lead_a/` **23/23 逐字节一致**（Lead 重跑 `scripts/_tmp/b11fix_lead_ab/`）；Lead 独立重跑 p5：gen rc=0/build/run 输出 `x,9`，生成码 `aura_mod_modA::Pt* pa_raw = aura_mod_modA::mk_a();`。
+
 - **批 11 契约（2026-12-20，`106ae7d` 清理；行为零变化）**：
   - 清理：`CoroDecide.cpp`（仅剩 `CgExprEmitter::closureBodyIsCoro`）并入 `ExprClosure.cpp` 并删除 `CoroDecide.cpp`；`ExprGen.cpp` 去掉无用 `#include "CodeGen.h"`；`CgTypes.h` 的 `selfPath` 注释改为「保留字段 + 消费者」；未批量改函数内历史行号注记。
   - 门面核对：`CodeGen.h` 86 行；公开 API 与批 10-B 契约一致；无 `crossDefaults`/`crossModuleParamSemTypes`/旧 overload（grep 仅注释）；`selfPath` 消费者 = `CgPipeline.cpp:63-64`、`test/framework/module_graph.h:299,386`。
@@ -141,6 +149,7 @@
 - 批 4 已提交 `82316c8`（31 文件：新增 `src/CodeGen/CgModuleEnv.h`/`CgModuleEnv.cpp`/`CgTypes.h`、`test/framework/module_graph.h`；改 `src/CodeGen/{CodeGen.h,CodeGen.cpp,DeclEnum.cpp,DeclFun.cpp,DeclGen.cpp,ExprCall.cpp,ExprClosureArgs.cpp,ExprMethodCall.cpp}`、`src/main.cpp`、`test/framework/test_helpers.h`、13 个 codegen 测试驱动、4 个 compile_time 测试驱动）。未夹带 `gh_issue_sync.py` 重命名（仍在 index）。
 - 批 4 复核（2026-12-17 Lead 独立复跑）：`cmake --build build` / `cmake --build test/build` 成功（no work）；`aura_tests.exe` **2267/2267/0**；used 1..6 **6/6**；`src/CodeGen` 非注释 `exports` 命中 **0**（`CodeGenImport`+`exports` 源码 0）；`example/test.aura` md5 未变；旧产物字节对照：`box_local.cpp` md5 一致、`where2` 6 个产物全部 identical（`scripts/_tmp/b4smoke` vs `scripts/_tmp/b35probe`）。
 - GitHub 同步（2026-12-17）：feature 主文件 `status` 由 `implementing` 改为 `in_progress`（原值不在 `gh_issue_sync.py` 的 LIVE 集合，会被直接跳过）；`python gh_issue_sync.py --only feature-24 --apply` 更新 #78 正文与标签（`status:designing` → `status:in_progress`，新建该 label）；并贴进度评论 https://github.com/MagicalMercury/aura/issues/78#issuecomment-7807574422 。`-progress.md` 不被脚本同步（脚本明确跳过），进度摘要通过评论同步。
+- 批 11-FIX 已提交 `12c1351`（9 src 改 + 3 test 改：`test_type_projector.cpp`/`test_import_projection.cpp`/`test_codegen_cross_module_family.cpp`；见 §3 批 11-FIX 契约；无 runtime/README/example 改动；`?? HANDOFF.md` 未夹带）。
 - 批 11 清理已提交 `106ae7d`（4 文件：`CgTypes.h`/`ExprClosure.cpp`/`ExprGen.cpp` 改 + 删 `CoroDecide.cpp`；见 §3 批 11 契约；无测试/README/runtime 改动）。
 - 批 10-B 已提交 `772561e`（13 改 + 3 新增 `CgImpl.h`/`CgImpl.cpp`/`CgPipeline.cpp` + 删 `CodeGen.cpp`，全部 `src/CodeGen/`；见 §3 批 10-B 契约；无测试/README/runtime 改动）。
 - 批 10-A 已提交 `ec778b1`（31 改 + 6 新增 `CgContext.cpp`/`CgTypeSystem.h`/`CgNameScopes.h`/`CgDeclEmitter.h`/`CgStmtEmitter.h`/`CgExprEmitter.h`，全部 `src/CodeGen/`；见 §3 批 10-A 契约；无测试/README/runtime 改动）。
@@ -155,8 +164,8 @@
 ## 5. 下一步（按序）
 
 1. **批 11 清理已提交 `106ae7d`**（CoroDecide 归位等；Lead 独立复验通过）。探针 p5 暴露 A7/A8 遗漏（非别名 import + 本地同名类型身份），旧基线也坏（既有缺陷，feature-24 应闭环未闭环）。
-2. **11-FIX 已派 `f24-b7-impl`**（轮换；简报 `scripts/f24_b11_fix_p5_brief.md`）：修 `TypeProjector` 非别名导入类型身份 + 审计 Sema/CodeGen 消费点 + 补 Sema/CodeGen 测试 + 探针 p5 gen/build/run（期望 `x,9`）；完成后 Lead 独立复验、提交、回填 31 项对照 A7/A8、README/ARCHITECTURE 文档收尾、清理 worktree `scripts/_tmp/b11_base`、更新 feature/plan 状态并做最终汇报。
-3. **主人新增待办（11-FIX 后执行，范围已收窄）**：只复验与「跨文件信息传递」相关的 2 个 pending bug —— **bug-215**（① 同名不同模块接口 `a.Shape`/`b.Shape` 适配器撞名；② `where { T impl lib.Shape }` 跨模块约束归一）与 **bug-216**（跨模块 impl 方法值 `let f = p.to_string` 链接失败）。**不测** bug-217（spawn `_rf_N`/视图形参，本地 CodeGen）、bug-218（runtime sync wait_all 饿死 IOCP）——与 f24 无关（主人 2026-12-20 裁定）。简报：`scripts/f24_b11_postg_bugs_brief.md`（待 11-FIX 后派 `f24-b6-scout`；报告 `scripts/f24_b11_postg_bugs_check.md`；已修的 bug 笔记由 Lead 更新 `[x]` + 修复记录）。
+2. **11-FIX 已完成并提交 `12c1351`**（Lead 独立复验通过：2317/2317/0、used 6/6、md5 未变、example 23/23、p5 `x,9`）；A7/A8 对照已回填（`scripts/f24_b11_gap_audit.md`）。
+3. **已派 `f24-b6-scout`**（轮换；11-FIX 后）：复验 bug-215/bug-216（跨文件信息传递两项；不测 217/218），报告 `scripts/f24_b11_postg_bugs_check.md`；完成后 Lead 按实测更新 bug 笔记（已修→`[x]`+修复记录）并做最终验收/文档收尾（README/ARCHITECTURE 陈旧引用、worktree `scripts/_tmp/b11_base` 清理、feature/plan 状态、GitHub 同步可选）。
 4. 可选：GitHub feature-24 issue #78 的进度评论补到批 11（由主人决定）。
 
 ## 6. 关键文件索引（行号 2026-12-16/17）
