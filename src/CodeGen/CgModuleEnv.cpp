@@ -252,6 +252,22 @@ bool CgModuleEnv::isExportedIfaceFromPath(const std::string& path,
     return tf && isInterfaceFact(*tf);
 }
 
+// bug-220（2026-12-20）：接口拼写 → 身份键（resolveAdapterKeys / ifaceIdentityKey /
+//   ifaceTraitSegment 共用）。`a.Shape` / `aura_mod_a.Shape` / 本地裸名都经
+//   ModuleView::resolveTypeName；内置接口（interfaces.aurai）不在 summary ⇒ 回退
+//   `{"builtin:interfaces", bare}`（与 bug-215 ① 的适配器身份约定逐字同源）。
+std::optional<SymbolKey> CgModuleEnv::resolveIfaceKey(const std::string& ifaceSpelling) const {
+    if (!view_ || !xmod_) return std::nullopt;
+    if (auto k = view_->resolveTypeName(ifaceSpelling)) return k;
+    std::string bare = ifaceSpelling;
+    if (const size_t lt = bare.find('<'); lt != std::string::npos) bare = bare.substr(0, lt);
+    if (const size_t sc = bare.rfind("::"); sc != std::string::npos) bare = bare.substr(sc + 2);
+    if (const size_t dot = bare.rfind('.'); dot != std::string::npos) bare = bare.substr(dot + 1);
+    for (const auto& ai : BuiltinRegistry::get().auraiInterfaces())
+        if (ai && ai->name == bare) return SymbolKey{"builtin:interfaces", bare};
+    return std::nullopt;
+}
+
 bool CgModuleEnv::resolveAdapterKeys(const std::string& recSpelling,
                                      const std::string& ifaceSpelling,
                                      std::optional<SymbolKey>& recKey,
@@ -261,21 +277,24 @@ bool CgModuleEnv::resolveAdapterKeys(const std::string& recSpelling,
     if (!view_ || !xmod_) return false;
     recKey = view_->resolveTypeName(recSpelling);
     if (!recKey) { recKey.reset(); return false; }
-    ifaceKey = view_->resolveTypeName(ifaceSpelling);
-    if (!ifaceKey) {
-        // 内置接口（interfaces.aurai）不在 summary；身份键约定 {"builtin:interfaces", name}
-        std::string bare = ifaceSpelling;
-        if (const size_t lt = bare.find('<'); lt != std::string::npos) bare = bare.substr(0, lt);
-        if (const size_t sc = bare.rfind("::"); sc != std::string::npos) bare = bare.substr(sc + 2);
-        if (const size_t dot = bare.rfind('.'); dot != std::string::npos) bare = bare.substr(dot + 1);
-        for (const auto& ai : BuiltinRegistry::get().auraiInterfaces())
-            if (ai && ai->name == bare) {
-                ifaceKey = SymbolKey{"builtin:interfaces", bare};
-                break;
-            }
-    }
+    ifaceKey = resolveIfaceKey(ifaceSpelling);
     if (!ifaceKey) { recKey.reset(); return false; }
     return true;
+}
+
+// bug-220：AdapterRef trait 的接口身份键（needed/emitted 集合与「同裸名多身份」冲突判定）。
+std::string CgModuleEnv::ifaceIdentityKey(const std::string& ifaceSpelling) const {
+    if (const auto k = resolveIfaceKey(ifaceSpelling))
+        return "id:" + k->modulePath + "\x1f" + k->name;
+    return "sp:" + ifaceSpelling;
+}
+
+// bug-220：接口身份的模块消歧段（仅同裸名冲突时由 trait 命名 helper 追加）。
+std::string CgModuleEnv::ifaceTraitSegment(const std::string& ifaceSpelling) const {
+    if (!view_) return {};
+    if (const auto k = resolveIfaceKey(ifaceSpelling))
+        return view_->ifaceDisambigSegment(*k);
+    return {};
 }
 
 CgModuleEnv::AdapterRef CgModuleEnv::adapterRef(const std::string& recSpelling,

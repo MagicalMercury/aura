@@ -254,6 +254,16 @@ std::string CgTypeSystem::genOptionalBoxIIFE(const std::string& elemCpp,
         const std::string raw = C.exprs->genExpr(initExpr, isCoroutine, c);
         std::string boxed = C.exprs->genAnyParamBoxing(elemCpp, initExpr, raw, c);
         valueExpr = boxed.empty() ? raw : boxed;
+    } else if (elemCpp == "aura_rt::CallableErased*") {
+        // ============================================================
+        // bug-219 追加（2026-12-20）：Optional<Callable> 元素位——`some(p.to_string)` /
+        //   隐式装箱 `let o: Optional<Callable> = p.to_string` / 返回·实参位的 some 都经这里。
+        //   元素是裸 Callable（C++ CallableErased*）⇒ 函数形态值必须包装为 erased 值
+        //   （与 let/return/实参位同源 genErasedInitValue：MemberAccess 方法值/别名函数/
+        //   构造器/内置成员 → kind0 erased 包装；Callable 值拷贝透传、不二次包装）。
+        //   旧实现走 genExpr ⇒ 产出 CallableObj* 塞进 make_optional<CallableErased*> 坏 C++。
+        // ============================================================
+        valueExpr = C.exprs->genErasedInitValue(initExpr, nullptr, c);
     } else {
         valueExpr = C.exprs->genExpr(initExpr, isCoroutine, c);
     }
@@ -395,6 +405,33 @@ std::string CgTypeSystem::genRecordFieldValue(const SemType* recType,
         }
         if (outViewValue) *outViewValue = true;
         return C.exprs->genAnyBoxing(*inner, C.exprs->genExpr(fieldValue, isCoroutine, c), c);
+    }
+
+    // ============================================================
+    // bug-219 追加（2026-12-20）：**Callable 字段目标**（record 字面量字段 `{ cb = p.to_string }`、
+    //   泛型字段 `Hold<Callable> { cb = p.to_string }`、多值返回元组 `return a, b` 的字段位，
+    //   三者共用本函数）。
+    //   字段目标 C++ 类型 = 实例化后的字段类型串：显式类型走 mapSemType；声明态裸泛型形参
+    //   （RecordSemType::fields 存声明态 T）直接取形参名交给 instantiateRecordFieldElem
+    //   （mapSemType(未实例化 T) 会回退 "auto"，不能替换）。等于 `aura_rt::CallableErased*`
+    //   时字段值走 genErasedInitValue（函数形态引用包装；Callable 值拷贝透传），与 let/return
+    //   位同源；outViewValue 不置位（CallableErased* 是 GC 指针，调用方正常 GcRootHandle）。
+    // ============================================================
+    {
+        std::string fldCpp;
+        if (auto* gs = dynamic_cast<const GenericSemType*>(fldTy);
+            gs && gs->resolvedName.empty())
+            fldCpp = gs->name;
+        else
+            fldCpp = mapSemType(*fldTy);
+        fldCpp = instantiateRecordFieldElem(recType, fldCpp);
+        if (fldCpp == "aura_rt::CallableErased*") {
+            const FuncSemType* sig = nullptr;
+            if (auto* cs = dynamic_cast<const CallableSemType*>(fldTy);
+                cs && cs->origins.size() == 1)
+                sig = cs->origins[0].get();
+            return C.exprs->genErasedInitValue(fieldValue, sig, c);
+        }
     }
 
     if (auto* os = dynamic_cast<const OptionalSemType*>(fldTy)) {

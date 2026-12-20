@@ -275,7 +275,13 @@ void CgStmtEmitter::genSpawnStmt(std::ostream& cpp, const SpawnStmt& stmt,
             if (i < stmt.params.size() && stmt.params[i].type
                 && !(!c.receiverName.empty() && stmt.params[i].name == c.receiverName)) {
                 const std::string paramCpp = C.typeSys->mapParamType(*stmt.params[i].type);
-                if (C.typeSys->isIfaceViewTypeName(paramCpp)) {
+                if (paramCpp == "aura_rt::CallableErased*") {
+                    // bug-219 追加（2026-12-20）：spawn 显式 Callable 形参位——与 ExprCall 的
+                    //   Callable 实参位同判据（非 CallableSemType 的函数形态值走
+                    //   genErasedInitValue 包装；Callable 值拷贝透传、不二次包装）。
+                    if (!argType || !dynamic_cast<const CallableSemType*>(argType))
+                        argCode = C.exprs->genErasedInitValue(*arg, nullptr, c);
+                } else if (C.typeSys->isIfaceViewTypeName(paramCpp)) {
                     if (const auto* rt = dynamic_cast<const RecordSemType*>(arg->inferredType)) {
                         if (!rt->canonicalName.empty()) {
                             argCode = C.typeSys->genRecordToViewIIFE(
@@ -784,7 +790,22 @@ void CgStmtEmitter::genSpawnAsThread(std::ostream& cpp, const SpawnStmt& stmt, F
         // 中占位，如 (io,x)(io,3) 中 args[0]=io 对应 params[0]=io），跳过 io 时勿收缩索引。
         if (explicitArgs && i < stmt.args.size() && stmt.args[i]) {
             const SemType* argTy = stmt.args[i]->inferredType;
-            if (argTy && C.exprs->isHeapSemType(argTy, &c.tParams) && !CgExprEmitter::isIfaceView(argTy)) {
+            // bug-219 追加（2026-12-20）：sync thread 显式 Callable 形参位——实参先按 Callable
+            //   目标包装为 CallableErased*（与 ExprCall / genSpawnStmt 同源），再按堆类型
+            //   Global 根捕获（GcRootHandle<aura_rt::CallableErased*>）；body 内 c() 走
+            //   invokeErased。旧实现按实参自身类型（FuncSemType → CallableObj*）捕获 ⇒
+            //   init-capture 的类型与形参 Callable 不一致 / 调用面判据错位。
+            const bool paramIsCallable = stmt.params[i].type
+                && C.typeSys->mapParamType(*stmt.params[i].type) == "aura_rt::CallableErased*";
+            if (paramIsCallable) {
+                const std::string typeName = "aura_rt::CallableErased*";
+                std::string expr = (argTy && dynamic_cast<const CallableSemType*>(argTy))
+                    ? C.exprs->genExpr(*stmt.args[i], false, c)
+                    : C.exprs->genErasedInitValue(*stmt.args[i], nullptr, c);
+                captureItems.push_back(pname + " = aura_rt::GcRootHandle<" + typeName
+                                       + ">(" + expr + ", aura_rt::GcRootScope::Global)");
+                heapInitNames.emplace_back(pname, typeName);
+            } else if (argTy && C.exprs->isHeapSemType(argTy, &c.tParams) && !CgExprEmitter::isIfaceView(argTy)) {
                 // 堆类型实参：init-capture 持 GcRootHandle Global 根（对齐 ExprClosure
                 // L479-484 跨线程捕获先例——ThreadLocal 根对跨线程闭包不安全，须 Global）。
                 // 裸值 init-capture 捕获 .get() 裸指针，worker 线程 GC 扫描看不到提交线程

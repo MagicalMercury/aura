@@ -54,6 +54,10 @@ public:
     //   稳定的模块消歧段（`__<接口所属模块 C++ 身份>`）；无冲突返回空串（既有产物零漂移）。
     //   命名规则单一来源：struct 定义与全部引用点都从这里取（legacy 拼名点消费同一段）。
     std::string adapterDisambigSuffix(const SymbolKey& rec, const SymbolKey& iface) const;
+    // bug-220（2026-12-20）：接口身份的模块消歧段（`__<safeName(nsName)>` 风格，与上面
+    //   adapterDisambigSuffix 的模块段同源）。仅当同裸名多接口身份共用 AdapterRef trait
+    //   命名时由 CodeGen 单一来源 helper 追加；无冲突不调用（既有产物零漂移）。
+    std::string ifaceDisambigSegment(const SymbolKey& iface) const;
 private:
     const CrossModuleContext* ctx_;
     std::string selfPath_;

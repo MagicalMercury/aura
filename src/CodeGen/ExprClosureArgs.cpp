@@ -788,31 +788,19 @@ std::string CgExprEmitter::genErasedInvoke(
     return oss.str();
 }
 
-// genFnRefCallableObjValue — 无标注 let/const 绑定"函数形态引用"（具名函数名 /
-// 方法值 / 构造器名）→ CallableObj<sig>* 值（第 2 层，let f = double 等）。
-// 非引用形态（闭包 IIFE / 函数工厂调用 / 值变量拷贝——init 自身已是 CallableObj 值
-// 或走其它路径）返回空串。
-std::string CgExprEmitter::genFnRefCallableObjValue(const ASTNode& init, FunctionGenContext& c,
-                                                    bool declaredAnyRet) {
-    const SemType* it = init.inferredType;
-    if (!it || !dynamic_cast<const FuncSemType*>(it)) return "";
-    const auto* f = dynamic_cast<const FuncSemType*>(it);
-    if (!semTypeIsConcrete(f)) return "";   // 泛型上下文签名无法静态生成包装
-    ErasedWrapSpec sp;
-    sp.sig = f;
-    // bug-186：用户值化点要求「按声明类型 Any 构造」时，从 A1 特化的 inner 取出装箱源类型。
-    //   返回位不是 Any、或没有 inner（未经 bug-173 特化）⇒ 不置位（回退既有行为）。
-    if (declaredAnyRet && f->returnType) {
-        if (const auto* any = dynamic_cast<const AnySemType*>(f->returnType.get());
-            any && any->inner) {
-            sp.declaredAnyRet = true;
-            sp.boxRetInner = any->inner.get();
-        }
-    }
+// bug-219（2026-12-20）：**函数形态参考的形态识别单一来源**（fillFnRefSpec）——
+//   具名函数名 / record 方法值 / 构造器名 / 别名命名空间成员 / 内置模块成员 → 填
+//   ErasedWrapSpec 的形态字段（kind1/2/3）；非引用形态返回 false。
+//   `genFnRefCallableObjValue`（无标注 / 具体函数类型目标的 CallableObj 值包装）与
+//   `genErasedInitValue`（CallableErased 目标：let/const/return/实参/赋值/列表全位置）
+//   共用这一份归属判定；不再各写一套（bug-219 的根因之一就是后者漏了别名模块成员 /
+//   构造器 / 内置模块成员，回退回 genExpr 生成 `lib->inc` 裸引用）。
+bool CgExprEmitter::fillFnRefSpec(const ASTNode& init, ErasedWrapSpec& sp,
+                                  FunctionGenContext& c) {
     if (auto* id = dynamic_cast<const Identifier*>(&init)) {
-        if (C.mod.declaredFunNames_.contains(id->name)) { sp.kind = 1; sp.fnCppName = id->name; }
-        else if (C.types.registeredTypes_.contains(id->name)) { sp.kind = 2; sp.fnCppName = id->name; }
-        else if (std::string ctorNs = C.env->bareCtorNs(id->name); !ctorNs.empty()) {
+        if (C.mod.declaredFunNames_.contains(id->name)) { sp.kind = 1; sp.fnCppName = id->name; return true; }
+        if (C.types.registeredTypes_.contains(id->name)) { sp.kind = 2; sp.fnCppName = id->name; return true; }
+        if (std::string ctorNs = C.env->bareCtorNs(id->name); !ctorNs.empty()) {
             // ---- bug-155：**非别名 import 的构造器作为值**必须走 kind2（`_ctor` 工厂）----
             //   必须排在 `importedSymbolNs` **之前**：构造器的名字同时出现在
             //   `exports->ctors` 与 `exports->types`（`importExports` 对非别名把 ctor 信息
@@ -824,8 +812,9 @@ std::string CgExprEmitter::genFnRefCallableObjValue(const ASTNode& init, Functio
             sp.kind = 2;
             sp.fnNs = ctorNs;
             sp.fnCppName = id->name;
+            return true;
         }
-        else if (std::string impNs = C.env->bareSymbolNs(id->name); !impNs.empty()) {
+        if (std::string impNs = C.env->bareSymbolNs(id->name); !impNs.empty()) {
             // bug-147 遗留（函数值取值的第 2 层）：**非别名 import** 导出的具名函数
             //   作为值被取用（`let g: fun(int)->int = double`）—— 上面的两个分支只认
             //   本模块声明（`C.mod.declaredFunNames_` / `C.types.registeredTypes_`），跨模块函数名落到
@@ -837,9 +826,11 @@ std::string CgExprEmitter::genFnRefCallableObjValue(const ASTNode& init, Functio
             sp.kind = 1;
             sp.fnCppName = id->name;
             sp.fnNs = impNs;
+            return true;
         }
-        else return "";
-    } else if (auto* ma = dynamic_cast<const MemberAccessExpr*>(&init)) {
+        return false;
+    }
+    if (auto* ma = dynamic_cast<const MemberAccessExpr*>(&init)) {
         // ---- bug-149：别名 import 的**命名空间成员作为值**（`let f = lib.double` /
         //   `let k = lib.Box`）----
         //   调用形态 `lib.double(3)` / `lib.Box(7)` 是 MethodCallExpr，走 genMethodCall 的
@@ -867,7 +858,7 @@ std::string CgExprEmitter::genFnRefCallableObjValue(const ASTNode& init, Functio
                 sp.kind = 1;
                 sp.fnNs = mid->name;
                 sp.fnCppName = ma->member;
-                return genCallableObjValueWrap(sp, &c);
+                return true;
             }
             if (C.mod.importNsNames_.contains(mid->name)) {
                 for (const auto& imp : C.mod.imports_) {
@@ -884,29 +875,95 @@ std::string CgExprEmitter::genFnRefCallableObjValue(const ASTNode& init, Functio
                     } else {
                         continue;
                     }
-                    return genCallableObjValueWrap(sp, &c);
+                    return true;
                 }
                 // 别名命名空间但该成员不是导出函数/构造（类型名 / 拼错）→ 保持原样：
                 // 交给下游（genMemberAccess / Sema）的既有报错面，不在本函数造二次语义。
-                return "";
+                return false;
             }
         }
         auto* ro = ma->object && ma->object->inferredType
             ? dynamic_cast<const RecordSemType*>(ma->object->inferredType) : nullptr;
-        if (!ro) return "";
+        if (!ro) return false;
         // bug-153：判据统一走 isRecordMethodValue（含**跨模块**方法；`recordMethods_`
         //   只登记本模块 ⇒ 原判据对 `p.get`（p 来自依赖模块）恒 miss，回退 genExpr 后
         //   生成 `p.get()->get`）。`recvCppType` 走 recordCppName：非别名 import 的
         //   canonicalName 是裸名（bug-155 同源），裸 `Box*` 在 C++ 里不可见。
-        if (!C.typeSys->isRecordMethodValue(*ro, ma->member)) return "";
+        if (!C.typeSys->isRecordMethodValue(*ro, ma->member)) return false;
         sp.kind = 3;
         sp.expr = genExpr(*ma->object, false, c);
         sp.recvCppType = C.env->recordClassName(ro->canonicalName) + "*";
         sp.member = ma->member;
-    } else {
-        return "";
+        return true;
     }
+    return false;
+}
+
+// genFnRefCallableObjValue — 无标注 let/const 绑定"函数形态引用"（具名函数名 /
+// 方法值 / 构造器名）→ CallableObj<sig>* 值（第 2 层，let f = double 等）。
+// 非引用形态（闭包 IIFE / 函数工厂调用 / 值变量拷贝——init 自身已是 CallableObj 值
+// 或走其它路径）返回空串。
+std::string CgExprEmitter::genFnRefCallableObjValue(const ASTNode& init, FunctionGenContext& c,
+                                                    bool declaredAnyRet) {
+    const SemType* it = init.inferredType;
+    if (!it || !dynamic_cast<const FuncSemType*>(it)) return "";
+    const auto* f = dynamic_cast<const FuncSemType*>(it);
+    if (!semTypeIsConcrete(f)) return "";   // 泛型上下文签名无法静态生成包装
+    ErasedWrapSpec sp;
+    sp.sig = f;
+    // bug-186：用户值化点要求「按声明类型 Any 构造」时，从 A1 特化的 inner 取出装箱源类型。
+    //   返回位不是 Any、或没有 inner（未经 bug-173 特化）⇒ 不置位（回退既有行为）。
+    if (declaredAnyRet && f->returnType) {
+        if (const auto* any = dynamic_cast<const AnySemType*>(f->returnType.get());
+            any && any->inner) {
+            sp.declaredAnyRet = true;
+            sp.boxRetInner = any->inner.get();
+        }
+    }
+    // bug-219：形态识别统一走 fillFnRefSpec（单一来源；与 genErasedInitValue 共用）。
+    if (!fillFnRefSpec(init, sp, c)) return "";
     return genCallableObjValueWrap(sp, &c);
+}
+
+// bug-219（2026-12-20）：CallableSemType 折叠路径的签名兜底——从 init 形态的环境事实重建
+//   FuncSemType。正常路径（Sema 豁免后 init 保持 FuncSemType）不走到；仅当目标 sig 与
+//   CallableSemType::origins 都不可得时按事实补全（record 方法值的方法事实 / 别名命名空间
+//   函数、构造器的导入事实），避免「折叠后缺签名 ⇒ 裸引用」的降级形态。
+//   返回空 = 无法取证（调用方保持原回退）。
+std::unique_ptr<FuncSemType> CgExprEmitter::fnRefSigFromFacts(const ASTNode& init) const {
+    auto fromCallable = [](const meta::CallableFact& cf) {
+        auto ft = std::make_unique<FuncSemType>();
+        for (const auto& p : cf.params)
+            ft->paramTypes.push_back(p.type ? p.type->clone() : ErrorSemType::make());
+        ft->returnType = cf.returnType ? cf.returnType->clone() : NoneSemType::make();
+        ft->throws = cf.throws;
+        return ft;
+    };
+    auto* ma = dynamic_cast<const MemberAccessExpr*>(&init);
+    if (!ma) return nullptr;
+    // ① record 方法值（本地 / 跨模块 impl 方法事实表）
+    if (ma->object && ma->object->inferredType) {
+        if (auto* ro = dynamic_cast<const RecordSemType*>(ma->object->inferredType)) {
+            if (C.typeSys->isRecordMethodValue(*ro, ma->member)) {
+                if (const meta::MethodFact* mf = C.env->method(ro->canonicalName, ma->member))
+                    return fromCallable(mf->sig);
+            }
+        }
+    }
+    // ② 别名命名空间的导入函数 / 构造器（与 fillFnRefSpec 的别名分支同判据）
+    auto* mid = dynamic_cast<const Identifier*>(ma->object.get());
+    if (!mid || !C.mod.importNsNames_.contains(mid->name)) return nullptr;
+    for (const auto& imp : C.mod.imports_) {
+        if (imp.isBuiltin || imp.alias != mid->name) continue;
+        if (const meta::FuncFact* ff = C.env->exportedFuncFromPath(imp.path, ma->member))
+            return fromCallable(ff->sig);
+        if (C.env->hasExportedCtorFromPath(imp.path, ma->member)) {
+            if (const meta::MethodFact* mf =
+                    C.env->method(mid->name + "." + ma->member, ma->member))
+                return fromCallable(mf->sig);
+        }
+    }
+    return nullptr;
 }
 
 // genErasedInitValue — CallableErased* 目标（let c: Callable = ... / c = ... / 实参/列表
@@ -969,6 +1026,35 @@ std::string CgExprEmitter::genErasedInitValue(const ASTNode& init,
             sp.expr = genExpr(init, false, c);
             return genErasedWrap(sp);
         }
+        // bug-219（2026-12-20）：**MemberAccess 形态的「函数形态引用」**（方法值 /
+        //   别名命名空间函数值 / 构造器值 / 内置模块成员值）被折叠为 CallableSemType 时
+        //   的防御兜底。Sema 传播豁免（CanonicalPropagation 的 MemberAccess 豁免）后
+        //   正常路径保留 FuncSemType、走下方 FuncSemType 分支；此处仅当仍进入折叠路径时
+        //   按「目标 sig → CallableSemType::origins → 环境事实」取签名，复用同一形态识别
+        //   （fillFnRefSpec）与 genFnRefCallableObjValue 的包装，避免 fallback 裸引用。
+        //   Callable 值拷贝（Identifier）/ 返回 Callable 的调用（CallExpr）不在此列。
+        if (dynamic_cast<const MemberAccessExpr*>(&init)) {
+            const FuncSemType* fnSig = sig;
+            std::unique_ptr<FuncSemType> ownedSig;
+            if (!fnSig) {
+                if (const auto* cs = dynamic_cast<const CallableSemType*>(it);
+                    cs && cs->origins.size() == 1)
+                    fnSig = cs->origins[0].get();
+            }
+            if (!fnSig) {
+                ownedSig = fnRefSigFromFacts(init);
+                fnSig = ownedSig.get();
+            }
+            if (fnSig && semTypeIsConcrete(fnSig)) {
+                ErasedWrapSpec sp;
+                sp.sig = fnSig;
+                if (fillFnRefSpec(init, sp, c)) {
+                    sp.expr = genCallableObjValueWrap(sp, &c);
+                    sp.kind = 0;
+                    return genErasedWrap(sp);
+                }
+            }
+        }
         return genExpr(init, false, c);
     }
     // functor record → kind4（target = record 指针；adapt 转发 rec->invoke）
@@ -1002,46 +1088,42 @@ std::string CgExprEmitter::genErasedInitValue(const ASTNode& init,
                 sp.kind = 0;
                 return genErasedWrap(sp);
             }
-            // ============================================================
-            // bug-176（2026-12-13，外审 BUG-R）：**跨模块**具名函数作值。
-            //   现象：`// lib.aura: pub fun inc(x: int) -> int` +
-            //         `// main.aura: import "lib.aura"` + `let c: Callable = inc`
-            //   ⇒ 产物 `auto* __v0_0 = (aura_mod_lib::inc);` 紧跟
-            //     `GcRootHandle<CallableObj<int32_t,int32_t>*> __h0_0(__v0_0);`
-            //   ⇒ g++ `no matching function for call to
-            //     'GcRootHandle<CallableObj<int,int>*>::GcRootHandle(int (*&)(int))'`
-            //     （裸函数指针塞进「已是 CallableObj 值」的直包通道）。
-            //   根因：上面两个分支只认**本模块**声明（C.mod.declaredFunNames_ / C.types.registeredTypes_），
-            //   跨模块导出函数落到本函数末尾的「其余函数值 → 直包」⇒ genExpr 给出裸名。
-            //   修法（READMEs/05-functions.md:168「Callable 可容纳任何可调用值」）：
-            //   在**现场**构造 CallableObj 实例（`__fnval_N::__invoke` 转发到
-            //   `aura_mod_lib::inc`），与本模块函数值的 `__fnval_` 包装同构。
-            //   ⚠️ 命名空间归属/别名/内置模块/ctor 优先序全部复用
-            //   `genFnRefCallableObjValue`（bug-147 遗留已为它实现跨模块 kind1 转发 +
-            //   `namedFnCppName` safeName + `fnNs` 单存），**不在这里重写第二份归属判定**。
-            //   ⚠️ 不退化成「要求定义模块导出 thunk」——那会把跨模块依赖反过来
-            //   （被导入方要感知所有调用方的签名），语义与依赖方向都是错的。
-            // ============================================================
-            if (std::string wrapped = genFnRefCallableObjValue(init, c); !wrapped.empty()) {
-                sp.kind = 0;
-                sp.expr = wrapped;
-                return genErasedWrap(sp);
-            }
         }
-        if (auto* ma = dynamic_cast<const MemberAccessExpr*>(&init)) {
-            if (auto* ro = dynamic_cast<const RecordSemType*>(
-                    ma->object && ma->object->inferredType ? ma->object->inferredType : nullptr)) {
-                // bug-153：同一判据（含跨模块方法）；bug-155：`recvCppType` 经 recordCppName。
-                if (C.typeSys->isRecordMethodValue(*ro, ma->member)) {
-                    // 方法值：receiver 表达式 + 指针类型
-                    sp.kind = 3;
-                    sp.expr = genExpr(*ma->object, false, c);
-                    sp.recvCppType = C.env->recordClassName(ro->canonicalName) + "*";
-                    sp.member = ma->member;
-                    sp.expr = genCallableObjValueWrap(sp, &c);
-                    sp.kind = 0;
-                    return genErasedWrap(sp);
-                }
+        // ============================================================
+        // bug-176（2026-12-13，外审 BUG-R）：**跨模块**具名函数作值。
+        //   现象：`// lib.aura: pub fun inc(x: int) -> int` +
+        //         `// main.aura: import "lib.aura"` + `let c: Callable = inc`
+        //   ⇒ 产物 `auto* __v0_0 = (aura_mod_lib::inc);` 紧跟
+        //     `GcRootHandle<CallableObj<int32_t,int32_t>*> __h0_0(__v0_0);`
+        //   ⇒ g++ `no matching function for call to
+        //     'GcRootHandle<CallableObj<int,int>*>::GcRootHandle(int (*&)(int))'`
+        //     （裸函数指针塞进「已是 CallableObj 值」的直包通道）。
+        //   根因：上面两个分支只认**本模块**声明（C.mod.declaredFunNames_ / C.types.registeredTypes_），
+        //   跨模块导出函数落到本函数末尾的「其余函数值 → 直包」⇒ genExpr 给出裸名。
+        //   修法（READMEs/05-functions.md:168「Callable 可容纳任何可调用值」）：
+        //   在**现场**构造 CallableObj 实例（`__fnval_N::__invoke` 转发到
+        //   `aura_mod_lib::inc`），与本模块函数值的 `__fnval_` 包装同构。
+        //   ⚠️ 命名空间归属/别名/内置模块/ctor 优先序全部复用
+        //   `genFnRefCallableObjValue`（bug-147 遗留已为它实现跨模块 kind1 转发 +
+        //   `namedFnCppName` safeName + `fnNs` 单存），**不在这里重写第二份归属判定**。
+        //   ⚠️ 不退化成「要求定义模块导出 thunk」——那会把跨模块依赖反过来
+        //   （被导入方要感知所有调用方的签名），语义与依赖方向都是错的。
+        //
+        // bug-219（2026-12-20）：形态识别统一走 `fillFnRefSpec`（与 genFnRefCallableObjValue
+        //   同一份单一来源）——覆盖 record 方法值（kind3，本地/跨模块 impl）、别名命名空间
+        //   函数（kind1）、别名构造器（kind2）、内置模块成员（kind1）、非别名导入具名函数
+        //   （kind1）。旧实现只在此处理 record 方法值，其余函数形态落「其余函数值 → 直包
+        //   genExpr」⇒ `lib->inc` / `math->sqrt` / `lib->Pair` 裸引用坏 C++。
+        //   本地具名函数 / record 构造器已在上面两个分支处理；跨模块具名函数由
+        //   fillFnRefSpec 的 bareSymbolNs 分支包装（与 bug-176 修法同源）。
+        // ============================================================
+        if (fillFnRefSpec(init, sp, c)) {
+            // record 方法值（kind3）沿用既有行为（不做 concrete 门槛）；其余函数引用
+            //   需 init 签名可静态生成包装（泛型上下文签名无法静态生成包装 → 保持原回退）。
+            if (sp.kind == 3 || semTypeIsConcrete(f)) {
+                sp.expr = genCallableObjValueWrap(sp, &c);
+                sp.kind = 0;
+                return genErasedWrap(sp);
             }
         }
         // 其余函数值（闭包 IIFE / 函数值变量 / 返回函数值的调用）→ 直包其 CallableObj 值

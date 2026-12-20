@@ -765,6 +765,12 @@ void CgStmtEmitter::genLetStmt(std::ostream& cpp, const LetDecl& decl, FunctionG
         // 形参透传函数」aliasRetTransparentFns_ 补判已并入该入口）。
         const bool initIsCallableObjFnCall =
             decl.initializer && isCallableObjReturningCall(*decl.initializer);
+        // bug-219 追加（2026-12-20）：无标注函数值三元（`let c = flag ? p.to_string :
+        //   p.to_string` ⇒ FuncSemType）——genConditionalExpr 已把两支生成为 CallableObj 值
+        //   （三元结果即 CallableObj<sig>*），与闭包 IIFE / 字段读取同族：按静态类型根化 +
+        //   登记 gcRootTypes_，后续 c() 的 calleeExpr 以 .get() 结尾 ⇒ isFunValueCall 走 invoke。
+        const bool initIsConditionalFnValue =
+            dynamic_cast<const ConditionalExpr*>(decl.initializer.get()) != nullptr;
         // record fun 字段读取（let back = box.f → box.get()->f）：值即字段槽内的
         // CallableObj 指针（record desc 追踪该槽，compact 会重写）——栈上副本须按
         // 静态类型根化（与显式标注 fun(int)->int 同语义），否则字段对象 compact
@@ -794,7 +800,7 @@ void CgStmtEmitter::genLetStmt(std::ostream& cpp, const LetDecl& decl, FunctionG
             }
         }
         if ((initIsNewClosure || initIsRootedVarRef || initIsCallableObjFnCall
-             || initIsFunFieldRead || initIsElementFunValue)
+             || initIsFunFieldRead || initIsElementFunValue || initIsConditionalFnValue)
             && !cp.isCoro && !C.exprs->funcTypeHasOwnUnboundGeneric(fst, &c.tParams)) {
             // feature-07 Step 4（C6/B2）：新路径闭包（initIsNewClosure 命中）的根化
             // 类型单源取 genFunExprCallableObj 回填的基类 C++ 类型（协程 =
@@ -1073,6 +1079,9 @@ void CgStmtEmitter::genConstStmt(std::ostream& cpp, const ConstDecl& decl, Funct
         // bug-128（B3）：与 genLetStmt 共用同一入口（具名函数 / 方法调用返回 CallableObj）。
         const bool initIsCallableObjFnCall =
             decl.initializer && isCallableObjReturningCall(*decl.initializer);
+        // bug-219 追加（2026-12-20）：无标注函数值三元（const 版与 genLetStmt 同机制）。
+        const bool initIsConditionalFnValue =
+            dynamic_cast<const ConditionalExpr*>(decl.initializer.get()) != nullptr;
         // record fun 字段读取（const back = box.f）：与 genLetStmt 同——字段槽内
         // CallableObj 指针须按静态类型根化（compact 搬移后调用点 .get() 取新址）
         // bug-74：元素取出的函数值（const g = arr[0]）——与 genLetStmt 同（元素槽内
@@ -1097,7 +1106,7 @@ void CgStmtEmitter::genConstStmt(std::ostream& cpp, const ConstDecl& decl, Funct
         // cp.cppBase（协程 = CallableObj<task<T>, A...>）；非新闭包保持原路径。
         if (!initIsOldLambda && !cp.isCoro
             && (initIsNewClosure || initIsCallableObjFnCall || initIsFunFieldRead
-                || initIsElementFunValue)) {
+                || initIsElementFunValue || initIsConditionalFnValue)) {
             if (initIsNewClosure && cp.cppBaseIsCoro && !cp.cppBase.empty())
                 type = cp.cppBase + "*";   // 协程形态（同 C6）
             else if (CgExprEmitter::semTypeIsConcrete(fst))

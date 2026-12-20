@@ -322,8 +322,18 @@ void SemAnalyzer::propagateCanonicalName(const ASTNode& expr, const SemType* typ
     // 闭包字面量缺 CallableErased 包装（CallableObj* 赋 CallableErased* 坏 C++）。
     // 与 Identifier/IndexExpr/MemberAccessExpr 同族：表达式真实类型由自身决定，
     // 期望类型的宽化（origins）只写符号表（checkLetDecl 传播点 1），不改写节点。
+    // bug-219（2026-12-20）：**MemberAccessExpr 同族豁免也要落地**——原先只豁免
+    // FunExpr，`let c: Callable = p.to_string` / `= lib.inc` / `= math.sqrt` /
+    // `= lib.Pair` 等「函数形态引用」（方法值 / 别名命名空间函数值 / 构造器值 /
+    // 内置模块成员值）的 inferredType 被覆盖成 CallableSemType，丢掉真实 FuncSemType
+    // ⇒ CodeGen `genErasedInitValue` 进「erased 值拷贝透传」分支，生成裸成员指针 /
+    // `lib->inc` 坏 C++（`CallableErased* = p.get()->to_string`）。保留表达式自身的
+    // FuncSemType（期望类型宽化仍只写符号表/目标位），CodeGen 才能识别形态并包装。
+    // 仅限 MemberAccessExpr：Identifier 已有自身豁免（上文）、FunExpr 已豁免；
+    // IndexExpr / 其它叶节点保持既有行为（不属本缺陷形态，零回归）。
     if (dynamic_cast<const CallableSemType*>(type)
-        && dynamic_cast<const FunExpr*>(&expr)) return;
+        && (dynamic_cast<const FunExpr*>(&expr) || dynamic_cast<const MemberAccessExpr*>(&expr)))
+        return;
     const_cast<ASTNode&>(expr).inferredType = type;
 }
 

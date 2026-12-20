@@ -173,8 +173,19 @@ std::unique_ptr<SemType> SemAnalyzer::inferMemberAccess(const MemberAccessExpr& 
                 ft->throws = imported->throws;
                 return ft;
             }
-            // 其余种类（TypeAlias / Interface 类型名）保持既有静默路径：
-            // 由下游（enum 变体访问 / 类型位置）自行判定，本缺陷不介入。
+            // bug-219（2026-12-20 裁定 (a)）：别名导入的**非构造器类型名**作值
+            //   （`let c: Callable = lib.Pair`，Pair 为无显式 ctor 的字段 record）此前静默
+            //   落到末尾 ErrorSemType（Sema 放行）⇒ CodeGen 生成 `lib->Pair` 坏 C++。
+            //   与本地 `inferIdentifier` 对 TypeAlias 作值的诊断对齐（ExprInfer.cpp:190），
+            //   报同款干净诊断。合法值位置（enum 变体 `lib.Color.Red` 的外层 `lib.Color`）
+            //   已在函数开头 variantEnum 分支拦截，不进本分支；接口（kind=Interface）不在
+            //   本条件内，保持既有静默路径不变。
+            if (imported->kind == SymKind::TypeAlias && !imported->ctorDeclared) {
+                error(e, "cannot use type '" + e.member + "' as a value");
+                return ErrorSemType::make();
+            }
+            // 其余种类（Interface 类型名等）保持既有静默路径：
+            // 由下游（类型位置）自行判定，本缺陷不介入。
         }
     }
     auto objType = inferExpr(*e.object);

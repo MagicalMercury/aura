@@ -97,6 +97,13 @@ public:
     //   保证「无冲突产物逐字节不变、有冲突定义与全部引用同一名字」）
     [[nodiscard]] std::string adapterDisambigSuffix(const std::string& recSpelling,
                                                     const std::string& ifaceSpelling) const;
+    // bug-220（2026-12-20）：接口拼写 → **接口身份键**（`id:<modulePath>\x1f<name>`；
+    //   内置接口回退 `id:builtin:interfaces\x1f<name>`；解析失败回退 `sp:<拼写>`）。
+    //   AdapterRef trait 的 needed/emitted 集合与「同裸名多身份」冲突判定都按此键。
+    [[nodiscard]] std::string ifaceIdentityKey(const std::string& ifaceSpelling) const;
+    // bug-220：接口身份的模块消歧段（`__<safeName(nsName)>` 风格，与 impl 适配器
+    //   `adapterDisambigSuffix` 同源）；供 AdapterRef trait 名仅冲突时追加。
+    [[nodiscard]] std::string ifaceTraitSegment(const std::string& ifaceSpelling) const;
     // impl 声明携带的接口类型实参（ImplFact.implDecl->implTypeArgs → C++ 串；泛型接口
     //   适配器实例化用：`impl Comparable<Pt>` → {"Pt*"}；非泛型/未命中返回空）。
     std::vector<std::string> implTypeArgsOf(const std::string& recSpelling,
@@ -165,6 +172,8 @@ private:
     bool resolveAdapterKeys(const std::string& recSpelling, const std::string& ifaceSpelling,
                             std::optional<meta::SymbolKey>& recKey,
                             std::optional<meta::SymbolKey>& ifaceKey) const;
+    // bug-220：接口拼写 → 身份键（resolveAdapterKeys / ifaceIdentityKey / ifaceTraitSegment 共用）
+    std::optional<meta::SymbolKey> resolveIfaceKey(const std::string& ifaceSpelling) const;
     const meta::ModuleView* view_ = nullptr;
     const meta::CrossModuleContext* xmod_ = nullptr;
     CgContext* C_ = nullptr;

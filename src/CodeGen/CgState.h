@@ -197,18 +197,22 @@ struct CgTypeState {
     // ============================================================
     // A2（bug 5.1，2026-12-14）：适配器引用 trait 的两条状态
     // ------------------------------------------------------------
-    // adapterRefIfaceEmitted_：本 TU **实际发射过** `<I>AdapterRef` 主模板的接口名。
+    // adapterRefIfaceEmitted_：本 TU **实际发射过** `<I>AdapterRef` 主模板的接口**身份键**
+    //   （bug-220：`C.env->ifaceIdentityKey(拼写)`，`id:<modulePath>\x1f<name>`；不再用裸接口名）。
     //   调用点（`genMethodCall`）的**回退门槛**：不在表中 ⇒ 该接口在本 TU 没有 trait
     //   声明（例如跨模块 impl 由别的模块生成）⇒ 仍按既有成员调用发射，绝不产出
     //   未声明的标识符（宁可维持既有失败形态，也不能把链接错误提前成编译错误）。
-    // adapterRefNeededIfaces_：**按需发射**的接口名集合 —— 程序里被「泛型 where 的 Impl 界」引用的接口。
+    // adapterRefNeededIfaces_：**按需发射**的接口集合（身份键 → 裸接口名）——
+    //   程序里被「泛型 where 的 Impl 界」引用的接口。
     //   为什么必须按需：trait 文本追加在**每个**适配器后面，若无条件发射则所有含适配器的
     //   既有产物都会多出这几行 ⇒ 产物 md5 全漂移（违反本轮红线 6「pass=17/fail=5」）。
     //   填充点 = `generate()` 第三遍 A 之前（早于适配器生成），来源 = 各 FunDecl/MethodDecl
     //   的 `Decl::where`；`emitIfaceAdapterRefTrait` 与 `collectAdapterRefNeeded` 同源消费。
     //   `Self impl I` 也收：方法 where 的 Self 界同样由该 record 的适配器承载。
+    //   bug-220：键 = 接口身份（`a.Shape` 与 `b.Shape` 互不吞并；本地 `Shape` 与
+    //   `lib.Shape` 同理），值 = 裸接口名（`adapterRefTraitName` 判「同裸名多身份」冲突用）。
     std::set<std::string> adapterRefIfaceEmitted_;
-    std::set<std::string> adapterRefNeededIfaces_;
+    std::map<std::string, std::string> adapterRefNeededIfaces_;
     // 泛型接口适配器上下文的"接口泛型形参名 → 具体 C++ 类型"映射（tmap，如 T → "Point*"）。
     // 仅 genIfaceAdapter 期间非空（构造后设置、退出前恢复）；非空时 mapType / mapGenericRef
     // 对泛型形参名做代换——含容器/复合类型内嵌 T（Optional<T> / [T] / Iterator<T> /

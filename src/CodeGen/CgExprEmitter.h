@@ -611,6 +611,19 @@ public:
     [[nodiscard]] std::string genFnRefCallableObjValue(const ASTNode& init, FunctionGenContext& c,
                                                        bool declaredAnyRet = false);
 
+    // bug-219（2026-12-20）：函数形态参考「形态识别」单一来源——具名函数名 / record 方法值 /
+    //   构造器名 / 别名命名空间成员 / 内置模块成员 → 填 ErasedWrapSpec 的形态字段
+    //   （kind1/2/3 + fnNs/fnCppName/expr/member/recvCppType）。`genFnRefCallableObjValue`
+    //   （第 2 层 CallableObj 值）与 `genErasedInitValue`（CallableErased 目标全位置）共用。
+    //   返回 false = 非引用形态（闭包字面量 / 函数值变量 / 普通调用 / 未知成员）。
+    //   ⚠️ `sp.sig` 由调用方按目标签名设置（本函数不碰）。
+    [[nodiscard]] bool fillFnRefSpec(const ASTNode& init, ErasedWrapSpec& sp, FunctionGenContext& c);
+
+    // bug-219：`CallableSemType` 折叠路径的签名兜底——从 init 形态的环境事实重建
+    //   FuncSemType（record 方法值的方法事实 / 别名命名空间函数、构造器）。正常路径
+    //   （Sema 豁免后 init 保持 FuncSemType）不走到；返回空 = 无法取证（保持原回退）。
+    [[nodiscard]] std::unique_ptr<FuncSemType> fnRefSigFromFacts(const ASTNode& init) const;
+
     // 从 FuncSemType 映射 "aura_rt::CallableObj<R, A...>*"（sigId 签名串与 target
     // 静态类型共用；与 mapSemType 同源）
     [[nodiscard]] std::string callableObjCppOf(const FuncSemType& sig);

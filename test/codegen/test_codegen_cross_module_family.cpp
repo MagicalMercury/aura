@@ -2002,3 +2002,712 @@ TEST(CodeGenCrossModule, NonAliasedAndAliasedSameNameInterfaceAdaptersRun) {
     }
     std::filesystem::remove_all(dir);
 }
+
+// ============================================================
+// bug-220（2026-12-20）：同名不同模块接口 + 同 TU 两个 where 泛型调用点
+//   AdapterRef trait 的 needed/emitted 集合按**接口身份**（不再裸名），trait 名仅在
+//   本 TU needed 中「同裸名接口身份 ≥2」时追加模块消歧段（`__<safeName(nsName)>`）。
+//   alias + alias 场景：`a.Shape` 与 `b.Shape` 各一个身份 ⇒ trait 名为
+//   `ShapeAdapterRef__aura_mod_modA` / `ShapeAdapterRef__aura_mod_modB`；
+//   `f1` 调 `areaImpl`、`f2` 调 `kindImpl` 各归各的 trait，不再特化重定义。运行 `7,B7`。
+// ============================================================
+TEST(CodeGenCrossModule, AliasedDualSameNameInterfaceWhereTraitsRun) {
+    auto dir = cmfTempDir();
+    writeCmFile(dir, "modA.aura",
+        "pub interface Shape { area() -> int }\n");
+    writeCmFile(dir, "modB.aura",
+        "pub interface Shape { kind() -> string }\n");
+    std::string entry = writeCmFile(dir, "modC.aura",
+        "import \"modA.aura\" as a\n"
+        "import \"modB.aura\" as b\n"
+        "type Box = { v: int }\n"
+        "fun (self Box impl a.Shape) area() -> int { return self.v }\n"
+        "fun (self Box impl b.Shape) kind() -> string { return \"B\" + str(self.v) }\n"
+        "fun f1(v: <T>) -> int where { T impl a.Shape } { return v.area() }\n"
+        "fun f2(v: <T>) -> string where { T impl b.Shape } { return v.kind() }\n"
+        "fun main(io: Io) {\n"
+        "    let x: Box = { v = 7 }\n"
+        "    io.println(str(f1(x)) + \",\" + f2(x))\n"
+        "}\n");
+    Aura::DiagnosticEngine diag;
+    auto units = compileModuleGraph(entry, diag);
+    EXPECT_FALSE(diag.hasErrors());
+    const Aura::CompileUnit* c = unitOf(units, "modC");
+    EXPECT_TRUE(c != nullptr);
+    if (c) {
+        // 两个 trait 主模板各按身份发一次、名字带各自模块消歧段
+        EXPECT_TRUE(has(c->header, "struct ShapeAdapterRef__aura_mod_modA"));
+        EXPECT_TRUE(has(c->header, "struct ShapeAdapterRef__aura_mod_modB"));
+        // 各自调用点指向对应 trait
+        EXPECT_TRUE(has(c->header, "ShapeAdapterRef__aura_mod_modA<T>::areaImpl"));
+        EXPECT_TRUE(has(c->header, "ShapeAdapterRef__aura_mod_modB<T>::kindImpl"));
+        // 反面：冲突时不得残留裸名 trait / 特化
+        EXPECT_FALSE(has(c->header, "struct ShapeAdapterRef<"));
+        EXPECT_FALSE(has(c->header, "template<class R> struct ShapeAdapterRef;"));
+    }
+    const std::string outDir = cmfOutDir(dir, "cli");
+    const int genRc = cmfAurac(entry, outDir);
+    EXPECT_EQ(genRc, 0);
+    if (genRc == 0) {
+        int buildRc = -1, runRc = -1;
+        const std::string output = cmfCompileAndRun(outDir, buildRc, runRc);
+        if (buildRc != 0) {
+            aura_test::fail(__FILE__, __LINE__, "bug220-alias-alias g++ build failed; modC.cpp:\n"
+                + Aura::readFile(outDir + "/modC.aura.cpp"));
+        } else {
+            EXPECT_EQ(runRc, 0);
+            EXPECT_TRUE(has(output, "7,B7"));
+        }
+    }
+    std::filesystem::remove_all(dir);
+}
+
+// ============================================================
+// bug-220 同型变体（本地接口 + 别名导入同名接口）：
+//   本地 `Shape` 与 `a.Shape` 同裸名、两 where 调用点 ⇒ trait 名
+//   `ShapeAdapterRef__aura_mod_modC`（本地身份）/ `ShapeAdapterRef__aura_mod_modA`；
+//   本地接口走 AST 版适配器、导入接口走 SemType 版适配器，两边 trait 各归各。运行 `8,14`。
+// ============================================================
+TEST(CodeGenCrossModule, LocalAndAliasedSameNameInterfaceWhereTraitsRun) {
+    auto dir = cmfTempDir();
+    writeCmFile(dir, "modA.aura",
+        "pub interface Shape { area() -> int }\n");
+    std::string entry = writeCmFile(dir, "modC.aura",
+        "import \"modA.aura\" as a\n"
+        "interface Shape { tag() -> int }\n"
+        "type Box = { v: int }\n"
+        "fun (self Box impl Shape) tag() -> int { return self.v + 1 }\n"
+        "fun (self Box impl a.Shape) area() -> int { return self.v * 2 }\n"
+        "fun g1(v: <T>) -> int where { T impl Shape } { return v.tag() }\n"
+        "fun g2(v: <T>) -> int where { T impl a.Shape } { return v.area() }\n"
+        "fun main(io: Io) {\n"
+        "    let x: Box = { v = 7 }\n"
+        "    io.println(str(g1(x)) + \",\" + str(g2(x)))\n"
+        "}\n");
+    Aura::DiagnosticEngine diag;
+    auto units = compileModuleGraph(entry, diag);
+    EXPECT_FALSE(diag.hasErrors());
+    const Aura::CompileUnit* c = unitOf(units, "modC");
+    EXPECT_TRUE(c != nullptr);
+    if (c) {
+        EXPECT_TRUE(has(c->header, "struct ShapeAdapterRef__aura_mod_modC"));
+        EXPECT_TRUE(has(c->header, "struct ShapeAdapterRef__aura_mod_modA"));
+        EXPECT_TRUE(has(c->header, "ShapeAdapterRef__aura_mod_modC<T>::tagImpl"));
+        EXPECT_TRUE(has(c->header, "ShapeAdapterRef__aura_mod_modA<T>::areaImpl"));
+        EXPECT_FALSE(has(c->header, "struct ShapeAdapterRef<"));
+    }
+    const std::string outDir = cmfOutDir(dir, "cli");
+    const int genRc = cmfAurac(entry, outDir);
+    EXPECT_EQ(genRc, 0);
+    if (genRc == 0) {
+        int buildRc = -1, runRc = -1;
+        const std::string output = cmfCompileAndRun(outDir, buildRc, runRc);
+        if (buildRc != 0) {
+            aura_test::fail(__FILE__, __LINE__, "bug220-local-alias g++ build failed; modC.cpp:\n"
+                + Aura::readFile(outDir + "/modC.aura.cpp"));
+        } else {
+            EXPECT_EQ(runRc, 0);
+            EXPECT_TRUE(has(output, "8,14"));
+        }
+    }
+    std::filesystem::remove_all(dir);
+}
+
+// ============================================================
+// bug-220 同型变体（非别名导入同名接口 + 别名导入同名接口）：
+//   `import "modA.aura"`（非别名，裸名 Shape 身份经 import 声明序解析到 modA）与
+//   `import "modB.aura" as b`（b.Shape）同裸名；两 where 调用点 ⇒ trait 名
+//   `ShapeAdapterRef__aura_mod_modA` / `ShapeAdapterRef__aura_mod_modB`。运行 `7,K7`。
+// ============================================================
+TEST(CodeGenCrossModule, NonAliasedAndAliasedSameNameInterfaceWhereTraitsRun) {
+    auto dir = cmfTempDir();
+    writeCmFile(dir, "modA.aura",
+        "pub interface Shape { area() -> int }\n");
+    writeCmFile(dir, "modB.aura",
+        "pub interface Shape { kind() -> string }\n");
+    std::string entry = writeCmFile(dir, "modC.aura",
+        "import \"modA.aura\"\n"
+        "import \"modB.aura\" as b\n"
+        "type Box = { v: int }\n"
+        "fun (self Box impl Shape) area() -> int { return self.v }\n"
+        "fun (self Box impl b.Shape) kind() -> string { return \"K\" + str(self.v) }\n"
+        "fun f1(v: <T>) -> int where { T impl Shape } { return v.area() }\n"
+        "fun f2(v: <T>) -> string where { T impl b.Shape } { return v.kind() }\n"
+        "fun main(io: Io) {\n"
+        "    let x: Box = { v = 7 }\n"
+        "    io.println(str(f1(x)) + \",\" + f2(x))\n"
+        "}\n");
+    Aura::DiagnosticEngine diag;
+    auto units = compileModuleGraph(entry, diag);
+    EXPECT_FALSE(diag.hasErrors());
+    const Aura::CompileUnit* c = unitOf(units, "modC");
+    EXPECT_TRUE(c != nullptr);
+    if (c) {
+        EXPECT_TRUE(has(c->header, "struct ShapeAdapterRef__aura_mod_modA"));
+        EXPECT_TRUE(has(c->header, "struct ShapeAdapterRef__aura_mod_modB"));
+        EXPECT_TRUE(has(c->header, "ShapeAdapterRef__aura_mod_modA<T>::areaImpl"));
+        EXPECT_TRUE(has(c->header, "ShapeAdapterRef__aura_mod_modB<T>::kindImpl"));
+        EXPECT_FALSE(has(c->header, "struct ShapeAdapterRef<"));
+    }
+    const std::string outDir = cmfOutDir(dir, "cli");
+    const int genRc = cmfAurac(entry, outDir);
+    EXPECT_EQ(genRc, 0);
+    if (genRc == 0) {
+        int buildRc = -1, runRc = -1;
+        const std::string output = cmfCompileAndRun(outDir, buildRc, runRc);
+        if (buildRc != 0) {
+            aura_test::fail(__FILE__, __LINE__, "bug220-plain-alias g++ build failed; modC.cpp:\n"
+                + Aura::readFile(outDir + "/modC.aura.cpp"));
+        } else {
+            EXPECT_EQ(runRc, 0);
+            EXPECT_TRUE(has(output, "7,K7"));
+        }
+    }
+    std::filesystem::remove_all(dir);
+}
+
+// ============================================================
+// bug-220 触发面变宽：`main_one` 形态——**只有一个 where 调用点**（`f1 @ a.Shape`），
+//   但同一 record 还 impl 了另一同名接口 `b.Shape`。修前 needed/emitted 按裸名 ⇒ 两个
+//   接口的 trait 特化都发射，`ShapeAdapterRef<Box*>` 重定义（build=1）。
+//   修后：needed 按身份只收 a.Shape ⇒ 只发 a.Shape 的 trait 与 `ShapeAdapterRef<Box*>`
+//   （无冲突，保持裸名）；b.Shape 的 impl 适配器仍生成、但不发 trait。运行 `7`。
+// ============================================================
+TEST(CodeGenCrossModule, SingleWhereWithOtherSameNameImplNoExtraTraitRun) {
+    auto dir = cmfTempDir();
+    writeCmFile(dir, "modA.aura",
+        "pub interface Shape { area() -> int }\n");
+    writeCmFile(dir, "modB.aura",
+        "pub interface Shape { kind() -> string }\n");
+    std::string entry = writeCmFile(dir, "modC.aura",
+        "import \"modA.aura\" as a\n"
+        "import \"modB.aura\" as b\n"
+        "type Box = { v: int }\n"
+        "fun (self Box impl a.Shape) area() -> int { return self.v }\n"
+        "fun (self Box impl b.Shape) kind() -> string { return \"B\" + str(self.v) }\n"
+        "fun f1(v: <T>) -> int where { T impl a.Shape } { return v.area() }\n"
+        "fun main(io: Io) {\n"
+        "    let x: Box = { v = 7 }\n"
+        "    io.println(str(f1(x)))\n"
+        "}\n");
+    Aura::DiagnosticEngine diag;
+    auto units = compileModuleGraph(entry, diag);
+    EXPECT_FALSE(diag.hasErrors());
+    const Aura::CompileUnit* c = unitOf(units, "modC");
+    EXPECT_TRUE(c != nullptr);
+    if (c) {
+        // 只有一个接口身份被 where 引用 ⇒ 无冲突，trait 名保持旧名 `ShapeAdapterRef`
+        EXPECT_TRUE(has(c->header, "template<class R> struct ShapeAdapterRef;"));
+        EXPECT_TRUE(has(c->header, "template<> struct ShapeAdapterRef<Box*>"));
+        EXPECT_TRUE(has(c->header, "ShapeAdapterRef<T>::areaImpl"));
+        // 反面：无消歧段；b.Shape 的 trait / 转发成员不得发射
+        EXPECT_FALSE(has(c->header, "ShapeAdapterRef__"));
+        EXPECT_FALSE(has(c->header, "ShapeAdapterRef<T>::kindImpl"));
+        // b.Shape 的 impl 适配器本身仍要存在（Box 确实 impl 了它）
+        EXPECT_TRUE(has(c->header, "struct BoxShape__aura_mod_modB"));
+    }
+    const std::string outDir = cmfOutDir(dir, "cli");
+    const int genRc = cmfAurac(entry, outDir);
+    EXPECT_EQ(genRc, 0);
+    if (genRc == 0) {
+        int buildRc = -1, runRc = -1;
+        const std::string output = cmfCompileAndRun(outDir, buildRc, runRc);
+        if (buildRc != 0) {
+            aura_test::fail(__FILE__, __LINE__, "bug220-single-where g++ build failed; modC.cpp:\n"
+                + Aura::readFile(outDir + "/modC.aura.cpp"));
+        } else {
+            EXPECT_EQ(runRc, 0);
+            EXPECT_TRUE(has(output, "7"));
+            EXPECT_FALSE(has(output, "B7"));
+        }
+    }
+    std::filesystem::remove_all(dir);
+}
+
+// ============================================================
+// bug-219（2026-12-20）：Callable 目标 + 函数形态引用（本地全位置）
+//   Sema 传播：目标 Callable 时 `MemberAccessExpr` 保留自身 FuncSemType（同 Identifier/FunExpr
+//   豁免）；CodeGen `genErasedInitValue` 的形态识别统一走 `fillFnRefSpec`（与
+//   `genFnRefCallableObjValue` 共用）。修前 `let c: Callable = p.to_string` 生成
+//   `CallableErased* c_raw = p.get()->to_string;` 坏 C++；修后走方法值 kind3 → kind0 包装。
+//   本测试覆盖：方法值 let / 返回 int 方法值 / 具名函数 / Callable 值拷贝透传 /
+//   [Callable] 列表元素 / 返回位 / 实参位 / 赋值位。
+// ============================================================
+TEST(CodeGenCrossModule, CallableTargetLocalFnRefsRun) {
+    auto dir = cmfTempDir();
+    // CLI 多文件模式判据（入口含用户模块 import）；本测试形态本身全在本地入口模块
+    writeCmFile(dir, "modUtil.aura", "pub fun noop(x: int) -> int { return x }\n");
+    std::string entry = writeCmFile(dir, "modA.aura",
+        "import \"modUtil.aura\"\n"
+        "type Pair = { x: int }\n"
+        "fun (self Pair) to_string() -> string { return \"Pair(\" + str(self.x) + \")\" }\n"
+        "fun (self Pair) val() -> int { return self.x }\n"
+        "fun inc(x: int) -> int { return x + 1 }\n"
+        "fun take(c: Callable) -> string { return c() }\n"
+        "fun make(p: Pair) -> Callable { return p.to_string }\n"
+        "fun main(io: Io) {\n"
+        "    let p: Pair = { x = 4 }\n"
+        "    let c: Callable = p.to_string\n"
+        "    let v: Callable = p.val\n"
+        "    let f: Callable = inc\n"
+        "    let cp: Callable = c\n"
+        "    let l: [Callable] = [p.to_string]\n"
+        "    let r: Callable = make(p)\n"
+        "    io.println(c())\n"
+        "    io.println(\"v=\" + str(v()))\n"
+        "    io.println(\"f=\" + str(f(1)))\n"
+        "    io.println(cp())\n"
+        "    io.println(take(p.to_string))\n"
+        "    io.println(l[0]())\n"
+        "    io.println(r())\n"
+        "    c = p.to_string\n"
+        "    io.println(c())\n"
+        "}\n");
+    Aura::DiagnosticEngine diag;
+    auto units = compileModuleGraph(entry, diag);
+    EXPECT_FALSE(diag.hasErrors());
+    const Aura::CompileUnit* c = unitOf(units, "modA");
+    EXPECT_TRUE(c != nullptr);
+    if (c) {
+        // 方法值包装（kind3 派生 __mv_*）→ 经 kind0 erased 包装；不得出现裸成员引用
+        EXPECT_TRUE(has(c->impl, "CallableErased* c_raw"));
+        EXPECT_FALSE(has(c->impl, "c_raw = p.get()->to_string;"));
+        EXPECT_FALSE(has(c->impl, "= p.get()->val;"));
+    }
+    const std::string outDir = cmfOutDir(dir, "cli");
+    const int genRc = cmfAurac(entry, outDir);
+    EXPECT_EQ(genRc, 0);
+    if (genRc == 0) {
+        int buildRc = -1, runRc = -1;
+        const std::string output = cmfCompileAndRun(outDir, buildRc, runRc);
+        if (buildRc != 0) {
+            aura_test::fail(__FILE__, __LINE__, "bug219-local-callable g++ build failed; modA.cpp:\n"
+                + Aura::readFile(outDir + "/modA.aura.cpp"));
+        } else {
+            EXPECT_EQ(runRc, 0);
+            // c() / cp() / take() / l[0]() / r() / 再赋值后 c() 均为 Pair(4)；v()=4；f(1)=2
+            std::size_t pairCount = 0;
+            for (std::size_t pos = output.find("Pair(4)"); pos != std::string::npos;
+                 pos = output.find("Pair(4)", pos + 7))
+                ++pairCount;
+            EXPECT_EQ(pairCount, 6u);
+            EXPECT_TRUE(has(output, "v=4"));
+            EXPECT_TRUE(has(output, "f=2"));
+        }
+    }
+    std::filesystem::remove_all(dir);
+}
+
+// ============================================================
+// bug-219 跨模块（别名）形态：别名模块函数 let / 实参位 / 返回位 / 赋值位 / [Callable] 列表；
+//   以及跨模块 impl 方法值作 Callable 目标（`p.to_string` 来自依赖模块的 Stringer impl，
+//   与 bug-216 主探针同形，期望 `Pair(4)`）。
+// ============================================================
+TEST(CodeGenCrossModule, CallableTargetAliasedCrossModuleFnRefsRun) {
+    auto dir = cmfTempDir();
+    writeCmFile(dir, "modA.aura",
+        "pub fun inc(x: int) -> int { return x + 7 }\n"
+        "pub type Pair = { x: int }\n"
+        "pub fun (self Pair impl Stringer) to_string() -> string {\n"
+        "    return \"Pair(\" + str(self.x) + \")\"\n"
+        "}\n");
+    std::string entry = writeCmFile(dir, "modB.aura",
+        "import \"modA.aura\" as lib\n"
+        "fun take(c: Callable) -> int { return c(1) }\n"
+        "fun ret() -> Callable { return lib.inc }\n"
+        "fun main(io: Io) {\n"
+        "    let p: lib.Pair = { x = 4 }\n"
+        "    let m: Callable = p.to_string\n"
+        "    io.println(m())\n"
+        "    let f: Callable = lib.inc\n"
+        "    io.println(str(f(1)))\n"
+        "    io.println(str(take(lib.inc)))\n"
+        "    let l: [Callable] = [lib.inc]\n"
+        "    io.println(\"list-ok\")\n"
+        "    let r: Callable = ret()\n"
+        "    io.println(\"ret-ok\")\n"
+        "    let a: Callable = lib.inc\n"
+        "    a = lib.inc\n"
+        "    io.println(str(a(1)))\n"
+        "}\n");
+    Aura::DiagnosticEngine diag;
+    auto units = compileModuleGraph(entry, diag);
+    EXPECT_FALSE(diag.hasErrors());
+    const Aura::CompileUnit* b = unitOf(units, "modB");
+    EXPECT_TRUE(b != nullptr);
+    if (b) {
+        // 别名模块函数值不得生成裸 `lib->inc`
+        EXPECT_FALSE(has(b->impl, "lib->inc"));
+        // 返回位（ret 的 return lib.inc）与 let 位都必须已包装为 CallableErased 值
+        EXPECT_TRUE(has(b->impl, "CallableErased* m_raw"));
+    }
+    const std::string outDir = cmfOutDir(dir, "cli");
+    const int genRc = cmfAurac(entry, outDir);
+    EXPECT_EQ(genRc, 0);
+    if (genRc == 0) {
+        int buildRc = -1, runRc = -1;
+        const std::string output = cmfCompileAndRun(outDir, buildRc, runRc);
+        if (buildRc != 0) {
+            aura_test::fail(__FILE__, __LINE__, "bug219-alias-callable g++ build failed; modB.cpp:\n"
+                + Aura::readFile(outDir + "/modB.aura.cpp"));
+        } else {
+            EXPECT_EQ(runRc, 0);
+            EXPECT_TRUE(has(output, "Pair(4)"));
+            EXPECT_TRUE(has(output, "8"));
+            EXPECT_TRUE(has(output, "list-ok"));
+            EXPECT_TRUE(has(output, "ret-ok"));
+        }
+    }
+    std::filesystem::remove_all(dir);
+}
+
+// ============================================================
+// bug-219 跨模块（非别名）+ 内置模块成员 + 构造器值：
+//   · 非别名导入方法值 / 具名函数作 Callable 目标（`let m: Callable = p.to_string` /
+//     `let f: Callable = inc`）；
+//   · 内置模块成员 `let sq: Callable = math.sqrt`（kind1 转发 `math::sqrt`，不得 `math->sqrt`）；
+//   · 构造器值：别名导入 `lib.Box`（显式 ctor）与本地 `Local`（显式 ctor）→ kind2 `_ctor` 转发。
+// ============================================================
+TEST(CodeGenCrossModule, CallableTargetNonAliasedBuiltinAndCtorRefsRun) {
+    auto dir = cmfTempDir();
+    writeCmFile(dir, "modA.aura",
+        "pub fun inc(x: int) -> int { return x + 7 }\n"
+        "pub type Pair = { x: int }\n"
+        "pub fun (self Pair) to_string() -> string {\n"
+        "    return \"Pair(\" + str(self.x) + \")\"\n"
+        "}\n");
+    writeCmFile(dir, "modB.aura",
+        "pub type Box = { v: int }\n"
+        "pub fun (self Box) Box(v: int) { self.v = v }\n");
+    std::string entry = writeCmFile(dir, "modC.aura",
+        "import \"modA.aura\"\n"
+        "import \"modB.aura\" as lib\n"
+        "import math\n"
+        "type Local = { v: int }\n"
+        "fun (self Local) Local(v: int) { self.v = v }\n"
+        "fun main(io: Io) {\n"
+        "    let p: Pair = { x = 4 }\n"
+        "    let m: Callable = p.to_string\n"
+        "    io.println(m())\n"
+        "    let f: Callable = inc\n"
+        "    io.println(str(f(1)))\n"
+        "    let sq: Callable = math.sqrt\n"
+        "    io.println(str(sq(4.0)))\n"
+        "    let cb: Callable = lib.Box\n"
+        "    let b = cb(5)\n"
+        "    io.println(str(b.v))\n"
+        "    let cl: Callable = Local\n"
+        "    let q = cl(7)\n"
+        "    io.println(str(q.v))\n"
+        "}\n");
+    Aura::DiagnosticEngine diag;
+    auto units = compileModuleGraph(entry, diag);
+    EXPECT_FALSE(diag.hasErrors());
+    const Aura::CompileUnit* c = unitOf(units, "modC");
+    EXPECT_TRUE(c != nullptr);
+    if (c) {
+        EXPECT_FALSE(has(c->impl, "math->sqrt"));
+        EXPECT_FALSE(has(c->impl, "lib->Box"));
+        EXPECT_FALSE(has(c->impl, "->to_string;"));
+        EXPECT_TRUE(has(c->impl, "math::sqrt"));
+    }
+    const std::string outDir = cmfOutDir(dir, "cli");
+    const int genRc = cmfAurac(entry, outDir);
+    EXPECT_EQ(genRc, 0);
+    if (genRc == 0) {
+        int buildRc = -1, runRc = -1;
+        const std::string output = cmfCompileAndRun(outDir, buildRc, runRc);
+        if (buildRc != 0) {
+            aura_test::fail(__FILE__, __LINE__, "bug219-builtin-ctor g++ build failed; modC.cpp:\n"
+                + Aura::readFile(outDir + "/modC.aura.cpp"));
+        } else {
+            EXPECT_EQ(runRc, 0);
+            EXPECT_TRUE(has(output, "Pair(4)"));
+            EXPECT_TRUE(has(output, "8"));
+            EXPECT_TRUE(has(output, "2"));
+            EXPECT_TRUE(has(output, "5"));
+            EXPECT_TRUE(has(output, "7"));
+        }
+    }
+    std::filesystem::remove_all(dir);
+}
+
+// ============================================================
+// bug-219 裁定 (a)（2026-12-20）：别名导入的**非构造器类型名作值**
+//   `let c: Callable = lib.Pair`（Pair 为无显式 ctor 的字段 record）此前静默放行
+//   （inferMemberAccess 别名分支返回 ErrorSemType）⇒ CodeGen 生成 `lib->Pair` 坏 C++。
+//   修法：Sema 别名成员作值分支对 `TypeAlias && !ctorDeclared` 报与本地 inferIdentifier
+//   同款诊断 `cannot use type 'Pair' as a value`，编译失败且不落 CodeGen。
+//   （别名 enum 变体 `lib.Color.Red` 的外层 `lib.Color` 在 inferMemberAccess 开头
+//    variantEnum 分支已被拦截，不经过本分支——由既有 AliasedImportEnumVariantAccess 回归。）
+// ============================================================
+TEST(CodeGenCrossModule, AliasedNonCtorTypeNameAsValueDiagnosed) {
+    auto dir = cmfTempDir();
+    writeCmFile(dir, "modA.aura",
+        "pub fun inc(x: int) -> int { return x + 7 }\n"
+        "pub type Pair = { x: int }\n");
+    std::string entry = writeCmFile(dir, "modB.aura",
+        "import \"modA.aura\" as lib\n"
+        "fun main(io: Io) {\n"
+        "    let c: Callable = lib.Pair\n"
+        "    io.println(\"ok\")\n"
+        "}\n");
+    Aura::DiagnosticEngine diag;
+    auto units = compileModuleGraph(entry, diag);
+    (void)units;
+    EXPECT_TRUE(diag.hasErrors());
+    EXPECT_TRUE(diagMentions(diag, "cannot use type 'Pair' as a value"));
+    const std::string outDir = cmfOutDir(dir, "cli");
+    const int genRc = cmfAurac(entry, outDir);
+    EXPECT_TRUE(genRc != 0);
+    std::filesystem::remove_all(dir);
+}
+
+// ============================================================
+// bug-219 追加形态 ①（2026-12-20）：Callable **record 字段位**（`Holder { cb = p.to_string }`
+//   / 泛型字段 `Hold<Callable> { cb = p.to_string }` / const 位）。
+//   共用 `CgTypeSystem::genRecordFieldValue`：字段目标 C++ 类型实例化后为
+//   `aura_rt::CallableErased*` ⇒ 字段值走 genErasedInitValue。修前字段值 genExpr ⇒
+//   `h.get()->cb = _fv_1_cb;`（CallableObj* → CallableErased*）坏 C++。
+// ============================================================
+TEST(CodeGenCrossModule, CallableTargetRecordAndGenericFieldsRun) {
+    auto dir = cmfTempDir();
+    writeCmFile(dir, "modUtil.aura", "pub fun noop(x: int) -> int { return x }\n");
+    std::string entry = writeCmFile(dir, "modA.aura",
+        "import \"modUtil.aura\"\n"
+        "type Pair = { x: int }\n"
+        "fun (self Pair) to_string() -> string { return \"Pair(\" + str(self.x) + \")\" }\n"
+        "type Holder = { cb: Callable }\n"
+        "type Hold<T> = { cb: T }\n"
+        "fun inc(x: int) -> int { return x + 1 }\n"
+        "fun main(io: Io) {\n"
+        "    let p: Pair = { x = 4 }\n"
+        "    let h: Holder = { cb = p.to_string }\n"
+        "    let hc: Callable = h.cb\n"
+        "    io.println(hc())\n"
+        "    const c: Callable = p.to_string\n"
+        "    io.println(c())\n"
+        "    const f: Callable = inc\n"
+        "    io.println(\"f=\" + str(f(1)))\n"
+        "    let g: Hold<Callable> = { cb = p.to_string }\n"
+        "    let gc: Callable = g.cb\n"
+        "    io.println(gc())\n"
+        "}\n");
+    Aura::DiagnosticEngine diag;
+    auto units = compileModuleGraph(entry, diag);
+    EXPECT_FALSE(diag.hasErrors());
+    const std::string outDir = cmfOutDir(dir, "cli");
+    const int genRc = cmfAurac(entry, outDir);
+    EXPECT_EQ(genRc, 0);
+    if (genRc == 0) {
+        int buildRc = -1, runRc = -1;
+        const std::string output = cmfCompileAndRun(outDir, buildRc, runRc);
+        if (buildRc != 0) {
+            aura_test::fail(__FILE__, __LINE__, "bug219-record-field g++ build failed; modA.cpp:\n"
+                + Aura::readFile(outDir + "/modA.aura.cpp"));
+        } else {
+            EXPECT_EQ(runRc, 0);
+            std::size_t pairCount = 0;
+            for (std::size_t pos = output.find("Pair(4)"); pos != std::string::npos;
+                 pos = output.find("Pair(4)", pos + 7))
+                ++pairCount;
+            EXPECT_EQ(pairCount, 3u);
+            EXPECT_TRUE(has(output, "f=2"));
+        }
+    }
+    std::filesystem::remove_all(dir);
+}
+
+// ============================================================
+// bug-219 追加形态 ②：**多值返回元组** `fun mk(...) -> (Callable, Callable) { return a, b }`
+//   `return a, b` 走 StmtControl 的 RecordExpr 快路径 → genRecordFieldValue(fieldRs=声明返回
+//   类型)：字段目标 CallableErased* ⇒ 字段值走 genErasedInitValue。修前
+//   `_raw->_0 = _fv_0__0;`（CallableObj* → CallableErased*）坏 C++。返回 `Pair(4)` / `n=9`。
+// ============================================================
+TEST(CodeGenCrossModule, CallableTargetTupleReturnRun) {
+    auto dir = cmfTempDir();
+    writeCmFile(dir, "modUtil.aura", "pub fun noop(x: int) -> int { return x }\n");
+    std::string entry = writeCmFile(dir, "modA.aura",
+        "import \"modUtil.aura\"\n"
+        "type Pair = { x: int }\n"
+        "fun (self Pair) to_string() -> string { return \"Pair(\" + str(self.x) + \")\" }\n"
+        "fun (self Pair) val() -> int { return self.x }\n"
+        "fun mk(p: Pair, q: Pair) -> (Callable, Callable) { return p.to_string, q.val }\n"
+        "fun takeStr(c: Callable) -> string { return c() }\n"
+        "fun takeInt(c: Callable) -> int { return c() }\n"
+        "fun main(io: Io) {\n"
+        "    let p: Pair = { x = 4 }\n"
+        "    let q: Pair = { x = 9 }\n"
+        "    let c, d = mk(p, q)\n"
+        "    io.println(takeStr(c))\n"
+        "    io.println(\"n=\" + str(takeInt(d)))\n"
+        "}\n");
+    Aura::DiagnosticEngine diag;
+    auto units = compileModuleGraph(entry, diag);
+    EXPECT_FALSE(diag.hasErrors());
+    const std::string outDir = cmfOutDir(dir, "cli");
+    const int genRc = cmfAurac(entry, outDir);
+    EXPECT_EQ(genRc, 0);
+    if (genRc == 0) {
+        int buildRc = -1, runRc = -1;
+        const std::string output = cmfCompileAndRun(outDir, buildRc, runRc);
+        if (buildRc != 0) {
+            aura_test::fail(__FILE__, __LINE__, "bug219-tuple-return g++ build failed; modA.cpp:\n"
+                + Aura::readFile(outDir + "/modA.aura.cpp"));
+        } else {
+            EXPECT_EQ(runRc, 0);
+            EXPECT_TRUE(has(output, "Pair(4)"));
+            EXPECT_TRUE(has(output, "n=9"));
+        }
+    }
+    std::filesystem::remove_all(dir);
+}
+
+// ============================================================
+// bug-219 追加形态 ③：**Optional<Callable> 元素位**（`some(p.to_string)` / 隐式装箱
+//   `let o: Optional<Callable> = p.to_string` / 返回·实参位 some）——`genOptionalBoxIIFE`
+//   else 分支：elemCpp == CallableErased* ⇒ 值走 genErasedInitValue。修前
+//   `make_optional<CallableErased*>(_ox0)`（CallableObj*）坏 C++。
+// ============================================================
+TEST(CodeGenCrossModule, CallableTargetOptionalElementRun) {
+    auto dir = cmfTempDir();
+    writeCmFile(dir, "modUtil.aura", "pub fun noop(x: int) -> int { return x }\n");
+    std::string entry = writeCmFile(dir, "modA.aura",
+        "import \"modUtil.aura\"\n"
+        "type Pair = { x: int }\n"
+        "fun (self Pair) to_string() -> string { return \"Pair(\" + str(self.x) + \")\" }\n"
+        "fun mk(p: Pair) -> Optional<Callable> { return some(p.to_string) }\n"
+        "fun take(o: Optional<Callable>) -> string { return \"ok\" }\n"
+        "fun main(io: Io) {\n"
+        "    let p: Pair = { x = 4 }\n"
+        "    let o: Optional<Callable> = some(p.to_string)\n"
+        "    io.println(\"some-ok\")\n"
+        "    let oi: Optional<Callable> = p.to_string\n"
+        "    io.println(\"implicit-ok\")\n"
+        "    let back = mk(p)\n"
+        "    io.println(take(back))\n"
+        "    io.println(take(some(p.to_string)))\n"
+        "}\n");
+    Aura::DiagnosticEngine diag;
+    auto units = compileModuleGraph(entry, diag);
+    EXPECT_FALSE(diag.hasErrors());
+    const std::string outDir = cmfOutDir(dir, "cli");
+    const int genRc = cmfAurac(entry, outDir);
+    EXPECT_EQ(genRc, 0);
+    if (genRc == 0) {
+        int buildRc = -1, runRc = -1;
+        const std::string output = cmfCompileAndRun(outDir, buildRc, runRc);
+        if (buildRc != 0) {
+            aura_test::fail(__FILE__, __LINE__, "bug219-opt-callable g++ build failed; modA.cpp:\n"
+                + Aura::readFile(outDir + "/modA.aura.cpp"));
+        } else {
+            EXPECT_EQ(runRc, 0);
+            EXPECT_TRUE(has(output, "some-ok"));
+            EXPECT_TRUE(has(output, "implicit-ok"));
+        }
+    }
+    std::filesystem::remove_all(dir);
+}
+
+// ============================================================
+// bug-219 追加形态 ④：**三元**——标注 Callable（`let c: Callable = flag ? a : b`；
+//   genConditionalExpr 目标 CallableSemType 逐支 genErasedInitValue）与无标注函数值三元
+//   （`let u = flag ? a : b` ⇒ FuncSemType：两支经 genFnRefCallableObjValue 包装为
+//   CallableObj 值 + StmtLet 的 initIsConditionalFnValue 静态类型根化/登记，u() 走 invoke）。
+//   修前三元两支各 genExpr ⇒ CallableObj* 三元赋 CallableErased* / auto 变量调用不是函数。
+// ============================================================
+TEST(CodeGenCrossModule, CallableTargetTernaryRun) {
+    auto dir = cmfTempDir();
+    writeCmFile(dir, "modUtil.aura", "pub fun noop(x: int) -> int { return x }\n");
+    std::string entry = writeCmFile(dir, "modA.aura",
+        "import \"modUtil.aura\"\n"
+        "type Pair = { x: int }\n"
+        "fun (self Pair) to_string() -> string { return \"Pair(\" + str(self.x) + \")\" }\n"
+        "fun main(io: Io) {\n"
+        "    let p: Pair = { x = 4 }\n"
+        "    let flag = true\n"
+        "    let c: Callable = flag ? p.to_string : p.to_string\n"
+        "    io.println(c())\n"
+        "    let u = flag ? p.to_string : p.to_string\n"
+        "    io.println(u())\n"
+        "    const k = flag ? p.to_string : p.to_string\n"
+        "    io.println(k())\n"
+        "}\n");
+    Aura::DiagnosticEngine diag;
+    auto units = compileModuleGraph(entry, diag);
+    EXPECT_FALSE(diag.hasErrors());
+    const std::string outDir = cmfOutDir(dir, "cli");
+    const int genRc = cmfAurac(entry, outDir);
+    EXPECT_EQ(genRc, 0);
+    if (genRc == 0) {
+        int buildRc = -1, runRc = -1;
+        const std::string output = cmfCompileAndRun(outDir, buildRc, runRc);
+        if (buildRc != 0) {
+            aura_test::fail(__FILE__, __LINE__, "bug219-ternary g++ build failed; modA.cpp:\n"
+                + Aura::readFile(outDir + "/modA.aura.cpp"));
+        } else {
+            EXPECT_EQ(runRc, 0);
+            std::size_t pairCount = 0;
+            for (std::size_t pos = output.find("Pair(4)"); pos != std::string::npos;
+                 pos = output.find("Pair(4)", pos + 7))
+                ++pairCount;
+            EXPECT_EQ(pairCount, 3u);
+        }
+    }
+    std::filesystem::remove_all(dir);
+}
+
+// ============================================================
+// bug-219 追加形态 ⑤：**spawn 显式 Callable 实参位**——协程块 `sync { spawn (c: Callable) {
+//   ... }(p.to_string) }`（genSpawnStmt 的 genGcRootedArgs 前）与 sync thread 块
+//   `sync thread(max = 1) { spawn (io: Io, c: Callable) { ... }(io, p.to_string) }`
+//   （genSpawnAsThread 的 init-capture）。两处形参 C++ 为 CallableErased* ⇒ 实参先走
+//   genErasedInitValue 包装（与 ExprCall 的 Callable 实参位同源）。
+// ============================================================
+TEST(CodeGenCrossModule, CallableTargetSpawnArgRun) {
+    auto dir = cmfTempDir();
+    writeCmFile(dir, "modUtil.aura", "pub fun noop(x: int) -> int { return x }\n");
+    std::string entry = writeCmFile(dir, "modA.aura",
+        "import \"modUtil.aura\"\n"
+        "type Pair = { x: int }\n"
+        "fun (self Pair) to_string() -> string { return \"Pair(\" + str(self.x) + \")\" }\n"
+        "fun main(io: Io) {\n"
+        "    let p: Pair = { x = 4 }\n"
+        "    sync {\n"
+        "        spawn (c: Callable) {\n"
+        "            io.println(c())\n"
+        "        }(p.to_string)\n"
+        "    }\n"
+        "    io.println(\"done\")\n"
+        "    sync thread(max = 1) {\n"
+        "        spawn (io: Io, c: Callable) {\n"
+        "            io.println(c())\n"
+        "        }(io, p.to_string)\n"
+        "    }\n"
+        "    io.println(\"done2\")\n"
+        "}\n");
+    Aura::DiagnosticEngine diag;
+    auto units = compileModuleGraph(entry, diag);
+    EXPECT_FALSE(diag.hasErrors());
+    const std::string outDir = cmfOutDir(dir, "cli");
+    const int genRc = cmfAurac(entry, outDir);
+    EXPECT_EQ(genRc, 0);
+    if (genRc == 0) {
+        int buildRc = -1, runRc = -1;
+        const std::string output = cmfCompileAndRun(outDir, buildRc, runRc);
+        if (buildRc != 0) {
+            aura_test::fail(__FILE__, __LINE__, "bug219-spawn-arg g++ build failed; modA.cpp:\n"
+                + Aura::readFile(outDir + "/modA.aura.cpp"));
+        } else {
+            EXPECT_EQ(runRc, 0);
+            std::size_t pairCount = 0;
+            for (std::size_t pos = output.find("Pair(4)"); pos != std::string::npos;
+                 pos = output.find("Pair(4)", pos + 7))
+                ++pairCount;
+            EXPECT_EQ(pairCount, 2u);
+            EXPECT_TRUE(has(output, "done"));
+            EXPECT_TRUE(has(output, "done2"));
+        }
+    }
+    std::filesystem::remove_all(dir);
+}

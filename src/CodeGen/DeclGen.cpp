@@ -603,14 +603,19 @@ void CgDeclEmitter::emitIfaceAdapterRefTrait(
     // feature-24 批 3.5（裁定 ①）：限定 bound 归一为裸名（别名 import 的局部 impl 适配器
     //   在生成 SemType 版时 `iface.name` 是源码限定名 `lib.Shape`）→ trait 名/集合/回退
     //   比较都按裸名；未限定 bound 恒等（产物不变）。
-    const std::string ifaceBare = adapterRefIfaceBare(ifaceName);
+    // bug-220（2026-12-20）：gate/主模板/trait 名改按**接口身份**——
+    //   `adapterRefNeededIfaces_` 的键 = `C.env->ifaceIdentityKey(ifaceName)`；同裸名
+    //   不同模块接口（`a.Shape` / `b.Shape`）互不吞并、各自只在本 TU 被 where 引用时发射；
+    //   裸名冲突（needed 同裸名身份 ≥2）时 trait 名经 `adapterRefTraitName` 加模块消歧段
+    //   （无冲突保持 `ShapeAdapterRef` 原名，产物零漂移）。
+    const std::string ifaceKey = C.env->ifaceIdentityKey(ifaceName);
     // 🔴 按需发射（见 `CodeGen.h` 的 `C.types.adapterRefNeededIfaces_`）：程序里没有泛型 `where`
     //    引用该接口 ⇒ 一行都不发 ⇒ 既有产物逐字不变（md5 红线）。
-    if (!C.types.adapterRefNeededIfaces_.contains(ifaceBare)) return;
-    const std::string traitName = ifaceBare + "AdapterRef";
-    // 🔴 主模板**每个接口只发一次**（同一接口可有多个 record 实现 ⇒ 多个特化、一个主模板）。
+    if (!C.types.adapterRefNeededIfaces_.contains(ifaceKey)) return;
+    const std::string traitName = adapterRefTraitName(ifaceName);
+    // 🔴 主模板**每个接口身份只发一次**（同一接口可有多个 record 实现 ⇒ 多个特化、一个主模板）。
     //    集合同时是调用点的回退门槛（未发过的接口 ⇒ 泛型体内仍按成员调用）。
-    if (C.types.adapterRefIfaceEmitted_.insert(ifaceBare).second)
+    if (C.types.adapterRefIfaceEmitted_.insert(ifaceKey).second)
         h << "template<class R> struct " << traitName << ";\n";
     h << "template<> struct " << traitName << "<" << recCpp << "*> {\n";
     h << "  using type = " << adapterName << ";\n";
@@ -704,9 +709,12 @@ void CgDeclEmitter::collectAdapterRefNeeded(const Decl& decl) {
     // target 不筛选：Sema 的 `checkWhereTargets` 已保证 `where` 的 target 是**本声明的
     //   类型形参**（FunDecl/MethodDecl 的 `<T>`）。`Self impl I`（方法 where）也一并收集。
     // feature-24 批 3.5（裁定 ①）：限定 bound（`T impl lib.Shape`）归一为裸名入库。
+    // bug-220（2026-12-20）：needed 集合按**接口身份**入库（值 = 裸名，供同裸名冲突判定）；
+    //   同裸名不同模块接口互不吞并（`a.Shape` 与 `b.Shape` 各占一个身份键）。
     std::function<void(const Bound&)> walk = [&](const Bound& b) {
         if (b.kind == Bound::Kind::Impl) {
-            C.types.adapterRefNeededIfaces_.insert(adapterRefIfaceBare(b.name));
+            C.types.adapterRefNeededIfaces_.emplace(C.env->ifaceIdentityKey(b.name),
+                                                    adapterRefIfaceBare(b.name));
             return;
         }
         if (b.kind == Bound::Kind::Pack)
@@ -714,6 +722,25 @@ void CgDeclEmitter::collectAdapterRefNeeded(const Decl& decl) {
     };
     for (const auto& item : decl.where->items)
         if (item.hasBound) walk(item.bound);
+}
+
+// bug-220（2026-12-20）：本 TU 的 AdapterRef trait 名（单一来源 helper）。
+//   冲突判据：本 TU needed 集合中「同裸名的接口身份 ≥2」（`a.Shape`+`b.Shape` /
+//   本地 `Shape`+`a.Shape` / 非别名 `Shape`+别名 `b.Shape`）⇒ 给这些接口的 trait 名
+//   追加模块消歧段（`__<safeName(nsName)>`，与 impl 适配器的 `__<mod>` 段同源）；
+//   无冲突恒返回旧名 `ShapeAdapterRef`（既有产物逐字节零漂移）。
+std::string CgDeclEmitter::adapterRefTraitName(const std::string& ifaceName) const {
+    const std::string ifaceBare = adapterRefIfaceBare(ifaceName);
+    std::size_t sameBare = 0;
+    for (const auto& [key, bare] : C.types.adapterRefNeededIfaces_) {
+        (void)key;
+        if (bare == ifaceBare) ++sameBare;
+    }
+    if (sameBare >= 2) {
+        if (std::string seg = C.env->ifaceTraitSegment(ifaceName); !seg.empty())
+            return ifaceBare + "AdapterRef" + seg;
+    }
+    return ifaceBare + "AdapterRef";
 }
 
 // ============================================================

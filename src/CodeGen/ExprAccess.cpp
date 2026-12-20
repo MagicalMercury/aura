@@ -663,6 +663,32 @@ std::string CgExprEmitter::genConditionalExpr(const ConditionalExpr& e, bool isC
     // 直接映射 C++ 三元：只求值选中的分支，整体为单表达式右值。
     // GC 安全：分配发生在选中分支内，外层由既有 let/实参/赋值上下文成根保护。
     //
+    // bug-219 追加（2026-12-20）：三元整体目标为 **Callable**（`let c: Callable = flag ? a : b`；
+    //   Sema propagateCanonicalName 把 ConditionalExpr.inferredType 设为 CallableSemType 并把
+    //   期望下钻到两分支）⇒ 两支都按 Callable 目标包装为 CallableErased*
+    //   （genErasedInitValue：函数形态引用包装 / Callable 值透传），结果
+    //   `cond ? <erased> : <erased>`；旧实现两支各 genExpr ⇒ CallableObj* 三元赋 CallableErased*。
+    if (const auto* cs = dynamic_cast<const CallableSemType*>(e.inferredType)) {
+        const FuncSemType* sig = cs->origins.size() == 1 ? cs->origins[0].get() : nullptr;
+        return "(" + genExpr(*e.cond, isCoroutine, c) + " ? "
+                   + genErasedInitValue(*e.thenBranch, sig, c) + " : "
+                   + genErasedInitValue(*e.elseBranch, sig, c) + ")";
+    }
+    // bug-219 追加：三元整体是**具体函数类型**（无标注 `let c = flag ? p.to_string :
+    //   p.to_string` 经 inferConditional 推断为 FuncSemType）⇒ 两支生成 CallableObj 值
+    //   （函数形态引用经 genFnRefCallableObjValue 包装；闭包字面量 / 函数值变量 / 返回函数值
+    //   的调用保持 genExpr），三元结果类型 CallableObj<sig>*，与 let 位对无标注函数值三元
+    //   的静态类型根化/登记（StmtLet 的 initIsConditionalFnValue）配对，后续 c() 走 invoke。
+    if (dynamic_cast<const FuncSemType*>(e.inferredType)) {
+        auto branchObj = [&](const ASTNode& br) -> std::string {
+            if (std::string wrapped = genFnRefCallableObjValue(br, c); !wrapped.empty())
+                return wrapped;
+            return genExpr(br, isCoroutine, c);
+        };
+        return "(" + genExpr(*e.cond, isCoroutine, c) + " ? "
+                   + branchObj(*e.thenBranch) + " : " + branchObj(*e.elseBranch) + ")";
+    }
+    //
     // P1-1 回归：三元内单分支 none() 的 inferredType 为 Optional<error>（无期望，
     // 元素推不出），其元素由另一分支统一（如 `true ? some(7) : none()` → Optional<int>，
     // Sema 经 isAssignable 兼容放行、不报错）。生成时用另一分支的 Optional 元素

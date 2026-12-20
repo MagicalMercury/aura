@@ -1217,15 +1217,17 @@ std::string CgExprEmitter::genMethodCall(const MethodCallExpr& e, bool isCorouti
             const bool isTypeParam = std::ranges::find(c.tParams, g->name) != c.tParams.end();
             if (isTypeParam && g->resolvedName.empty()) {
                 // `where` 的 Impl 界：支持 `T impl I` 与 Pack（`T impl (I & J)`）两种形态。
-                std::string boundIface;
+                std::string boundTrait;   // 完整 trait 名（`ShapeAdapterRef` / 冲突时带 `__<mod>` 段）
                 std::function<bool(const Bound&)> findImpl = [&](const Bound& b) -> bool {
                     if (b.kind == Bound::Kind::Impl) {
-                        // feature-24 批 3.5（裁定 ①）：`where { T impl lib.Shape }` 的限定
-                        // bound 归一为裸名 —— 集合/trait 名/适配器判据都按裸名（`ShapeAdapterRef`）。
-                        const std::string bare = CgDeclEmitter::adapterRefIfaceBare(b.name);
-                        if (C.types.adapterRefIfaceEmitted_.contains(bare)
-                            && C.decls->ifaceMethodHasAdapterImpl(bare, e.method)) {
-                            boundIface = bare;
+                        // bug-220（2026-12-20）：where bound 按**接口身份**查 emitted（同裸名
+                        // 不同模块接口互不混淆）；ifaceMethodHasAdapterImpl 传 bound 的完整
+                        // 拼写（让 bug-215 ① 的模块段匹配生效）；trait 名走单一来源 helper
+                        // `adapterRefTraitName`（无冲突 = 旧 `ShapeAdapterRef`，零漂移）。
+                        const std::string identKey = C.env->ifaceIdentityKey(b.name);
+                        if (C.types.adapterRefIfaceEmitted_.contains(identKey)
+                            && C.decls->ifaceMethodHasAdapterImpl(b.name, e.method)) {
+                            boundTrait = C.decls->adapterRefTraitName(b.name);
                             return true;
                         }
                         return false;
@@ -1239,8 +1241,8 @@ std::string CgExprEmitter::genMethodCall(const MethodCallExpr& e, bool isCorouti
                     if (item.target != g->name || !item.hasBound) continue;
                     if (findImpl(item.bound)) break;
                 }
-                if (!boundIface.empty())
-                    implAdapterRef = boundIface + "AdapterRef<" + g->name + ">";
+                if (!boundTrait.empty())
+                    implAdapterRef = boundTrait + "<" + g->name + ">";
             }
         }
     }

@@ -199,6 +199,12 @@ std::string ModuleView::adapterDisambigSuffix(const SymbolKey& rec,
     return {};
 }
 
+// bug-220：接口身份的模块消歧段（与 impl 适配器 adapterDisambigSuffix 的 `__<mod>` 同源）。
+std::string ModuleView::ifaceDisambigSegment(const SymbolKey& iface) const {
+    const ModuleEntry* e = ctx_->entry(iface.modulePath);
+    return "__" + adapterModuleSegment(e, iface);
+}
+
 std::string ModuleView::adapterCppName(const SymbolKey& rec, const SymbolKey& iface,
                                        const std::string& method, bool wantImpl) const {
     const ModuleSummary* owner = ctx_->adapterOwner(rec, iface);

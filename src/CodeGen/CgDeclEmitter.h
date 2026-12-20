@@ -214,6 +214,13 @@ public:
     //   并产生非法 C++ 标识符（`lib.ShapeAdapterRef`）。
     [[nodiscard]] static std::string adapterRefIfaceBare(std::string_view iface);
 
+    // bug-220（2026-12-20）：接口拼写 → 本 TU 的 AdapterRef trait 名（单一来源 helper）。
+    //   仅当本 TU needed 集合中「同裸名的接口身份 ≥2」时追加模块消歧段
+    //   （`ShapeAdapterRef__aura_mod_a`，与 impl 适配器的 `__<mod>` 段同源）；无冲突恒
+    //   返回旧名 `ShapeAdapterRef`（既有产物零漂移）。emitIfaceAdapterRefTrait 与 where
+    //   调用点（genMethodCall）共用，绝不各拼各的。
+    [[nodiscard]] std::string adapterRefTraitName(const std::string& ifaceName) const;
+
     // A2：接口方法是否**确实有**适配器 `methodImpl`（默认方法 / CppBridge / 自由泛型 ⇒ 无）。
     //   本模块接口查 `C.types.allIfaces_`（AST）；导入接口查 `C.mod.imports_[].exports->types` 的
     //   `InterfaceSemType`（hasDefault / hasCppImpl 跳过，与 `genIfaceAdapterFromSemType` 同源）。
