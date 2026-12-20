@@ -156,7 +156,8 @@
 
 1. **批 11 清理已提交 `106ae7d`**（CoroDecide 归位等；Lead 独立复验通过）。探针 p5 暴露 A7/A8 遗漏（非别名 import + 本地同名类型身份），旧基线也坏（既有缺陷，feature-24 应闭环未闭环）。
 2. **11-FIX 已派 `f24-b7-impl`**（轮换；简报 `scripts/f24_b11_fix_p5_brief.md`）：修 `TypeProjector` 非别名导入类型身份 + 审计 Sema/CodeGen 消费点 + 补 Sema/CodeGen 测试 + 探针 p5 gen/build/run（期望 `x,9`）；完成后 Lead 独立复验、提交、回填 31 项对照 A7/A8、README/ARCHITECTURE 文档收尾、清理 worktree `scripts/_tmp/b11_base`、更新 feature/plan 状态并做最终汇报。
-3. 可选：GitHub feature-24 issue #78 的进度评论补到批 11（由主人决定）。
+3. **主人新增待办（11-FIX 后执行）**：复验 `plan/CT_ROUND3_FIX_PLAN.md` 批 G 后新登记的 4 个 pending bug —— bug-215（别名限定接口名边界/where lib.Shape 归一）、bug-216（跨模块 impl 方法值链接）、bug-217（spawn 显式实参 `_rf_N` + 接口视图形参发 `->`）、bug-218（sync 内 spawn 异步 IO 死锁）——看 feature-24 是否已顺带修复。简报已写：`scripts/f24_b11_postg_bugs_brief.md`（待 11-FIX 后派 `f24-b6-scout`；报告 `scripts/f24_b11_postg_bugs_check.md`；已修的 bug 笔记由 Lead 更新 `[x]` + 修复记录）。
+4. 可选：GitHub feature-24 issue #78 的进度评论补到批 11（由主人决定）。
 
 ## 6. 关键文件索引（行号 2026-12-16/17）
 
@@ -168,6 +169,7 @@
 - 批 6 简报：`scripts/f24_b6_impl_brief.md`；批 6 worker notes：`scripts/f24_b6_worker_notes.md`；批 6 A/B 产物：`scripts/_tmp/b6_ab/`（旧 HEAD c0e7823 worktree 已清理）
 - 批 7 简报：`scripts/f24_b7_impl_brief.md`；批 7 worker notes：`scripts/f24_b7_worker_notes.md`；批 7 A/B 产物：`scripts/_tmp/b7_ab/`（旧 HEAD c5171d4 worktree 已清理）
 - 批 8 简报：`scripts/f24_b8_impl_brief.md`；批 8 worker notes：`scripts/f24_b8_worker_notes.md`；批 8 A/B 产物：`scripts/_tmp/b8_lead_ab/`（与 `b7_ab/new` 对比 23/23 一致）
+- 批 11 后续待办简报：`scripts/f24_b11_postg_bugs_brief.md`（CT_ROUND3 批 G 后 4 个 pending bug 复验）；bug 笔记：`issues/bugs/bug-215-*.md`、`bug-216-*.md`、`bug-217-*.md`、`bug-218-*.md`
 - 批 11 简报/记录：`scripts/f24_b11_impl_brief.md`、`scripts/f24_b11_worker_notes.md`、`scripts/f24_b11_probes.md`、`scripts/f24_b11_gap_audit.md`；探针源/产物：`scripts/_tmp/b11probes/`；产物基线：`scripts/_tmp/b11_lead_a/`；11-FIX 简报：`scripts/f24_b11_fix_p5_brief.md`；旧基线 worktree：`scripts/_tmp/b11_base`@`7334873`（build_old/aurac.exe，待清理）
 - 批 10-B 简报：`scripts/f24_b10b_impl_brief.md`；批 10-B worker notes：`scripts/f24_b10b_worker_notes.md`；批 10-B 产物：`scripts/_tmp/b10b_lead_ab/new/`（Lead 重跑，与 `b10a_lead_ab/new/` 23/23 一致）
 - 批 10-A 简报：`scripts/f24_b10a_impl_brief.md`；批 10-A worker notes：`scripts/f24_b10a_worker_notes.md`；批 10-A 产物：`scripts/_tmp/b10a_lead_ab/new/`（Lead 重跑，与 `b9_lead_ab/new/` 23/23 一致）
