@@ -3,7 +3,7 @@ type: bug_report
 module: src/CodeGen（适配器命名与 where 约束解析）
 sub_module: 别名限定接口名（`lib.Shape`）在 impl 场景下的两个边界：同名接口适配器撞名 + `where { T impl lib.Shape }` 未归一
 status:
-  - pending_fix
+  - fixed
 severity:
   - medium
 discover_date: 2026-12-15
@@ -20,7 +20,7 @@ tags:
   - pending
 ---
 
-# [ ] bug-215 —— 别名限定接口名的两个边界：同名接口适配器 C++ 名撞车 + `where { T impl lib.Shape }` 未归一
+# [x] bug-215 —— 别名限定接口名的两个边界：同名接口适配器 C++ 名撞车 + `where { T impl lib.Shape }` 未归一
 
 > **一句话摘要**：bug-209 让 `impl lib.Shape` 可解析并工作，但留下两个边界未处理（本批只登记，不动代码）：
 > ① 同一本地 record 同时 impl 两个**裸名相同、模块不同**的导入接口（`a.Shape` 与 `b.Shape`）
@@ -87,7 +87,7 @@ tags:
 - 探针对照：`scripts/_tmp/b25/e1y_alias.aura`（bug-209 正例，无 where）
 
 ---
-**当前状态**：`2026-12-20` 复验：**② 已修复**（feature-24 批 3.5 `432f588` 的 `where { T impl lib.Shape }` 限定名归一）；**① 适配器撞名仍未修**，保持 `pending_fix`（待排修/待裁）。
+**当前状态**：`2026-12-20` 已修（`fixed`）：**②** 随 feature-24 批 3.5 `432f588` 修复；**①** 于 `2a03482` 修复（见 §9）；均由 Lead 独立复跑验证。
 
 ## 8. 复验记录（2026-12-20，HEAD `12c1351`；`f24-b6-scout` 执行、Lead 独立重跑）
 
@@ -99,3 +99,15 @@ tags:
   - 探针 `scripts/_tmp/b11_postg/bug215_a/{a.aura,b.aura,main.aura}`（本地 `Box` 同时 `impl a.Shape` 与 `impl b.Shape`）：gen=0；build=1，只生成 1 个 `BoxShape`（`static a::Shape view` + `areaImpl`，无 `b::Shape` 适配器/`kindImpl`）；g++：`conversion from 'aura_mod_a::Shape' to non-scalar type 'aura_mod_b::Shape'`（`main.aura.cpp:55`）。Lead 独立复跑确认 build=1。
   - 根因（调研用）：`ModuleView::adapterCppName`（`src/Metadata/ModuleView.cpp:170-171`）适配器名 = `safeName(rec.name)+safeName(iface.name)`，不同模块同名接口都得到 `BoxShape`；`CgPipeline.cpp:469-472`（本地接口循环）与 `:506-522`（导入接口循环）的 `ifaceAdapterCache_` 键 `rec + ifaceBare` 把第二个 impl 去重。修法方向见 §3 ①（需评估产物零漂移影响）。
 - 证据：`scripts/f24_b11_postg_bugs_check.md`；探针 `scripts/_tmp/b11_postg/`；Lead 复跑 `scripts/_tmp/postg_lead/`。
+
+
+## 9. ① 修复记录（2026-12-20，`2a03482`，feature-24 后续）
+
+- **根因落点**：`ModuleView::adapterCppName` 适配器裸名仅 `rec+IfaceBare` → 不同模块同名接口撞名；`CgPipeline.cpp` 的 `ifaceAdapterCache_` 以裸名键去重（本地/导入两圈互相吞）；`ifaceMethodHasAdapterImpl` 对限定名（`b.Shape`）按裸名查导出表 miss；`TypeMap::mapType` 限定名实例基名被非别名 import 裸名归属抢走（`b::aura_mod_a::Shape`）。
+- **修法**：新增单一来源 `ModuleView::adapterDisambigSuffix(rec, iface)`（`ModuleView.cpp:185`）——仅当**同一 adapterOwner、同 record 的 impl 中存在裸名相同、接口身份不同的接口**时返回消歧段 `__<safeName(接口模块 nsName)>`（如 `__aura_mod_modA`）；无冲突恒返回空串 ⇒ 既有产物逐字节零漂移。`adapterCppName`（`:204`）追加该段；`CgModuleEnv` 增 `resolveAdapterKeys`（`:255`）/`adapterRef`（`:283`）/`adapterCacheKey`（`:298`，`{record,iface}` 身份四元组）/`adapterDisambigSuffix`（`:309`）；`implAdapterFullName`/`adapterNameFor` 追加同段；`CgPipeline.cpp:471/:510` 缓存键改用 `adapterCacheKey`。
+- **全部相关出口/调用点同源消费**：`genIfaceAdapter`/`genIfaceAdapterFromSemType`（`DeclGen`）、`genRecordToViewIIFE`（`UnionBoxing.cpp:194` fallback）、`ExprMethodCall`/`ExprClosureArgs`/`DeclFun`（走 `adapterRef`）、旧拼法点 `ExprCall.cpp:456/:680`（str Stringer/接口实参 fallback）、`ExprBinary.cpp:139`（Comparable）、`StmtControl.cpp:536`（for-in Iterator）。
+- **配套修复（实测暴露，同 `2a03482`）**：`DeclGen.cpp:642` `ifaceMethodHasAdapterImpl` 对带模块段的限定名（`.`/`::`，alias/modName/nsName 匹配对应 import）解析；`TypeMap.cpp:223` `mapType(NamedType)` 限定名基名不再被非别名 import 裸名归属抢走。
+- **测试（`2a03482`，+3，见 `test/codegen/test_codegen_cross_module_family.cpp`）**：`AliasedDualSameNameInterfaceAdaptersRun`（运行 `7,B7`）、`LocalAndAliasedSameNameInterfaceAdaptersRun`（`8,14`）、`NonAliasedAndAliasedSameNameInterfaceAdaptersRun`（`7,K7`）；既有断言 0 改动。
+- **验收（Lead 独立复跑 2026-12-20）**：三套 build no work；`aura_tests` **2320/2320/0**（+3）；used 6/6；`example/test.aura` md5 未变；example 23 产物与 `scripts/_tmp/b11fix_lead_ab/` **23/23 逐字节一致**；探针 `bug215_a`→`7,B7`（生成 `BoxShape__aura_mod_a`/`BoxShape__aura_mod_b` 两个适配器）、`bug215_where_alias`→`u=7,d=7`、`bug216/f210m.aura`→`mv=Pair(4)`。
+- **残留边界（未修，另立 bug-220）**：`emitIfaceAdapterRefTrait` trait 名与 `adapterRefNeededIfaces_` 仍按裸接口名 —— 同一 record 同时 impl `a.Shape`+`b.Shape` **且**同一 TU 有 `where { T impl a.Shape }` 与 `where { T impl b.Shape }` 两个泛型调用点时会出现 `ShapeAdapterRef<Rec*>` 特化重定义；见 `issues/bugs/bug-220-adapter-ref-trait-same-bare-interface-collision.md`。
+- 证据：`scripts/f24_b215_fix_notes.md`；探针 `scripts/_tmp/b215fix/` 与 `scripts/_tmp/b11_postg/bug215_a/`；Lead 复跑 `scripts/_tmp/b215fix_lead_p/`、`scripts/_tmp/b215fix_lead_ab/`。

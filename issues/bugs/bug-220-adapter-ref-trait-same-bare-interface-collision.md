@@ -1,0 +1,66 @@
+---
+type: bug_report
+module: src/CodeGen（`<Iface>AdapterRef` trait 命名与 `where` 泛型约束）
+sub_module: 同一 record 同时 impl 两个同名不同模块接口（`a.Shape`+`b.Shape`）且同一 TU 有两个对应 `where { T impl ... }` 泛型调用点时，`<Bare>AdapterRef<Rec*>` 特化重定义
+status:
+  - pending_fix
+severity:
+  - medium
+discover_date: 2026-12-20
+discovered_by: bug-215 ① 修复时 worker 实测登记的残留边界（`f24_b7_impl`）；Lead 复核记录
+related_issues:
+  - bug-215（① 适配器撞名已修；本条是其 trait 名残留边界）
+  - bug-209（限定接口名）
+tags:
+  - codegen
+  - interface
+  - where
+  - adapter-ref
+  - pending
+---
+
+# [ ] bug-220 —— 同名不同模块接口 + 同 TU 两个 `where` 泛型调用点：`ShapeAdapterRef<Rec*>` 特化重定义
+
+> **一句话摘要**：bug-215 ① 修好了 impl 适配器名消歧（`BoxShape__aura_mod_a` / `__aura_mod_b`），但 **`emitIfaceAdapterRefTrait` 的 trait 名与 `adapterRefNeededIfaces_` 仍按裸接口名** ⇒ 同一 record 同时 impl `a.Shape` 与 `b.Shape` **且**同一 TU 出现 `where { T impl a.Shape }` 与 `where { T impl b.Shape }` 两个泛型调用点时，会各自给同一 record 发同一特化 `ShapeAdapterRef<Rec*>` ⇒ g++ 特化重定义（或归并错接口的方法）。
+
+## 1. 现象 / 根因（登记时的手工推演；待修时补最小探针）
+
+- bug-215 ① 修复后（`2a03482`），`ModuleView::adapterDisambigSuffix` 只进 impl 适配器 C++ 名（`adapterCppName` / `adapterNameFor` / `implAdapterFullName` / `genRecordToViewIIFE` 等），**未改** `emitIfaceAdapterRefTrait` 产出的 `<IfaceBare>AdapterRef` 主模板/特化名（`src/CodeGen/DeclGen.cpp`），`adapterRefNeededIfaces_` 仍按裸接口名（`adapterRefIfaceBare`）去重。
+- 场景：
+  ```aura
+  // a.aura: pub interface Shape { area() -> int }
+  // b.aura: pub interface Shape { kind() -> string }
+  // main.aura: import "a.aura" as a; import "b.aura" as b
+  //   type Box = { v: int }
+  //   fun (self Box impl a.Shape) area() -> int { ... }
+  //   fun (self Box impl b.Shape) kind() -> string { ... }
+  //   fun f1(v: <T>) -> int where { T impl a.Shape } { return v.area() }
+  //   fun f2(v: <T>) -> string where { T impl b.Shape } { return v.kind() }
+  //   main: f1(box); f2(box)   // 同一 TU 两个 where 泛型调用点
+  ```
+  预期两个 trait 分别对应两个接口；现状两个调用点都需要 `ShapeAdapterRef<Box*>` 的 `areaImpl` / `kindImpl`，而 trait 名相同 ⇒ 重定义/方法缺失。
+- 当前探针（`scripts/_tmp/b11_postg/bug215_a`、`bug215_where_alias`）均不含此组合，故 bug-215 ① 的验收未见；属「where/trait 语义」层面遗留，bug-215 ① 修复时有意未触碰。
+
+## 2. 影响范围
+
+- 仅「同一 record 同时 impl 两个同名不同模块接口」**且**「同一 TU 有这两个接口的 `where` 泛型调用点」的组合（较窄）。
+- 普通 impl 适配器、单接口 `where`、本地接口 + 导入接口同名（若也同时有不带消歧的 trait）需在修时逐一回归。
+
+## 3. 修法方向（待调研 / 待裁）
+- trait 名与 `adapterRefNeededIfaces_` 键改用与适配器一致的接口身份：例如 `<Rec/IfaceBare>AdapterRef` 以外的、含接口模块身份的名字（或沿用 `adapterDisambigSuffix` 的 `__<mod>` 段），并同步 `emitIfaceAdapterRefTrait`、`adapterRefIfaceBare` / `ifaceAdapterRefNeeded`、`where` 调用点的 trait 引用拼名、`Sema` 侧 `where` 约束的接口身份（已有 SymbolKey 化）。
+- 必须保住零漂移：无同名冲突时 trait 名/产物逐字节不变（`ShapeAdapterRef` 既有形态；`bug215_where_alias` 断言 `ShapeAdapterRef`/`ShapeAdapterRef<T>::areaImpl`）。
+- 代价：中；需补最小探针（见 §4）与 `where` 泛型既有测试回归。
+
+## 4. 回归验证清单（待修时补）
+- [ ] 最小探针（上述 `a.Shape`+`b.Shape` + 两个 `where` 调用点）编译链接通过、运行结果正确（两个接口方法各走各的 adapterRef）
+- [ ] `scripts/_tmp/b11_postg/bug215_where_alias/main.aura` → `u=7,d=7`（trait 名保持 `ShapeAdapterRef`）
+- [ ] `scripts/_tmp/b11_postg/bug215_a/main.aura` → `7,B7`（impl 适配器消歧不回归）
+- [ ] `SemaWhere*` / `CodeGen` AdapterRef 既有测试全绿；全量 `aura_tests` + used（Lead 跑）
+
+## 5. 附加资源
+- bug-215 ① 修复记录：`issues/bugs/bug-215-aliased-iface-qualified-name-edges.md` §9；`scripts/f24_b215_fix_notes.md` §6 残留第 2 条
+- 相关代码：`src/CodeGen/DeclGen.cpp`（`emitIfaceAdapterRefTrait`、`ifaceMethodHasAdapterImpl`）、`CgDeclEmitter::adapterRefIfaceBare`/`adapterRefNeededIfaces_`、`src/CodeGen/ExprMethodCall.cpp` / `DeclFun.cpp` 的 `AdapterRef` 使用点、`src/Metadata/ModuleView.cpp` `adapterDisambigSuffix`
+- 探针目录：`scripts/_tmp/b11_postg/`（现有）、待补 `bug220/`
+
+---
+**当前状态**：`2026-12-20` 登记（pending_fix；bug-215 ① 修复时登记的残留边界；Lead 记录，待排修/待裁）
