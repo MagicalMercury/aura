@@ -3,7 +3,7 @@ type: bug_report
 module: src/CodeGen（`<Iface>AdapterRef` trait 命名与 `where` 泛型约束）
 sub_module: 同一 record 同时 impl 两个同名不同模块接口（`a.Shape`+`b.Shape`）且同一 TU 有两个对应 `where { T impl ... }` 泛型调用点时，`<Bare>AdapterRef<Rec*>` 特化重定义
 status:
-  - pending_fix
+  - fixed
 severity:
   - medium
 discover_date: 2026-12-20
@@ -16,10 +16,10 @@ tags:
   - interface
   - where
   - adapter-ref
-  - pending
+  - fixed
 ---
 
-# [ ] bug-220 —— 同名不同模块接口 + 同 TU 两个 `where` 泛型调用点：`ShapeAdapterRef<Rec*>` 特化重定义
+# [x] bug-220 —— 同名不同模块接口 + 同 TU 两个 `where` 泛型调用点：`ShapeAdapterRef<Rec*>` 特化重定义
 
 > **一句话摘要**：bug-215 ① 修好了 impl 适配器名消歧（`BoxShape__aura_mod_a` / `__aura_mod_b`），但 **`emitIfaceAdapterRefTrait` 的 trait 名与 `adapterRefNeededIfaces_` 仍按裸接口名** ⇒ 同一 record 同时 impl `a.Shape` 与 `b.Shape` **且**同一 TU 出现 `where { T impl a.Shape }` 与 `where { T impl b.Shape }` 两个泛型调用点时，会各自给同一 record 发同一特化 `ShapeAdapterRef<Rec*>` ⇒ g++ 特化重定义（或归并错接口的方法）。
 
@@ -63,7 +63,7 @@ tags:
 - 探针目录：`scripts/_tmp/b11_postg/`（现有）、待补 `bug220/`
 
 ---
-**当前状态**：`2026-12-20` 登记（pending_fix；Lead 已复现并补充调研，已派 `f24-b7-impl` 与 bug-219 一起修）
+**当前状态**：`2026-12-20` 已修（fixed；提交 `5ed4569`，见 §7 修复记录）
 
 ## 6. 2026-12-20 Lead 复现与调研补充（HEAD `a1e10d4`；探针 `scripts/_tmp/lead_b219_220/b220/`）
 
@@ -71,3 +71,19 @@ tags:
 - 实测 **`main_one.aura`**（只有 `f1 @ where a.Shape`，但 `Box` 也 impl `b.Shape`）：**同样 build=1** —— 两接口都通过裸名 gate 被发射同名特化。⇒ 触发条件比本文 §1 更宽：**只要一个 `where` 引用 + 同一 record 还有另一同名接口 impl** 就复现，不要求两个 where 调用点。
 - 根因确认：`adapterRefNeededIfaces_`/`adapterRefIfaceEmitted_` 裸名键（`CgState.h:200-211`）；`collectAdapterRefNeeded`（`DeclGen.cpp:702-715`）写 `adapterRefIfaceBare(b.name)`；`emitIfaceAdapterRefTrait`（`DeclGen.cpp:600-637`）gate/主模板/特化/trait 名全按裸名；`ExprMethodCall.cpp:1200-1245` 的 `adapterRefIfaceEmitted_.contains(bare)` 与 `ifaceMethodHasAdapterImpl(bare, e.method)` 按裸名（绕过 bug-215① 的模块段匹配；`b.Shape.kind()` 会因首 import `a.Shape` 无 `kind` 而 miss）。
 - 修法见 `scripts/f24_b219_b220_investigation.md` / 修复简报 `scripts/f24_b219_b220_fix_brief.md`。
+
+## 7. 修复记录（2026-12-20，提交 `5ed4569`，f24-b7-impl 实施 + Lead 独立复验）
+
+**修法**
+- 接口身份：`ModuleView::ifaceDisambigSegment`（`ModuleView.cpp:202-206`，与 impl 适配器 `adapterDisambigSuffix` 的 `__<mod>` 段同源）；`CgModuleEnv::resolveIfaceKey` / `ifaceIdentityKey`（`id:<modulePath>\x1f<name>`，内置回退 `builtin:interfaces`，失败回退 `sp:<拼写>`）/ `ifaceTraitSegment`（`CgModuleEnv.cpp:255-300`）。
+- `CgState.h`：`adapterRefNeededIfaces_` 改 `map<身份键, 裸接口名>`；`adapterRefIfaceEmitted_` 键 = 身份键。
+- `DeclGen.cpp`：`collectAdapterRefNeeded` 按身份入库；`adapterRefTraitName` 为 trait 命名单一来源（本 TU needed 中同裸名身份 ≥2 → `bare + "AdapterRef" + ifaceDisambigSegment`，无冲突恒旧名 `ShapeAdapterRef`）；`emitIfaceAdapterRefTrait` 的 gate/主模板/emitted 按身份（主模板每身份一次，特化按 (record, 身份)）。
+- `ExprMethodCall.cpp`：where 调用点按身份查 emitted、`ifaceMethodHasAdapterImpl` 传完整 bound 拼写（bug-215 ① 模块段匹配生效）、trait 名走 helper。
+
+**新增测试**（`test/codegen/test_codegen_cross_module_family.cpp`，既有断言 0 改动，全部 compile+run）：
+`AliasedDualSameNameInterfaceWhereTraitsRun`（7,B7）、`LocalAndAliasedSameNameInterfaceWhereTraitsRun`（8,14）、`NonAliasedAndAliasedSameNameInterfaceWhereTraitsRun`（7,K7）、`SingleWhereWithOtherSameNameImplNoExtraTraitRun`（7，无多余 trait / 无 `ShapeAdapterRef__`）。
+
+**Lead 独立复验**
+- `aura_tests.exe`：**2337 tests, 2337 passed, 0 failed**（EXIT=0）；三套构建成功（no work）。
+- `f15_used_regression.ps1` ok=6 bad=0；`example/test.aura` md5 `5f1760a5a360f4139d176434775abddd` 未变；example 全量 23 产物 A/B **23/23 diff=0**（`scripts/_tmp/f24_b219_b220_lead_ab2/`）。
+- 探针（`scripts/_tmp/lead_verify_b219_220/`）：`main_both`→`7,B7`；`main_one`→`7`（无 b.Shape trait）；回归 `bug215_a`→`7,B7`、`bug215_where_alias`→`u=7,d=7`。
