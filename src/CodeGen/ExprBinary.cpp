@@ -1,6 +1,10 @@
 #include <algorithm>
 
-#include "CodeGen.h"
+#include "CgExprEmitter.h"
+#include "CgTypeSystem.h"
+#include "CgNameScopes.h"
+#include "CgDeclEmitter.h"
+#include "CgStmtEmitter.h"
 #include "../Sema/BuiltinRegistry.h"
 #include "../Sema/SemType.h"
 #include <sstream>
@@ -25,7 +29,7 @@ int stringChainLen(const BinaryExpr& e) {
 // 原为 genBinaryExpr `+` 分支的局部 lambda（行为逐字等价）；提为成员供
 // genMethodCall 的泛型 cmp/to_string 分发共用。
 // ============================================================
-bool CodeGenerator::isUnboundGenericInScope(const SemType* type, FunctionGenContext& c) const {
+bool CgExprEmitter::isUnboundGenericInScope(const SemType* type, FunctionGenContext& c) const {
     if (!type) return false;
     auto* g = dynamic_cast<const GenericSemType*>(type);
     if (!g || !g->resolvedName.empty()) return false;
@@ -36,7 +40,7 @@ bool CodeGenerator::isUnboundGenericInScope(const SemType* type, FunctionGenCont
 // 链式 + 收集 → concat_multi 脱糖
 // ============================================================
 
-std::vector<std::string> CodeGenerator::collectStringChain(const BinaryExpr& e,
+std::vector<std::string> CgExprEmitter::collectStringChain(const BinaryExpr& e,
                                                            const bool isCoroutine, FunctionGenContext& c) {
     std::vector<std::string> parts;
 
@@ -60,7 +64,7 @@ std::vector<std::string> CodeGenerator::collectStringChain(const BinaryExpr& e,
     return parts;
 }
 
-bool CodeGenerator::isStringExprInChain(const std::string& s) const {
+bool CgExprEmitter::isStringExprInChain(const std::string& s) const {
     if (s.find("aura_rt::make_string") != std::string::npos
         || s.find("aura_rt::intern_string") != std::string::npos
         || s.find("->to_string") != std::string::npos
@@ -83,13 +87,13 @@ bool CodeGenerator::isStringExprInChain(const std::string& s) const {
 // 二元 / 一元
 // ============================================================
 
-std::string CodeGenerator::genBinaryExpr(const BinaryExpr& e, bool isCoroutine,
+std::string CgExprEmitter::genBinaryExpr(const BinaryExpr& e, bool isCoroutine,
                                          FunctionGenContext& c) {
     // bug-121 双保险：`===` 是编译期专用运算符（主闸门在 Sema::inferBinaryExpr）。
     // 若 Sema 报错后调用方仍继续生成，这里报同义诊断并返回安全占位，
     // **绝不生成 `a === b`**（C++ 无该运算符）。
     if (e.op == "===") {
-        error(e, "'===' is compile-time only");
+        C.error(e, "'===' is compile-time only");
         return "false";
     }
 
@@ -100,10 +104,10 @@ std::string CodeGenerator::genBinaryExpr(const BinaryExpr& e, bool isCoroutine,
     std::string savedElem = c.ret.elem;
     if (e.op == "==" || e.op == "!=") {
         std::string injectElem;
-        if (isNoneCallExpr(*e.left) && e.right->inferredType)
-            injectElem = optionalElemCppName(e.right->inferredType, c);
-        else if (isNoneCallExpr(*e.right) && e.left->inferredType)
-            injectElem = optionalElemCppName(e.left->inferredType, c);
+        if (CgStmtEmitter::isNoneCallExpr(*e.left) && e.right->inferredType)
+            injectElem = C.typeSys->optionalElemCppName(e.right->inferredType, c);
+        else if (CgStmtEmitter::isNoneCallExpr(*e.right) && e.left->inferredType)
+            injectElem = C.typeSys->optionalElemCppName(e.left->inferredType, c);
         if (!injectElem.empty()) c.ret.elem = injectElem;
     }
     std::string left  = genExpr(*e.left, isCoroutine, c);
@@ -121,8 +125,8 @@ std::string CodeGenerator::genBinaryExpr(const BinaryExpr& e, bool isCoroutine,
         if (lt && rt && !lt->canonicalName.empty()
             && lt->canonicalName == rt->canonicalName) {
             // feature-24 批 5（A5）：record 实现 Comparable 的判据 + 适配器名统一走
-            //   `env_.adapterRef`（adapterOwner 唯一模块 + ModuleView::adapterCppName）。
-            const auto aref = env_.adapterRef(lt->canonicalName, "Comparable", "",
+            //   `C.env->adapterRef`（adapterOwner 唯一模块 + ModuleView::adapterCppName）。
+            const auto aref = C.env->adapterRef(lt->canonicalName, "Comparable", "",
                                               /*wantImpl=*/false);
             if (aref.hasOwner && !aref.cppName.empty()) {
                 static const std::map<std::string, std::string> kOpToMethod = {
@@ -130,7 +134,7 @@ std::string CodeGenerator::genBinaryExpr(const BinaryExpr& e, bool isCoroutine,
                     {"==", "equal"}, {"!=", "ne"},
                 };
                 // 名字口径与既有产物一致：`safeName(canonicalName) + "Comparable"`。
-                std::string adapter = safeName(lt->canonicalName) + "Comparable";
+                std::string adapter = meta::AuraNames::safeName(lt->canonicalName) + "Comparable";
                 const std::string& method = kOpToMethod.at(e.op);
                 std::vector<std::pair<std::string, const SemType*>> cmpArgs;
                 cmpArgs.emplace_back(left, e.left->inferredType);
@@ -311,7 +315,7 @@ std::string CodeGenerator::genBinaryExpr(const BinaryExpr& e, bool isCoroutine,
     return "(" + left + " " + op + " " + right + ")";
 }
 
-std::string CodeGenerator::genUnaryExpr(const UnaryExpr& e, bool isCoroutine, FunctionGenContext& c) {
+std::string CgExprEmitter::genUnaryExpr(const UnaryExpr& e, bool isCoroutine, FunctionGenContext& c) {
     const std::string operand = genExpr(*e.operand, isCoroutine, c);
     if (e.op == "not") return "!(" + operand + ")";
     return "(" + e.op + operand + ")";

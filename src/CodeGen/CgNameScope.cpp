@@ -25,11 +25,16 @@
 //      那些不过声明点，解析时自然回落到 `safeName`。
 // ============================================================
 
-#include "CodeGen.h"
+#include "CgNameScopes.h"
+#include "CgGuards.h"
+#include "CgTypeSystem.h"
+#include "CgDeclEmitter.h"
+#include "CgStmtEmitter.h"
+#include "CgExprEmitter.h"
 
 namespace Aura {
 
-void CodeGenerator::pushCgNameScope() {
+void CgNameScopes::pushCgNameScope() {
     // ⚠️ 首次 push 前必须**先垫上全局层 L0**：否则本次 emplace 出来的层在栈里是唯一
     //   一层（size==1），`popCgNameScope` 的栈底守卫（size>1 才弹）会把它当成 L0 永不
     //   弹出 ⇒ 该函数的形参名泄漏到全局层，后续同名 `let` 被误判冲突而改名。
@@ -38,21 +43,21 @@ void CodeGenerator::pushCgNameScope() {
     cgPushNameScope(C);
 }
 
-void CodeGenerator::popCgNameScope() {
+void CgNameScopes::popCgNameScope() {
     // 栈底（全局层）永不出栈，见设计铁律 2。
     cgPopNameScope(C);
 }
 
-void CodeGenerator::registerCgName(const std::string& auraName) {
+void CgNameScopes::registerCgName(const std::string& auraName) {
     if (C.names.cgNameScopes_.empty()) C.names.cgNameScopes_.emplace_back();
     // 形参 / for 迭代变量 / 接收者：占据当前层但**保留原名**。
     //   它们在自己那层必然是首次出现，C++ 名 == safeName。
-    C.names.cgNameScopes_.back()[auraName] = safeName(auraName);
+    C.names.cgNameScopes_.back()[auraName] = meta::AuraNames::safeName(auraName);
 }
 
-std::string CodeGenerator::declareCgName(const std::string& auraName) {
+std::string CgNameScopes::declareCgName(const std::string& auraName) {
     if (C.names.cgNameScopes_.empty()) C.names.cgNameScopes_.emplace_back();
-    const std::string base = safeName(auraName);
+    const std::string base = meta::AuraNames::safeName(auraName);
 
     // 从内向外查同名。当前层也查：Sema 已禁止同层重复声明（bug-182），
     //   真出现说明诊断缺失 ⇒ 按冲突处理（防御性，宁可生成 x_1 也不要坏 C++）。
@@ -83,13 +88,13 @@ std::string CodeGenerator::declareCgName(const std::string& auraName) {
     return cppName;
 }
 
-std::string CodeGenerator::resolveCgName(const std::string& auraName) const {
+std::string CgNameScopes::resolveCgName(const std::string& auraName) const {
     // 从当前层向外：与 C++ 的遮蔽规则一致（最近一次声明生效）。
     for (auto it = C.names.cgNameScopes_.rbegin(); it != C.names.cgNameScopes_.rend(); ++it) {
         auto f = it->find(auraName);
         if (f != it->end()) return f->second;
     }
-    return safeName(auraName);   // 全局名 / 内置名 / 未经声明点：回落原名
+    return meta::AuraNames::safeName(auraName);   // 全局名 / 内置名 / 未经声明点：回落原名
 }
 
 } // namespace Aura

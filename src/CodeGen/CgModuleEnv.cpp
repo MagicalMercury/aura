@@ -1,5 +1,7 @@
 #include "CgModuleEnv.h"
 #include "CodeGen.h"
+#include "CgTypeSystem.h"
+#include "CgDeclEmitter.h"
 #include "../AST/Stmt.h"
 #include "../AST/Type.h"
 #include "../Sema/BuiltinRegistry.h"
@@ -118,7 +120,7 @@ std::vector<std::string> CgModuleEnv::paramCppTypesOf(const CallableFact& sig) c
     std::vector<std::string> out;
     out.reserve(sig.params.size());
     for (const auto& p : sig.params)
-        out.push_back(p.typeAst && cg_ ? cg_->mapType(*p.typeAst) : std::string());
+        out.push_back(p.typeAst && C_ ? C_->typeSys->mapType(*p.typeAst) : std::string());
     return out;
 }
 
@@ -149,7 +151,7 @@ std::vector<std::string> CgModuleEnv::methodParamCppTypes(const std::string& rec
             std::vector<std::string> ptys;
             ptys.reserve(m.params.size());
             for (const auto& p : m.params)
-                ptys.push_back(p.type && cg_ ? cg_->mapType(*p.type) : std::string());
+                ptys.push_back(p.type && C_ ? C_->typeSys->mapType(*p.type) : std::string());
             return ptys;
         }
     }
@@ -174,7 +176,7 @@ CgModuleEnv::ifaceParamsOf(const CallableFact& sig) const {
         bool builtinIface = false;
         for (const auto& ai : BuiltinRegistry::get().auraiInterfaces())
             if (ai && ai->name == nt->name) { builtinIface = true; break; }
-        if ((cg_ && cg_->C.types.interfaceNames_.contains(nt->name)) || builtinIface)
+        if ((C_ && C_->types.interfaceNames_.contains(nt->name)) || builtinIface)
             out.emplace_back(i, nt->name);
     }
     return out;
@@ -207,7 +209,7 @@ CgModuleEnv::methodIfaceParams(const std::string& recvSpelling,
                 bool builtinIface = false;
                 for (const auto& ai2 : BuiltinRegistry::get().auraiInterfaces())
                     if (ai2 && ai2->name == nt->name) { builtinIface = true; break; }
-                if ((cg_ && cg_->C.types.interfaceNames_.contains(nt->name)) || builtinIface)
+                if ((C_ && C_->types.interfaceNames_.contains(nt->name)) || builtinIface)
                     out.emplace_back(i, nt->name);
             }
             return out;
@@ -301,7 +303,7 @@ std::vector<std::string> CgModuleEnv::implTypeArgsOf(const std::string& recSpell
     for (const ImplFact& im : owner->impls) {
         if (!(im.record == *recKey) || !(im.iface == *ifaceKey) || !im.implDecl) continue;
         for (auto& ta : im.implDecl->implTypeArgs)
-            out.push_back(ta && cg_ ? cg_->mapType(*ta) : "???");
+            out.push_back(ta && C_ ? C_->typeSys->mapType(*ta) : "???");
         return out;
     }
     return out;
@@ -313,19 +315,19 @@ std::vector<std::string> CgModuleEnv::implTypeArgsOf(const std::string& recSpell
 // ============================================================
 
 std::string CgModuleEnv::bareSymbolNs(const std::string& name) const {
-    if (name.empty() || !cg_) return {};
+    if (name.empty() || !C_) return {};
     // ① 本模块优先（声明级符号名；与旧实现同序）
-    if (cg_->C.mod.declaredFunNames_.contains(name)) return {};
-    if (cg_->C.types.registeredTypes_.contains(name)) return {};
-    if (cg_->C.types.interfaceNames_.contains(name)) return {};
-    if (cg_->C.mod.importNsNames_.contains(name)) return {};
+    if (C_->mod.declaredFunNames_.contains(name)) return {};
+    if (C_->types.registeredTypes_.contains(name)) return {};
+    if (C_->types.interfaceNames_.contains(name)) return {};
+    if (C_->mod.importNsNames_.contains(name)) return {};
     // 本模块 let 绑定的可调用值（闭包 / 方法值 / 协程闭包）——可能是具名调用，不能加导入前缀
-    if (cg_->C.syms.closureTaskVars_.contains(name) || cg_->C.syms.callableObjVars_.contains(name)
-        || cg_->C.syms.uClosureVars_.contains(name) || cg_->C.syms.gcULetVarNames_.contains(name)
-        || cg_->C.syms.coroClosureNames_.contains(name))
+    if (C_->syms.closureTaskVars_.contains(name) || C_->syms.callableObjVars_.contains(name)
+        || C_->syms.uClosureVars_.contains(name) || C_->syms.gcULetVarNames_.contains(name)
+        || C_->syms.coroClosureNames_.contains(name))
         return {};
     // ③ 非别名 import：命中即归属其命名空间（取第一个匹配，与旧实现同序）
-    for (const auto& imp : cg_->C.mod.imports_) {
+    for (const auto& imp : C_->mod.imports_) {
         if (imp.isBuiltin || !imp.alias.empty()) continue;
         if (exportedFuncFromPath(imp.path, name)) return imp.nsName;
         if (hasExportedCtorFromPath(imp.path, name)) return imp.nsName;
@@ -335,10 +337,10 @@ std::string CgModuleEnv::bareSymbolNs(const std::string& name) const {
 }
 
 std::string CgModuleEnv::bareCtorNs(const std::string& name) const {
-    if (name.empty() || !cg_) return {};
-    if (cg_->C.types.registeredTypes_.contains(name)) return {};   // 本模块 record 的构造优先
-    if (cg_->C.mod.declaredFunNames_.contains(name)) return {};  // 本模块函数名同形（防御）
-    for (const auto& imp : cg_->C.mod.imports_) {
+    if (name.empty() || !C_) return {};
+    if (C_->types.registeredTypes_.contains(name)) return {};   // 本模块 record 的构造优先
+    if (C_->mod.declaredFunNames_.contains(name)) return {};  // 本模块函数名同形（防御）
+    for (const auto& imp : C_->mod.imports_) {
         if (imp.isBuiltin || !imp.alias.empty()) continue;
         if (hasExportedCtorFromPath(imp.path, name)) return imp.nsName;
     }
@@ -346,10 +348,10 @@ std::string CgModuleEnv::bareCtorNs(const std::string& name) const {
 }
 
 std::string CgModuleEnv::bareTypeCppName(const std::string& name) const {
-    if (name.empty() || !cg_) return {};
-    if (cg_->C.types.registeredTypes_.contains(name)) return {};   // 本模块类型优先
-    if (cg_->C.types.interfaceNames_.contains(name)) return {};
-    for (const auto& imp : cg_->C.mod.imports_) {
+    if (name.empty() || !C_) return {};
+    if (C_->types.registeredTypes_.contains(name)) return {};   // 本模块类型优先
+    if (C_->types.interfaceNames_.contains(name)) return {};
+    for (const auto& imp : C_->mod.imports_) {
         if (imp.isBuiltin || !imp.alias.empty()) continue;
         const TypeFact* tf = exportedTypeFromPath(imp.path, name);
         if (!tf) continue;
@@ -363,7 +365,7 @@ std::string CgModuleEnv::bareTypeCppName(const std::string& name) const {
 }
 
 std::string CgModuleEnv::recordNsOf(const std::string& recName) const {
-    if (recName.empty() || !cg_) return {};
+    if (recName.empty() || !C_) return {};
     std::string alias, bare = recName;
     if (const auto pos = recName.find("::"); pos != std::string::npos) {
         alias = recName.substr(0, pos);
@@ -372,8 +374,8 @@ std::string CgModuleEnv::recordNsOf(const std::string& recName) const {
     // 泛型实例名（`Box<int32_t>`）在导出表里以基名登记
     std::string base = bare;
     if (const auto lt = base.find('<'); lt != std::string::npos) base = base.substr(0, lt);
-    if (cg_->C.types.registeredTypes_.contains(base) || cg_->C.types.registeredTypes_.contains(bare)) return {};
-    for (const auto& imp : cg_->C.mod.imports_) {
+    if (C_->types.registeredTypes_.contains(base) || C_->types.registeredTypes_.contains(bare)) return {};
+    for (const auto& imp : C_->mod.imports_) {
         if (imp.isBuiltin) continue;
         if (imp.alias != alias) continue;
         const TypeFact* tf = exportedTypeFromPath(imp.path, base);
@@ -395,7 +397,7 @@ std::string CgModuleEnv::recordClassName(const std::string& canonicalName) const
 }
 
 std::string CgModuleEnv::enumNsOf(const std::string& enumName) const {
-    if (enumName.empty() || !cg_) return {};
+    if (enumName.empty() || !C_) return {};
     std::string alias, bare = enumName;
     if (const auto pos = enumName.find("::"); pos != std::string::npos) {
         alias = enumName.substr(0, pos);
@@ -403,8 +405,8 @@ std::string CgModuleEnv::enumNsOf(const std::string& enumName) const {
     }
     std::string base = bare;
     if (const auto lt = base.find('<'); lt != std::string::npos) base = base.substr(0, lt);
-    if (cg_->C.types.registeredTypes_.contains(base) || cg_->C.types.registeredTypes_.contains(bare)) return {};
-    for (const auto& imp : cg_->C.mod.imports_) {
+    if (C_->types.registeredTypes_.contains(base) || C_->types.registeredTypes_.contains(bare)) return {};
+    for (const auto& imp : C_->mod.imports_) {
         if (imp.isBuiltin) continue;
         if (imp.alias != alias) continue;
         const TypeFact* tf = exportedTypeFromPath(imp.path, base);
@@ -503,14 +505,14 @@ bool CgModuleEnv::localRecordHasImpl(const std::string& recvSpelling) const {
 }
 
 bool CgModuleEnv::adapterImplDeclaredFor(const std::string& recvDotMethodKey) const {
-    if (!view_ || !cg_) return false;
+    if (!view_ || !C_) return false;
     const ModuleSummary& self = view_->self();
     const std::string& selfPath = self.id.path;
     for (const auto& im : self.impls) {
         if (!im.implDecl || im.ownerPath != selfPath) continue;
         const MethodDecl& md = *im.implDecl;
         if ((md.receiverType + "." + md.name) != recvDotMethodKey) continue;
-        if (cg_->ifaceMethodHasAdapterImpl(md.implInterface, md.name)) return true;
+        if (C_->decls->ifaceMethodHasAdapterImpl(md.implInterface, md.name)) return true;
     }
     return false;
 }
@@ -596,7 +598,7 @@ std::vector<CgModuleEnv::ImplEntry> CgModuleEnv::implEntries() const {
         if (md.implInterface.empty() || !md.receiverTypeArgs.empty()) continue;
         std::vector<std::string> argCpp;
         for (auto& ta : md.implTypeArgs)
-            argCpp.push_back(ta && cg_ ? cg_->mapType(*ta) : "???");
+            argCpp.push_back(ta && C_ ? C_->typeSys->mapType(*ta) : "???");
         put(md.receiverType, md.implInterface, std::move(argCpp));
     }
     // 导入收集（view.imports() 顺序；summary ImplFact）
@@ -612,7 +614,7 @@ std::vector<CgModuleEnv::ImplEntry> CgModuleEnv::implEntries() const {
             if (ifaceSpelling.empty()) continue;
             std::vector<std::string> argCpp;
             for (auto& ta : im.implDecl->implTypeArgs)
-                argCpp.push_back(ta && cg_ ? cg_->mapType(*ta) : "???");
+                argCpp.push_back(ta && C_ ? C_->typeSys->mapType(*ta) : "???");
             const std::vector<std::string> recSpellings = implRecordSpellings(*dm, im.record);
             for (const std::string& rs : recSpellings)
                 put(prefix + rs, ifaceSpelling, argCpp);
@@ -637,16 +639,16 @@ bool CgModuleEnv::implEntryExists(const std::string& recordKey,
 // 初始化（feature-24 批 6：旧表 1–18 删除后只剩视角绑定 + 生成期 C.mod.declaredFunNames_）
 // ============================================================
 
-void CgModuleEnv::initFromSummary(const ModuleView& view, CodeGenerator& cg) {
+void CgModuleEnv::initFromSummary(const ModuleView& view, CgContext& c) {
     view_ = &view;
-    cg_ = &cg;
-    xmod_ = cg.xmod_;
+    C_ = &c;
+    xmod_ = c.mod.xmod_;
 
     // 生成期状态 C.mod.declaredFunNames_（保留项；由 self.funcs 派生，main → aura_main）
-    cg.C.mod.declaredFunNames_.clear();
+    c.mod.declaredFunNames_.clear();
     for (const auto& [name, f] : view.self().funcs) {
         (void)f;
-        cg.C.mod.declaredFunNames_.insert(name == "main" ? "aura_main" : name);
+        c.mod.declaredFunNames_.insert(name == "main" ? "aura_main" : name);
     }
 }
 

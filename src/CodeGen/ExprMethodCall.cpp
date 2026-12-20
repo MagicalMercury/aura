@@ -1,4 +1,8 @@
-#include "CodeGen.h"
+#include "CgExprEmitter.h"
+#include "CgTypeSystem.h"
+#include "CgNameScopes.h"
+#include "CgDeclEmitter.h"
+#include "CgStmtEmitter.h"
 #include "../Sema/BuiltinRegistry.h"
 #include "../Sema/SemType.h"
 #include <cctype>
@@ -58,7 +62,7 @@ static std::string replaceBareToken(std::string s, const std::string& token,
 // inferredType 已推得（非 sync.Channel 具体类型）直接返回 false，不再查 C.syms.gcRootTypes_，
 // 根除嵌套 spawn + 混 channel 类型 + 同名三层反向误判（协程 channel 同名参数被误判 sync →
 // send 裸调用丢弃 recv_awaiter 静默不发送）。
-bool CodeGenerator::isSyncChannelType(const SemType* inferredType,
+bool CgExprEmitter::isSyncChannelType(const SemType* inferredType,
                                       const std::string& varName) const {
     if (inferredType) {
         if (auto* g = dynamic_cast<const GenericSemType*>(inferredType))
@@ -77,7 +81,7 @@ bool CodeGenerator::isSyncChannelType(const SemType* inferredType,
 //   MemberAccessExpr，其 inferredType 就是 enum 类型，由 Sema §4.4-④ 改动 8 的
 //   `return sym->type->clone();` 给出）⇒ 同一分支覆盖。
 //   尚未推断出的裸类型名（如 `Color.METHOD(...)` 形态）不属本 plan 语法 ⇒ 返回 nullptr。
-const EnumSemType* CodeGenerator::enumReceiverOf(const MethodCallExpr& e) const {
+const EnumSemType* CgExprEmitter::enumReceiverOf(const MethodCallExpr& e) const {
     if (!e.object) return nullptr;
     if (auto* en = dynamic_cast<const EnumSemType*>(e.object->inferredType))
         return en;
@@ -103,7 +107,7 @@ const EnumSemType* CodeGenerator::enumReceiverOf(const MethodCallExpr& e) const 
 // ⚠️ feature-21 P8 阶段 3：提升为 `CodeGenerator::isValueSemType`（声明见 CodeGen.h）——
 //   StmtControl 的 for-in 元素登记与 1008 行的「接收者是否需要根」共用**同一判据**。
 // ============================================================
-bool CodeGenerator::isValueSemType(const SemType* t) {
+bool CgExprEmitter::isValueSemType(const SemType* t) {
     if (!t) return false;
     if (dynamic_cast<const AnySemType*>(t)) return true;
     if (dynamic_cast<const EnumSemType*>(t)) return true;
@@ -117,7 +121,7 @@ bool CodeGenerator::isValueSemType(const SemType* t) {
     return false;
 }
 
-std::string CodeGenerator::genMethodCall(const MethodCallExpr& e, bool isCoroutine,
+std::string CgExprEmitter::genMethodCall(const MethodCallExpr& e, bool isCoroutine,
                                          FunctionGenContext& c) {
 
     // 🔴 硬约束 (c)（A-1 撤销后两形态统一）：enum 接收者恒为【值语义】⇒ 成员访问运算符必须 `.`。
@@ -289,7 +293,7 @@ std::string CodeGenerator::genMethodCall(const MethodCallExpr& e, bool isCorouti
                 if (isOwnParam && !gt->resolvedName.empty()) isOwnParam = false;
                 if (isOwnParam && gt->resolvedName.empty()) uCpp = tCpp;
             } else if (fst->returnType) {
-                uCpp = mapSemType(*fst->returnType);
+                uCpp = C.typeSys->mapSemType(*fst->returnType);
                 for (const auto& tp : c.tParams)
                     if (uCpp == tp) { uCpp.clear(); break; }
             }
@@ -311,10 +315,10 @@ std::string CodeGenerator::genMethodCall(const MethodCallExpr& e, bool isCorouti
                 retIsOptional = dynamic_cast<const OptionalSemType*>(rt)
                     || (dynamic_cast<const GenericSemType*>(rt)
                         && dynamic_cast<const GenericSemType*>(rt)->name == "Optional");
-                if (retIsOptional) elem = optionalElemCppName(rt, c);
+                if (retIsOptional) elem = C.typeSys->optionalElemCppName(rt, c);
             }
             if (retIsOptional && elem.empty()) {
-                error(e, "cannot infer element type of closure return for 'Iterator.from'; "
+                C.error(e, "cannot infer element type of closure return for 'Iterator.from'; "
                          "annotate the return type (e.g. fun () -> Optional<string>)");
                 elem = "int32_t";  // 占位；driver 检测到 codegen 错误后不会调用 g++
             } else if (elem.empty()) {
@@ -373,7 +377,7 @@ std::string CodeGenerator::genMethodCall(const MethodCallExpr& e, bool isCorouti
             std::string recKey = rs->canonicalName;
             if (size_t lt = recKey.find('<'); lt != std::string::npos) recKey = recKey.substr(0, lt);
             // feature-24 批 5：方法存在性查 ModuleView（本地/导入统一；不再只查本地 recordMethods_）。
-            if (bool isRealMethod = env_.method(recKey, e.method) != nullptr; !isRealMethod) {
+            if (bool isRealMethod = C.env->method(recKey, e.method) != nullptr; !isRealMethod) {
                 for (const auto& [name, type] : rs->fields) {
                     if (name == e.method && type
                         && dynamic_cast<const FuncSemType*>(type.get())) {
@@ -522,14 +526,14 @@ std::string CodeGenerator::genMethodCall(const MethodCallExpr& e, bool isCorouti
             }
         }
         // feature-24 批 5（A1）：协程方法事实来自 summary（ModuleView；本地/导入统一）。
-        if (!recvKey.empty() && env_.isCoroutineMethod(recvKey, e.method))
+        if (!recvKey.empty() && C.env->isCoroutineMethod(recvKey, e.method))
             needAwait = true;
         // feature-24 批 5（A1）：跨模块命名空间函数（`lib.f()`）的协程事实 ——
         //   ModuleView 的 resolve 支持 alias/moduleName 前缀；旧表只收本地函数 ⇒ A1 缺口。
         if (!needAwait && recvKey.empty()) {
             if (auto* nsId = dynamic_cast<const Identifier*>(e.object.get())) {
                 if (C.mod.importNsNames_.contains(nsId->name)
-                    && env_.isCoroutineFn(nsId->name + "." + e.method))
+                    && C.env->isCoroutineFn(nsId->name + "." + e.method))
                     needAwait = true;
             }
         }
@@ -580,7 +584,7 @@ std::string CodeGenerator::genMethodCall(const MethodCallExpr& e, bool isCorouti
     std::string access = "->";  // 默认指针访问
 
     if (isNsCtor) {
-        oss << prefix << obj << "::" << safeName(e.method) << "_ctor";
+        oss << prefix << obj << "::" << meta::AuraNames::safeName(e.method) << "_ctor";
         if (!C.fn.expectedTemplateArgs_.empty()) {
             oss << "<";
             for (size_t i = 0; i < C.fn.expectedTemplateArgs_.size(); ++i) {
@@ -635,7 +639,7 @@ std::string CodeGenerator::genMethodCall(const MethodCallExpr& e, bool isCorouti
         } else {
             access = "->";
         }
-        std::string fieldName = safeName(e.method);
+        std::string fieldName = meta::AuraNames::safeName(e.method);
         if (closureFieldCall) {
             // feature-06（B3a）：闭包字段调用 → obj->f->invoke(obj->f, args)
             std::string m = obj + access + fieldName;
@@ -691,19 +695,19 @@ std::string CodeGenerator::genMethodCall(const MethodCallExpr& e, bool isCorouti
     // feature-24 批 5（B8）：方法/构造器形参 C++ 类型改由 env 即时算（MethodFact 的
     //   typeAst + 既有 mapType，逐字同旧表；内置接口回退 BuiltinRegistry）。
     //   泛型 receiver（recvTypeKey 含 '<'）时形参含裸泛型名，装箱前需实例化。
-    auto methodParamsCpp = env_.methodParamCppTypes(recvTypeKey, e.method);
+    auto methodParamsCpp = C.env->methodParamCppTypes(recvTypeKey, e.method);
     bool mpInstFallback = recvTypeKey.find('<') != std::string::npos && !methodParamsCpp.empty();
     if (methodParamsCpp.empty() && recvTypeKey.find('<') != std::string::npos) {
-        methodParamsCpp = env_.methodParamCppTypes(methodDefKey, e.method);
+        methodParamsCpp = C.env->methodParamCppTypes(methodDefKey, e.method);
         mpInstFallback = !methodParamsCpp.empty();
     }
     // G3：方法/接口方法接口参数（record 实参直传接口视图形参 → record→view）。
     // feature-24 批 5（A4）：改由 env 统一查询（ifaceSpelling 优先 + 内置泛型接口
     //   typeAst 回退；本地/导入方法统一）；泛型 receiver 同法 methodDefKey 归一化查询。
-    auto methodIfaceParams = env_.methodIfaceParams(recvTypeKey, e.method);
+    auto methodIfaceParams = C.env->methodIfaceParams(recvTypeKey, e.method);
     if (methodIfaceParams.empty()
         && recvTypeKey.find('<') != std::string::npos)
-        methodIfaceParams = env_.methodIfaceParams(methodDefKey, e.method);
+        methodIfaceParams = C.env->methodIfaceParams(methodDefKey, e.method);
     // G3：被 record→view 转换的实参 idx → 视图类型标记（genGcRootedArgs 据此走
     // 视图值分支，不生成 GcRootHandle<视图> 坏根；见 makeIfaceViewMarker）。
     std::map<size_t, std::unique_ptr<SemType>> viewArgTypes;
@@ -713,8 +717,8 @@ std::string CodeGenerator::genMethodCall(const MethodCallExpr& e, bool isCorouti
     std::vector<std::pair<size_t, std::string>> nsFuncIfaceParams;
     if (isNs && methodIfaceParams.empty()) {
         if (auto* nsId = dynamic_cast<const Identifier*>(e.object.get())) {
-            const meta::FuncFact* ff = env_.funcFact(nsId->name + "." + e.method);
-            if (ff) nsFuncIfaceParams = env_.ifaceParamsOf(ff->sig);
+            const meta::FuncFact* ff = C.env->funcFact(nsId->name + "." + e.method);
+            if (ff) nsFuncIfaceParams = C.env->ifaceParamsOf(ff->sig);
         }
     }
     // 统一消费面：方法表条目 与 跨模块函数导出条目 走**同一套**装箱逻辑
@@ -734,7 +738,7 @@ std::string CodeGenerator::genMethodCall(const MethodCallExpr& e, bool isCorouti
     if (isNs) {
         if (auto* id = dynamic_cast<const Identifier*>(e.object.get())) {
             // feature-24 批 5（A4）：形参 SemType 改从 summary FuncFact 取。
-            if (const meta::FuncFact* ff = env_.funcFact(id->name + "." + e.method)) {
+            if (const meta::FuncFact* ff = C.env->funcFact(id->name + "." + e.method)) {
                 std::vector<const SemType*> psts;
                 psts.reserve(ff->sig.params.size());
                 for (const auto& p : ff->sig.params) psts.push_back(p.type.get());
@@ -777,9 +781,9 @@ std::string CodeGenerator::genMethodCall(const MethodCallExpr& e, bool isCorouti
     }
     // ============================================================
     // feature-24 批 5（A3）：默认参数统一来源 + 声明事实（方法/构造器/跨模块函数）
-    //   · 方法：env_.method（本地/导入方法同一出口；泛型 receiver 直接 resolveTypeName 剥壳）
-    //   · 构造器：env_.view()->ctor（本地/导入构造器；`lib.Pt(3)` 的 isNsCtor 也支持）
-    //   · 跨模块函数（isNs 且非 ctor）：env_.funcFact
+    //   · 方法：C.env->method（本地/导入方法同一出口；泛型 receiver 直接 resolveTypeName 剥壳）
+    //   · 构造器：C.env->view()->ctor（本地/导入构造器；`lib.Pt(3)` 的 isNsCtor 也支持）
+    //   · 跨模块函数（isNs 且非 ctor）：C.env->funcFact
     //   删除「跨模块 ctor v1 不支持」；`methodDefaultArgs_`/`crossDefaults_` 旧表退役。
     // ============================================================
     std::vector<const ASTNode*> defaults;
@@ -794,17 +798,17 @@ std::string CodeGenerator::genMethodCall(const MethodCallExpr& e, bool isCorouti
         if (auto* nsId = dynamic_cast<const Identifier*>(e.object.get())) {
             const std::string nsKey = nsId->name + "." + e.method;
             if (isNsCtor) {
-                methodFact = env_.view() ? env_.view()->ctor(nsKey) : nullptr;
+                methodFact = C.env->view() ? C.env->view()->ctor(nsKey) : nullptr;
                 if (methodFact) collectDefaults(methodFact->sig);
             } else {
-                nsFuncFact = env_.funcFact(nsKey);
+                nsFuncFact = C.env->funcFact(nsKey);
                 if (nsFuncFact) collectDefaults(nsFuncFact->sig);
             }
         }
     } else {
-        methodFact = env_.method(recvTypeKey, e.method);
+        methodFact = C.env->method(recvTypeKey, e.method);
         if (!methodFact && recvTypeKey.find('<') != std::string::npos)
-            methodFact = env_.method(methodDefKey, e.method);
+            methodFact = C.env->method(methodDefKey, e.method);
         if (methodFact) collectDefaults(methodFact->sig);
     }
     for (size_t i = 0; i < e.args.size(); ++i) {
@@ -821,7 +825,7 @@ std::string CodeGenerator::genMethodCall(const MethodCallExpr& e, bool isCorouti
                         // 视图变量透传：不包装
                     } else if (auto* rt = dynamic_cast<const RecordSemType*>(argTy)) {
                         if (!rt->canonicalName.empty()) {
-                            marg = genRecordToViewIIFE(marg, rt->canonicalName, ifaceName);
+                            marg = C.typeSys->genRecordToViewIIFE(marg, rt->canonicalName, ifaceName);
                             viewArgTypes[i] = makeIfaceViewMarker(ifaceName);
                         }
                     }
@@ -841,11 +845,11 @@ std::string CodeGenerator::genMethodCall(const MethodCallExpr& e, bool isCorouti
             && e.object && e.object->inferredType) {
             if (auto* ls = dynamic_cast<const ListSemType*>(e.object->inferredType);
                 ls && ls->elementType) {
-                const std::string viewCpp = mapSemType(*ls->elementType);
-                if (isIfaceViewTypeName(viewCpp)) {
+                const std::string viewCpp = C.typeSys->mapSemType(*ls->elementType);
+                if (C.typeSys->isIfaceViewTypeName(viewCpp)) {
                     if (auto* rt = dynamic_cast<const RecordSemType*>(e.args[i]->inferredType);
                         rt && !rt->canonicalName.empty()) {
-                        marg = genRecordToViewIIFE(marg, rt->canonicalName, viewCpp);
+                        marg = C.typeSys->genRecordToViewIIFE(marg, rt->canonicalName, viewCpp);
                         viewArgTypes[i] = makeIfaceViewMarker(viewCpp);
                     }
                 }
@@ -891,7 +895,7 @@ std::string CodeGenerator::genMethodCall(const MethodCallExpr& e, bool isCorouti
                             // 按 cmMat（实参剥壳物化结果）裸词替换（T→int32_t）。mapSemType
                             // 兜底 "auto" 时 containsBareToken 不命中 → genParamBoxing 返回空
                             // → marg 不变（review 预判 B 防御链闭合）。
-                            std::string paramCpp = mapSemType(*formal);
+                            std::string paramCpp = C.typeSys->mapSemType(*formal);
                             bool boxable = true;
                             if (!cmMat.empty()) {
                                 for (auto& [g, cpp] : cmMat)
@@ -1061,12 +1065,12 @@ std::string CodeGenerator::genMethodCall(const MethodCallExpr& e, bool isCorouti
             //   基指针转型（与批 4 前行为逐字一致；局部方法不走此分支）。
             if (!materialized.empty() && nsFuncFact && k < nsFuncFact->sig.params.size()
                 && dynamic_cast<const FuncSemType*>(nsFuncFact->sig.params[k].type.get()))
-                de = mapSemType(*nsFuncFact->sig.params[k].type.get()) + "(" + de + ")";
+                de = C.typeSys->mapSemType(*nsFuncFact->sig.params[k].type.get()) + "(" + de + ")";
             if (de.find("__GcUClosure_") != std::string::npos) {
                 std::string pCpp;
                 if (methodFact && k < methodFact->sig.params.size()) {
                     const auto& p = methodFact->sig.params[k];
-                    if (p.typeAst) pCpp = mapType(*p.typeAst);
+                    if (p.typeAst) pCpp = C.typeSys->mapType(*p.typeAst);
                     if (!pCpp.empty() && !isNs && !isNsCtor
                         && recvTypeKey.find('<') != std::string::npos
                         && methodFact->sig.name == e.method)
@@ -1170,20 +1174,20 @@ std::string CodeGenerator::genMethodCall(const MethodCallExpr& e, bool isCorouti
         if (!recvKey.empty()) {
             // feature-24 批 5（A2/A5）：impl 方法直调适配器的唯一判据 = summary
             //   MethodFact::implIface + ifaceMethodHasAdapterImpl（过滤默认方法/CppBridge/
-            //   自由泛型）+ adapterOwner（env_.adapterRef）；名字由 ModuleView::adapterCppName
+            //   自由泛型）+ adapterOwner（C.env->adapterRef）；名字由 ModuleView::adapterCppName
             //   统一给出（本模块 owner ⇒ 裸名；依赖模块 owner ⇒ ns::Adapter::methodImpl）。
             //   旧表 recordMethodIface_/adapterImplDeclared_/importedImplMethodIface_/
             //   importedImplAdapters_ 不再参与。
-            const meta::MethodFact* mf = env_.method(recvKey, e.method);
+            const meta::MethodFact* mf = C.env->method(recvKey, e.method);
             if (!mf && recvKey.find('<') != std::string::npos)
-                mf = env_.method(recvKey.substr(0, recvKey.find('<')), e.method);
+                mf = C.env->method(recvKey.substr(0, recvKey.find('<')), e.method);
             if (mf && mf->implIface) {
                 const std::string ifaceSpelling = !mf->implIfaceSpelling.empty()
                     ? mf->implIfaceSpelling : mf->implIface->name;
-                if (ifaceMethodHasAdapterImpl(ifaceSpelling, e.method)) {
+                if (C.decls->ifaceMethodHasAdapterImpl(ifaceSpelling, e.method)) {
                     // 注意：这里要的是适配器全名（不含 `::methodImpl`；调用串由下方
                     //   buildRawCall 统一追加 `::<method>Impl`）。
-                    const auto aref = env_.adapterRef(recvKey, ifaceSpelling, e.method,
+                    const auto aref = C.env->adapterRef(recvKey, ifaceSpelling, e.method,
                                                       /*wantImpl=*/false);
                     if (aref.hasOwner && !aref.cppName.empty()) implAdapterFull = aref.cppName;
                 }
@@ -1218,9 +1222,9 @@ std::string CodeGenerator::genMethodCall(const MethodCallExpr& e, bool isCorouti
                     if (b.kind == Bound::Kind::Impl) {
                         // feature-24 批 3.5（裁定 ①）：`where { T impl lib.Shape }` 的限定
                         // bound 归一为裸名 —— 集合/trait 名/适配器判据都按裸名（`ShapeAdapterRef`）。
-                        const std::string bare = adapterRefIfaceBare(b.name);
+                        const std::string bare = CgDeclEmitter::adapterRefIfaceBare(b.name);
                         if (C.types.adapterRefIfaceEmitted_.contains(bare)
-                            && ifaceMethodHasAdapterImpl(bare, e.method)) {
+                            && C.decls->ifaceMethodHasAdapterImpl(bare, e.method)) {
                             boundIface = bare;
                             return true;
                         }
@@ -1254,7 +1258,7 @@ std::string CodeGenerator::genMethodCall(const MethodCallExpr& e, bool isCorouti
             //   `C* C_ctor(...)`（DeclFun.cpp:1037 的签名形态），命名空间限定走 `::`。
             //   ⚠️ 上方 `oss` 里的 isNsCtor 分支是**不被消费的旧模板残留**（:995-1003），
             //      真正生效的生成只在这里 —— 两处必须保持一致（含泛型实参）。
-            raw << prefix << obj << "::" << safeName(e.method) << "_ctor";
+            raw << prefix << obj << "::" << meta::AuraNames::safeName(e.method) << "_ctor";
             if (!C.fn.expectedTemplateArgs_.empty()) {
                 raw << "<";
                 for (size_t i = 0; i < C.fn.expectedTemplateArgs_.size(); ++i) {
@@ -1272,7 +1276,7 @@ std::string CodeGenerator::genMethodCall(const MethodCallExpr& e, bool isCorouti
             return raw.str();
         }
         if (closureFieldCall) {
-            const std::string m = obj + access + safeName(e.method);
+            const std::string m = obj + access + meta::AuraNames::safeName(e.method);
             raw << prefix << m << "->invoke(" << m;
             for (size_t i = 0; i < mArgExprs.size(); ++i)
                 raw << ", " << argPlaceholder(i, i);
@@ -1280,12 +1284,12 @@ std::string CodeGenerator::genMethodCall(const MethodCallExpr& e, bool isCorouti
         } else if (!implAdapter.empty()) {
             // bug-171 / A2：`Adapter::methodImpl(recv, args...)` —— recv 不参与实参根化，
             //   直接内联 obj 文本（`obj` 已含 `.get()` 等访问形态）。
-            raw << prefix << implAdapter << "::" << safeName(e.method) << "Impl(" << obj;
+            raw << prefix << implAdapter << "::" << meta::AuraNames::safeName(e.method) << "Impl(" << obj;
             for (size_t i = 0; i < mArgExprs.size(); ++i)
                 raw << ", " << argPlaceholder(i, i);
             raw << ")";
         } else {
-            raw << prefix << obj << access << safeName(e.method) << "(";
+            raw << prefix << obj << access << meta::AuraNames::safeName(e.method) << "(";
             for (size_t i = 0; i < mArgExprs.size(); ++i) {
                 if (i > 0) raw << ", ";
                 raw << "{" << i << "}";  // genGcRootedArgs 从 {0} 开始替换
@@ -1340,7 +1344,7 @@ std::string CodeGenerator::genMethodCall(const MethodCallExpr& e, bool isCorouti
     // 构建带占位符的 callExpr
     std::ostringstream gcCall;
     if (closureFieldCall) {
-        std::string m = "{0}" + access + safeName(e.method);
+        std::string m = "{0}" + access + meta::AuraNames::safeName(e.method);
         gcCall << prefix << m << "->invoke(" << m;
         for (size_t i = 0; i < mArgExprs.size(); ++i)
             gcCall << ", {" << (i + 1) << "}";
@@ -1348,7 +1352,7 @@ std::string CodeGenerator::genMethodCall(const MethodCallExpr& e, bool isCorouti
     } else {
         // bug-171 / A2：impl 方法 ⇒ `Adapter::methodImpl({0}, args...)`（{0} 是接收者槽）
         if (!implAdapter.empty()) {
-            gcCall << prefix << implAdapter << "::" << safeName(e.method) << "Impl({0}";
+            gcCall << prefix << implAdapter << "::" << meta::AuraNames::safeName(e.method) << "Impl({0}";
             // 🔴 接收者已占**第一个实参位** ⇒ 每个实参前都必须补逗号。
             //    bug-171 的既有缺口（A2 带参探针暴露）：原实现与下方通用分支共用
             //    `if (i > 0) gcCall << ", "` ⇒ 单实参时产出 `Impl({0}{1})`，
@@ -1357,7 +1361,7 @@ std::string CodeGenerator::genMethodCall(const MethodCallExpr& e, bool isCorouti
             for (size_t i = 0; i < mArgExprs.size(); ++i)
                 gcCall << ", " << argPlaceholder(i, i + 1);
         } else {
-            gcCall << prefix << "{0}" << access << safeName(e.method) << "(";
+            gcCall << prefix << "{0}" << access << meta::AuraNames::safeName(e.method) << "(";
             for (size_t i = 0; i < mArgExprs.size(); ++i) {
                 if (i > 0) gcCall << ", ";
                 gcCall << argPlaceholder(i, i + 1);

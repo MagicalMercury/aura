@@ -1,6 +1,10 @@
 #include <ranges>
 
-#include "CodeGen.h"
+#include "CgExprEmitter.h"
+#include "CgTypeSystem.h"
+#include "CgNameScopes.h"
+#include "CgDeclEmitter.h"
+#include "CgStmtEmitter.h"
 #include "../Sema/BuiltinRegistry.h"
 #include "../Sema/SemType.h"
 #include "../Sema/Symbol.h"             // 批 C（C4）：SymParam（跨模块默认参数 defaultExpr）
@@ -133,14 +137,14 @@ static std::vector<std::string> splitCppTemplateArgs(const std::string& s) {
 //   - "aura_rt::Variant<...>*" → genUnionBoxingImpl（已 Union 值 idx 匹配失败返回空，
 //     自然防二次装箱）
 // 非 Optional/Variant 形参或提取失败 → 返回 ""（不装箱）。
-std::string CodeGenerator::genParamBoxing(const std::string& paramCpp,
+std::string CgExprEmitter::genParamBoxing(const std::string& paramCpp,
                                           const ASTNode& arg,
                                           bool isCoroutine,
                                           FunctionGenContext& c) {
     if (paramCpp.rfind("aura_rt::Optional<", 0) == 0
         && !paramCpp.empty() && paramCpp.back() == '*') {
         if (const std::string elem = optionalElemFromParamCpp(paramCpp); !elem.empty())
-            return genOptionalTargetInit(arg, elem, isCoroutine, c);
+            return C.typeSys->genOptionalTargetInit(arg, elem, isCoroutine, c);
         return "";
     }
     if (paramCpp.rfind("aura_rt::Variant<", 0) == 0
@@ -151,7 +155,7 @@ std::string CodeGenerator::genParamBoxing(const std::string& paramCpp,
                                             paramCpp.size() - prefix.size() - 2);
         const std::vector<std::string> cppTypes = splitCppTemplateArgs(inner);
         if (!cppTypes.empty() && !cppTypes[0].empty())
-            return genUnionBoxingImpl(cppTypes, arg, isCoroutine, c);
+            return C.typeSys->genUnionBoxingImpl(cppTypes, arg, isCoroutine, c);
     }
     return "";
 }
@@ -179,14 +183,14 @@ static std::string replaceTemplateParamsBare(std::string paramCpp,
 // 泛型的 C++ 名（T=int → "int32_t"），直接替换形参中的裸泛型名即得到实例化后的
 // 形参类型（Optional<[T]> → Optional<Array<int32_t>*>* 结构正确）。
 // 具体类型形参（无裸泛型名）或无法确定具体值 → 原样返回（防御，保持 g++ 报错兜底）。
-std::string CodeGenerator::instantiateCtorParamCpp(
+std::string CgExprEmitter::instantiateCtorParamCpp(
     const std::string& recvType,
     const std::string& paramCpp,
     const std::vector<std::string>& targValues,
     const SemType* argTy) {
     // feature-24 批 5：ctor 模板参数名改从 summary MethodFact::receiverTypeArgs 取
     //   （本地/导入统一；不再查旧表 ctorTemplateParams_）。
-    const meta::MethodFact* ctorFact = env_.view() ? env_.view()->ctor(recvType) : nullptr;
+    const meta::MethodFact* ctorFact = C.env->view() ? C.env->view()->ctor(recvType) : nullptr;
     if (!ctorFact || ctorFact->receiverTypeArgs.empty()) return paramCpp;
     const auto& tpNames = ctorFact->receiverTypeArgs;
     // 形参不含任何 ctor 模板参数名（纯具体类型，如 Optional<Point>）→ 无需实例化
@@ -202,7 +206,7 @@ std::string CodeGenerator::instantiateCtorParamCpp(
         // 对称剥壳：formal 外层 Optional 已由 optionalElemFromParamCpp 剥（paramCpp
         // 经 genParamBoxing 提取 elem），实参为 Optional 层时（some() 的
         // OptionalSemType 经 mapSemType 得 "aura_rt::Optional<X>*"）亦剥一层。
-        std::string argCpp = argTy ? mapSemType(*argTy) : "";
+        std::string argCpp = argTy ? C.typeSys->mapSemType(*argTy) : "";
         static const std::string kOptPfx = "aura_rt::Optional<";
         if (argCpp.rfind(kOptPfx, 0) == 0 && argCpp.back() == '*')
             argCpp = cppTemplateInner(argCpp, kOptPfx);
@@ -222,7 +226,7 @@ std::string CodeGenerator::instantiateCtorParamCpp(
 // "Box<int32_t>"、"Box<aura_rt::Array<int32_t>*>"、"Box<Point>"）中提取的 <...> 实参
 // （splitCppTemplateArgs 复用），按位置匹配 C.types.typeAliasTemplateParams_[recvDeclName] 的
 // receiver 泛型形参名。
-std::string CodeGenerator::instantiateMethodParamCpp(
+std::string CgExprEmitter::instantiateMethodParamCpp(
     const std::string& recvDeclName,
     const std::string& paramCpp,
     const std::string& recvTypeKey) {
@@ -248,7 +252,7 @@ std::string CodeGenerator::instantiateMethodParamCpp(
     if (concrete.size() < tpNames.size()) return paramCpp;  // 实参不足 → 原样（防御）
     for (auto& a : concrete)
         if (!a.empty() && a.find_first_of("<>*:,") == std::string::npos
-            && isHeapType(a))
+            && C.typeSys->isHeapType(a))
             a += '*';
     return replaceTemplateParamsBare(paramCpp, tpNames, concrete);
 }
@@ -258,7 +262,7 @@ std::string CodeGenerator::instantiateMethodParamCpp(
 // 指针类型传递，genGcRootedArgs 会生成 GcRootHandle<视图>——视图非指针，GcRootHandle
 // 的 ptr_ref_ 指向视图首 8B（方法 Fn 指针）被 GC 当 GcObject* 扫描 → 坏根 → GC 扫描
 // 崩溃。标记为视图后走值拷贝（非协程）/ ViewRoot（协程）分支。name 仅占位不做 mapType。
-std::unique_ptr<InterfaceSemType> CodeGenerator::makeIfaceViewMarker(const std::string& ifaceName) {
+std::unique_ptr<InterfaceSemType> CgExprEmitter::makeIfaceViewMarker(const std::string& ifaceName) {
     auto v = std::make_unique<InterfaceSemType>();
     v->name = ifaceName;
     return v;
@@ -268,7 +272,7 @@ std::unique_ptr<InterfaceSemType> CodeGenerator::makeIfaceViewMarker(const std::
 // 调用
 // ============================================================
 
-std::string CodeGenerator::genCallExpr(const CallExpr& e, bool isCoroutine,
+std::string CgExprEmitter::genCallExpr(const CallExpr& e, bool isCoroutine,
                                        FunctionGenContext& c) {
     std::string calleeName;
     if (auto* id = dynamic_cast<const Identifier*>(e.callee.get()))
@@ -309,7 +313,7 @@ std::string CodeGenerator::genCallExpr(const CallExpr& e, bool isCoroutine,
         std::vector<ErasedCallArg> a;
         for (auto& arg : e.args) {
             std::string cppTy = (arg && arg->inferredType)
-                ? mapSemType(*arg->inferredType) : "";
+                ? C.typeSys->mapSemType(*arg->inferredType) : "";
             if (cppTy == "auto" || cppTy == "/* unknown_semtype */") cppTy = "";
             a.push_back(ErasedCallArg{ arg ? genExpr(*arg, isCoroutine, c) : "???",
                                        cppTy, arg ? arg->inferredType : nullptr });
@@ -339,7 +343,7 @@ std::string CodeGenerator::genCallExpr(const CallExpr& e, bool isCoroutine,
         if (!C.fn.optionalTargetElem_.empty()) {
             std::string elem = C.fn.optionalTargetElem_;
             C.fn.optionalTargetElem_.clear();   // 实参内再嵌套 some() → 恢复 CTAD
-            std::string result = genOptionalBoxByElem(elem, *e.args[0], isCoroutine, c);
+            std::string result = C.typeSys->genOptionalBoxByElem(elem, *e.args[0], isCoroutine, c);
             C.fn.optionalTargetElem_ = elem;
             return result;
         }
@@ -353,10 +357,10 @@ std::string CodeGenerator::genCallExpr(const CallExpr& e, bool isCoroutine,
         //   2. ctx().ret.elem —— 函数/闭包返回 Optional<T> 上下文填充（return 形态）
         //   3. 都不可得 → 防御性报错（真未知已被 Sema containsErrorElement 拦截，
         //      若仍可达说明回归，报干净错误而非静默伪装成 int32_t）
-        std::string elem = optionalElemCppName(e.inferredType, c);
+        std::string elem = C.typeSys->optionalElemCppName(e.inferredType, c);
         if (elem.empty()) elem = c.ret.elem;
         if (elem.empty()) {
-            error(e, "cannot infer element type for none(); add an explicit type annotation");
+            C.error(e, "cannot infer element type for none(); add an explicit type annotation");
             elem = "int32_t";  // 占位；driver 检测到 codegen 错误后不会调用 g++
         }
         return "aura_rt::make_none<" + elem + ">()";
@@ -406,7 +410,7 @@ std::string CodeGenerator::genCallExpr(const CallExpr& e, bool isCoroutine,
             //   不依赖用户 `impl Stringer`：统一走本分支（E5 已把 enum impl 限为内置 Stringer）。
             // ============================================================
             if (auto* en = dynamic_cast<const EnumSemType*>(e.args[0]->inferredType)) {
-                const std::string shell = env_.enumShellName(*en);
+                const std::string shell = C.env->enumShellName(*en);
                 if (!shell.empty()) {
                     // 实参含 co_await（协程枚举调用 `!` 等）⇒ 先提到语句级临时，避免
                     //   co_await 被外层 genGcRootedArgs 的 deduced-return IIFE 吞进去
@@ -422,9 +426,9 @@ std::string CodeGenerator::genCallExpr(const CallExpr& e, bool isCoroutine,
                     std::string expr = "[](const " + shell
                         + "& _v) -> aura_rt::GcString* { switch (_v._tag) { ";
                     for (const auto& v : en->variants) {
-                        expr += "case " + shell + "::_Tag::" + safeName(v.name)
+                        expr += "case " + shell + "::_Tag::" + meta::AuraNames::safeName(v.name)
                               + ": return aura_rt::intern_string(\""
-                              + escapeStringLiteral(v.name) + "\"); ";
+                              + meta::AuraNames::escapeStringLiteral(v.name) + "\"); ";
                     }
                     expr += "default: return aura_rt::intern_string(\"\"); } }(("
                           + enumArg + "))";
@@ -434,10 +438,10 @@ std::string CodeGenerator::genCallExpr(const CallExpr& e, bool isCoroutine,
             if (auto* rt = dynamic_cast<const RecordSemType*>(e.args[0]->inferredType)) {
                 std::string recName = rt->canonicalName;
                 // feature-24 批 5（A5）：record 实现 Stringer 的判据 + 适配器名统一走
-                //   `env_.adapterRef`（adapterOwner 唯一模块 + ModuleView::adapterCppName；
+                //   `C.env->adapterRef`（adapterOwner 唯一模块 + ModuleView::adapterCppName；
                 //   本地 record / 导入 record / 本地 impl 均按归属模块给名）。
                 //   旧 interfaceImplementations_/recordMethodIface_ 不再参与本分支。
-                const auto aref = env_.adapterRef(recName, "Stringer", "", /*wantImpl=*/false);
+                const auto aref = C.env->adapterRef(recName, "Stringer", "", /*wantImpl=*/false);
                 if (aref.hasOwner) {
                     // 名字口径与既有产物一致（实测钉死）：本模块 impl ⇒ 裸 `<Rec>Stringer`；
                     //   跨模块 impl ⇒ `recordCppName(safeName(canonicalName)) + "Stringer"`
@@ -446,8 +450,8 @@ std::string CodeGenerator::genCallExpr(const CallExpr& e, bool isCoroutine,
                     if (const auto sc = recBare.rfind("::"); sc != std::string::npos)
                         recBare = recBare.substr(sc + 2);
                     const std::string adName =
-                        (aref.ownedHere ? safeName(recBare)
-                                        : env_.recordClassName(safeName(recName))) + "Stringer";
+                        (aref.ownedHere ? meta::AuraNames::safeName(recBare)
+                                        : C.env->recordClassName(meta::AuraNames::safeName(recName))) + "Stringer";
                     std::vector<std::pair<std::string, const SemType*>> stArgs;
                     stArgs.emplace_back(argExprs[0], e.args[0]->inferredType);
                     // P1 视图分派：同比较运算符，适配器由 gcConstruct 分配（{0} 已保护），
@@ -523,10 +527,10 @@ std::string CodeGenerator::genCallExpr(const CallExpr& e, bool isCoroutine,
         //   两者都由 exports 判定（`importedCtorNs` / `importedSymbolNs`）；
         //   本模块声明级符号 / 别名 import / 本模块 let 绑定的可调用值 ⇒ 空串 ⇒ 原样。
         if (!calleeName.empty()) {
-            if (std::string ctorNs = env_.bareCtorNs(calleeName); !ctorNs.empty()) {
-                calleeExpr = ctorNs + "::" + safeName(calleeName) + "_ctor";
-            } else if (std::string impNs = env_.bareSymbolNs(calleeName); !impNs.empty()) {
-                calleeExpr = impNs + "::" + safeName(calleeName);
+            if (std::string ctorNs = C.env->bareCtorNs(calleeName); !ctorNs.empty()) {
+                calleeExpr = ctorNs + "::" + meta::AuraNames::safeName(calleeName) + "_ctor";
+            } else if (std::string impNs = C.env->bareSymbolNs(calleeName); !impNs.empty()) {
+                calleeExpr = impNs + "::" + meta::AuraNames::safeName(calleeName);
             }
         }
     }
@@ -550,7 +554,7 @@ std::string CodeGenerator::genCallExpr(const CallExpr& e, bool isCoroutine,
         targs = "<";
         for (size_t i = 0; i < e.typeArgs.size(); ++i) {
             if (i > 0) targs += ", ";
-            targValues.push_back(e.typeArgs[i] ? mapType(*e.typeArgs[i]) : "int32_t");
+            targValues.push_back(e.typeArgs[i] ? C.typeSys->mapType(*e.typeArgs[i]) : "int32_t");
             targs += targValues.back();
         }
         targs += '>';
@@ -576,7 +580,7 @@ std::string CodeGenerator::genCallExpr(const CallExpr& e, bool isCoroutine,
         targs = "<";
         for (size_t i = 0; i < e.typeArgs.size(); ++i) {
             if (i > 0) targs += ", ";
-            targs += e.typeArgs[i] ? mapType(*e.typeArgs[i]) : "int32_t";
+            targs += e.typeArgs[i] ? C.typeSys->mapType(*e.typeArgs[i]) : "int32_t";
         }
         targs += '>';
     }
@@ -589,7 +593,7 @@ std::string CodeGenerator::genCallExpr(const CallExpr& e, bool isCoroutine,
         // 而非 calleeExpr：根化变量的 calleeExpr == "c.get()"，与登记键
         // safeName(decl.name) == "c" 恒不命中（复审 P5）。
         // feature-24 批 5（A1）：协程事实来自 summary（ModuleView；本地/导入统一）。
-        bool isCoroCall = env_.isCoroutineFn(calleeExpr)
+        bool isCoroCall = C.env->isCoroutineFn(calleeExpr)
                        || C.syms.coroClosureNames_.contains(calleeExpr)
                        || (!calleeName.empty() && C.syms.closureTaskVars_.contains(calleeName));
         if (isCoroutine) {
@@ -615,7 +619,7 @@ std::string CodeGenerator::genCallExpr(const CallExpr& e, bool isCoroutine,
     // feature-24 批 5（A4）：接口形参位置表由 env 统一查询（ifaceSpelling 优先 + 内置
     //   泛型接口 typeAst 回退；本地/导入函数与构造器同一出口）。
     const auto ifaceParams = calleeName.empty() ? std::vector<std::pair<size_t, std::string>>{}
-                                                : env_.funcIfaceParams(calleeName);
+                                                : C.env->funcIfaceParams(calleeName);
     auto cbIt = C.syms.fnCallbackParams_.find(calleeName);
     std::vector<std::string> argExprs;
     // G3：被 record→view / XFunc 转换的实参 idx → 视图类型标记（genGcRootedArgs
@@ -637,7 +641,7 @@ std::string CodeGenerator::genCallExpr(const CallExpr& e, bool isCoroutine,
     // feature-24 批 5（B8/A3）：形参 C++ 类型由 env 即时算（MethodFact/ctor 的 typeAst +
     //   既有 mapType；未绑定泛型保留裸名，与批 4 旧表 6 逐字一致）。
     const auto fnParamCppTypes = calleeName.empty() ? std::vector<std::string>{}
-        : (isCtor ? env_.ctorParamCppTypes(calleeName) : env_.funcParamCppTypes(calleeName));
+        : (isCtor ? C.env->ctorParamCppTypes(calleeName) : C.env->funcParamCppTypes(calleeName));
     // 先收集实参（保持参数顺序：前面的实参 + 尾部的默认参数）
     for (size_t i = 0; i < e.args.size(); ++i) {
         std::string arg = genExpr(*e.args[i], isCoroutine, c);
@@ -656,8 +660,8 @@ std::string CodeGenerator::genCallExpr(const CallExpr& e, bool isCoroutine,
                     //   本模块 record 与别名形态都原样返回 ⇒ 产物逐字节不变。
                     // feature-24 批 5（A4/A5）：本分支现在也覆盖跨模块函数/方法形参
                     //   （ifaceParams 来自 env；此前仅本模块）。适配器归属/命名统一走
-                    //   `env_.adapterRef`（adapterOwner 唯一模块）；0/多 owner 回退旧拼法。
-                    const std::string recCpp = env_.recordClassName(safeName(recName));
+                    //   `C.env->adapterRef`（adapterOwner 唯一模块）；0/多 owner 回退旧拼法。
+                    const std::string recCpp = C.env->recordClassName(meta::AuraNames::safeName(recName));
                     std::string ifaceBare = ifaceName;
                     if (const size_t lt = ifaceBare.find('<'); lt != std::string::npos)
                         ifaceBare = ifaceBare.substr(0, lt);
@@ -666,7 +670,7 @@ std::string CodeGenerator::genCallExpr(const CallExpr& e, bool isCoroutine,
                     if (const size_t dot = ifaceBare.rfind('.'); dot != std::string::npos)
                         ifaceBare = ifaceBare.substr(dot + 1);
                     std::string adName;
-                    if (const auto aref = env_.adapterRef(recName, ifaceName, "", false);
+                    if (const auto aref = C.env->adapterRef(recName, ifaceName, "", false);
                         aref.hasOwner && !aref.cppName.empty())
                         adName = aref.cppName;
                     else
@@ -837,10 +841,10 @@ std::string CodeGenerator::genCallExpr(const CallExpr& e, bool isCoroutine,
         argExprs.push_back(arg);
     }
     // feature-24 批 5（A3）：默认参数补齐统一走 env 查询 —— 构造器（本地/导入）、
-    //   本模块函数、跨模块裸名导入函数同一出口（`env_.defaultsOfCtor/defaultsOfFunc`）；
+    //   本模块函数、跨模块裸名导入函数同一出口（`C.env->defaultsOfCtor/defaultsOfFunc`）；
     //   `fnDefaultArgs_` / `methodDefaultArgs_` / `crossDefaults_` 旧表退役。
     const auto defaults = calleeName.empty() ? std::vector<const ASTNode*>{}
-        : (isCtor ? env_.defaultsOfCtor(calleeName) : env_.defaultsOfFunc(calleeName));
+        : (isCtor ? C.env->defaultsOfCtor(calleeName) : C.env->defaultsOfFunc(calleeName));
     if (!defaults.empty() && e.args.size() < defaults.size()) {
         // M3：泛型函数默认参数闭包引用函数模板 T 时，调用点需将闭包参数/返回类型中
         // 的 T 物化为调用点实参推导的具体类型（生成普通 lambda）——否则裸 lambda

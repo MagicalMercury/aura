@@ -30,6 +30,8 @@
 
 namespace Aura {
 
+namespace meta { class CrossModuleContext; }
+
 struct SemType;
 struct EnumSemType;
 struct RecordType;
@@ -113,6 +115,10 @@ struct CgModuleState {
     // 本模块的元数据收集器（**per-module 本地实例**，由 main 在构造时代入；
     //   🔴 O1：不再有「共享 collector + setCurrentModule」形态 —— 线程私有，收集期零共享）
     MetadataSink metaCollector_ = NullMetadata;   // per-module 本地收集目标（线程私有）
+
+    // feature-24 批 10-A（D3）：跨模块元数据上下文（原 CodeGenerator::xmod_ 迁入；
+    //   generate() 入口赋 opts.xmod，CgModuleEnv::initFromSummary 读 C.mod.xmod_）。
+    const meta::CrossModuleContext* xmod_ = nullptr;
 
     // ---- 本单元的 import 表（generate() 入口缓存）----
     //   feature-24 批 4：import 项不再携带旧导出表指针；跨模块符号事实从

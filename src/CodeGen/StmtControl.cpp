@@ -1,4 +1,9 @@
+#include "CgStmtEmitter.h"
 #include "CodeGen.h"
+#include "CgTypeSystem.h"
+#include "CgNameScopes.h"
+#include "CgDeclEmitter.h"
+#include "CgExprEmitter.h"
 #include "../Sema/BuiltinRegistry.h"
 #include "../Sema/SemType.h"
 #include <sstream>
@@ -25,7 +30,7 @@ struct ReturnValueCtxGuard {
 // 控制流
 // ============================================================
 
-void CodeGenerator::genReturnStmt(std::ostream& cpp, const ReturnStmt& stmt,
+void CgStmtEmitter::genReturnStmt(std::ostream& cpp, const ReturnStmt& stmt,
                                    bool isCoroutine, FunctionGenContext& c) {
     std::string prefix = isCoroutine ? "co_return" : "return";
     // bug-03/bug-04：return 语句上下文标记（无返回表达式的裸 return; 不启用兜底）
@@ -35,9 +40,9 @@ void CodeGenerator::genReturnStmt(std::ostream& cpp, const ReturnStmt& stmt,
     // 优先于 RecordExpr 特判：record 字面量作为联合变体时经 genRecordExpr 生成 T* 后装箱
     bool returnIsUnion = !c.ret.variantCppTypes.empty() && stmt.expr;
     if (returnIsUnion && !dynamic_cast<const UnionSemType*>(stmt.expr->inferredType)) {
-        std::string boxed = genUnionBoxingImpl(c.ret.variantCppTypes, *stmt.expr, isCoroutine, c);
+        std::string boxed = C.typeSys->genUnionBoxingImpl(c.ret.variantCppTypes, *stmt.expr, isCoroutine, c);
         if (!boxed.empty()) {
-            writeLine(cpp, prefix + " " + boxed + ";");
+            C.writeLine(cpp, prefix + " " + boxed + ";");
             return;
         }
     }
@@ -49,7 +54,7 @@ void CodeGenerator::genReturnStmt(std::ostream& cpp, const ReturnStmt& stmt,
     // Optional 的返回由 none() inferredType/ctx().ret.elem 路径（make_none<elem>）处理。
     if (stmt.expr && isNoneCallExpr(*stmt.expr) && c.ret.hasNoneVariant
         && c.ret.variantCppTypes.empty()) {
-        writeLine(cpp, prefix + " aura_rt::None;");
+        C.writeLine(cpp, prefix + " aura_rt::None;");
         return;
     }
 
@@ -60,10 +65,10 @@ void CodeGenerator::genReturnStmt(std::ostream& cpp, const ReturnStmt& stmt,
     //   none() 已由上方处理；`-> int|None` 全值 variant（非 Optional）不落入。
     if (stmt.expr && !dynamic_cast<const RecordExpr*>(stmt.expr.get())
         && c.ret.cppType.rfind("aura_rt::Optional<", 0) == 0) {
-        std::string optElem = optionalElemCpp(c.ret.cppType);
+        std::string optElem = CgTypeSystem::optionalElemCpp(c.ret.cppType);
         if (!optElem.empty()) {
-            std::string boxed = genOptionalTargetInit(*stmt.expr, optElem, isCoroutine, c);
-            writeLine(cpp, prefix + " " + boxed + ";");
+            std::string boxed = C.typeSys->genOptionalTargetInit(*stmt.expr, optElem, isCoroutine, c);
+            C.writeLine(cpp, prefix + " " + boxed + ";");
             return;
         }
     }
@@ -72,11 +77,11 @@ void CodeGenerator::genReturnStmt(std::ostream& cpp, const ReturnStmt& stmt,
     // 返回值为 record 变量/表达式 → record→view 转换（与 genLetStmt 接口视图 let 同构）。
     // record 字面量由下方 RecordExpr 分支处理；返回值已是视图 → 落兜底直返。
     if (stmt.expr && !dynamic_cast<const RecordExpr*>(stmt.expr.get())
-        && isIfaceViewTypeName(c.ret.cppType)) {
+        && C.typeSys->isIfaceViewTypeName(c.ret.cppType)) {
         if (auto* rt = dynamic_cast<const RecordSemType*>(stmt.expr->inferredType);
             rt && !rt->canonicalName.empty()) {
-            writeLine(cpp, prefix + " " + genRecordToViewIIFE(
-                genExpr(*stmt.expr, isCoroutine, c), rt->canonicalName,
+            C.writeLine(cpp, prefix + " " + C.typeSys->genRecordToViewIIFE(
+                C.exprs->genExpr(*stmt.expr, isCoroutine, c), rt->canonicalName,
                 c.ret.cppType) + ";");
             return;
         }
@@ -135,7 +140,7 @@ void CodeGenerator::genReturnStmt(std::ostream& cpp, const ReturnStmt& stmt,
         if (isPtr) {
             int recIdx = C.fn.recordAllocCounter_++;
             std::string var = "_rec_" + std::to_string(recIdx);
-            writeLine(cpp, "auto* _raw = aura_rt::gc_alloc<" + recType
+            C.writeLine(cpp, "auto* _raw = aura_rt::gc_alloc<" + recType
                       + ">(&" + recType + "::_desc);");
             // feature-15 S7-B1（G2 A 类点 #17）：`_raw` 已是裸变量 ⇒ 新分支只需登记帧槽，
             //   `_rec_N` 句柄不再声明；消费点统一走 `handle`（新 = `_raw`，旧 = `_rec_N.get()`）。
@@ -144,10 +149,10 @@ void CodeGenerator::genReturnStmt(std::ostream& cpp, const ReturnStmt& stmt,
             const bool g2 = true;   // S9-C7: 旧轨已删，G2 恒生效
             const std::string handle = g2 ? "_raw" : (var + ".get()");
             if (g2) {
-                writeLine(cpp, "_rf_" + std::to_string(C.fn.currentFrameId_)
+                C.writeLine(cpp, "_rf_" + std::to_string(C.fn.currentFrameId_)
                           + ".add((aura_rt::GcObject**)&_raw);");
             } else {
-                writeLine(cpp, "aura_rt::GcRootHandle<decltype(_raw)> " + var + "(_raw, aura_rt::GcRootScope::ThreadLocal);");
+                C.writeLine(cpp, "aura_rt::GcRootHandle<decltype(_raw)> " + var + "(_raw, aura_rt::GcRootScope::ThreadLocal);");
             }
             for (auto& f : rec->fields) {
                 // #10：按字段声明类型（fieldRs->fields）装箱（Optional/Variant/Any 字段）；
@@ -156,52 +161,52 @@ void CodeGenerator::genReturnStmt(std::ostream& cpp, const ReturnStmt& stmt,
                 // #3：接口视图字段（值类型）→ outViewValue 置 true，跳过 GcRootHandle
                 bool isViewField = false;
                 std::string fval = f.value
-                    ? genRecordFieldValue(fieldRs, *f.value, f.name, isCoroutine, c, &isViewField) : "???";
-                bool isHeapF = f.value && isHeapSemType(f.value->inferredType, &c.tParams) && !isViewField;
-                bool deferredF = isHeapF && f.value && isDeferredGcRoot(f.value->inferredType, &c.tParams);
+                    ? C.typeSys->genRecordFieldValue(fieldRs, *f.value, f.name, isCoroutine, c, &isViewField) : "???";
+                bool isHeapF = f.value && C.exprs->isHeapSemType(f.value->inferredType, &c.tParams) && !isViewField;
+                bool deferredF = isHeapF && f.value && C.exprs->isDeferredGcRoot(f.value->inferredType, &c.tParams);
                 if (isHeapF && !deferredF) {
-                    std::string fv = "_fv_" + std::to_string(recIdx) + "_" + safeName(f.name);
-                    std::string fh = "_fh_" + std::to_string(recIdx) + "_" + safeName(f.name);
-                    writeLine(cpp, "auto " + fv + " = (" + fval + ");");
+                    std::string fv = "_fv_" + std::to_string(recIdx) + "_" + meta::AuraNames::safeName(f.name);
+                    std::string fh = "_fh_" + std::to_string(recIdx) + "_" + meta::AuraNames::safeName(f.name);
+                    C.writeLine(cpp, "auto " + fv + " = (" + fval + ");");
                     // feature-15 S7-B2（G2 B 类点 #18）：`_fh_` 的根化改走帧槽
                     //   （语句级、紧随 `return`；旧轨 g2=false ⇒ 逐字不变）。
                     if (g2) {
-                        writeLine(cpp, "_rf_" + std::to_string(C.fn.currentFrameId_)
+                        C.writeLine(cpp, "_rf_" + std::to_string(C.fn.currentFrameId_)
                                   + ".add((aura_rt::GcObject**)&" + fv + ");");
                     } else {
-                        writeLine(cpp, "aura_rt::GcRootHandle<decltype(" + fv
+                        C.writeLine(cpp, "aura_rt::GcRootHandle<decltype(" + fv
                                   + ")> " + fh + "(" + fv + ");");
                     }
-                    writeLine(cpp, handle + "->" + safeName(f.name)
+                    C.writeLine(cpp, handle + "->" + meta::AuraNames::safeName(f.name)
                               + " = " + (g2 ? fv : (fh + ".get()")) + ";");
                 } else if (deferredF) {
-                    std::string fv = "_fv_" + std::to_string(recIdx) + "_" + safeName(f.name);
-                    std::string fh = "_fh_" + std::to_string(recIdx) + "_" + safeName(f.name);
-                    writeLine(cpp, "auto " + fv + " = (" + fval + ");");
-                    writeLine(cpp, "if constexpr (std::is_convertible_v<decltype(" + fv
+                    std::string fv = "_fv_" + std::to_string(recIdx) + "_" + meta::AuraNames::safeName(f.name);
+                    std::string fh = "_fh_" + std::to_string(recIdx) + "_" + meta::AuraNames::safeName(f.name);
+                    C.writeLine(cpp, "auto " + fv + " = (" + fval + ");");
+                    C.writeLine(cpp, "if constexpr (std::is_convertible_v<decltype(" + fv
                               + "), aura_rt::GcObject*>) {");
                     // feature-15 S7-B2（G2 B 类点 #19）：延迟判定保护分支内的根化改走帧槽；
                     //   值类型分支（else）不登记（与旧轨一致，消除假根）。旧轨逐字不变。
                     if (g2) {
-                        writeLine(cpp, "    _rf_" + std::to_string(C.fn.currentFrameId_)
+                        C.writeLine(cpp, "    _rf_" + std::to_string(C.fn.currentFrameId_)
                                   + ".add((aura_rt::GcObject**)&" + fv + ");");
-                        writeLine(cpp, "    " + handle + "->" + safeName(f.name)
+                        C.writeLine(cpp, "    " + handle + "->" + meta::AuraNames::safeName(f.name)
                                   + " = " + fv + ";");
                     } else {
-                        writeLine(cpp, "    aura_rt::GcRootHandle<decltype(" + fv + ")> "
+                        C.writeLine(cpp, "    aura_rt::GcRootHandle<decltype(" + fv + ")> "
                                   + fh + "(" + fv + ");");
-                        writeLine(cpp, "    " + handle + "->" + safeName(f.name)
+                        C.writeLine(cpp, "    " + handle + "->" + meta::AuraNames::safeName(f.name)
                                   + " = " + fh + ".get();");
                     }
-                    writeLine(cpp, "} else {");
-                    writeLine(cpp, "    " + handle + "->" + safeName(f.name)
+                    C.writeLine(cpp, "} else {");
+                    C.writeLine(cpp, "    " + handle + "->" + meta::AuraNames::safeName(f.name)
                               + " = " + fv + ";");
-                    writeLine(cpp, "}");
+                    C.writeLine(cpp, "}");
                 } else {
-                    writeLine(cpp, handle + "->" + safeName(f.name) + " = " + fval + ";");
+                    C.writeLine(cpp, handle + "->" + meta::AuraNames::safeName(f.name) + " = " + fval + ";");
                 }
             }
-            writeLine(cpp, prefix + " "
+            C.writeLine(cpp, prefix + " "
                 + (returnIsOptional
                    ? "aura_rt::make_optional<" + optElem + ">(" + handle + ")"
                    : handle)
@@ -214,16 +219,16 @@ void CodeGenerator::genReturnStmt(std::ostream& cpp, const ReturnStmt& stmt,
     //  + Ref 模式根保护「装箱后 → return」之间的窗口（design §4.1(c) 第三行）。
     if (stmt.expr && c.ret.cppType == "aura_rt::reflect::Any") {
         const SemType* it = stmt.expr->inferredType;
-        std::string val = genExpr(*stmt.expr, isCoroutine, c);
+        std::string val = C.exprs->genExpr(*stmt.expr, isCoroutine, c);
         if (it && !dynamic_cast<const AnySemType*>(it))
-            val = genAnyBoxing(*it, val, c);
-        writeLine(cpp, "aura_rt::reflect::Any __ret = " + val + ";");
+            val = C.exprs->genAnyBoxing(*it, val, c);
+        C.writeLine(cpp, "aura_rt::reflect::Any __ret = " + val + ";");
         // feature-15 S7-B2（G2 B 类点 #20）：`__ret.v.p` 直接登记帧槽。
         //   该句柄是纯 RAII 根（0 消费点）⇒ 只 add、不再声明 `__gcroot_ret`。
         //   S9-C7：旧轨分支已删除。
-        writeLine(cpp, "_rf_" + std::to_string(C.fn.currentFrameId_)
+        C.writeLine(cpp, "_rf_" + std::to_string(C.fn.currentFrameId_)
                   + ".add((aura_rt::GcObject**)&__ret.v.p);");
-        writeLine(cpp, prefix + " __ret;");
+        C.writeLine(cpp, prefix + " __ret;");
         return;
     }
 
@@ -234,9 +239,9 @@ void CodeGenerator::genReturnStmt(std::ostream& cpp, const ReturnStmt& stmt,
     // 非引用形态（闭包字面量 / 函数值变量 / 普通调用返回值）该入口返回空串 ⇒ 落兜底
     // 直返（它们本来就是 CallableObj 值，禁二次包装）。
     if (stmt.expr && c.ret.cppType.rfind("aura_rt::CallableObj<", 0) == 0) {
-        std::string wrapped = genFnRefCallableObjValue(*stmt.expr, c);
+        std::string wrapped = C.exprs->genFnRefCallableObjValue(*stmt.expr, c);
         if (!wrapped.empty()) {
-            writeLine(cpp, prefix + " " + wrapped + ";");
+            C.writeLine(cpp, prefix + " " + wrapped + ";");
             return;
         }
     }
@@ -249,13 +254,13 @@ void CodeGenerator::genReturnStmt(std::ostream& cpp, const ReturnStmt& stmt,
     // 的 inferredType 是 CallableSemType ⇒ 不命中 ⇒ 落兜底直返（值已是 CallableErased*）。
     if (stmt.expr && c.ret.cppType == "aura_rt::CallableErased*") {
         if (auto* fst = dynamic_cast<const FuncSemType*>(stmt.expr->inferredType)) {
-            writeLine(cpp, prefix + " " + genErasedInitValue(*stmt.expr, fst, c) + ";");
+            C.writeLine(cpp, prefix + " " + C.exprs->genErasedInitValue(*stmt.expr, fst, c) + ";");
             return;
         }
     }
 
     if (stmt.expr)
-        writeLine(cpp, prefix + " " + genExpr(*stmt.expr, isCoroutine, c) + ";");
+        C.writeLine(cpp, prefix + " " + C.exprs->genExpr(*stmt.expr, isCoroutine, c) + ";");
     else if (C.fn.closureBodyDepth_ > 0 && c.ret.cppType == "aura_rt::NoneType"
              && (isCoroutine ? c.ret.coroTaskRetCpp == "aura_rt::NoneType" : true))
         // 配套 C：NoneType（非 void）闭包体中裸 `return;` 是 g++ 编译错误
@@ -265,9 +270,9 @@ void CodeGenerator::genReturnStmt(std::ostream& cpp, const ReturnStmt& stmt,
         // （task<NoneType>，promise 只有 return_value）补 `co_return aura_rt::NoneType{};`，
         // 推断 None（task<void>，有 return_void）保持 `co_return;`
         // （bug-27 配套 C + bug-34 + bug-39 协程闭包）
-        writeLine(cpp, prefix + " aura_rt::NoneType{};");
+        C.writeLine(cpp, prefix + " aura_rt::NoneType{};");
     else
-        writeLine(cpp, prefix + ";");
+        C.writeLine(cpp, prefix + ";");
 }
 
 // ============================================================
@@ -282,13 +287,13 @@ constexpr uint32_t kMaxThrowSitesLocal    = 4096u;          // = aura_rt::kMaxTh
 constexpr uint32_t kThrowSiteUnknownLocal = 0xFFFFFFFFu;    // = aura_rt::kThrowSiteUnknown
 } // namespace
 
-void CodeGenerator::genThrowStmt(std::ostream& cpp, const ThrowStmt& stmt, FunctionGenContext& c) {
+void CgStmtEmitter::genThrowStmt(std::ostream& cpp, const ThrowStmt& stmt, FunctionGenContext& c) {
     // ---- 🔴 feature-18 P4a 批 2（A8，change.md §3.4-1）：抛出点行号注入 ----
     // 无条件一行，置于 `if (stmt.expr)` **之前**（函数开头）⇒ 一处覆盖全 3 分支 5 形态：
     //   (a) RecordExpr :204-245 / (b) 普通表达式 :246-271 / (c) 裸 `throw;` :272-274。
     // ⚠️ 行号取 `stmt.line` —— 与 `Error.line` **同源**（RecordExpr 分支 :240 / 表达式分支 :267
     //   用的就是它）⇒ R4。语义 = 更新**栈顶帧**的行号（D1：本帧内最近一次抛出点）；无帧时为 no-op。
-    writeLine(cpp, "aura_rt::setFrameLine(" + std::to_string(stmt.line) + ");");
+    C.writeLine(cpp, "aura_rt::setFrameLine(" + std::to_string(stmt.line) + ");");
     if (stmt.expr) {
         if (auto* rec = dynamic_cast<const RecordExpr*>(stmt.expr.get())) {
             std::string kind, message;
@@ -298,9 +303,9 @@ void CodeGenerator::genThrowStmt(std::ostream& cpp, const ThrowStmt& stmt, Funct
             //   Sema（ErrorSemType 万能类型、不校验字段）⇒ 卡在 g++ `has no member named 'path'`。
             std::string path;
             for (const auto& [name, value] : rec->fields) {
-                if (name == "kind")    kind    = value ? genExpr(*value, false, c) : "???";
-                if (name == "message") message = value ? genExpr(*value, false, c) : "???";
-                if (name == "path")    path    = value ? genExpr(*value, false, c) : "???";
+                if (name == "kind")    kind    = value ? C.exprs->genExpr(*value, false, c) : "???";
+                if (name == "message") message = value ? C.exprs->genExpr(*value, false, c) : "???";
+                if (name == "path")    path    = value ? C.exprs->genExpr(*value, false, c) : "???";
             }
             // 预求值 + 根化保护 kind/message（Error 浅拷贝裸指针）
             // feature-15 S7-B2（G2 B 类点 #21/#22）：根化改走帧槽；4 个消费点
@@ -310,20 +315,20 @@ void CodeGenerator::genThrowStmt(std::ostream& cpp, const ThrowStmt& stmt, Funct
             const bool g2Thr = true;   // S9-C7: 旧轨已删，G2 恒生效
             const std::string hkExpr = g2Thr ? "_k" : "_hk.get()";
             const std::string hmExpr = g2Thr ? "_m" : "_hm.get()";
-            writeLine(cpp, "{");
-            writeLine(cpp, "    auto _k = (" + kind + ");");
+            C.writeLine(cpp, "{");
+            C.writeLine(cpp, "    auto _k = (" + kind + ");");
             if (g2Thr) {
-                writeLine(cpp, "    _rf_" + std::to_string(C.fn.currentFrameId_)
+                C.writeLine(cpp, "    _rf_" + std::to_string(C.fn.currentFrameId_)
                           + ".add((aura_rt::GcObject**)&_k);");
             } else {
-                writeLine(cpp, "    aura_rt::GcRootHandle<decltype(_k)> _hk(_k);");
+                C.writeLine(cpp, "    aura_rt::GcRootHandle<decltype(_k)> _hk(_k);");
             }
-            writeLine(cpp, "    auto _m = (" + message + ");");
+            C.writeLine(cpp, "    auto _m = (" + message + ");");
             if (g2Thr) {
-                writeLine(cpp, "    _rf_" + std::to_string(C.fn.currentFrameId_)
+                C.writeLine(cpp, "    _rf_" + std::to_string(C.fn.currentFrameId_)
                           + ".add((aura_rt::GcObject**)&_m);");
             } else {
-                writeLine(cpp, "    aura_rt::GcRootHandle<decltype(_m)> _hm(_m);");
+                C.writeLine(cpp, "    aura_rt::GcRootHandle<decltype(_m)> _hm(_m);");
             }
             // bug-189（外审 K）：path 与 _k/_m **同款**「先物化 + 根化再抛」——
             //   path 若是非字面量表达式（变量 / 字段读 / 拼接），其产物是 GC 指针；
@@ -336,13 +341,13 @@ void CodeGenerator::genThrowStmt(std::ostream& cpp, const ThrowStmt& stmt, Funct
             //     产物零漂移。`pathArg` 为此处的「追加后缀」载体。
             std::string pathArg;
             if (!path.empty()) {
-                writeLine(cpp, "    auto _p = (" + path + ");");
+                C.writeLine(cpp, "    auto _p = (" + path + ");");
                 if (g2Thr) {
-                    writeLine(cpp, "    _rf_" + std::to_string(C.fn.currentFrameId_)
+                    C.writeLine(cpp, "    _rf_" + std::to_string(C.fn.currentFrameId_)
                               + ".add((aura_rt::GcObject**)&_p);");
                     pathArg = ", _p";
                 } else {
-                    writeLine(cpp, "    aura_rt::GcRootHandle<decltype(_p)> _hp(_p);");
+                    C.writeLine(cpp, "    aura_rt::GcRootHandle<decltype(_p)> _hp(_p);");
                     pathArg = ", _hp.get()";
                 }
             }
@@ -356,29 +361,29 @@ void CodeGenerator::genThrowStmt(std::ostream& cpp, const ThrowStmt& stmt, Funct
             //   ⚠️ `_f` 为 intern 产物（全局根常驻）⇒ 无需根化；`_hk`/`_hm` 是真句柄、
             //      在 `_f` 的 intern 期间保护 kind/message，不得删。
             // feature-18 P3 §3.9：**先算 id，再替换两处末参字面量**。
-            //   id = moduleIdx * kSlotsPerModule + localSeq；超界 ⇒ clamp 到 kThrowSiteUnknown（安全侧：
+            //   id = moduleIdx * CodeGenerator::kSlotsPerModule + localSeq；超界 ⇒ clamp 到 kThrowSiteUnknown（安全侧：
             //   该点恒不降级、只是无收益，**不是**错误行为）。
             //   ⚠️ `moduleIdx` 由 `setThrowSiteModuleIdx` 注入（change.md 未给该值载体 —— 见回报 §6）；
             //      单文件不设置 ⇒ 缺省 0 ⇒ `id = localSeq`（自洽，§3.9 判据）。
             const uint32_t local = C.fn.throwSiteLocalSeq_++;
-            const uint32_t raw   = C.fn.throwSiteModuleIdx_ * kSlotsPerModule + local;
-            const uint32_t site  = (local < kSlotsPerModule && raw < kMaxThrowSitesLocal)
+            const uint32_t raw   = C.fn.throwSiteModuleIdx_ * CodeGenerator::kSlotsPerModule + local;
+            const uint32_t site  = (local < CodeGenerator::kSlotsPerModule && raw < kMaxThrowSitesLocal)
                                    ? raw : kThrowSiteUnknownLocal;
             const std::string siteExpr = (site == kThrowSiteUnknownLocal)
                 ? std::string("aura_rt::kThrowSiteUnknown")
                 : std::to_string(site);
             if (!C.mod.sourceFile_.empty()) {
-                writeLine(cpp, "    auto _f = aura_rt::intern_string(\"" + escapeStringLiteral(C.mod.sourceFile_) + "\");");
-                writeLine(cpp, "    throw aura_rt::Error(" + hkExpr + ", " + hmExpr + ", nullptr, _f, " +
+                C.writeLine(cpp, "    auto _f = aura_rt::intern_string(\"" + meta::AuraNames::escapeStringLiteral(C.mod.sourceFile_) + "\");");
+                C.writeLine(cpp, "    throw aura_rt::Error(" + hkExpr + ", " + hmExpr + ", nullptr, _f, " +
                                std::to_string(stmt.line) + ", " + siteExpr + pathArg + ");");
             } else {
-                writeLine(cpp, "    throw aura_rt::Error(" + hkExpr + ", " + hmExpr + ", nullptr, nullptr, 0, " +
+                C.writeLine(cpp, "    throw aura_rt::Error(" + hkExpr + ", " + hmExpr + ", nullptr, nullptr, 0, " +
                                siteExpr + pathArg + ");");
             }
-            writeLine(cpp, "}");
+            C.writeLine(cpp, "}");
         } else {
-            std::string eVal = genExpr(*stmt.expr, false, c);
-            writeLine(cpp, "{");
+            std::string eVal = C.exprs->genExpr(*stmt.expr, false, c);
+            C.writeLine(cpp, "{");
             // 【M-R1 修正（GLM 盲审，2026-09-30）】**预 intern 前置**：唯一分配点必须在 `_e` 出现**之前**
             //   原因：`intern_string` 首次（L1 缓存/全局池未命中）会走 `GcString::make` → `alloc`
             //   （`runtime/builtin/string.cpp:769` 注释自认「make → alloc → **可能触发 safepoint/GC**」）
@@ -392,22 +397,22 @@ void CodeGenerator::genThrowStmt(std::ostream& cpp, const ThrowStmt& stmt, Funct
             //   ② 保持「`file == nullptr` 表示无来源」判据（否则生成 `intern_string("")` ⇒ 空串非
             //      nullptr + 首次 intern 同样分配）。
             if (!C.mod.sourceFile_.empty()) {
-                writeLine(cpp, "    auto _f = aura_rt::intern_string(\"" + escapeStringLiteral(C.mod.sourceFile_) + "\");");
+                C.writeLine(cpp, "    auto _f = aura_rt::intern_string(\"" + meta::AuraNames::escapeStringLiteral(C.mod.sourceFile_) + "\");");
             }
-            writeLine(cpp, "    auto _e = (" + eVal + ");");
+            C.writeLine(cpp, "    auto _e = (" + eVal + ");");
             if (!C.mod.sourceFile_.empty()) {
-                writeLine(cpp, "    if (_e.file == nullptr) { _e.file = _f; _e.line = " +
+                C.writeLine(cpp, "    if (_e.file == nullptr) { _e.file = _f; _e.line = " +
                                std::to_string(stmt.line) + "; }");
             }
-            writeLine(cpp, "    throw _e;");
-            writeLine(cpp, "}");
+            C.writeLine(cpp, "    throw _e;");
+            C.writeLine(cpp, "}");
         }
     } else {
-        writeLine(cpp, "throw;");
+        C.writeLine(cpp, "throw;");
     }
 }
 
-void CodeGenerator::genIfStmt(std::ostream& cpp, const IfStmt& stmt,
+void CgStmtEmitter::genIfStmt(std::ostream& cpp, const IfStmt& stmt,
                                const bool isCoroutine, FunctionGenContext& c) {
     // #31（bug-59 补修，change.md §1.5 顺序）：if / else-if 条件内协程调用的 outer
     // 前缀（auto _aX_Y = (实参);）必须在 if 链输出【之前】落盘为函数体内独立语句。
@@ -415,45 +420,45 @@ void CodeGenerator::genIfStmt(std::ostream& cpp, const IfStmt& stmt,
     // 再输出 if 链。若 flush 在 "if (" 之后执行 → outer 被拼入条件头（if-init / 坏
     // C++）；若在 "else if (" 之前就地落盘 → 声明语句插入 `}` 与 else 之间 →
     // g++ 'else' without a previous 'if'。统一提前到 if 链前落盘两者皆免。
-    const std::string cond0 = genExpr(*stmt.condition, isCoroutine, c);
+    const std::string cond0 = C.exprs->genExpr(*stmt.condition, isCoroutine, c);
     std::vector<std::string> condN;
     condN.reserve(stmt.elseIfs.size());
     for (const auto& [condition, body] : stmt.elseIfs)
-        condN.push_back(genExpr(*condition, isCoroutine, c));
-    flushHoistPrefix(cpp);
-    cpp << indentStr() << "if (" << cond0 << ") {\n";
+        condN.push_back(C.exprs->genExpr(*condition, isCoroutine, c));
+    C.flushHoistPrefix(cpp);
+    cpp << C.indentStr() << "if (" << cond0 << ") {\n";
     // feature-14 U5：if/while/for/match 的每个分支体都**生成了自己的 `{}`**
     // → opensScope=true，块内声明的 future 在该分支块尾驱动（铁律 2：块尾 =
     //   声明所在的那个 `{}` 的闭合点，不是 sync 块尾）。
     if (stmt.thenBranch) genBlock(cpp, *stmt.thenBranch, isCoroutine, c, /*opensScope=*/true);
-    cpp << indentStr() << "}";
+    cpp << C.indentStr() << "}";
     for (size_t i = 0; i < stmt.elseIfs.size(); ++i) {
         cpp << " else if (" << condN[i] << ") {\n";
         if (stmt.elseIfs[i].body) genBlock(cpp, *stmt.elseIfs[i].body, isCoroutine, c, /*opensScope=*/true);
-        cpp << indentStr() << "}";
+        cpp << C.indentStr() << "}";
     }
     if (stmt.elseBranch) {
         cpp << " else {\n";
         genBlock(cpp, *stmt.elseBranch, isCoroutine, c, /*opensScope=*/true);
-        cpp << indentStr() << "}";
+        cpp << C.indentStr() << "}";
     }
     cpp << '\n';
 }
 
-void CodeGenerator::genWhileStmt(std::ostream& cpp, const WhileStmt& stmt,
+void CgStmtEmitter::genWhileStmt(std::ostream& cpp, const WhileStmt& stmt,
                                   const bool isCoroutine, FunctionGenContext& c) {
     // #31（bug-59 补修）：同 if 条件——先求值 → flush 落盘 → 再输出 "while ("（原
     // 顺序 flush 在 "while (" 之后 → outer 声明被拼入条件头 → while 无 init-statement
     // 支持 → g++ 坏 C++ '_aX' was not declared）
-    const std::string condW = genExpr(*stmt.condition, isCoroutine, c);
-    flushHoistPrefix(cpp);   // #31：while 条件内协程调用的 outer 前缀先落盘
-    cpp << indentStr() << "while (" << condW << ") {\n";
+    const std::string condW = C.exprs->genExpr(*stmt.condition, isCoroutine, c);
+    C.flushHoistPrefix(cpp);   // #31：while 条件内协程调用的 outer 前缀先落盘
+    cpp << C.indentStr() << "while (" << condW << ") {\n";
     if (stmt.body) genBlock(cpp, *stmt.body, isCoroutine, c, /*opensScope=*/true);
-    writeLine(cpp, "aura_rt::gc_safepoint();");  // L2 safepoint：长循环可被 GC 暂停
-    cpp << indentStr() << "}\n";
+    C.writeLine(cpp, "aura_rt::gc_safepoint();");  // L2 safepoint：长循环可被 GC 暂停
+    cpp << C.indentStr() << "}\n";
 }
 
-void CodeGenerator::genForStmt(std::ostream& cpp, const ForStmt& stmt,
+void CgStmtEmitter::genForStmt(std::ostream& cpp, const ForStmt& stmt,
                                 bool isCoroutine, FunctionGenContext& c) {
     // bug-184：for 迭代变量占据**独立命名层**（覆盖整个 for 语句，含循环体）。
     //   形态：`for i in ...` 的 i 与循环体首层 `let i` 在 Aura 是两层，而 C++ 里
@@ -461,35 +466,35 @@ void CodeGenerator::genForStmt(std::ostream& cpp, const ForStmt& stmt,
     //   ⇒ 同名遮蔽 ⇒ 内层必须改 `i_1`。
     //   迭代变量本身是外层 ⇒ 保留原名（register 而非 declare），产物零漂移。
     CgNameScopeGuard cgForScope(C);
-    registerCgName(stmt.itemName);
+    C.nameScopes->registerCgName(stmt.itemName);
 
-    IterVarGuard iterGuard(C, safeName(stmt.itemName));
+    IterVarGuard iterGuard(C, meta::AuraNames::safeName(stmt.itemName));
 
     // 检测 range() 调用 — 展开为 std::views::iota 或 step 循环
     if (auto* call = dynamic_cast<const CallExpr*>(stmt.iterable.get())) {
         if (auto* id = dynamic_cast<const Identifier*>(call->callee.get()); id && id->name == "range") {
-            std::string var = safeName(stmt.itemName);
+            std::string var = meta::AuraNames::safeName(stmt.itemName);
             if (call->args.size() == 1) {
-                std::string end = genExpr(*call->args[0], isCoroutine, c);
-                cpp << indentStr() << "for (auto " << var
+                std::string end = C.exprs->genExpr(*call->args[0], isCoroutine, c);
+                cpp << C.indentStr() << "for (auto " << var
                     << " : std::views::iota(0, " << end << ")) {\n";
             } else if (call->args.size() == 2) {
-                std::string start = genExpr(*call->args[0], isCoroutine, c);
-                std::string end   = genExpr(*call->args[1], isCoroutine, c);
-                cpp << indentStr() << "for (auto " << var
+                std::string start = C.exprs->genExpr(*call->args[0], isCoroutine, c);
+                std::string end   = C.exprs->genExpr(*call->args[1], isCoroutine, c);
+                cpp << C.indentStr() << "for (auto " << var
                     << " : std::views::iota(" << start << ", " << end << ")) {\n";
             } else if (call->args.size() == 3) {
-                std::string start = genExpr(*call->args[0], isCoroutine, c);
-                std::string end   = genExpr(*call->args[1], isCoroutine, c);
-                std::string step  = genExpr(*call->args[2], isCoroutine, c);
-                cpp << indentStr() << "for (auto " << var
+                std::string start = C.exprs->genExpr(*call->args[0], isCoroutine, c);
+                std::string end   = C.exprs->genExpr(*call->args[1], isCoroutine, c);
+                std::string step  = C.exprs->genExpr(*call->args[2], isCoroutine, c);
+                cpp << C.indentStr() << "for (auto " << var
                     << " = " << start
                     << "; " << var << " < " << end
                     << "; " << var << " += " << step << ") {\n";
             }
             if (stmt.body) genBlock(cpp, *stmt.body, isCoroutine, c, /*opensScope=*/true);
-            writeLine(cpp, "aura_rt::gc_safepoint();");  // L2 safepoint
-            cpp << indentStr() << "}\n";
+            C.writeLine(cpp, "aura_rt::gc_safepoint();");  // L2 safepoint
+            cpp << C.indentStr() << "}\n";
             return;
         }
     }
@@ -507,14 +512,14 @@ void CodeGenerator::genForStmt(std::ostream& cpp, const ForStmt& stmt,
             iterIsIterator = is->name == "Iterator";
         else if (auto* r = dynamic_cast<const RecordSemType*>(ty)) {
             // record 显式 impl Iterator<T> → 用接口元素类型生成 next() 循环
-            if (env_.implEntryExists(r->canonicalName, "Iterator"))
+            if (C.env->implEntryExists(r->canonicalName, "Iterator"))
                 iterIsIterator = true;
         }
     }
     if (iterIsIterator) {
-        std::string var = safeName(stmt.itemName);
-        std::string itExpr = genExpr(*stmt.iterable, isCoroutine, c);
-        cpp << indentStr() << "{\n";
+        std::string var = meta::AuraNames::safeName(stmt.itemName);
+        std::string itExpr = C.exprs->genExpr(*stmt.iterable, isCoroutine, c);
+        cpp << C.indentStr() << "{\n";
         C.out.indentLevel_++;
         // record impl：GC 化适配器（desc 扫描 owner，GC compact 安全）+ view → 值视图
         //（IIFE 先 root record 指针：gcConstruct 内 alloc 可能触发 GC）
@@ -525,44 +530,44 @@ void CodeGenerator::genForStmt(std::ostream& cpp, const ForStmt& stmt,
             //   裸 `FibIterator` ⇒ g++ `'Fib' was not declared in this scope`（实测）。
             //   别名（`lib.Fib` ⇒ `lib::Fib`，含 `::`）与本模块 record（`C.types.registeredTypes_`
             //   命中）都原样返回 ⇒ 这两类产物逐字节不变。
-            const std::string recCpp = env_.recordClassName(safeName(recName));
+            const std::string recCpp = C.env->recordClassName(meta::AuraNames::safeName(recName));
             std::string adName = recCpp + "Iterator";
-            writeLine(cpp, "auto _it_raw = [&]() -> auto {");
+            C.writeLine(cpp, "auto _it_raw = [&]() -> auto {");
             // feature-15 S7-B3：本 IIFE 是 S7-B0 审计**漏掉的第 12 处**（见
             //   scripts/f15_s7b0_scan.md），体内含 G2 点 #23 的帧槽登记 ⇒ 必须自带清理守卫，
             //   否则每次求值都 add、只在**外层**块退出时才清（槽位只增不减）。
             //   无帧上下文时返回空串 ⇒ 不生成裸 `_rf_` 引用。
-            cpp << iifeScopeGuardStmt("    ");
-            writeLine(cpp, "    " + recCpp + "* _ar = (" + itExpr + ");");
+            cpp << C.exprs->iifeScopeGuardStmt("    ");
+            C.writeLine(cpp, "    " + recCpp + "* _ar = (" + itExpr + ");");
             // feature-15 S7-B3（G2 B 类点 #23）：`_ah` 的根化改走帧槽；唯一消费点
             //   （`gcConstruct` 实参）用裸名 `_ar`。旧轨逐字保留 `_ah` + `.get()`。
             //   （`gcConstruct` 实参）用裸名 `_ar`。S9-C7：旧轨分支已删除。
-            writeLine(cpp, "    _rf_" + std::to_string(C.fn.currentFrameId_)
+            C.writeLine(cpp, "    _rf_" + std::to_string(C.fn.currentFrameId_)
                       + ".add((aura_rt::GcObject**)&_ar);");
-            writeLine(cpp, "    auto* _ad = aura_rt::gcConstruct<" + adName
+            C.writeLine(cpp, "    auto* _ad = aura_rt::gcConstruct<" + adName
                       + ">(&" + adName + "::desc(), _ar);");
-            writeLine(cpp, "    return " + adName + "::view(_ad);");
-            writeLine(cpp, "  }();");
+            C.writeLine(cpp, "    return " + adName + "::view(_ad);");
+            C.writeLine(cpp, "  }();");
         } else {
             // 内置迭代器：表达式即值视图（make_range/make_map/make_filter/视图变量）
-            writeLine(cpp, "auto _it_raw = " + itExpr + ";");
+            C.writeLine(cpp, "auto _it_raw = " + itExpr + ";");
         }
         // P1：迭代器视图含 self 裸指针，循环体内 alloc/gc_safepoint 可能触发 GC compact，
         //     compact 不重写栈上裸指针 → ViewRoot 注册 self 为 GcRootHandle，
         //     循环内每次 _it.get() 重建视图取最新 self（与 iter_gc_test 手动 ViewRoot 同机制）
-        writeLine(cpp, "aura_rt::ViewRoot<decltype(_it_raw)> _it(_it_raw);");
-        cpp << indentStr() << "while (true) {\n";
+        C.writeLine(cpp, "aura_rt::ViewRoot<decltype(_it_raw)> _it(_it_raw);");
+        cpp << C.indentStr() << "while (true) {\n";
         C.out.indentLevel_++;
         // 视图统一用 .next()（值视图 {nextFn, self}；self 经 ViewRoot 保护）
-        writeLine(cpp, "auto _opt = _it.get().next();");
-        writeLine(cpp, "if (_opt->is_none()) break;");
-        writeLine(cpp, "auto " + var + " = _opt->unwrap();");
+        C.writeLine(cpp, "auto _opt = _it.get().next();");
+        C.writeLine(cpp, "if (_opt->is_none()) break;");
+        C.writeLine(cpp, "auto " + var + " = _opt->unwrap();");
         if (stmt.body) genBlock(cpp, *stmt.body, isCoroutine, c, /*opensScope=*/true);
-        writeLine(cpp, "aura_rt::gc_safepoint();");  // L2 safepoint
+        C.writeLine(cpp, "aura_rt::gc_safepoint();");  // L2 safepoint
         C.out.indentLevel_--;
-        cpp << indentStr() << "}\n";
+        cpp << C.indentStr() << "}\n";
         C.out.indentLevel_--;
-        cpp << indentStr() << "}\n";
+        cpp << C.indentStr() << "}\n";
         return;
     }
 
@@ -579,7 +584,7 @@ void CodeGenerator::genForStmt(std::ostream& cpp, const ForStmt& stmt,
     if (auto* idCh = dynamic_cast<const Identifier*>(stmt.iterable.get()))
         if (C.syms.channelVarNames_.contains(idCh->name)) iterIsChannel = true;
     if (iterIsChannel) {
-        std::string var = safeName(stmt.itemName);
+        std::string var = meta::AuraNames::safeName(stmt.itemName);
         // Identifier 形态：走 genIdentifier 路径（若 channel 变量被注册为 GcRootHandle（如
         // sync thread 块内 spawn 参数），自动生成 .get() 解引用；否则原样使用）。
         // 非 Identifier 形态（record 字段 b.ch / 调用返回 getCh()）→ 预求值 + GC 根保护：
@@ -593,16 +598,16 @@ void CodeGenerator::genForStmt(std::ostream& cpp, const ForStmt& stmt,
         std::string chName;
         if (isIdent) {
             varName = dynamic_cast<const Identifier*>(stmt.iterable.get())->name;
-            chName = genIdentifier(*dynamic_cast<const Identifier*>(stmt.iterable.get()), c);
+            chName = C.exprs->genIdentifier(*dynamic_cast<const Identifier*>(stmt.iterable.get()), c);
         } else {
-            cpp << indentStr() << "{\n";
+            cpp << C.indentStr() << "{\n";
             C.out.indentLevel_++;
-            writeLine(cpp, "auto _ch_raw = " + genExpr(*stmt.iterable, isCoroutine, c) + ";");
+            C.writeLine(cpp, "auto _ch_raw = " + C.exprs->genExpr(*stmt.iterable, isCoroutine, c) + ";");
             // feature-15 S7-B2（G2 B 类点 #25）：`_ch` 的根化改走帧槽；
             //   4 个消费点（:522/:540/:553/:554）全部经 chName 收口
             //   ⇒ 新分支 chName 用裸名 `_ch_raw`、不声明 `_ch`；旧轨逐字不变。
             //   ⇒ chName 用裸名 `_ch_raw`、不声明 `_ch`。S9-C7：旧轨分支已删除。
-            writeLine(cpp, "_rf_" + std::to_string(C.fn.currentFrameId_)
+            C.writeLine(cpp, "_rf_" + std::to_string(C.fn.currentFrameId_)
                       + ".add((aura_rt::GcObject**)&_ch_raw);");
             chName = "_ch_raw";
         }
@@ -614,23 +619,23 @@ void CodeGenerator::genForStmt(std::ostream& cpp, const ForStmt& stmt,
             // StmtSync.cpp genSyncThreadStmt）与 spawn 闭包体（ctx().inSyncThreadBlock 恒 true，
             // genSpawnAsThread 不改标志）内无法 co_await → 干净报错，避免生成
             // `_opt->is_none()` 坏 C++（recv_awaiter 无该方法）。sync.Channel 保持阻塞路径。
-            if (!isSyncChannelType(stmt.iterable->inferredType, varName)) {
-                error(*stmt.iterable,
+            if (!C.exprs->isSyncChannelType(stmt.iterable->inferredType, varName)) {
+                C.error(*stmt.iterable,
                       "cannot iterate coroutine channel in sync thread block; "
                       "use sync.Channel<T> instead");
-                if (!isIdent) { C.out.indentLevel_--; cpp << indentStr() << "}\n"; }
+                if (!isIdent) { C.out.indentLevel_--; cpp << C.indentStr() << "}\n"; }
                 return;
             }
-            cpp << indentStr() << "while (true) {\n";
+            cpp << C.indentStr() << "while (true) {\n";
             C.out.indentLevel_++;
-            writeLine(cpp, "auto _opt = " + chName + "->receive();");
-            writeLine(cpp, "if (_opt->is_none()) break;");
-            writeLine(cpp, "auto " + var + " = _opt->unwrap();");
+            C.writeLine(cpp, "auto _opt = " + chName + "->receive();");
+            C.writeLine(cpp, "if (_opt->is_none()) break;");
+            C.writeLine(cpp, "auto " + var + " = _opt->unwrap();");
             if (stmt.body) genBlock(cpp, *stmt.body, isCoroutine, c, /*opensScope=*/true);
-            writeLine(cpp, "aura_rt::gc_safepoint();");  // L2 safepoint
+            C.writeLine(cpp, "aura_rt::gc_safepoint();");  // L2 safepoint
             C.out.indentLevel_--;
-            cpp << indentStr() << "}\n";
-            if (!isIdent) { C.out.indentLevel_--; cpp << indentStr() << "}\n"; }
+            cpp << C.indentStr() << "}\n";
+            if (!isIdent) { C.out.indentLevel_--; cpp << C.indentStr() << "}\n"; }
             return;
         }
         // 协程路径：区分 coroutine channel（co_await receive）与 sync.ThreadChannel（阻塞 receive）
@@ -639,29 +644,29 @@ void CodeGenerator::genForStmt(std::ostream& cpp, const ForStmt& stmt,
         // IterVarGuard 屏蔽）；C.syms.gcRootTypes_ 查 "ThreadChannel" 仅作兜底（inferredType
         // 缺失时）——与 ExprMethodCall.cpp genMethodCall 共享 isSyncChannelType。
         // A2（unused-but-set-variable）：isSyncChannel 仅作判据，不落变量名。
-        if (isSyncChannelType(stmt.iterable->inferredType, varName)) {
-            cpp << indentStr() << "while (true) {\n";
+        if (C.exprs->isSyncChannelType(stmt.iterable->inferredType, varName)) {
+            cpp << C.indentStr() << "while (true) {\n";
             C.out.indentLevel_++;
-            writeLine(cpp, "auto _opt = " + chName + "->receive();");
-            writeLine(cpp, "if (_opt->is_none()) break;");
-            writeLine(cpp, "auto " + var + " = _opt->unwrap();");
+            C.writeLine(cpp, "auto _opt = " + chName + "->receive();");
+            C.writeLine(cpp, "if (_opt->is_none()) break;");
+            C.writeLine(cpp, "auto " + var + " = _opt->unwrap();");
             if (stmt.body) genBlock(cpp, *stmt.body, isCoroutine, c, /*opensScope=*/true);
-            writeLine(cpp, "aura_rt::gc_safepoint();");  // L2 safepoint
+            C.writeLine(cpp, "aura_rt::gc_safepoint();");  // L2 safepoint
             C.out.indentLevel_--;
-            cpp << indentStr() << "}\n";
-            if (!isIdent) { C.out.indentLevel_--; cpp << indentStr() << "}\n"; }
+            cpp << C.indentStr() << "}\n";
+            if (!isIdent) { C.out.indentLevel_--; cpp << C.indentStr() << "}\n"; }
             return;
         }
         // 协程 channel<T>（原有）：co_await receive
-        cpp << indentStr() << "while (true) {\n";
+        cpp << C.indentStr() << "while (true) {\n";
         C.out.indentLevel_++;
-        writeLine(cpp, "if (" + chName + "->is_done()) break;");
-        writeLine(cpp, "auto " + var + " = co_await " + chName + "->receive();");
+        C.writeLine(cpp, "if (" + chName + "->is_done()) break;");
+        C.writeLine(cpp, "auto " + var + " = co_await " + chName + "->receive();");
         if (stmt.body) genBlock(cpp, *stmt.body, isCoroutine, c, /*opensScope=*/true);
-        writeLine(cpp, "aura_rt::gc_safepoint();");  // L2 safepoint
+        C.writeLine(cpp, "aura_rt::gc_safepoint();");  // L2 safepoint
         C.out.indentLevel_--;
-        cpp << indentStr() << "}\n";
-        if (!isIdent) { C.out.indentLevel_--; cpp << indentStr() << "}\n"; }
+        cpp << C.indentStr() << "}\n";
+        if (!isIdent) { C.out.indentLevel_--; cpp << C.indentStr() << "}\n"; }
         return;
     }
 
@@ -689,36 +694,36 @@ void CodeGenerator::genForStmt(std::ostream& cpp, const ForStmt& stmt,
     if (stmt.iterable->inferredType) {
         if (auto* primIter = dynamic_cast<const PrimSemType*>(stmt.iterable->inferredType);
             primIter && primIter->kind == PrimSemType::String) {
-            const std::string var = safeName(stmt.itemName);
+            const std::string var = meta::AuraNames::safeName(stmt.itemName);
             const std::string rf = "_rf_" + std::to_string(C.fn.currentFrameId_);
-            cpp << indentStr() << "{\n";
+            cpp << C.indentStr() << "{\n";
             C.out.indentLevel_++;
-            writeLine(cpp, "auto _s_raw = " + genExpr(*stmt.iterable, isCoroutine, c) + ";");
-            writeLine(cpp, rf + ".add((aura_rt::GcObject**)&_s_raw);");
-            writeLine(cpp, "int32_t _slen = _s_raw->len();");
-            writeLine(cpp, "aura_rt::GcString* " + var + " = nullptr;");
-            writeLine(cpp, rf + ".add((aura_rt::GcObject**)&" + var + ");");
-            writeLine(cpp, "int32_t _si = 0;");
-            cpp << indentStr() << "while (_si < _slen) {\n";
+            C.writeLine(cpp, "auto _s_raw = " + C.exprs->genExpr(*stmt.iterable, isCoroutine, c) + ";");
+            C.writeLine(cpp, rf + ".add((aura_rt::GcObject**)&_s_raw);");
+            C.writeLine(cpp, "int32_t _slen = _s_raw->len();");
+            C.writeLine(cpp, "aura_rt::GcString* " + var + " = nullptr;");
+            C.writeLine(cpp, rf + ".add((aura_rt::GcObject**)&" + var + ");");
+            C.writeLine(cpp, "int32_t _si = 0;");
+            cpp << C.indentStr() << "while (_si < _slen) {\n";
             C.out.indentLevel_++;
-            writeLine(cpp, "const char* _sp = _s_raw->data() + _si;");
-            writeLine(cpp, "int32_t _sn = (int32_t)aura_rt::utf8CodepointLen(_sp, (size_t)(_slen - _si));");
-            writeLine(cpp, "char _cbuf[4] = { 0, 0, 0, 0 };");
-            writeLine(cpp, "for (int32_t _k = 0; _k < _sn; ++_k) _cbuf[_k] = _sp[_k];");
-            writeLine(cpp, var + " = aura_rt::GcString::make(_cbuf, (size_t)_sn);");
-            writeLine(cpp, "_si += _sn;");
+            C.writeLine(cpp, "const char* _sp = _s_raw->data() + _si;");
+            C.writeLine(cpp, "int32_t _sn = (int32_t)aura_rt::utf8CodepointLen(_sp, (size_t)(_slen - _si));");
+            C.writeLine(cpp, "char _cbuf[4] = { 0, 0, 0, 0 };");
+            C.writeLine(cpp, "for (int32_t _k = 0; _k < _sn; ++_k) _cbuf[_k] = _sp[_k];");
+            C.writeLine(cpp, var + " = aura_rt::GcString::make(_cbuf, (size_t)_sn);");
+            C.writeLine(cpp, "_si += _sn;");
             if (stmt.body) genBlock(cpp, *stmt.body, isCoroutine, c, /*opensScope=*/true);
-            writeLine(cpp, "aura_rt::gc_safepoint();");  // L2 safepoint
+            C.writeLine(cpp, "aura_rt::gc_safepoint();");  // L2 safepoint
             C.out.indentLevel_--;
-            cpp << indentStr() << "}\n";
+            cpp << C.indentStr() << "}\n";
             C.out.indentLevel_--;
-            cpp << indentStr() << "}\n";
+            cpp << C.indentStr() << "}\n";
             return;
         }
     }
 
     // 默认：数组/列表遍历
-    std::string iter = genExpr(*stmt.iterable, isCoroutine, c);
+    std::string iter = C.exprs->genExpr(*stmt.iterable, isCoroutine, c);
     // feature-06（B3a）：列表元素为函数值（CallableObj）时注册元素名为函数值变量
     // ——循环体内 t(...) 调用生成 invoke 接线（元素是裸 CallableObj 指针，非根）。
     bool elemIsFun = false;
@@ -727,7 +732,7 @@ void CodeGenerator::genForStmt(std::ostream& cpp, const ForStmt& stmt,
             elemIsFun = ls->elementType
                 && dynamic_cast<const FuncSemType*>(ls->elementType.get());
     }
-    std::string itemVar = safeName(stmt.itemName);
+    std::string itemVar = meta::AuraNames::safeName(stmt.itemName);
     bool savedElemIsFun = elemIsFun;
     if (elemIsFun) C.syms.callableObjVars_.insert(itemVar);
     // ============================================================
@@ -746,7 +751,7 @@ void CodeGenerator::genForStmt(std::ostream& cpp, const ForStmt& stmt,
     std::string elemViewCpp;
     if (stmt.iterable->inferredType) {
         if (auto* ls = dynamic_cast<const ListSemType*>(stmt.iterable->inferredType)) {
-            elemIsValueSem = isValueSemType(ls->elementType.get());
+            elemIsValueSem = CgExprEmitter::isValueSemType(ls->elementType.get());
             // 批 E（E1，BUG-2 连带，2026-12-15）：接口视图元素（[Shape] / [Stringer] /
             //   [Comparable<T>]…）的读取侧同样缺接口视图绑定：旧产物 `for (auto x : ...)`
             //   是视图值拷贝，循环变量无 inferredType ⇒ 方法调用落 `->` 兜底
@@ -754,8 +759,8 @@ void CodeGenerator::genForStmt(std::ostream& cpp, const ForStmt& stmt,
             //   的接口视图 let 绑定：`x_raw` 循环变量 + `ViewRoot<视图>` + 两张名字表。
             if (ls->elementType
                 && dynamic_cast<const InterfaceSemType*>(ls->elementType.get())) {
-                const std::string etCpp = mapSemType(*ls->elementType);
-                if (isIfaceViewTypeName(etCpp)) {
+                const std::string etCpp = C.typeSys->mapSemType(*ls->elementType);
+                if (C.typeSys->isIfaceViewTypeName(etCpp)) {
                     elemIsIfaceView = true;
                     elemViewCpp = etCpp;
                 }
@@ -780,16 +785,16 @@ void CodeGenerator::genForStmt(std::ostream& cpp, const ForStmt& stmt,
     if (elemIsIfaceView) {
         // 视图元素：loop 变量是 view 值（含 self）→ 用 ViewRoot 包一层（self 经
         // GcRootHandle 随 compact 更新；视图重建由 .get() 完成），与 let 视图绑定同构。
-        cpp << indentStr() << "for (auto " << itemVar << "_raw : *" << iter << ") {\n";
-        writeLine(cpp, "aura_rt::ViewRoot<" + elemViewCpp + "> " + itemVar
+        cpp << C.indentStr() << "for (auto " << itemVar << "_raw : *" << iter << ") {\n";
+        C.writeLine(cpp, "aura_rt::ViewRoot<" + elemViewCpp + "> " + itemVar
                           + "(" + itemVar + "_raw);");
     } else {
-        cpp << indentStr() << "for (auto " << itemVar
+        cpp << C.indentStr() << "for (auto " << itemVar
             << " : *" << iter << ") {\n";
     }
     if (stmt.body) genBlock(cpp, *stmt.body, isCoroutine, c, /*opensScope=*/true);
-    writeLine(cpp, "aura_rt::gc_safepoint();");  // L2 safepoint
-    cpp << indentStr() << "}\n";
+    C.writeLine(cpp, "aura_rt::gc_safepoint();");  // L2 safepoint
+    cpp << C.indentStr() << "}\n";
     if (!savedValueSem) C.types.valueTypeVarNames_.erase(itemVar);
     if (!savedForElem) C.types.forElemValueVars_.erase(itemVar);
     if (elemIsIfaceView) {
@@ -799,20 +804,20 @@ void CodeGenerator::genForStmt(std::ostream& cpp, const ForStmt& stmt,
     if (savedElemIsFun) C.syms.callableObjVars_.erase(itemVar);
 }
 
-void CodeGenerator::genLoopStmt(std::ostream& cpp, const LoopStmt& stmt,
+void CgStmtEmitter::genLoopStmt(std::ostream& cpp, const LoopStmt& stmt,
                                  bool isCoroutine, FunctionGenContext& c) {
-    cpp << indentStr() << "while (true) {\n";
+    cpp << C.indentStr() << "while (true) {\n";
     if (stmt.body) genBlock(cpp, *stmt.body, isCoroutine, c, /*opensScope=*/true);
-    writeLine(cpp, "aura_rt::gc_safepoint();");  // L2 safepoint
-    cpp << indentStr() << "}\n";
+    C.writeLine(cpp, "aura_rt::gc_safepoint();");  // L2 safepoint
+    cpp << C.indentStr() << "}\n";
 }
 
-void CodeGenerator::genBreakStmt(std::ostream& cpp) {
-    writeLine(cpp, "break;");
+void CgStmtEmitter::genBreakStmt(std::ostream& cpp) {
+    C.writeLine(cpp, "break;");
 }
 
-void CodeGenerator::genContinueStmt(std::ostream& cpp) {
-    writeLine(cpp, "continue;");
+void CgStmtEmitter::genContinueStmt(std::ostream& cpp) {
+    C.writeLine(cpp, "continue;");
 }
 
 } // namespace Aura

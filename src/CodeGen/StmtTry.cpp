@@ -1,4 +1,8 @@
-#include "CodeGen.h"
+#include "CgStmtEmitter.h"
+#include "CgTypeSystem.h"
+#include "CgNameScopes.h"
+#include "CgDeclEmitter.h"
+#include "CgExprEmitter.h"
 #include "../Sema/BuiltinRegistry.h"
 #include "../Sema/SemType.h"
 #include <sstream>
@@ -27,13 +31,13 @@ namespace Aura {
 //   ⇒ 就地捕获即可，不需要「逐语句显式检查」（plan §4.5 末条）。
 // ============================================================
 
-void CodeGenerator::genTryCatchStmt(std::ostream& cpp,
+void CgStmtEmitter::genTryCatchStmt(std::ostream& cpp,
                                      const TryCatchStmt& stmt,
                                      const bool isCoroutine, FunctionGenContext& c) {
     // P2：isCoroutine 只用于透传给 try 体/ catchBody（co_await 由下游判定）
-    const std::string cv = safeName(stmt.catchVar);
+    const std::string cv = meta::AuraNames::safeName(stmt.catchVar);
 
-    cpp << indentStr() << "{\n";
+    cpp << C.indentStr() << "{\n";
     C.out.indentLevel_++;
 
     // ① 承装槽 + 6 个 Ref 模式根化句柄
@@ -47,8 +51,8 @@ void CodeGenerator::genTryCatchStmt(std::ostream& cpp,
     //       否则字段能抛能构造、却在 catch 侧静默变 nullptr（本批实测：只改了
     //       `types.h`/`types.cpp` 时 `u_k1_path` 编译通过但 `e.path` 打不出东西）。
     //       三处同步清单：本文件 ①根化 + ③拷贝、`runtime/types.cpp` 的 `_errorPtrFields`。
-    writeLine(cpp, "bool _tk_err = false;");
-    writeLine(cpp, "aura_rt::Error _tk_hold{};");
+    C.writeLine(cpp, "bool _tk_err = false;");
+    C.writeLine(cpp, "aura_rt::Error _tk_hold{};");
     // feature-15 S9-A（方案 C 的 5 槽帧根化）：帧根表路径 —— 6 个成员地址直接登记进当前帧
     //（裸名 + `_rf_N.add((aura_rt::GcObject**)&…)`，与 StmtSync 的 emitU5ErrDecls 同款）。
     // `_rf_N` 取自当前块帧上下文（FrameIdGuard 维护的 C.fn.currentFrameId_）；本函数把声明
@@ -59,56 +63,56 @@ void CodeGenerator::genTryCatchStmt(std::ostream& cpp,
     //    析构注销语义对齐。
     if (C.fn.frameEmitted_) {
         const std::string rf = "_rf_" + std::to_string(C.fn.currentFrameId_);
-        writeLine(cpp, "aura_rt::RootFrame::Scope _rfScope_tk(" + rf + ");");
-        writeLine(cpp, rf + ".add((aura_rt::GcObject**)&_tk_hold.kind);");
-        writeLine(cpp, rf + ".add((aura_rt::GcObject**)&_tk_hold.message);");
-        writeLine(cpp, rf + ".add((aura_rt::GcObject**)&_tk_hold.extra);");
-        writeLine(cpp, rf + ".add((aura_rt::GcObject**)&_tk_hold.file);");
-        writeLine(cpp, rf + ".add((aura_rt::GcObject**)&_tk_hold.stack);");
-        writeLine(cpp, rf + ".add((aura_rt::GcObject**)&_tk_hold.path);");   // bug-189
+        C.writeLine(cpp, "aura_rt::RootFrame::Scope _rfScope_tk(" + rf + ");");
+        C.writeLine(cpp, rf + ".add((aura_rt::GcObject**)&_tk_hold.kind);");
+        C.writeLine(cpp, rf + ".add((aura_rt::GcObject**)&_tk_hold.message);");
+        C.writeLine(cpp, rf + ".add((aura_rt::GcObject**)&_tk_hold.extra);");
+        C.writeLine(cpp, rf + ".add((aura_rt::GcObject**)&_tk_hold.file);");
+        C.writeLine(cpp, rf + ".add((aura_rt::GcObject**)&_tk_hold.stack);");
+        C.writeLine(cpp, rf + ".add((aura_rt::GcObject**)&_tk_hold.path);");   // bug-189
     } else {
-        writeLine(cpp, "aura_rt::GcRootHandle<decltype(_tk_hold.kind)> _tk_kind_h(_tk_hold.kind);");
-        writeLine(cpp, "aura_rt::GcRootHandle<decltype(_tk_hold.message)> _tk_msg_h(_tk_hold.message);");
-        writeLine(cpp, "aura_rt::GcRootHandle<decltype(_tk_hold.extra)> _tk_extra_h(_tk_hold.extra);");
-        writeLine(cpp, "aura_rt::GcRootHandle<decltype(_tk_hold.file)> _tk_file_h(_tk_hold.file);");
-        writeLine(cpp, "aura_rt::GcRootHandle<decltype(_tk_hold.stack)> _tk_stack_h(_tk_hold.stack);");
-        writeLine(cpp, "aura_rt::GcRootHandle<decltype(_tk_hold.path)> _tk_path_h(_tk_hold.path);");   // bug-189
+        C.writeLine(cpp, "aura_rt::GcRootHandle<decltype(_tk_hold.kind)> _tk_kind_h(_tk_hold.kind);");
+        C.writeLine(cpp, "aura_rt::GcRootHandle<decltype(_tk_hold.message)> _tk_msg_h(_tk_hold.message);");
+        C.writeLine(cpp, "aura_rt::GcRootHandle<decltype(_tk_hold.extra)> _tk_extra_h(_tk_hold.extra);");
+        C.writeLine(cpp, "aura_rt::GcRootHandle<decltype(_tk_hold.file)> _tk_file_h(_tk_hold.file);");
+        C.writeLine(cpp, "aura_rt::GcRootHandle<decltype(_tk_hold.stack)> _tk_stack_h(_tk_hold.stack);");
+        C.writeLine(cpp, "aura_rt::GcRootHandle<decltype(_tk_hold.path)> _tk_path_h(_tk_hold.path);");   // bug-189
     }
 
     // ② try 体：**原地**生成（isCoroutine 原样透传 ⇒ try 内 co_await / sync 块合法）
-    writeLine(cpp, "try {");
+    C.writeLine(cpp, "try {");
     C.out.indentLevel_++;
     // feature-14 U5：try 体在 `try {` 之内 → opensScope=true。
     if (stmt.tryBody) genBlock(cpp, *stmt.tryBody, isCoroutine, c, /*opensScope=*/true);
     C.out.indentLevel_--;
 
     // ③ catch handler：只做值拷贝 + 置标志（**禁止**在此生成 co_await）
-    writeLine(cpp, "} catch (const aura_rt::Error& _e) {");
+    C.writeLine(cpp, "} catch (const aura_rt::Error& _e) {");
     C.out.indentLevel_++;
-    writeLine(cpp, "_tk_hold.kind = _e.kind; _tk_hold.message = _e.message; _tk_hold.extra = _e.extra;");
-    writeLine(cpp, "_tk_hold.file = _e.file; _tk_hold.line = _e.line; _tk_hold.stack = _e.stack;");
+    C.writeLine(cpp, "_tk_hold.kind = _e.kind; _tk_hold.message = _e.message; _tk_hold.extra = _e.extra;");
+    C.writeLine(cpp, "_tk_hold.file = _e.file; _tk_hold.line = _e.line; _tk_hold.stack = _e.stack;");
     // bug-189：path 是 Error 的 GC 指针成员 ⇒ **必须**与上面 6 个字段同步搬运。
     //   漏了不会报错：`_tk_hold{}` 值初始化让 path 为 nullptr，catch 侧读 `e.path`
     //   得到的永远是空 ⇒ 静默丢值（本批实测症状：编译通过、println 无输出）。
     //   ⚠️ 这是「手工字段清单」的第三处同步点（另两处：本函数 ① 根化、types.cpp 的
     //      `_errorPtrFields`）——将来给 Error 加字段时三处一起改。
-    writeLine(cpp, "_tk_hold.path = _e.path;");
-    writeLine(cpp, "_tk_err = true;");
+    C.writeLine(cpp, "_tk_hold.path = _e.path;");
+    C.writeLine(cpp, "_tk_err = true;");
     C.out.indentLevel_--;
-    writeLine(cpp, "}");
+    C.writeLine(cpp, "}");
 
     // ④ catchBody：在正常流程分支中生成（可含 co_await）
-    cpp << indentStr() << "if (_tk_err) {\n";
+    cpp << C.indentStr() << "if (_tk_err) {\n";
     C.out.indentLevel_++;
-    writeLine(cpp, "auto& " + cv + " = _tk_hold;");
+    C.writeLine(cpp, "auto& " + cv + " = _tk_hold;");
     C.types.valueTypeVarNames_.insert(cv);
     if (stmt.catchBody) genBlock(cpp, *stmt.catchBody, isCoroutine, c, /*opensScope=*/true);
     C.types.valueTypeVarNames_.erase(cv);
     C.out.indentLevel_--;
-    cpp << indentStr() << "}\n";
+    cpp << C.indentStr() << "}\n";
 
     C.out.indentLevel_--;
-    cpp << indentStr() << "}\n";
+    cpp << C.indentStr() << "}\n";
 }
 
 // (IdRefCollector / DeclaredCollector 定义已移至 CodeGen.h)

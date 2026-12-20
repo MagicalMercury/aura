@@ -1,4 +1,8 @@
-#include "CodeGen.h"
+#include "CgStmtEmitter.h"
+#include "CgTypeSystem.h"
+#include "CgNameScopes.h"
+#include "CgDeclEmitter.h"
+#include "CgExprEmitter.h"
 #include "../Sema/BuiltinRegistry.h"
 #include "../Sema/SemType.h"
 #include <sstream>
@@ -9,9 +13,9 @@ namespace Aura {
 // match（plan §4.7）
 // ============================================================
 
-void CodeGenerator::genMatchStmt(std::ostream& cpp, const MatchStmt& stmt,
+void CgStmtEmitter::genMatchStmt(std::ostream& cpp, const MatchStmt& stmt,
                                   bool isCoroutine, FunctionGenContext& c) {
-    std::string expr = genExpr(*stmt.expr, isCoroutine, c);
+    std::string expr = C.exprs->genExpr(*stmt.expr, isCoroutine, c);
 
     // 匹配值类别（依据 Sema inferredType）：
     //   - UnionSemType 含堆变体 → aura_rt::Variant<T...>*（->is<I>() / ->get<I>()）
@@ -52,19 +56,19 @@ void CodeGenerator::genMatchStmt(std::ostream& cpp, const MatchStmt& stmt,
         //   导出表补 `aura_mod_x::`。
         //   R-4 不受影响：**判据**仍用原始名 `enumRawName` / `tp->typeName`，前缀只加在
         //   C++ 产出侧；本单元声明的 enum 仍产出裸名 ⇒ 产物逐字不变。
-        enumCppName = env_.enumShellName(*en);
+        enumCppName = C.env->enumShellName(*en);
     } else if (auto* u = dynamic_cast<const UnionSemType*>(mt)) {
 
         for (auto& v : u->variants) {
-            if (v && isUnionHeapVariant(v.get(), &c.tParams)) isVariantPtr = true;
-            variantCppTypes.push_back(v ? mapSemType(*v) : "void");
+            if (v && C.exprs->isUnionHeapVariant(v.get(), &c.tParams)) isVariantPtr = true;
+            variantCppTypes.push_back(v ? C.typeSys->mapSemType(*v) : "void");
         }
     } else if (auto* os = dynamic_cast<const OptionalSemType*>(mt)) {
         isOptional = true;
         // 步骤 5：提取 Optional 元素堆判定（binding 保护用）
         // isHeapSemType 为成员函数：定义于 ExprGen.cpp L12，声明于 CodeGen.h L257（跨文件调用无障碍）
-        elemCppType = mapSemType(*os->elementType);
-        elemIsHeap = isHeapSemType(os->elementType.get(), &c.tParams);
+        elemCppType = C.typeSys->mapSemType(*os->elementType);
+        elemIsHeap = C.exprs->isHeapSemType(os->elementType.get(), &c.tParams);
         if (!elemIsHeap && !elemCppType.empty() && elemCppType.back() == '*')
             elemIsHeap = true;  // C++ 名以 * 结尾回退判定
     } else if (auto* gs = dynamic_cast<const GenericSemType*>(mt)) {
@@ -77,7 +81,7 @@ void CodeGenerator::genMatchStmt(std::ostream& cpp, const MatchStmt& stmt,
             // 元素 C++ 名经 optionalElemCppName 提取（TypeMap.cpp:245-284）：对堆 record
             // 自动补 *、对接口/Iterator 值视图不加 *；元素堆判定走 * 后缀回退（与
             // OptionalSemType 分支的指针后缀回退一致；接口视图值拷贝不包裹）
-            elemCppType = optionalElemCppName(mt, c);
+            elemCppType = C.typeSys->optionalElemCppName(mt, c);
             if (!elemCppType.empty() && elemCppType.back() == '*')
                 elemIsHeap = true;
         }
@@ -87,20 +91,20 @@ void CodeGenerator::genMatchStmt(std::ostream& cpp, const MatchStmt& stmt,
     // plan2 §4.7: match → std::visit，但 co_await 无法在 visitor 泛型 lambda 中使用
     // 改用按变体下标 is<I>() / get<I>() 的替代方案（feature-05 前全值路径为
     // std::holds_alternative + std::get，现已统一到与堆 Variant 同款 API）
-    cpp << indentStr() << "{\n";
+    cpp << C.indentStr() << "{\n";
     C.out.indentLevel_++;
     if (isVariantPtr || isOptional) {
         // 与 genLetStmt L428-432 / genUnionBoxingImpl L189-190 对齐：Ref 模式（T& 构造）
         // GC compact 经 ptr_ref_ 直接更新 _match_val 变量本身，后续 _match_val->... 拼接零改动
-        writeLine(cpp, "auto _match_val = " + expr + ";");
+        C.writeLine(cpp, "auto _match_val = " + expr + ";");
         // feature-15 S7-B2（G2 B 类点 #26）：`_match_val` 直接登记帧槽。
         //   该句柄是纯 RAII 根（0 处 `.get()` 消费，分支体全部走 `_match_val`）
         //   ⇒ 只 add、不声明 `_match_rh`。S9-C7：旧轨分支已删除。
-        writeLine(cpp, "_rf_" + std::to_string(C.fn.currentFrameId_)
+        C.writeLine(cpp, "_rf_" + std::to_string(C.fn.currentFrameId_)
                   + ".add((aura_rt::GcObject**)&_match_val);");
     } else {
         // 全值 ValueVariant / 普通类型：无 GC 指针跨栈窗口，保持现状 auto&&（避免拷贝）
-        writeLine(cpp, "auto&& _match_val = " + expr + ";");
+        C.writeLine(cpp, "auto&& _match_val = " + expr + ";");
     }
 
     // P5：常量匹配条件生成（联合/含堆 Variant/Optional 路径先判定变体再比值；非联合直接比较）
@@ -132,7 +136,7 @@ void CodeGenerator::genMatchStmt(std::ostream& cpp, const MatchStmt& stmt,
             return "true";  // 非联合 None：值恒为 None，直接命中
         }
 
-        const std::string litExpr = genExpr(*lit, isCoroutine, c);
+        const std::string litExpr = C.exprs->genExpr(*lit, isCoroutine, c);
         // 定位字面量对应的变体 C++ 类型（联合 / Variant 路径）
         auto findVariantIdx = [&]() -> int {
             std::string want;
@@ -187,7 +191,7 @@ void CodeGenerator::genMatchStmt(std::ostream& cpp, const MatchStmt& stmt,
                 }
             }
             if (vn.empty()) return "_match_val == " + litExpr;        // 兜底（Sema 已拦「不可定向」形态）
-            return "_match_val._tag == " + enumCppName + "::_Tag::" + safeName(vn);
+            return "_match_val._tag == " + enumCppName + "::_Tag::" + meta::AuraNames::safeName(vn);
         }
         if (dynamic_cast<const StringLiteral*>(lit))
             return "aura_rt::string_eq(_match_val, " + litExpr + ")";
@@ -202,7 +206,7 @@ void CodeGenerator::genMatchStmt(std::ostream& cpp, const MatchStmt& stmt,
         std::string viewTmpVar;
 
         if (auto* tp = dynamic_cast<const TypePattern*>(pattern.get())) {
-            std::string cppType = mapNamedType(tp->typeName);
+            std::string cppType = C.typeSys->mapNamedType(tp->typeName);
             std::string cond;
             std::string binding;
             if (isVariantPtr) {
@@ -221,8 +225,8 @@ void CodeGenerator::genMatchStmt(std::ostream& cpp, const MatchStmt& stmt,
                     cppType = variantCppTypes[idx];
                     cond = "_match_val->is<" + std::to_string(idx) + ">()";
                     if (!tp->varName.empty()) {
-                        std::string varName = safeName(tp->varName);
-                        if (isIfaceViewTypeName(cppType)) {
+                        std::string varName = meta::AuraNames::safeName(tp->varName);
+                        if (C.typeSys->isIfaceViewTypeName(cppType)) {
                             // 缺口 3 修复：接口视图变体分支用 ViewRoot 包裹绑定值
                             // ViewRoot 持 self（适配器指针），分支体内 alloc 触发 GC 时
                             // self 由 GcRootHandle 更新（compact 后 .get() 取最新地址）
@@ -244,7 +248,7 @@ void CodeGenerator::genMatchStmt(std::ostream& cpp, const MatchStmt& stmt,
                             std::string rawName = varName + "_raw";
                             binding = "auto " + rawName + " = _match_val->get<"
                                       + std::to_string(idx) + ">();";
-                            if (isGcPointerType(cppType)) {
+                            if (CgTypeSystem::isGcPointerType(cppType)) {
                                 // feature-15 S7-B5（方案 E，G2 点 #28）：变体分支绑定的
                                 //   源码名变量 → 帧槽薄句柄。旧轨 GcRootHandle 逐字保留；
                                 //   模板实参仍是 `decltype(<rawName>)`（rawName 声明照旧）。
@@ -267,8 +271,8 @@ void CodeGenerator::genMatchStmt(std::ostream& cpp, const MatchStmt& stmt,
                 if (!tp->varName.empty()) {
                     // 步骤 5：值拷贝到独立栈变量 +（堆元素）GcRootHandle Ref 模式包裹
                     // 原裸指针拷贝在分支体内 alloc 后悬垂；值元素仅拷贝不包裹
-                    std::string varName = safeName(tp->varName);
-                    if (isIfaceViewTypeName(elemCppType)) {
+                    std::string varName = meta::AuraNames::safeName(tp->varName);
+                    if (C.typeSys->isIfaceViewTypeName(elemCppType)) {
                         // 接口/Iterator 视图元素（Optional<Greetable> / Optional<Iterator<int>>）：
                         // 与 variant 接口视图分支（L2083-2095）一致用 ViewRoot 包裹——
                         // 视图是值类型（成员访问用 "."，genMethodCall 靠 C.types.valueTypeVarNames_ 判定），
@@ -305,7 +309,7 @@ void CodeGenerator::genMatchStmt(std::ostream& cpp, const MatchStmt& stmt,
                 if (idx >= 0) {
                     cond = "_match_val.is<" + std::to_string(idx) + ">()";
                     if (!tp->varName.empty())
-                        binding = "auto& " + safeName(tp->varName) +
+                        binding = "auto& " + meta::AuraNames::safeName(tp->varName) +
                                   " = _match_val.get<" + std::to_string(idx) + ">();";
                 } else {
                     cond = "false";  // 类型模式与任何变体不匹配（Sema 应已拦截）
@@ -327,20 +331,20 @@ void CodeGenerator::genMatchStmt(std::ostream& cpp, const MatchStmt& stmt,
                 if (kind == BareEnumPatternKind::TypeAll) {
                     cond = "true";
                     if (!tp->varName.empty())
-                        binding = "auto&& " + safeName(tp->varName) + " = _match_val;";
+                        binding = "auto&& " + meta::AuraNames::safeName(tp->varName) + " = _match_val;";
                 } else {
                     // Variant（含同名变体）与 Other（Sema 已拦形态的兜底）均按 tag 比较
-                    cond = "_match_val._tag == " + enumCppName + "::_Tag::" + safeName(tp->typeName);
+                    cond = "_match_val._tag == " + enumCppName + "::_Tag::" + meta::AuraNames::safeName(tp->typeName);
                 }
             } else {
                 // 普通类型：类型静态已知，条件恒真，直接绑定
                 cond = "true";
                 if (!tp->varName.empty())
-                    binding = "auto&& " + safeName(tp->varName) + " = _match_val;";
+                    binding = "auto&& " + meta::AuraNames::safeName(tp->varName) + " = _match_val;";
             }
-            cpp << indentStr() << branchIntro << "if (" << cond << ") {\n";
+            cpp << C.indentStr() << branchIntro << "if (" << cond << ") {\n";
             C.out.indentLevel_++;
-            if (!binding.empty()) writeLine(cpp, binding);
+            if (!binding.empty()) C.writeLine(cpp, binding);
         } else if (dynamic_cast<const ConstantPattern*>(pattern.get())
                    || dynamic_cast<const GroupPattern*>(pattern.get())) {
             // P5：常量 / `|` 分组匹配（if/else if 链，语义等价 C++ switch 多 case 合并）
@@ -358,11 +362,11 @@ void CodeGenerator::genMatchStmt(std::ostream& cpp, const MatchStmt& stmt,
                 cond += genConstCond(lits[k]);
             }
             if (cond.empty()) cond = "false";  // 防御：空分组
-            cpp << indentStr() << branchIntro << "if (" << cond << ") {\n";
+            cpp << C.indentStr() << branchIntro << "if (" << cond << ") {\n";
             C.out.indentLevel_++;
         } else {
             // wildcard 落在 else 分支
-            cpp << indentStr() << branchIntro << "{\n";
+            cpp << C.indentStr() << branchIntro << "{\n";
             C.out.indentLevel_++;
         }
 
@@ -372,8 +376,8 @@ void CodeGenerator::genMatchStmt(std::ostream& cpp, const MatchStmt& stmt,
                 // → opensScope=true，块内声明的 future 在该分支块尾驱动。
                 genBlock(cpp, *b, isCoroutine, c, /*opensScope=*/true);
             } else {
-                std::string bodyExpr = genExpr(*body, isCoroutine, c);
-                writeLine(cpp, bodyExpr + ";");
+                std::string bodyExpr = C.exprs->genExpr(*body, isCoroutine, c);
+                C.writeLine(cpp, bodyExpr + ";");
             }
         }
 
@@ -393,19 +397,19 @@ void CodeGenerator::genMatchStmt(std::ostream& cpp, const MatchStmt& stmt,
     }
 
     // 关闭最后一个 if/else 分支
-    cpp << indentStr() << "}\n";
+    cpp << C.indentStr() << "}\n";
     C.out.indentLevel_--;
-    cpp << indentStr() << "}\n";
+    cpp << C.indentStr() << "}\n";
 }
 
 // ============================================================
 // 表达式语句
 // ============================================================
 
-void CodeGenerator::genExprStmt(std::ostream& cpp, const ExprStmt& stmt,
+void CgStmtEmitter::genExprStmt(std::ostream& cpp, const ExprStmt& stmt,
                                  const bool isCoroutine, FunctionGenContext& c) {
     if (stmt.expr)
-        writeLine(cpp, genExpr(*stmt.expr, isCoroutine, c) + ";");
+        C.writeLine(cpp, C.exprs->genExpr(*stmt.expr, isCoroutine, c) + ";");
 }
 
 } // namespace Aura

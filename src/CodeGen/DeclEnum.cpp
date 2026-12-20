@@ -23,7 +23,12 @@
 //   ③ 壳内成员函数一律 ` const`（否则在 `static const Color Red;` 上调方法 ⇒
 //      "passing 'const Color' as 'this' argument discards qualifiers"）。
 // ============================================================
+#include "CgDeclEmitter.h"
 #include "CodeGen.h"
+#include "CgTypeSystem.h"
+#include "CgNameScopes.h"
+#include "CgStmtEmitter.h"
+#include "CgExprEmitter.h"
 #include "../Sema/SemType.h"
 
 #include <cstdint>
@@ -42,7 +47,7 @@ namespace Aura {
 //   形态 2 的 `_Tag` 取值 = 变体下标 i ⇒ 与形态 1 同一规则（maxVal = n-1）。
 //   显式值 > 2^64-1 由 Lexer/strtoll 层面即失败（Sema 报错），此处不再判。
 // ============================================================
-std::string CodeGenerator::enumUnderlyingType(const EnumSemType& en) {
+std::string CgDeclEmitter::enumUnderlyingType(const EnumSemType& en) {
     uint64_t maxVal = 0;
     for (size_t i = 0; i < en.variants.size(); ++i) {
         // 形态 1 = 显式/自增 intValue（非负，Sema 已校验）；形态 2 = 变体下标
@@ -64,7 +69,7 @@ std::string CodeGenerator::enumUnderlyingType(const EnumSemType& en) {
 //      private 成员）⇒ 「从 `Symbol::type` 装填」落地为「Sema 把同一个 `EnumSemType`
 //      回填到 `TypeDecl::inferredType`，CodeGen 第一遍据此装填 `C.types.enumTypes_`」——
 //      即 §4.4-⑨「SemType 获取约定」(a) 的主路径，对象身份与 `Symbol::type` 逐字相同。
-const EnumSemType* CodeGenerator::enumTypeOf(const TypeDecl& decl) {
+const EnumSemType* CgDeclEmitter::enumTypeOf(const TypeDecl& decl) {
     if (!decl.inferredType) return nullptr;
     return dynamic_cast<const EnumSemType*>(decl.inferredType);
 }
@@ -93,7 +98,7 @@ static std::string codegenQualifiedAuraTypeName(const NamedType& n) {
     return q;
 }
 
-void CodeGenerator::registerImportedEnumAnnotation(const NamedType& n, const EnumSemType& en) {
+void CgDeclEmitter::registerImportedEnumAnnotation(const NamedType& n, const EnumSemType& en) {
     if (n.namespacePrefix.empty()) return;              // 本地/裸名：第一遍 TypeDecl 已登记
     const std::string qual = codegenQualifiedAuraTypeName(n);
     // feature-24 批 4：`importedEnumNames_` 改由 CgModuleEnv::initFromSummary 从导入 summary
@@ -105,12 +110,12 @@ void CodeGenerator::registerImportedEnumAnnotation(const NamedType& n, const Enu
     C.types.enumTypes_.emplace(qual, &en);                      // 幂等：不覆盖本模块同名键
 }
 
-bool CodeGenerator::isImportedEnumTypeName(const NamedType& n) const {
+bool CgDeclEmitter::isImportedEnumTypeName(const NamedType& n) const {
     if (n.namespacePrefix.empty()) return false;
-    return env_.isImportedEnumSpelling(codegenQualifiedAuraTypeName(n));
+    return C.env->isImportedEnumSpelling(codegenQualifiedAuraTypeName(n));
 }
 
-void CodeGenerator::registerImportedEnumAnnotations(const TypeExpr* t) {
+void CgDeclEmitter::registerImportedEnumAnnotations(const TypeExpr* t) {
     if (!t) return;
     if (auto* n = dynamic_cast<const NamedType*>(t)) {
         // 🔴 就在此时认出「这标注是 enum」——同一节点也是 mapType 的消费点
@@ -167,10 +172,10 @@ void CodeGenerator::registerImportedEnumAnnotations(const TypeExpr* t) {
 //    （`_match_val._tag == X::_Tag::<V>`）与 `_tag` 默认初值都按此名引用 ⇒ 改名会引入
 //    第二套真源。`operator==`/`!=` 比的是 `_tag` 字段，不含单例名 ⇒ 无需改。
 // ============================================================
-std::string CodeGenerator::enumVariantCppName(const std::string& enumRawName,
+std::string CgDeclEmitter::enumVariantCppName(const std::string& enumRawName,
                                               const std::string& variantName) {
-    const std::string shell = safeName(enumRawName);
-    std::string n = safeName(variantName);
+    const std::string shell = meta::AuraNames::safeName(enumRawName);
+    std::string n = meta::AuraNames::safeName(variantName);
     if (n == shell) n += "_v";        // 撞壳名 ⇒ 固定后缀 `_v`（批 5 报告已登记）
     return n;
 }
@@ -220,11 +225,11 @@ static void emitVariantValueGetter(std::ostream& h, std::ostream& cpp,
 //   不留半实现的假访问器：映射不出 C++ 类型 / 匿名 record（空 canonicalName 的非元组
 //   record）一律生成期 error，绝不把 `/* unknown_… */` 或擦除后的 `GcObject*` 写进产物。
 // ============================================================
-void CodeGenerator::emitBoundValueAccessors(std::ostream& h, std::ostream& cpp,
+void CgDeclEmitter::emitBoundValueAccessors(std::ostream& h, std::ostream& cpp,
                                             const TypeDecl& decl, const EnumSemType& en, FunctionGenContext& c) {
-    const std::string shell = safeName(en.canonicalName.empty() ? en.name : en.canonicalName);
+    const std::string shell = meta::AuraNames::safeName(en.canonicalName.empty() ? en.name : en.canonicalName);
     for (auto& v : en.variants) {
-        const std::string accName = "_val_" + safeName(v.name);
+        const std::string accName = "_val_" + meta::AuraNames::safeName(v.name);
         const ASTNode* ve = v.valueExpr;
         if (!ve) continue;                       // 形态 2 无值 ⇒ Sema 已报错，此处不产
 
@@ -232,7 +237,7 @@ void CodeGenerator::emitBoundValueAccessors(std::ostream& h, std::ostream& cpp,
         if (auto* sl = dynamic_cast<const StringLiteral*>(ve)) {
             h << "    static const aura_rt::GcString* " << accName << "();\n";
             cpp << "const aura_rt::GcString* " << shell << "::" << accName << "() {\n"
-                << "    return " << genStringLiteral(*sl) << ";\n"
+                << "    return " << CgExprEmitter::genStringLiteral(*sl) << ";\n"
                 << "}\n";
             // feature-21 P8（3.5）：字符串 = 指针类 ⇒ 也产运行期 getter（VariantInfo kind 3）
             emitVariantValueGetter(h, cpp, shell, v.name, accName);
@@ -250,14 +255,14 @@ void CodeGenerator::emitBoundValueAccessors(std::ostream& h, std::ostream& cpp,
         if (auto* fl = dynamic_cast<const FloatLiteral*>(ve)) {
             h << "    static double " << accName << "();\n";
             cpp << "double " << shell << "::" << accName << "() {\n"
-                << "    return " << genFloatLiteral(*fl) << ";\n"
+                << "    return " << CgExprEmitter::genFloatLiteral(*fl) << ";\n"
                 << "}\n";
             continue;
         }
         if (auto* bl = dynamic_cast<const BoolLiteral*>(ve)) {
             h << "    static bool " << accName << "();\n";
             cpp << "bool " << shell << "::" << accName << "() {\n"
-                << "    return " << genBoolLiteral(*bl) << ";\n"
+                << "    return " << CgExprEmitter::genBoolLiteral(*bl) << ";\n"
                 << "}\n";
             continue;
         }
@@ -276,7 +281,7 @@ void CodeGenerator::emitBoundValueAccessors(std::ostream& h, std::ostream& cpp,
                         "(internal: Sema did not fill EnumVariantSem::valueType; see change.md §4.8 Step 0)");
             continue;
         }
-        const std::string cppTy = mapSemType(*vt);
+        const std::string cppTy = C.typeSys->mapSemType(*vt);
         // ---- 匿名 record 守卫（E1 替代修法）----
         //   mapSemType(RecordSemType) 三分支：元组现场合成 TupleN<...>*（TypeMap.cpp:572-579）/
         //   具名 canonicalName + "*"（:581-582）/ 兜底 "aura_rt::GcObject*"（:584）
@@ -304,7 +309,7 @@ void CodeGenerator::emitBoundValueAccessors(std::ostream& h, std::ostream& cpp,
         if (cppTy.back() != '*') {
             // 第 (ii) 档：值语义（另一 enum 壳的裸壳名 / aura_rt::NoneType）
             //   ⇒ 直接返回值表达式：无 GcRootHandle、无 GcRootScope::Global（判别力用例守护）
-            cpp << "    return " << genExpr(*ve, false, c) << ";\n";
+            cpp << "    return " << C.exprs->genExpr(*ve, false, c) << ";\n";
         } else {
             // 第 (iii) 档：形式 B。模板 ①/② 按 §4.8 选择条件**静态**判定
             //   （等价于分配点计数：record 本体 1 次，每个堆字段再 ≥1 次）：
@@ -321,16 +326,16 @@ void CodeGenerator::emitBoundValueAccessors(std::ostream& h, std::ostream& cpp,
                 if (!rs->isTuple) {
                     multiAlloc = false;                   // 具名 record：按字段堆性判定
                     for (auto& f : rs->fields) {
-                        if (isHeapSemType(f.type.get(), &c.tParams)) { multiAlloc = true; break; }
+                        if (C.exprs->isHeapSemType(f.type.get(), &c.tParams)) { multiAlloc = true; break; }
                     }
                 }
             }
             if (multiAlloc) {
                 cpp << "    static aura_rt::GcRootHandle<" << cppTy << "> _h{nullptr, aura_rt::GcRootScope::Global};\n"
-                    << "    _h.set(" << genExpr(*ve, false, c) << ");\n"
+                    << "    _h.set(" << C.exprs->genExpr(*ve, false, c) << ");\n"
                     << "    return _h.get();\n";
             } else {
-                cpp << "    static aura_rt::GcRootHandle<" << cppTy << "> _h{" << genExpr(*ve, false, c)
+                cpp << "    static aura_rt::GcRootHandle<" << cppTy << "> _h{" << C.exprs->genExpr(*ve, false, c)
                     << ", aura_rt::GcRootScope::Global};\n"
                     << "    return _h.get();\n";
             }
@@ -351,7 +356,7 @@ void CodeGenerator::emitBoundValueAccessors(std::ostream& h, std::ostream& cpp,
 //   ⚠️ 不能用 `_fun` 改名规避：调用点（ExprMethodCall）不参与改名 ⇒ 声明侧改名、调用侧不改
 //      ⇒ 编译/链接错。⇒ **直接生成期 error**（对齐仓内既有做法：ExprClosureOldPath.cpp:78–81）。
 // ============================================================
-void CodeGenerator::checkShellMemberNameConflicts(const TypeDecl& decl, const EnumSemType& en) const {
+void CgDeclEmitter::checkShellMemberNameConflicts(const TypeDecl& decl, const EnumSemType& en) const {
     std::set<std::string> reserved = {
         "_tag",          // ①
         "_Tag",          // ②
@@ -376,11 +381,11 @@ void CodeGenerator::checkShellMemberNameConflicts(const TypeDecl& decl, const En
         }
         reserved.insert(cn);                                            // ⑤ 变体单例名
         if (!en.plainInt)                                               // ⑥ 仅形态 2 有关联值访问器
-            reserved.insert("_val_" + safeName(v.name));                //    （名字加工必须与
+            reserved.insert("_val_" + meta::AuraNames::safeName(v.name));                //    （名字加工必须与
     }                                                                   //     emitBoundValueAccessors 同源）
     for (auto& md : C.types.pendingMethods_) {
         if (md.receiverType != decl.name) continue;
-        if (std::string cn = safeName(md.methodName); reserved.contains(cn)) {
+        if (std::string cn = meta::AuraNames::safeName(md.methodName); reserved.contains(cn)) {
             // 批 5（T3）：诊断位置 —— 此前恒为 `0:0`（无行列）。位置真源优先级：
             //   ① 方法声明自身（`fun` 关键字处，PendingMethod::declLine/declCol，Parser
             //      setNodePos 给出）；② 缺失（0）时回退到宿主 enum 的 TypeDecl 行列。
@@ -398,7 +403,7 @@ void CodeGenerator::checkShellMemberNameConflicts(const TypeDecl& decl, const En
 // ============================================================
 // genEnumDecl —— 形态 1/2 统一生成器（change.md §4.4-⑨ 改动 4 / §4.4-⑩）
 // ============================================================
-void CodeGenerator::genEnumDecl(std::ostream& h, std::ostream& cpp,
+void CgDeclEmitter::genEnumDecl(std::ostream& h, std::ostream& cpp,
                                 const TypeDecl& decl, const EnumTypeExpr& body) {
     FunctionGenContext enumCtx;   // 终态 A：本入口的上下文引用（emitBoundValueAccessors 透传）
     FunctionGenContext& c = enumCtx;
@@ -414,7 +419,7 @@ void CodeGenerator::genEnumDecl(std::ostream& h, std::ostream& cpp,
         return;
     }
     const std::string under = enumUnderlyingType(*en);
-    const std::string shell = safeName(decl.name);
+    const std::string shell = meta::AuraNames::safeName(decl.name);
     (void)body;   // variant 真源 = Sema 的 EnumSemType（不复算 AST，避免双真源）
 
     // ---- 1. 壳头 + 内嵌 `_Tag`（形态 1/2 同款）----
@@ -428,7 +433,7 @@ void CodeGenerator::genEnumDecl(std::ostream& h, std::ostream& cpp,
     std::string tagBody;
     for (size_t i = 0; i < en->variants.size(); ++i) {
         if (i > 0) tagBody += ", ";
-        tagBody += safeName(en->variants[i].name) + " = "
+        tagBody += meta::AuraNames::safeName(en->variants[i].name) + " = "
                  + std::to_string(en->plainInt ? en->variants[i].intValue
                                                : static_cast<int64_t>(i));
     }
@@ -439,7 +444,7 @@ void CodeGenerator::genEnumDecl(std::ostream& h, std::ostream& cpp,
     // 身份字段：非空 enum 默认取首个变体；空 enum **不给**默认初值（无变体可默认）
     h << "    _Tag _tag";
     if (!en->variants.empty())
-        h << " = _Tag::" << safeName(en->variants[0].name);
+        h << " = _Tag::" << meta::AuraNames::safeName(en->variants[0].name);
     h << ";\n";
 
     // ---- 2. 变体单例（形态 1 也有：两形态统一，值语义 = _tag）----
@@ -470,7 +475,7 @@ void CodeGenerator::genEnumDecl(std::ostream& h, std::ostream& cpp,
     //   static data member of 'struct Foo'`）；初始化器里的 `_Tag::<v>` 用**原**变体名。
     for (auto& v : en->variants) {
         cpp << "const " << shell << " " << shell << "::" << enumVariantCppName(decl.name, v.name)
-            << "{" << shell << "::_Tag::" << safeName(v.name) << "};\n";
+            << "{" << shell << "::_Tag::" << meta::AuraNames::safeName(v.name) << "};\n";
     }
     cpp << "\n";
 }

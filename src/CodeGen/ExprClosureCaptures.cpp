@@ -1,4 +1,8 @@
-#include "CodeGen.h"
+#include "CgExprEmitter.h"
+#include "CgTypeSystem.h"
+#include "CgNameScopes.h"
+#include "CgDeclEmitter.h"
+#include "CgStmtEmitter.h"
 #include "../Sema/BuiltinRegistry.h"
 #include "../Sema/SemType.h"
 #include <algorithm>
@@ -17,7 +21,7 @@ namespace Aura {
 // 「=== 1. 捕获分析（复用 IdRefCollector + DeclaredCollector） ===」
 // 收集闭包体引用的自由变量；heap 变量捕获在此 error() 报错（行为同原实现）。
 ClosureCaptureInfo
-CodeGenerator::collectClosureCaptures(const FunExpr& e, FunctionGenContext& c) {
+CgExprEmitter::collectClosureCaptures(const FunExpr& e, FunctionGenContext& c) {
     std::set<std::string> allRefs;
     IdRefCollector idCol(allRefs);
     for (auto& s : e.body->stmts)
@@ -53,7 +57,7 @@ CodeGenerator::collectClosureCaptures(const FunExpr& e, FunctionGenContext& c) {
 
         auto it = C.types.registeredTypes_.find(name);
         if (it != C.types.registeredTypes_.end() && it->second) {
-            error(e, "cannot capture heap-allocated variable '" + name +
+            C.error(e, "cannot capture heap-allocated variable '" + name +
                   "' in closure (not yet supported)");
             continue;
         }
@@ -70,11 +74,11 @@ CodeGenerator::collectClosureCaptures(const FunExpr& e, FunctionGenContext& c) {
 // 收集闭包自身模板参数 / 仅返回类型泛型 / FunctionType 回调形参，
 // 并按 ctx().tParams 与 C.syms.defaultArgMaterializedTypes_ 剔除外层已声明泛型。
 ClosureGenericInfo
-CodeGenerator::analyzeClosureGenerics(const FunExpr& e, FunctionGenContext& c) {
+CgExprEmitter::analyzeClosureGenerics(const FunExpr& e, FunctionGenContext& c) {
     std::set<std::string> genericParams;
     for (auto& p : e.params)
-        if (p.type) collectTParams(*p.type, genericParams);
-    if (e.returnType) collectTParams(*e.returnType, genericParams);
+        if (p.type) C.typeSys->collectTParams(*p.type, genericParams);
+    if (e.returnType) C.typeSys->collectTParams(*e.returnType, genericParams);
 
     // 检测 FunctionType 回调参数 — 需要 F&& + invoke_result_t
     // 对每个 fun(A) -> B 参数，收集 B 的泛型名 → invoke_result_t 推导
@@ -88,7 +92,7 @@ CodeGenerator::analyzeClosureGenerics(const FunExpr& e, FunctionGenContext& c) {
             callableParamIndices.push_back(i);
             // 此 FunctionType 返回类型的泛型名
             std::set<std::string> retGen;
-            if (ft->returnType) collectTParams(*ft->returnType, retGen);
+            if (ft->returnType) C.typeSys->collectTParams(*ft->returnType, retGen);
             // 只移除仅在返回类型中出现的泛型（不损害其他地方也用的泛型如 T）
             std::string retGenStr;
             for (auto& g : retGen) {
@@ -97,12 +101,12 @@ CodeGenerator::analyzeClosureGenerics(const FunExpr& e, FunctionGenContext& c) {
                 for (size_t j = 0; j < e.params.size(); ++j) {
                     if (j == i) continue;
                     std::set<std::string> other;
-                    if (e.params[j].type) collectTParams(*e.params[j].type, other);
+                    if (e.params[j].type) C.typeSys->collectTParams(*e.params[j].type, other);
                     if (other.contains(g)) { appearsElsewhere = true; break; }
                 }
                 if (!appearsElsewhere && e.returnType) {
                     std::set<std::string> rtGen;
-                    collectTParams(*e.returnType, rtGen);
+                    C.typeSys->collectTParams(*e.returnType, rtGen);
                     // 注意：retGen 就已经是返回类型的泛型，e.returnType 可能包含更多
                     // 简化：检查 g 是否还在闭包级别的返回类型中（非 FunctionType 内部）
                     if (rtGen.contains(g) && !retGen.contains(g))
@@ -120,10 +124,10 @@ CodeGenerator::analyzeClosureGenerics(const FunExpr& e, FunctionGenContext& c) {
     std::set<std::string> returnOnlyGenerics;
     if (e.returnType) {
         std::set<std::string> retGen;
-        collectTParams(*e.returnType, retGen);
+        C.typeSys->collectTParams(*e.returnType, retGen);
         std::set<std::string> paramGen;
         for (auto& p : e.params)
-            if (p.type) collectTParams(*p.type, paramGen);
+            if (p.type) C.typeSys->collectTParams(*p.type, paramGen);
         for (auto& g : retGen) {
             if (!paramGen.contains(g)) {
                 genericParams.erase(g);

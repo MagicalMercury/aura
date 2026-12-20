@@ -1,4 +1,8 @@
-#include "CodeGen.h"
+#include "CgExprEmitter.h"
+#include "CgTypeSystem.h"
+#include "CgNameScopes.h"
+#include "CgDeclEmitter.h"
+#include "CgStmtEmitter.h"
 #include "../Sema/BuiltinRegistry.h"
 #include "../Sema/SemType.h"
 #include <algorithm>
@@ -11,7 +15,7 @@ namespace Aura {
 // 泛型函数调用点（C.syms.fnCallbackParams_ 仅对模板函数注册）的 ftStr 形如 std::function<T(T)>，
 // 含未绑定泛型变量，在非泛型调用点无 T 作用域 → 生成代码编译失败；
 // 实参推断的 FuncSemType（双向推断已将 T 代换为具体类型）可给出 std::function<int(int)>。
-bool CodeGenerator::semTypeIsConcrete(const SemType* t) {
+bool CgExprEmitter::semTypeIsConcrete(const SemType* t) {
     if (!t) return false;
     if (dynamic_cast<const ErrorSemType*>(t)) return false;
     if (auto* g = dynamic_cast<const GenericSemType*>(t))
@@ -35,7 +39,7 @@ bool CodeGenerator::semTypeIsConcrete(const SemType* t) {
 // ============================================================
 // 未绑定泛型判定（isUnboundGenericSemType）已提升为 CodeGenerator 成员
 //（ExprGen.cpp 定义，见 CodeGen.h 声明），调用点 genGcRootedArgs 直接复用。
-std::string CodeGenerator::genGcRootedArgs(
+std::string CgExprEmitter::genGcRootedArgs(
     const std::vector<std::pair<std::string, const SemType*>>& args,
     const std::string& callExpr, bool /*isCoroutine*/, FunctionGenContext& c)
 {
@@ -274,7 +278,7 @@ std::string CodeGenerator::genGcRootedArgs(
 // 需按调用点实参物化为 int32_t，否则生成模板 lambda []<typename T>(T x)->T 无法向
 // 具体 std::function<int(int)> 函数模板形参推导匹配。ctx().tParams 中的外层模板
 // 参数名不物化（由外层声明提供，闭包直接引用即可）。
-void CodeGenerator::collectMaterializedFromType(
+void CgExprEmitter::collectMaterializedFromType(
     const TypeExpr& formal, const SemType& arg,
     std::map<std::string, std::string>& out, FunctionGenContext& c)
 {
@@ -309,7 +313,7 @@ void CodeGenerator::collectMaterializedFromType(
                 return "";
             }
         }
-        return mapSemType(a);
+        return C.typeSys->mapSemType(a);
     };
     // <T> 泛型引用：实参可物化时绑定
     if (auto* g = dynamic_cast<const GenericTypeRef*>(&formal)) {
@@ -343,7 +347,7 @@ void CodeGenerator::collectMaterializedFromType(
                 static const std::string optPrefix = "aura_rt::Optional<";
                 if (auto* gs = dynamic_cast<const GenericSemType*>(&arg)) {
                     if (gs->name == "Optional" && !gs->resolvedName.empty()) {
-                        const std::string m = mapSemType(arg);   // "aura_rt::Optional<X...>*"
+                        const std::string m = C.typeSys->mapSemType(arg);   // "aura_rt::Optional<X...>*"
                         const size_t rt = m.rfind('>');
                         if (m.rfind(optPrefix, 0) == 0 && rt != std::string::npos
                             && rt > optPrefix.size())
@@ -383,14 +387,14 @@ void CodeGenerator::collectMaterializedFromType(
     }
 }
 
-void CodeGenerator::collectDefaultArgGenericMap(
+void CgExprEmitter::collectDefaultArgGenericMap(
     const std::string& calleeName,
     const std::vector<std::unique_ptr<ASTNode>>& args,
     std::map<std::string, std::string>& out, FunctionGenContext& c)
 {
     // feature-24 批 5（A3）：形参 TypeExpr 改从 summary Fact 取（本地/导入函数统一；
     //   不再查旧表 fnParamTypeExprs_）。
-    const meta::FuncFact* f = env_.funcFact(calleeName);
+    const meta::FuncFact* f = C.env->funcFact(calleeName);
     if (!f) return;
     for (size_t i = 0; i < args.size() && i < f->sig.params.size(); ++i) {
         const TypeExpr* ft = f->sig.params[i].typeAst;
@@ -404,7 +408,7 @@ void CodeGenerator::collectDefaultArgGenericMap(
 // C.syms.fnCallbackParams_ 仅注册本模块函数）。从「形参 SemType + 调用点实参 SemType」递归
 // 推导泛型绑定（泛型名 → 具体 C++ 类型），供 genMethodCall isNs 分支的默认参数补全。
 // ctx().tParams 中的外层模板参数名不物化（由外层声明提供，闭包直接引用即可）。
-void CodeGenerator::collectMaterializedFromSemType(
+void CgExprEmitter::collectMaterializedFromSemType(
     const SemType& formal, const SemType& arg,
     std::map<std::string, std::string>& out, FunctionGenContext& c)
 {
@@ -425,7 +429,7 @@ void CodeGenerator::collectMaterializedFromSemType(
                 return "";
             }
         }
-        return mapSemType(a);
+        return C.typeSys->mapSemType(a);
     };
     // #48：物化 GenericSemType{Optional, resolvedName 非空}（显式 `o: Optional<T>` 注解
     // 经 Sema materialize）剥壳分支。若把 g->name("Optional") 当裸形参名绑定，调用点裸词
@@ -453,7 +457,7 @@ void CodeGenerator::collectMaterializedFromSemType(
             if (gs->name == "Optional" && !gs->resolvedName.empty()) {
                 // 经 mapSemType + 内层提取：finalizeCppElem 对 record 元素补 '*'、嵌套
                 // 容器递归补全，与声明侧一致（mapSemType 输出含尾 '*'，末 '>' 定位兼容）
-                return templateInner(mapSemType(a));
+                return templateInner(C.typeSys->mapSemType(a));
             }
         if (auto* os = dynamic_cast<const OptionalSemType*>(&a))
             if (os->elementType) return argCpp(*os->elementType);
@@ -534,7 +538,7 @@ void CodeGenerator::collectMaterializedFromSemType(
 
 // bug-06：跨模块版本 collectDefaultArgGenericMap——形参 SemType 数组 + 调用点实参推导
 // 默认参数闭包的泛型物化映射（逐对调用 collectMaterializedFromSemType）。
-void CodeGenerator::collectDefaultArgGenericMapFromSemTypes(
+void CgExprEmitter::collectDefaultArgGenericMapFromSemTypes(
     const std::vector<const SemType*>& paramSemTypes,
     const std::vector<std::unique_ptr<ASTNode>>& args,
     std::map<std::string, std::string>& out, FunctionGenContext& c)
@@ -550,10 +554,10 @@ void CodeGenerator::collectDefaultArgGenericMapFromSemTypes(
 // （gs->name，如 "T"）而非 "auto"（与 mapGenericRef 返回模板参数名行为统一），供跨模块
 // 函数形参 FuncSemType 在泛型作用域内调用的「保持含 T 原串」回退包装。容器类型（列表/
 // 可选/函数）递归走本变体，使内嵌裸泛型名同样保留。
-std::string CodeGenerator::mapSemTypeKeepGeneric(const SemType& semType) {
+std::string CgExprEmitter::mapSemTypeKeepGeneric(const SemType& semType) {
     if (auto* gs = dynamic_cast<const GenericSemType*>(&semType)) {
         if (gs->resolvedName.empty()) return gs->name;
-        return mapSemType(semType);
+        return C.typeSys->mapSemType(semType);
     }
     if (auto* l = dynamic_cast<const ListSemType*>(&semType)) {
         return "aura_rt::Array<"
@@ -577,7 +581,7 @@ std::string CodeGenerator::mapSemTypeKeepGeneric(const SemType& semType) {
         sig += ">*";
         return sig;
     }
-    return mapSemType(semType);
+    return C.typeSys->mapSemType(semType);
 }
 
 // feature-15 S3a-1：闭包体返回上下文推导（唯一来源）。
@@ -591,12 +595,12 @@ std::string CodeGenerator::mapSemTypeKeepGeneric(const SemType& semType) {
 //     · coroTaskRetCpp   = 协程闭包**保留父值**（B3：co_return 特判需内层返回类型）；
 //                          非协程闭包清空
 // ⚠️ 返回类型写命名空间级 ReturnGenCtx（批 9/S1 起纯类型迁入 CgTypes.h）
-ReturnGenCtx CodeGenerator::makeClosureReturnCtx(const FunExpr& e,
+ReturnGenCtx CgExprEmitter::makeClosureReturnCtx(const FunExpr& e,
                                                  const std::string& retCppType,
                                                  bool closureIsCoro,
                                                  const ReturnGenCtx& parent) {
     ReturnGenCtx r;
-    r.elem = optionalElemOf(e.returnType.get());
+    r.elem = C.typeSys->optionalElemOf(e.returnType.get());
     r.variantCppTypes.clear();
     r.hasNoneVariant = false;
     r.cppType = (retCppType == "void" || retCppType == "decltype(auto)")
@@ -605,7 +609,7 @@ ReturnGenCtx CodeGenerator::makeClosureReturnCtx(const FunExpr& e,
     return r;
 }
 
-ClosureExprResult CodeGenerator::genFunExpr(const FunExpr& e, bool isCoroutine, FunctionGenContext& c) {
+ClosureExprResult CgExprEmitter::genFunExpr(const FunExpr& e, bool isCoroutine, FunctionGenContext& c) {
     if (!e.body) return {"[]{}", {}};
 
     // 检测闭包体内是否包含 io.xxx 调用 — 若有则在协程上下文中生成协程 lambda
@@ -668,17 +672,17 @@ ClosureExprResult CodeGenerator::genFunExpr(const FunExpr& e, bool isCoroutine, 
         // 形参类型不可含 "auto"/未知占位（未标注且无 Sema 具体反推时兜底 "auto"——
         // 模板 lambda 的 [](auto) 形态，新路径无法表达）；返回类型同理。
         auto cppMappable = [&](size_t pi) -> std::string {
-            if (e.params[pi].type) return mapType(*e.params[pi].type);
+            if (e.params[pi].type) return C.typeSys->mapType(*e.params[pi].type);
             if (inferFst && pi < inferFst->paramTypes.size() && inferFst->paramTypes[pi])
-                return mapSemType(*inferFst->paramTypes[pi]);
+                return C.typeSys->mapSemType(*inferFst->paramTypes[pi]);
             return "auto";
         };
         bool sigMappable = true;
-        std::string retCppChk = e.returnType ? mapType(*e.returnType) : std::string();
+        std::string retCppChk = e.returnType ? C.typeSys->mapType(*e.returnType) : std::string();
         if (retCppChk.empty())
             if (inferFst && inferFst->returnType
                 && !dynamic_cast<const ErrorSemType*>(inferFst->returnType.get()))
-                retCppChk = mapSemType(*inferFst->returnType);
+                retCppChk = C.typeSys->mapSemType(*inferFst->returnType);
         if (retCppChk.find("auto") != std::string::npos) sigMappable = false;
         for (size_t pi = 0; pi < e.params.size(); ++pi)
             if (cppMappable(pi).find("auto") != std::string::npos) { sigMappable = false; break; }
@@ -773,7 +777,7 @@ ClosureExprResult CodeGenerator::genFunExpr(const FunExpr& e, bool isCoroutine, 
             else if (funcTypeHasOwnUnboundGeneric(dbgFst, &c.tParams)) why = "closure own unbound generic";
             else why = "signature not statically mappable (auto fallback)";
         }
-        error(e, "internal: closure reached the removed old-path generator "
+        C.error(e, "internal: closure reached the removed old-path generator "
                  "(feature-12 batch 3 · 5.2 收口). Trigger: " + why +
                  ". Please report this .aura source — it should be routed to "
                  "CallableObj (useCallableObj) or GcUClosure (isFClosureDomain).");

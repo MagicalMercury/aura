@@ -24,7 +24,7 @@ namespace Aura {
 struct ASTNode;
 struct EnumSemType;
 
-class CodeGenerator;
+struct CgContext;
 
 class CgModuleEnv {
 public:
@@ -32,7 +32,7 @@ public:
 
     // 批 4 唯一派生点（清空并重建 CodeGenerator 的旧表 1–19；生成期状态不动）。
     // `view` 由 generate 入口按 xmod + self 路径构造；声明周期覆盖整个 generate 调用。
-    void initFromSummary(const meta::ModuleView& view, CodeGenerator& cg);
+    void initFromSummary(const meta::ModuleView& view, CgContext& c);
 
     // ---- plan §5.2 的类型化查询（只读转发 ModuleView）----
     bool isCoroutineFn(const std::string& name) const;
@@ -150,7 +150,7 @@ public:
 private:
     const meta::ModuleView* view_ = nullptr;
     const meta::CrossModuleContext* xmod_ = nullptr;
-    CodeGenerator* cg_ = nullptr;
+    CgContext* C_ = nullptr;
 };
 
 } // namespace Aura

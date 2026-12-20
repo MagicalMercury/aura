@@ -1,4 +1,4 @@
-#include "CodeGen.h"
+#include "CgExprEmitter.h"
 #include "../Metadata/CoroAnalysis.h"
 #include "../Sema/SemType.h"
 
@@ -16,12 +16,12 @@ namespace Aura {
 //     （CoroScanner::visit(FunExpr) 已递归扫描闭包体）
 // 与旧 IoDetector（仅识别语句级 io.xxx MethodCallExpr）相比，消除全部漏判面。
 // ============================================================
-bool CodeGenerator::closureBodyIsCoro(const BlockStmt& body) const {
+bool CgExprEmitter::closureBodyIsCoro(const BlockStmt& body) const {
     // feature-24 批 5：闭包体协程扫描改从 summary 查询（本地/导入统一）。
     // 方法与旧实现同口径：RecordSemType（canonicalName 截 '<' 前）/ EnumSemType（name）。
     meta::CoroLookup lk;
     lk.fnIsCoro = [this](const std::string& n) -> bool {
-        return env_.isCoroutineFn(n);
+        return C.env->isCoroutineFn(n);
     };
     lk.methodIsCoro = [this](const SemType* rt, const std::string& m) -> bool {
         if (!rt) return false;
@@ -29,10 +29,10 @@ bool CodeGenerator::closureBodyIsCoro(const BlockStmt& body) const {
             std::string recvKey = r->canonicalName;
             size_t lt = recvKey.find('<');
             if (lt != std::string::npos) recvKey = recvKey.substr(0, lt);
-            return !recvKey.empty() && env_.isCoroutineMethod(recvKey, m);
+            return !recvKey.empty() && C.env->isCoroutineMethod(recvKey, m);
         }
         if (auto* en = dynamic_cast<const EnumSemType*>(rt))
-            return !en->name.empty() && env_.isCoroutineMethod(en->name, m);
+            return !en->name.empty() && C.env->isCoroutineMethod(en->name, m);
         return false;
     };
     meta::CoroScanner scanner(std::move(lk), C.mod.ioSync_, /*skipClosureBody=*/false,

@@ -1,4 +1,8 @@
-#include "CodeGen.h"
+#include "CgDeclEmitter.h"
+#include "CgTypeSystem.h"
+#include "CgNameScopes.h"
+#include "CgStmtEmitter.h"
+#include "CgExprEmitter.h"
 #include "../Sema/BuiltinRegistry.h"
 #include "../Sema/SemType.h"
 #include <algorithm>
@@ -14,7 +18,7 @@ namespace Aura {
 // 记录类型声明（plan §4.2）
 // ============================================================
 
-void CodeGenerator::genTypeDecl(std::ostream& h, std::ostream& cpp,
+void CgDeclEmitter::genTypeDecl(std::ostream& h, std::ostream& cpp,
                                  const TypeDecl& decl) {
     if (!decl.type) return;
 
@@ -45,16 +49,16 @@ void CodeGenerator::genTypeDecl(std::ostream& h, std::ostream& cpp,
     }
 
     // 其他类型（函数类型、联合类型、命名类型）→ 生成 C++ using 别名
-    const std::string mappedType = mapType(*decl.type);
+    const std::string mappedType = C.typeSys->mapType(*decl.type);
 
     // 注册类型名（使后续代码生成知晓该类型的存在）
-    registerTypeName(decl.name, false); // 函数/联合/命名类型默认非堆对象
+    C.typeSys->registerTypeName(decl.name, false); // 函数/联合/命名类型默认非堆对象
 
     // 收集泛型参数：优先用 decl.typeParams，否则从类型内部扫描 GenericTypeRef
     std::vector<std::string> tparams = decl.typeParams;
     if (tparams.empty()) {
         std::set<std::string> tpSet;
-        collectTParams(*decl.type, tpSet);
+        C.typeSys->collectTParams(*decl.type, tpSet);
         tparams.assign(tpSet.begin(), tpSet.end());
     }
 
@@ -74,7 +78,7 @@ void CodeGenerator::genTypeDecl(std::ostream& h, std::ostream& cpp,
     h << "using " << decl.name << " = " << mappedType << ";\n\n";
 }
 
-void CodeGenerator::genRecordStruct(std::ostream& h, std::ostream& cpp,
+void CgDeclEmitter::genRecordStruct(std::ostream& h, std::ostream& cpp,
                                      const std::string& name,
                                      const RecordType& body,
                                      const std::vector<std::string>& tparams) {
@@ -97,25 +101,25 @@ void CodeGenerator::genRecordStruct(std::ostream& h, std::ostream& cpp,
     std::set<std::string> fieldNames;
 
     for (auto& f : body.fields) {
-        std::string cppType = f.type ? mapType(*f.type) : "???";
-        h << "  " << cppType << " " << safeName(f.name) << ";\n";
+        std::string cppType = f.type ? C.typeSys->mapType(*f.type) : "???";
+        h << "  " << cppType << " " << meta::AuraNames::safeName(f.name) << ";\n";
         fieldNames.insert(f.name);
 
         // 检测 GC 指针字段：任何映射后以 * 结尾的 C++ 类型都是堆对象指针
         // 包括 NamedType（如 User*）、ListType（如 Array<T>*）、GcString* 等
         if (!cppType.empty() && cppType.back() == '*') {
-            ptrFields.push_back(safeName(f.name));
-        } else if (isIfaceViewTypeName(cppType)) {
+            ptrFields.push_back(meta::AuraNames::safeName(f.name));
+        } else if (C.typeSys->isIfaceViewTypeName(cppType)) {
             // 接口视图字段（值类型，非 * 结尾）：注册 self 子偏移
             // 格式 "field+ViewType"，genTypeDescriptor 展开为
             // offsetof(Self, field) + offsetof(ViewType, self)
-            ptrFields.push_back(safeName(f.name) + "+" + cppType);
+            ptrFields.push_back(meta::AuraNames::safeName(f.name) + "+" + cppType);
         } else if (cppType == "aura_rt::reflect::Any") {
             // feature-21 P8（D13）：record 含 Any 字段 ⇒ 进 anySlotOffsets（**字段起始**偏移），
             //   扫描按 Any::kind 判断（I64/F64 的 v.p 位模式不得当指针解引用）。
             //   ⚠️ 不再编码 "f+Any#v.p"（补批 3 前的实现：offsetof(Rec,f)+offsetof(Any,v.p)
             //   是 v.p 子偏移，GC 无条件解引用 ⇒ 0xC0000005）。
-            anyFields.push_back(safeName(f.name));
+            anyFields.push_back(meta::AuraNames::safeName(f.name));
         } else if (std::ranges::find(tparams, cppType) != tparams.end()) {
             // #54：未绑定泛型字段（val: T / val: <T>）→ mapType 产物为裸名（genRecordStruct
             // 上下文 C.types.ifaceTypeMap_/C.syms.defaultArgMaterializedTypes_ 为空，mapType 对泛型字段
@@ -125,7 +129,7 @@ void CodeGenerator::genRecordStruct(std::ostream& h, std::ostream& cpp,
             // 此类字段实例化后可能是 GC 指针（string/record/列表）——desc 生成时必须
             // if constexpr 延迟判定（per-instantiation），否则 Box<T>::_desc ptrFieldCount=0
             // → GC mark 不追踪/compact 不更新 → 悬垂 0xC0000005。条目格式 "name|cppType"。
-            deferredPtrFields.push_back(safeName(f.name) + "|" + cppType);
+            deferredPtrFields.push_back(meta::AuraNames::safeName(f.name) + "|" + cppType);
         }
     }
 
@@ -142,7 +146,7 @@ void CodeGenerator::genRecordStruct(std::ostream& h, std::ostream& cpp,
             FieldRec fr;
             fr.name = f.name;
             fr.typeName = f.type ? auraTypeNameOf(*f.type) : std::string();
-            const std::string ct = f.type ? mapType(*f.type) : std::string();
+            const std::string ct = f.type ? C.typeSys->mapType(*f.type) : std::string();
             fr.isGcPointer = !ct.empty() && ct.back() == '*';
             fields.push_back(std::move(fr));
         }
@@ -157,7 +161,7 @@ void CodeGenerator::genRecordStruct(std::ostream& h, std::ostream& cpp,
     h << "};\n\n";
 
     // 模板类型的 _desc 必须在头文件中实例化（跨模块链接需要）
-    genTypeDescriptor(tparams.empty() ? cpp : h, name, tparams, ptrFields, deferredPtrFields, anyFields);
+    CgTypeSystem::genTypeDescriptor(tparams.empty() ? cpp : h, name, tparams, ptrFields, deferredPtrFields, anyFields);
 }
 
 // ============================================================
@@ -171,13 +175,13 @@ void CodeGenerator::genRecordStruct(std::ostream& h, std::ostream& cpp,
 //   - `_fun` 改名对 enum 壳**不适用**（壳保留名冲突走生成期报错，见 DeclEnum.cpp 的
 //     checkShellMemberNameConflicts）——此处的 `fieldNames` 对壳恒为空集。
 // ============================================================
-void CodeGenerator::emitPendingMethodDecls(std::ostream& h, const std::string& recvName,
+void CgDeclEmitter::emitPendingMethodDecls(std::ostream& h, const std::string& recvName,
                                            const std::set<std::string>& fieldNames) {
     const bool isEnumRecv = C.types.enumTypes_.contains(recvName);
     for (auto& md : C.types.pendingMethods_) {
         if (md.receiverType != recvName) continue;
         // 检测方法名与字段名冲突（C++ 不允许同名成员函数与成员变量）
-        std::string cppMethodName = safeName(md.methodName);
+        std::string cppMethodName = meta::AuraNames::safeName(md.methodName);
         if (fieldNames.contains(cppMethodName))
             cppMethodName += "_fun";
         // bug-07：方法自身裸泛型（非 receiver 泛型，如 apply(f: fun(U)->U) 的 U）
@@ -194,7 +198,7 @@ void CodeGenerator::emitPendingMethodDecls(std::ostream& h, const std::string& r
         h << "  " << md.returnTypeStr << " " << cppMethodName << "(";
         for (size_t i = 0; i < md.paramTypes.size(); ++i) {
             if (i > 0) h << ", ";
-            h << md.paramTypes[i] << " " << safeName(md.paramNames[i]);
+            h << md.paramTypes[i] << " " << meta::AuraNames::safeName(md.paramNames[i]);
         }
         h << (isEnumRecv ? ") const;\n" : ");\n");     // ★ 唯一新增（硬约束 (d)）
     }
@@ -204,12 +208,12 @@ void CodeGenerator::emitPendingMethodDecls(std::ostream& h, const std::string& r
 // 接口声明 → 值视图结构体 + XFunc GC 化（P1 全接口去虚化）
 // ============================================================
 
-bool CodeGenerator::ifaceMethodHasFreeGeneric(const InterfaceDecl& iface,
+bool CgDeclEmitter::ifaceMethodHasFreeGeneric(const InterfaceDecl& iface,
                                               const InterfaceMethodSig& m) const {
     std::set<std::string> sigGen;
     for (auto& p : m.params)
-        if (p.type) collectTParams(*p.type, sigGen);
-    if (m.returnType) collectTParams(*m.returnType, sigGen);
+        if (p.type) C.typeSys->collectTParams(*p.type, sigGen);
+    if (m.returnType) C.typeSys->collectTParams(*m.returnType, sigGen);
     return std::ranges::any_of(sigGen, [&](const auto& g) {
         return std::ranges::find(iface.typeParams, g) == iface.typeParams.end();
     });
@@ -223,7 +227,7 @@ bool CodeGenerator::ifaceMethodHasFreeGeneric(const InterfaceDecl& iface,
 //     · `CppBridge` 方法根本不生成成员函数（类型无法在 C++ 表达）⇒ 无 Fn 字段；
 //     · 含自由裸泛型签名 ⇒ view 的返回类型无法用 C++ 表达。
 //   泛型接口整体不生成（`Func` 无类型参数可绑定）。
-bool CodeGenerator::ifaceHasClosureAdapter(const InterfaceDecl& decl) const {
+bool CgDeclEmitter::ifaceHasClosureAdapter(const InterfaceDecl& decl) const {
     if (!decl.typeParams.empty()) return false;
     if (decl.methods.size() != 1) return false;
     const InterfaceMethodSig& m = decl.methods[0];
@@ -233,7 +237,7 @@ bool CodeGenerator::ifaceHasClosureAdapter(const InterfaceDecl& decl) const {
     return true;
 }
 
-void CodeGenerator::genInterfaceDecl(std::ostream& h,
+void CgDeclEmitter::genInterfaceDecl(std::ostream& h,
                                       const InterfaceDecl& decl) {
     std::string name = decl.name;
 
@@ -284,11 +288,11 @@ void CodeGenerator::genInterfaceDecl(std::ostream& h,
         // std::function<U(U)>（'U' was not declared），跳过生成（record 直调不受影响）
         if (m.defaultBody || m.bodyKind == InterfaceMethodSig::BodyKind::CppBridge
             || ifaceMethodHasFreeGeneric(decl, m)) continue;
-        std::string retType = m.returnType ? mapType(*m.returnType) : "void";
+        std::string retType = m.returnType ? C.typeSys->mapType(*m.returnType) : "void";
         if (retType == "aura_rt::NoneType") retType = "void";   // #33：接口方法 None→void（对齐 genMethodDecl M1）
         h << "  " << retType << " (*" << m.name << "Fn)(aura_rt::GcObject* self";
         for (const auto & param : m.params) {
-            h << ", " << (param.type ? mapType(*param.type) : "auto");
+            h << ", " << (param.type ? C.typeSys->mapType(*param.type) : "auto");
         }
         h << ") = nullptr;\n";
     }
@@ -298,7 +302,7 @@ void CodeGenerator::genInterfaceDecl(std::ostream& h,
         // bug-07：含自由裸泛型签名 → 无 Fn 字段，跳过成员函数（防引用不存在的 Fn）
         if (m.bodyKind == InterfaceMethodSig::BodyKind::CppBridge
             || ifaceMethodHasFreeGeneric(decl, m)) continue;
-        std::string retType = m.returnType ? mapType(*m.returnType) : "void";
+        std::string retType = m.returnType ? C.typeSys->mapType(*m.returnType) : "void";
         if (retType == "aura_rt::NoneType") retType = "void";   // #33：接口方法 None→void（对齐 genMethodDecl M1）
         if (m.defaultBody) {
             // bug-117（D1）：帧守卫**必须**在成员函数体 `{` 之后构造（见下方 `) {` 后）。
@@ -316,13 +320,13 @@ void CodeGenerator::genInterfaceDecl(std::ostream& h,
             // co_return，调用点 co_await 解包（登记见 CodeGen.cpp 的固定点迭代）。
             // feature-24 批 5（A1/§2）：接口默认方法协程事实来自 summary（CoroAnalysis 写）；
             //   不再用旧 decideCoro 固定点重算。
-            bool ifaceCoro = env_.isCoroutineMethod(decl.name, m.name);
+            bool ifaceCoro = C.env->isCoroutineMethod(decl.name, m.name);
             std::string retTypeActual = ifaceCoro ? ("aura_rt::task<" + retType + ">") : retType;
             h << "  " << retTypeActual << " " << m.name << "(";
             for (size_t i = 0; i < m.params.size(); ++i) {
                 if (i > 0) h << ", ";
-                h << (m.params[i].type ? mapType(*m.params[i].type) : "auto")
-                  << " " << safeName(m.params[i].name);
+                h << (m.params[i].type ? C.typeSys->mapType(*m.params[i].type) : "auto")
+                  << " " << meta::AuraNames::safeName(m.params[i].name);
             }
             h << ") {\n";
             // bug-117（D1）：帧守卫在**函数体 `{` 之后**构造 ⇒ `_rf_<id>` 是方法体局部变量，
@@ -375,9 +379,9 @@ void CodeGenerator::genInterfaceDecl(std::ostream& h,
             //      `let t = 1` 残留后，随后生成的 `f` 的 `let t` 被误判为冲突并改名
             //      `t_1`（产物漂移 md5 H5）。故此处显式开一层，形参（含 self）保留原名。
             CgNameScopeGuard cgIfaceScope(C);
-            registerCgName("self");
-            for (const auto& cgp : m.params) registerCgName(cgp.name);
-            genBlock(h, *m.defaultBody, /*isCoroutine=*/ifaceCoro, c);
+            C.nameScopes->registerCgName("self");
+            for (const auto& cgp : m.params) C.nameScopes->registerCgName(cgp.name);
+            C.stmts->genBlock(h, *m.defaultBody, /*isCoroutine=*/ifaceCoro, c);
             C.fn.ioInScope_ = savedIoInScope;
             C.syms.viewRootVarNames_.erase("self");
             C.syms.viewRootTypes_.erase("self");
@@ -389,12 +393,12 @@ void CodeGenerator::genInterfaceDecl(std::ostream& h,
             h << "  " << retType << " " << m.name << "(";
             for (size_t i = 0; i < m.params.size(); ++i) {
                 if (i > 0) h << ", ";
-                h << (m.params[i].type ? mapType(*m.params[i].type) : "auto")
-                  << " " << safeName(m.params[i].name);
+                h << (m.params[i].type ? C.typeSys->mapType(*m.params[i].type) : "auto")
+                  << " " << meta::AuraNames::safeName(m.params[i].name);
             }
             h << ") { return " << m.name << "Fn(self";
             for (const auto & param : m.params) {
-                h << ", " << safeName(param.name);
+                h << ", " << meta::AuraNames::safeName(param.name);
             }
             h << "); }\n";
         }
@@ -478,7 +482,7 @@ void CodeGenerator::genInterfaceDecl(std::ostream& h,
     // 盲区——feature-06 §1 痛点 3）。view() 从基指针构造视图，调用点零额外分配。
     if (ifaceHasClosureAdapter(decl)) {
         auto& m = decl.methods[0];
-        std::string retType = m.returnType ? mapType(*m.returnType) : "void";
+        std::string retType = m.returnType ? C.typeSys->mapType(*m.returnType) : "void";
         if (retType == "aura_rt::NoneType") retType = "void";   // #33：接口方法 None→void（对齐 genMethodDecl M1）
         // 接口方法签名 → CallableObj<Ret, Params...>（与闭包生成路径同源映射）
         std::string base = "aura_rt::CallableObj<" + retType;
@@ -489,10 +493,10 @@ void CodeGenerator::genInterfaceDecl(std::ostream& h,
             base += ", ";
             fnParams += ", ";
             if (i > 0) argNames += ", ";
-            std::string pt = m.params[i].type ? mapType(*m.params[i].type) : "auto";
+            std::string pt = m.params[i].type ? C.typeSys->mapType(*m.params[i].type) : "auto";
             base += pt;
-            fnParams += pt + " " + safeName(m.params[i].name);
-            argNames += safeName(m.params[i].name);
+            fnParams += pt + " " + meta::AuraNames::safeName(m.params[i].name);
+            argNames += meta::AuraNames::safeName(m.params[i].name);
         }
         base += '>';
         h << "struct " << name << "Func final : " << base << " {\n";
@@ -517,7 +521,7 @@ void CodeGenerator::genInterfaceDecl(std::ostream& h,
 // g++ 'Wrapper' was not declared。此处递归收集签名引用的用户堆 record（C.types.registeredTypes_
 // 命中且为堆；排除接口名/内置类型），输出 C++ 前向声明（指针引用只需前向声明）。
 // 泛型 record（Transform<T>）输出模板前向声明，参数列表取自 C.types.typeAliasTemplateParams_。
-void CodeGenerator::emitIfaceRecordForwardDecls(std::ostream& h,
+void CgDeclEmitter::emitIfaceRecordForwardDecls(std::ostream& h,
                                                 const InterfaceDecl& decl) {
     std::set<std::string> emitted;
     auto emitFwd = [&](const TypeExpr* t, auto&& self) -> void {
@@ -583,7 +587,7 @@ void CodeGenerator::emitIfaceRecordForwardDecls(std::ostream& h,
 // 设计见 `CodeGen.h` 的声明处注释（三段式：主模板 / 按 record 特化 / 同名静态转发成员）。
 // 这里只管**产物文本**，两个函数共用一套（AST 版适配器、SemType 版适配器、Iterator 特判）。
 // ============================================================
-std::string CodeGenerator::adapterRefIfaceBare(std::string_view iface) {
+std::string CgDeclEmitter::adapterRefIfaceBare(std::string_view iface) {
     std::size_t pos = 0;
     const std::size_t dot = iface.rfind('.');
     const std::size_t colon = iface.rfind("::");
@@ -592,7 +596,7 @@ std::string CodeGenerator::adapterRefIfaceBare(std::string_view iface) {
     return std::string(iface.substr(pos));
 }
 
-void CodeGenerator::emitIfaceAdapterRefTrait(
+void CgDeclEmitter::emitIfaceAdapterRefTrait(
         std::ostream& h, const std::string& ifaceName, const std::string& recCpp,
         const std::string& adapterName, const std::vector<std::string>& implMethods) {
     // feature-24 批 3.5（裁定 ①）：限定 bound 归一为裸名（别名 import 的局部 impl 适配器
@@ -613,7 +617,7 @@ void CodeGenerator::emitIfaceAdapterRefTrait(
         // 调用点（`genMethodCall`）与适配器 static 成员的 C++ 名：均为 `safeName(方法名) + "Impl"`。
         // ⚠️ 适配器声明侧（下方两处循环）历史实现用的是**裸** `m.name + "Impl"`——对 C++ 关键字
         //    方法名两者不同。转发表按「调用点名 = 转发成员名、被调名 = 适配器实际名」写，两边都命中。
-        const std::string callName = safeName(m) + "Impl";
+        const std::string callName = meta::AuraNames::safeName(m) + "Impl";
         const std::string implName = m + "Impl";
         // 完美转发：不重复签名（接口方法签名可能来自 AST TypeExpr 或 SemType，两套映射的
         //   结果都在适配器声明里，这里只需把实参照原样传下去）。
@@ -630,7 +634,7 @@ void CodeGenerator::emitIfaceAdapterRefTrait(
     h << "};\n\n";
 }
 
-bool CodeGenerator::ifaceMethodHasAdapterImpl(const std::string& ifaceName,
+bool CgDeclEmitter::ifaceMethodHasAdapterImpl(const std::string& ifaceName,
                                               const std::string& method) const {
     // feature-24 批 3.5（裁定 ①）：限定接口名（`lib.Shape`）先归一为裸名 —— AST 接口
     //   `i->name` 与导出表 `exports->types` 键都是裸名。
@@ -654,13 +658,13 @@ bool CodeGenerator::ifaceMethodHasAdapterImpl(const std::string& ifaceName,
     //   `exports->types` 的 InterfaceSemType 条目）。
     for (const auto& imp : C.mod.imports_) {
         if (imp.isBuiltin) continue;
-        const meta::TypeFact* tf = env_.exportedTypeFromPath(imp.path, ifaceBare);
+        const meta::TypeFact* tf = C.env->exportedTypeFromPath(imp.path, ifaceBare);
         if (!tf) continue;
         const bool ifaceFact = tf->kind == meta::TypeFact::Kind::Interface
             || (tf->type
                 && dynamic_cast<const InterfaceSemType*>(tf->type.get()) != nullptr);
         if (!ifaceFact) continue;
-        const meta::ModuleSummary* dm = env_.summaryOfPath(imp.path);
+        const meta::ModuleSummary* dm = C.env->summaryOfPath(imp.path);
         if (!dm) return false;
         const meta::MethodFact* mf =
             dm->method(meta::SymbolKey{dm->id.path, ifaceBare}, method);
@@ -670,7 +674,7 @@ bool CodeGenerator::ifaceMethodHasAdapterImpl(const std::string& ifaceName,
     return false;
 }
 
-void CodeGenerator::collectAdapterRefNeeded(const Decl& decl) {
+void CgDeclEmitter::collectAdapterRefNeeded(const Decl& decl) {
     if (!decl.where) return;
     // target 不筛选：Sema 的 `checkWhereTargets` 已保证 `where` 的 target 是**本声明的
     //   类型形参**（FunDecl/MethodDecl 的 `<T>`）。`Self impl I`（方法 where）也一并收集。
@@ -691,24 +695,24 @@ void CodeGenerator::collectAdapterRefNeeded(const Decl& decl) {
 // "类型 × 接口"适配器（方案 B：record 保持不动，适配器持值持有根）
 // ============================================================
 
-void CodeGenerator::genIfaceAdapter(std::ostream& h,
+void CgDeclEmitter::genIfaceAdapter(std::ostream& h,
                                     const std::string& recordName,
                                     const InterfaceDecl& iface) {
-    // feature-24 批 5（A5）：适配器名统一由 env_.adapterRef（adapterOwner + 裸名拼接）
+    // feature-24 批 5（A5）：适配器名统一由 C.env->adapterRef（adapterOwner + 裸名拼接）
     //   给出；解析失败回退旧 `ifaceAdapterCppName`。
     std::string adapterName;
-    if (const auto aref = env_.adapterRef(recordName, iface.name, "", false);
+    if (const auto aref = C.env->adapterRef(recordName, iface.name, "", false);
         aref.ownedHere && !aref.cppName.empty())
         adapterName = aref.cppName;
     else
-        adapterName = env_.adapterNameFor(recordName, iface.name).bare;
+        adapterName = C.env->adapterNameFor(recordName, iface.name).bare;
     // bug-171（2026-12-13）：record 的 C++ 名一律过 `recordCppName`（单源）。
     //   · 本模块 record ⇒ 原样返回（产物逐字不变）；
     //   · 导入 record（171 场景）⇒ `aura_mod_x::Pt`。
     //   ⚠️ 前向声明只对**本模块** record 合法：`struct ns::Type;` 在 C++ 里非法，
     //      跨模块类型由依赖模块的 header 提供（本 header 已 include 它）。
-    const std::string recCpp = env_.recordClassName(safeName(recordName));
-    if (recCpp == safeName(recordName))
+    const std::string recCpp = C.env->recordClassName(meta::AuraNames::safeName(recordName));
+    if (recCpp == meta::AuraNames::safeName(recordName))
         h << "struct " << recCpp << ";\n";
     // 适配器可能生成于 record 定义之前（接口 decl 先于 type decl）：
     // 前向声明 record（重复声明无害），保证 GcRootHandle<record*> 成员合法
@@ -724,9 +728,9 @@ void CodeGenerator::genIfaceAdapter(std::ostream& h,
             ? ("aura_rt::" + iface.name) : iface.name;
     if (!iface.typeParams.empty()) {
         // feature-24 批 5（A5）：泛型接口实参改从 ImplFact.implDecl->implTypeArgs 取
-        //   （env_.implTypeArgsOf；adapterOwner 唯一定位声明模块），不再查旧表
+        //   （C.env->implTypeArgsOf；adapterOwner 唯一定位声明模块），不再查旧表
         //   interfaceImplementations_。
-        const std::vector<std::string> ifaceArgs = env_.implTypeArgsOf(recordName, iface.name);
+        const std::vector<std::string> ifaceArgs = C.env->implTypeArgsOf(recordName, iface.name);
         if (!ifaceArgs.empty()) {
             baseType += '<';
             for (size_t i = 0; i < ifaceArgs.size(); ++i) {
@@ -750,7 +754,7 @@ void CodeGenerator::genIfaceAdapter(std::ostream& h,
             auto it = tmap.find(n->name);
             if (it != tmap.end()) return it->second;
         }
-        std::string r = t ? mapType(*t) : "auto";
+        std::string r = t ? C.typeSys->mapType(*t) : "auto";
         if (r == "aura_rt::NoneType") r = "void";   // #33：适配器签名 None→void（覆盖返回类型）
         return r;
     };
@@ -769,7 +773,7 @@ void CodeGenerator::genIfaceAdapter(std::ostream& h,
     if (iface.name == "Iterator") {
         std::string elem = "int32_t";
         // feature-24 批 5（A5）：Iterator 元素实参取 ImplFact（不再查 interfaceImplementations_）
-        if (const auto args = env_.implTypeArgsOf(recordName, iface.name); !args.empty())
+        if (const auto args = C.env->implTypeArgsOf(recordName, iface.name); !args.empty())
             elem = args[0];
         h << "struct " << adapterName << " final : aura_rt::GcObject {\n";
         h << "  " << recCpp << "* owner;\n";
@@ -816,7 +820,7 @@ void CodeGenerator::genIfaceAdapter(std::ostream& h,
         //   两入口并存不是双轨：方法体只有一份，`Fn` 只是 `{fn, self}` 视图的接线位。
         std::string params;
         for (const auto & param : m.params)
-            params += ", " + mapIfaceType(param.type.get()) + " " + safeName(param.name);
+            params += ", " + mapIfaceType(param.type.get()) + " " + meta::AuraNames::safeName(param.name);
         h << "  static " << retType << " " << m.name << "Impl(" << recCpp << "* __owner"
           << params << ");\n";
         h << "  static " << retType << " " << m.name << "Fn(aura_rt::GcObject* self"
@@ -824,7 +828,7 @@ void CodeGenerator::genIfaceAdapter(std::ostream& h,
         h << "    return " << adapterName << "::" << m.name << "Impl(static_cast<"
           << adapterName << "*>(self)->owner";
         for (size_t i = 0; i < m.params.size(); ++i)
-            h << ", " << safeName(m.params[i].name);
+            h << ", " << meta::AuraNames::safeName(m.params[i].name);
         h << ");\n";
         h << "  }\n";
     }
@@ -865,7 +869,7 @@ void CodeGenerator::genIfaceAdapter(std::ostream& h,
 //   · 方法签名：`mapSemType(SemType)` + 裸泛型词替换（AST 版走 `mapIfaceType(TypeExpr)`）
 // 这也是为什么 170 必须**另开入口**而不能塞进 `C.types.allIfaces_`：导入接口在本单元没有 AST。
 // ============================================================
-void CodeGenerator::genIfaceAdapterFromSemType(
+void CgDeclEmitter::genIfaceAdapterFromSemType(
         std::ostream& h, const std::string& recordName,
         const InterfaceSemType& iface,
         const std::vector<std::string>& ifaceTypeParams) {
@@ -873,26 +877,26 @@ void CodeGenerator::genIfaceAdapterFromSemType(
     // （BuiltinRegistry::auraiInterfaces 装填）⇒ 本入口不重复处理。
     if (iface.name == "Iterator" || iface.name == "Stringer" || iface.name == "Comparable")
         return;
-    // feature-24 批 5（A5）：适配器名统一由 env_.adapterRef 给出（失败回退旧拼法）。
+    // feature-24 批 5（A5）：适配器名统一由 C.env->adapterRef 给出（失败回退旧拼法）。
     std::string adapterName;
-    if (const auto aref = env_.adapterRef(recordName, iface.name, "", false);
+    if (const auto aref = C.env->adapterRef(recordName, iface.name, "", false);
         aref.ownedHere && !aref.cppName.empty())
         adapterName = aref.cppName;
     else
-        adapterName = env_.adapterNameFor(recordName, iface.name).bare;
+        adapterName = C.env->adapterNameFor(recordName, iface.name).bare;
     // bug-171：record C++ 名过 `recordCppName`（本模块原样；导入 record ⇒ `aura_mod_x::Pt`）。
     //   前向声明只对本模块 record 合法（`struct ns::Type;` 非法）。
-    const std::string recCpp = env_.recordClassName(safeName(recordName));
-    if (recCpp == safeName(recordName))
+    const std::string recCpp = C.env->recordClassName(meta::AuraNames::safeName(recordName));
+    if (recCpp == meta::AuraNames::safeName(recordName))
         h << "struct " << recCpp << ";\n";
 
     // ① 泛型形参名 → 实例 C++ 类型（实参串来自 ImplFact.implDecl->implTypeArgs；批 5）
-    const std::vector<std::string> ifaceArgs = env_.implTypeArgsOf(recordName, iface.name);
+    const std::vector<std::string> ifaceArgs = C.env->implTypeArgsOf(recordName, iface.name);
     std::map<std::string, std::string> tmap;
     for (size_t i = 0; i < ifaceTypeParams.size() && i < ifaceArgs.size(); ++i)
         tmap[ifaceTypeParams[i]] = ifaceArgs[i];
 
-    std::string baseType = mapSemType(iface);        // `aura_mod_x::Shape`（泛型带实参）
+    std::string baseType = C.typeSys->mapSemType(iface);        // `aura_mod_x::Shape`（泛型带实参）
     if (baseType.empty()) baseType = iface.name;
 
     // ② 签名映射：mapSemType 之后再按 tmap 做**裸词**替换（导出表里的签名是声明时形态，
@@ -902,7 +906,7 @@ void CodeGenerator::genIfaceAdapterFromSemType(
     //    这里需要的是「整词替换」，用 `\b` 词边界正则即可，且只在适配器生成时跑几次。
     auto mapSigType = [&](const SemType* t) -> std::string {
         if (!t) return "void";
-        std::string r = mapSemType(*t);
+        std::string r = C.typeSys->mapSemType(*t);
         if (r.empty()) return "auto";
         for (const auto& [g, cpp] : tmap) {
             if (g.empty()) continue;

@@ -1,4 +1,8 @@
-#include "CodeGen.h"
+#include "CgTypeSystem.h"
+#include "CgNameScopes.h"
+#include "CgDeclEmitter.h"
+#include "CgStmtEmitter.h"
+#include "CgExprEmitter.h"
 #include "../Sema/BuiltinRegistry.h"
 #include "../Sema/SemType.h"   // feature-20 批 3：mapSemType 的 EnumSemType 防御分支（完整类型）
 #include <algorithm>           // bug-150：unionVariantCppType 的 tParams 作用域查找
@@ -9,11 +13,11 @@ namespace Aura {
 // 类型名注册
 // ============================================================
 
-void CodeGenerator::registerTypeName(const std::string& auraName, bool isHeap) {
+void CgTypeSystem::registerTypeName(const std::string& auraName, bool isHeap) {
     C.types.registeredTypes_[auraName] = isHeap;
 }
 
-bool CodeGenerator::isValueType(const std::string& auraName) const {
+bool CgTypeSystem::isValueType(const std::string& auraName) const {
     // 先查 BuiltinRegistry
     if (auto* ti = Aura::BuiltinRegistry::get().findType(auraName))
         return !ti->isHeap;
@@ -22,7 +26,7 @@ bool CodeGenerator::isValueType(const std::string& auraName) const {
     return !it->second;
 }
 
-bool CodeGenerator::isHeapType(const std::string& auraName) const {
+bool CgTypeSystem::isHeapType(const std::string& auraName) const {
     // 先查 BuiltinRegistry
     if (auto* ti = Aura::BuiltinRegistry::get().findType(auraName))
         return ti->isHeap;
@@ -45,7 +49,7 @@ bool CodeGenerator::isHeapType(const std::string& auraName) const {
 // ⚠️ 为什么不能简单 `cppTy + "Box"`：泛型接口的视图名带实参（`Comparable<Point*>`），
 //    直接拼会产出 `Comparable<Point*>Box` —— 坏 C++。
 // ============================================================
-std::string CodeGenerator::ifaceViewBoxName(const std::string& viewCpp) {
+std::string CgTypeSystem::ifaceViewBoxName(const std::string& viewCpp) {
     if (viewCpp.empty()) return "";
     const auto lt = viewCpp.find('<');
     if (lt == std::string::npos) return viewCpp + "Box";
@@ -80,7 +84,7 @@ bool isBuiltinIfaceViewCpp(const std::string& t) {
 }
 } // namespace
 
-std::string CodeGenerator::ifaceViewBoxCppOf(const std::string& cppType) const {
+std::string CgTypeSystem::ifaceViewBoxCppOf(const std::string& cppType) const {
     if (cppType.empty()) return "";
     // 批 11（bug-193）：内置接口视图现在有手写 box（见上）⇒ 精确放行白名单；
     //   其余 `aura_rt::` 前缀仍返回 ""（对**未知**内置名的保守排除继续有效）。
@@ -96,7 +100,7 @@ std::string CodeGenerator::ifaceViewBoxCppOf(const std::string& cppType) const {
     return "";
 }
 
-bool CodeGenerator::isGcPointerType(const std::string& cppType) {
+bool CgTypeSystem::isGcPointerType(const std::string& cppType) {
     if (cppType.empty() || cppType.back() != '*') return false;
     if (cppType == "int32_t*" || cppType == "double*" || cppType == "bool*")
         return false;
@@ -109,7 +113,7 @@ bool CodeGenerator::isGcPointerType(const std::string& cppType) {
 //   - 内置 Iterator<T>（aura_rt::Iterator<...>）
 //   - 用户接口名 / 内置接口名（Stringer / Comparable<...> / Greetable 等）
 // 视图是值类型（{ 方法Fn, self }），非 GC 指针；record 字段含视图时注册 self 子偏移
-bool CodeGenerator::isIfaceViewTypeName(const std::string& cppType) const {
+bool CgTypeSystem::isIfaceViewTypeName(const std::string& cppType) const {
     // 内置接口的 C++ 形态带 aura_rt:: 命名空间（定义在 runtime 公共头）：
     //   - Iterator<T>   → aura_rt::Iterator<T>（builtin/iterator.h）
     //   - Stringer      → aura_rt::Stringer（builtin/interfaces.h）
@@ -164,7 +168,7 @@ bool CodeGenerator::isIfaceViewTypeName(const std::string& cppType) const {
 //   保持 `mapType` 的 `aura_rt::reflect::Any`，与改造前逐字一致。
 //   ⚠️ **不要**把这个判据推广到 mapType 本体：形参 / let / 字段各有既定 A1 路径
 //      （StmtLet.cpp:223-235 等），在这里一把梭会同时改掉它们的边界行为。
-std::string CodeGenerator::mapReturnTypeCpp(const TypeExpr* type) {
+std::string CgTypeSystem::mapReturnTypeCpp(const TypeExpr* type) {
     if (!type) return "void";
     if (type->inferredType) {
         if (auto* a = dynamic_cast<const AnySemType*>(type->inferredType))
@@ -173,7 +177,7 @@ std::string CodeGenerator::mapReturnTypeCpp(const TypeExpr* type) {
     return mapType(*type);
 }
 
-std::string CodeGenerator::mapType(const TypeExpr& type) {
+std::string CgTypeSystem::mapType(const TypeExpr& type) {
     if (auto* n = dynamic_cast<const NamedType*>(&type)) {
         // 泛型接口适配器上下文（C.types.ifaceTypeMap_ 非空）：裸泛型形参名（如 Optional<T> 的 T，
         // TypeParser 将其解析为 NamedType）→ 替换为具体实参类型（tmap 值为完整 C++ 类型，
@@ -214,7 +218,7 @@ std::string CodeGenerator::mapType(const TypeExpr& type) {
         //   （体在生成期才遍历）⇒ 就地装填（幂等、窄守卫：仅带命名空间前缀的 enum 标注生效）。
         //   本地 enum 走 `C.types.registeredTypes_`（第一遍 `TypeDecl`，非堆）⇒ 行为逐字不变。
         if (auto* en = dynamic_cast<const EnumSemType*>(n->inferredType))
-            registerImportedEnumAnnotation(*n, *en);
+            C.decls->registerImportedEnumAnnotation(*n, *en);
 
         std::string base = mapNamedType(n->name);
         if (!n->typeArgs.empty()) {
@@ -251,7 +255,7 @@ std::string CodeGenerator::mapType(const TypeExpr& type) {
                 //   `Shape* s_raw = p.get();`（g++ `cannot convert 'Pt*' to 'Shape*'`）。
                 // feature-24 批 5（B7）：非 record 导入类型（enum/interface/类型别名：
                 //   `using` 已含完整类型或值视图）不补 `*`；record 仍为堆指针。
-                if (!base.empty() && base.back() != '*' && !isImportedEnumTypeName(*n)
+                if (!base.empty() && base.back() != '*' && !C.decls->isImportedEnumTypeName(*n)
                     && !isImportedIfaceTypeName(*n) && !isImportedValueLikeTypeName(*n))
                     base += '*';
                 if (base.find("aura_rt::") == 0) {
@@ -326,7 +330,7 @@ std::string CodeGenerator::mapType(const TypeExpr& type) {
                 };
                 if (other && other->inferredType) {
                     otherHeap = !dynamic_cast<const GenericSemType*>(other->inferredType)
-                             && isHeapSemType(other->inferredType);
+                             && C.exprs->isHeapSemType(other->inferredType);
                 } else if (other && isBuiltinGenericNamed(other)) {
                     otherHeap = false;   // 内置泛型变体不折叠
                 } else if (other) {
@@ -362,7 +366,7 @@ std::string CodeGenerator::mapType(const TypeExpr& type) {
             bool heap = false;
             if (v->inferredType) {
                 // 视图变体（Iterator/接口）也需堆 Variant 封装（self 子偏移扫描）
-                heap = isUnionHeapVariant(v->inferredType);
+                heap = C.exprs->isUnionHeapVariant(v->inferredType);
             } else {
                 // 无 SemType（如类型声明处）：按 C++ 名回退判断（指针类型 = 堆）
                 std::string cpp = mapType(*v);
@@ -443,7 +447,7 @@ std::string CodeGenerator::mapType(const TypeExpr& type) {
     return "/* unknown_type */";
 }
 
-std::string CodeGenerator::optionalElemOf(const TypeExpr* retType) {
+std::string CgTypeSystem::optionalElemOf(const TypeExpr* retType) {
     // 从返回类型提取 Optional<T> 的 T（C++ 名）；非 Optional 返回空（C3.2）
     auto* nt = retType ? dynamic_cast<const NamedType*>(retType) : nullptr;
     if (nt && nt->name == "Optional" && !nt->typeArgs.empty())
@@ -451,7 +455,7 @@ std::string CodeGenerator::optionalElemOf(const TypeExpr* retType) {
     return "";
 }
 
-std::string CodeGenerator::optionalElemCppName(const SemType* optType,
+std::string CgTypeSystem::optionalElemCppName(const SemType* optType,
                                                FunctionGenContext& c) {
     // P1-1/A1/A2：从"Optional 语义类型"提取元素 C++ 名。
     // 显式 `Optional<T>` 注解经 DeclChecker 物化为 GenericSemType{name=="Optional",
@@ -494,7 +498,7 @@ std::string CodeGenerator::optionalElemCppName(const SemType* optType,
     return "";
 }
 
-std::string CodeGenerator::finalizeCppElem(const std::string& elem) {
+std::string CgTypeSystem::finalizeCppElem(const std::string& elem) {
     // #2：Optional 元素 C++ 名递归补齐堆 record 的 '*'。
     // 从 resolvedName 提取的元素名可能缺失内嵌堆 record 的 '*'（Sema 的
     // cppNameOfTypeExpr 对 record 裸名不加 '*'、对 ListType/Iterator 内嵌 record
@@ -556,7 +560,7 @@ std::string CodeGenerator::finalizeCppElem(const std::string& elem) {
     return elem;
 }
 
-std::string CodeGenerator::mapNamedType(const std::string& name) {
+std::string CgTypeSystem::mapNamedType(const std::string& name) {
     // 内置接口：C++ 形态为 16B 值视图（无 *），定义在 runtime 公共头。
     // 必须在 BuiltinRegistry 命中前特判（registry 存的是旧指针形态，如
     // "aura_rt::Iterator*"）。
@@ -597,14 +601,14 @@ std::string CodeGenerator::mapNamedType(const std::string& name) {
     //   ⚠️ 别名 import 不参与（`alias.Type` 带 namespacePrefix，走 mapType 既有分支）。
     //   堆/值口径（record 补 `*`、enum 不补）与 mapType 的「跨模块类型都是堆指针」一致，
     //   判定实现在 CodeGen.cpp（唯一持有 ModuleExports 完整定义处）。
-    if (std::string importedCpp = env_.bareTypeCppName(name); !importedCpp.empty())
+    if (std::string importedCpp = C.env->bareTypeCppName(name); !importedCpp.empty())
         return importedCpp;
 
     // 未知类型 → 保守返回
     return name;
 }
 
-std::string CodeGenerator::mapGenericRef(const GenericTypeRef& genericRef) {
+std::string CgTypeSystem::mapGenericRef(const GenericTypeRef& genericRef) {
     // 泛型接口适配器上下文（C.types.ifaceTypeMap_ 非空）：<T> 泛型引用 → 具体实参类型
     // （与 mapType NamedType 分支短路一致，覆盖 <T> 解析为 GenericTypeRef 的形态）
     auto it = C.types.ifaceTypeMap_.find(genericRef.name);
@@ -617,7 +621,7 @@ std::string CodeGenerator::mapGenericRef(const GenericTypeRef& genericRef) {
     return genericRef.name;
 }
 
-std::string CodeGenerator::mapValueType(const TypeExpr& type) {
+std::string CgTypeSystem::mapValueType(const TypeExpr& type) {
     // 值上下文：指针类型去掉 *
     std::string result = mapType(type);
     if (result.size() > 1 && result.back() == '*') {
@@ -626,7 +630,7 @@ std::string CodeGenerator::mapValueType(const TypeExpr& type) {
     return result;
 }
 
-std::string CodeGenerator::mapParamType(const TypeExpr& type) {
+std::string CgTypeSystem::mapParamType(const TypeExpr& type) {
     // P1：接口参数按值传视图（视图 { 方法Fn, self } 是值类型，可拷贝；
     //     self 指向的堆适配器由保守栈扫描保护，无需 const& 引用形态）
     //
@@ -653,7 +657,7 @@ std::string CodeGenerator::mapParamType(const TypeExpr& type) {
 //   （同一套 `mapType`/`mapSemType`）⇒ `T` 在该作用域是合法标识符，`make_variant<T, …>` 同理。
 //   ⚠️ 只在 `tParams` 含该名时回退：作用域外（如外层已实例化的泛型）保持 `mapSemType`
 //      原行为，避免把已确定的具体类型又写回形参名。
-std::string CodeGenerator::unionVariantCppType(const SemType& v,
+std::string CgTypeSystem::unionVariantCppType(const SemType& v,
                                                const std::vector<std::string>* tParams) {
     if (auto* gs = dynamic_cast<const GenericSemType*>(&v)) {
         if (gs->resolvedName.empty() && !gs->name.empty() && tParams
@@ -663,7 +667,7 @@ std::string CodeGenerator::unionVariantCppType(const SemType& v,
     return mapSemType(v);
 }
 
-std::string CodeGenerator::mapSemType(const SemType& semType) {
+std::string CgTypeSystem::mapSemType(const SemType& semType) {
     // feature-21 P8（2.8 A1/A2）：Any 的声明点替换
     //   A1：能推断 ⇒ **不生成 Any**，直接用 inner 的 C++ 类型（零成本）
     //   A2：推断不出 ⇒ 运行期 Any 值
@@ -715,7 +719,7 @@ std::string CodeGenerator::mapSemType(const SemType& semType) {
             bool otherFold = otherV
                 && !dynamic_cast<const GenericSemType*>(otherV)
                 && !dynamic_cast<const InterfaceSemType*>(otherV)
-                && isHeapSemType(otherV);
+                && C.exprs->isHeapSemType(otherV);
             if (noneV && otherFold)
                 return "aura_rt::Optional<" + mapSemType(*otherV) + ">*";
         }
@@ -723,7 +727,7 @@ std::string CodeGenerator::mapSemType(const SemType& semType) {
         // 与上方 mapType UnionType 分支同步切换，防声明/表达式形态分裂）
         bool hasHeap = false;
         for (auto& v : u->variants)
-            if (v && isUnionHeapVariant(v.get())) { hasHeap = true; break; }
+            if (v && C.exprs->isUnionHeapVariant(v.get())) { hasHeap = true; break; }
         std::string result = hasHeap ? "aura_rt::Variant<" : "aura_rt::ValueVariant<";
         for (size_t i = 0; i < u->variants.size(); ++i) {
             if (i > 0) result += ", ";
@@ -759,7 +763,7 @@ std::string CodeGenerator::mapSemType(const SemType& semType) {
             //   ⇒ 再补一次会得到 `aura_mod_x::lib::Box` 坏 C++；而裸名补成
             //   `aura_mod_x::Box` 在 header/impl 两侧都合法。本模块 record ⇒
             //   `importedRecordNs` 返回空串 ⇒ 产物逐字节不变。
-            return env_.recordClassName(r->canonicalName) + "*";
+            return C.env->recordClassName(r->canonicalName) + "*";
         }
         return "aura_rt::GcObject*";
     }
@@ -801,7 +805,7 @@ std::string CodeGenerator::mapSemType(const SemType& semType) {
         //   同一张表、同一判据：`importedTypeCppName` 对接口是**值视图**、不补 `*`
         //   （TypeMap.cpp:197-204 的既有口径）。本模块接口由 `C.types.interfaceNames_` 命中 ⇒
         //   返回空串 ⇒ 产物逐字节不变。
-        else if (const std::string full = env_.bareTypeCppName(baseName); !full.empty())
+        else if (const std::string full = C.env->bareTypeCppName(baseName); !full.empty())
             baseName = full;
         if (is->typeArgs.empty()) return baseName;
         std::string result = baseName + "<";
@@ -864,7 +868,7 @@ std::string CodeGenerator::mapSemType(const SemType& semType) {
         //   （SemAnalyzer.cpp:92；非别名 import 在 :81 整体提前返回）⇒ 非别名 import 的
         //   枚举仍退化成裸 `Color`（F-1 的口径本身没错：限定名只落 declModule、不进
         //   canonicalName）。本单元声明的 enum 仍产出裸名 ⇒ 既有产物逐字节不变。
-        std::string name = env_.enumShellName(*en);
+        std::string name = C.env->enumShellName(*en);
         if (name.empty()) return {"/* unknown_enum */"};
         return name;
     }
@@ -875,7 +879,7 @@ std::string CodeGenerator::mapSemType(const SemType& semType) {
 // 类型描述符生成（plan §4.2, §4.10）
 // ============================================================
 
-void CodeGenerator::genTypeDescriptor(std::ostream& cpp,
+void CgTypeSystem::genTypeDescriptor(std::ostream& cpp,
                                        const std::string& structName,
                                        const std::vector<std::string>& templateParams,
                                        const std::vector<std::string>& ptrFieldNames,
@@ -1108,7 +1112,7 @@ void CodeGenerator::genTypeDescriptor(std::ostream& cpp,
 // P1 traits 修订 + G2 类型可转换性双判据）。同一字符串同时用于 _ptrs 条件分支与 _cnt
 // 计数项——两处均由本函数单点产出，构造性保证「逐字同源」（G1：判据错位 = GC 消费端
 // 读越界偏移、或视图 self 漏标）。
-std::string CodeGenerator::viewSlotCoreCond(const std::string& cppType) {
+std::string CgTypeSystem::viewSlotCoreCond(const std::string& cppType) {
     std::string ptrConv = "std::is_convertible_v<" + cppType + ", aura_rt::GcObject*>";
     // feature-21 P8（P0-2 第五路径 / 闭包捕获 Any）：不在此加 GcPtrLayout 分支——Any 由
     //   `GcViewSlot<reflect::Any>` 特化计入（偏移 = 槽 + sizeof(void*)，与 Any 的 v 布局恒等），
@@ -1116,7 +1120,7 @@ std::string CodeGenerator::viewSlotCoreCond(const std::string& cppType) {
     return ptrConv + " || (!" + ptrConv + " && aura_rt::GcViewSlot<" + cppType + ">::value)";
 }
 
-std::string CodeGenerator::genDeferredSelectExpr(
+std::string CgTypeSystem::genDeferredSelectExpr(
     const std::string& fullName,
     const std::vector<std::string>& deferredPtrFieldNames,
     size_t idx, size_t k,

@@ -1,4 +1,8 @@
-#include "CodeGen.h"
+#include "CgTypeSystem.h"
+#include "CgNameScopes.h"
+#include "CgDeclEmitter.h"
+#include "CgStmtEmitter.h"
+#include "CgExprEmitter.h"
 #include "../Sema/BuiltinRegistry.h"
 #include <set>
 #include <sstream>
@@ -9,7 +13,7 @@ namespace Aura {
 // 泛型模板参数收集
 // ============================================================
 
-void CodeGenerator::collectTParams(const TypeExpr& type, std::set<std::string>& out) const {
+void CgTypeSystem::collectTParams(const TypeExpr& type, std::set<std::string>& out) const {
     if (auto* g = dynamic_cast<const GenericTypeRef*>(&type)) {
         out.insert(g->name);
         return;
@@ -59,10 +63,10 @@ void CodeGenerator::collectTParams(const TypeExpr& type, std::set<std::string>& 
             return;
 
         // 无 typeArgs + 非已知类型名 → 是泛型参数（如 Pair<A,B> 中的 A/B）
-        // feature-24 批 5（A6）：已知性统一走 `env_.isKnownTypeName`（self types +
+        // feature-24 批 5（A6）：已知性统一走 `C.env->isKnownTypeName`（self types +
         //   visible imported types + 内置类型 + 内置接口），替代 C.types.registeredTypes_/
         //   C.types.interfaceNames_/BuiltinRegistry 的手写组合；导入 record/interface 不再成为伪模板。
-        if (n->typeArgs.empty() && !env_.isKnownTypeName(n->name))
+        if (n->typeArgs.empty() && !C.env->isKnownTypeName(n->name))
             out.insert(n->name);
         return;
     }
@@ -96,7 +100,7 @@ void CodeGenerator::collectTParams(const TypeExpr& type, std::set<std::string>& 
 // 实现：仅当形参类型动态类型是 FunctionType 时，对其 paramTypes/returnType 跑 collectTParams。
 // 注意：collectTParams 对 FunctionType 本身就会递归（L78-83），故此判定落在形参类型的
 //       【动态类型】上，而不是 collectTParams 的递归里。
-void CodeGenerator::collectFnTypeNestedGenerics(
+void CgTypeSystem::collectFnTypeNestedGenerics(
         const TypeExpr& type, std::set<std::string>& out) const {
     if (auto* fn = dynamic_cast<const FunctionType*>(&type)) {
         for (auto& p : fn->paramTypes)
@@ -105,7 +109,7 @@ void CodeGenerator::collectFnTypeNestedGenerics(
     }
 }
 
-std::vector<std::string> CodeGenerator::collectFunTParams(const FunDecl& decl) const {
+std::vector<std::string> CgTypeSystem::collectFunTParams(const FunDecl& decl) const {
     std::set<std::string> names;
 
     // plan12 统一方案：若返回泛型闭包，外层函数不模板化，泛型由闭包自身声明
@@ -143,7 +147,7 @@ std::vector<std::string> CodeGenerator::collectFunTParams(const FunDecl& decl) c
     return {names.begin(), names.end()};
 }
 
-bool CodeGenerator::isFuncAliasRet(const TypeExpr* retType) const {
+bool CgTypeSystem::isFuncAliasRet(const TypeExpr* retType) const {
     if (!retType) return false;
     auto* nt = dynamic_cast<const NamedType*>(retType);
     if (!nt) return false;
@@ -156,11 +160,11 @@ bool CodeGenerator::isFuncAliasRet(const TypeExpr* retType) const {
         for (const auto& ns : nt->namespacePrefix) prefix += ns + ".";
         fullName = prefix + nt->name;
     }
-    const meta::TypeFact* tf = env_.typeFact(fullName);
+    const meta::TypeFact* tf = C.env->typeFact(fullName);
     return tf && tf->aliasIsFunc;
 }
 
-bool CodeGenerator::isFunctionTypedParam(const Param& p) const {
+bool CgTypeSystem::isFunctionTypedParam(const Param& p) const {
     const TypeExpr* pty = p.type.get();
     if (!pty) return false;
     if (dynamic_cast<const FunctionType*>(pty)) return true;
@@ -179,7 +183,7 @@ bool CodeGenerator::isFunctionTypedParam(const Param& p) const {
     return false;
 }
 
-std::vector<std::string> CodeGenerator::collectMethodTParams(const MethodDecl& decl) const {
+std::vector<std::string> CgTypeSystem::collectMethodTParams(const MethodDecl& decl) const {
     std::set<std::string> names;
     // 优先从 receiverTypeArgs（如 Stack<T> 中的 T）
     for (auto& ta : decl.receiverTypeArgs)

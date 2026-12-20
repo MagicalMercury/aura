@@ -1,11 +1,15 @@
-#include "CodeGen.h"
+#include "CgExprEmitter.h"
+#include "CgTypeSystem.h"
+#include "CgNameScopes.h"
+#include "CgDeclEmitter.h"
+#include "CgStmtEmitter.h"
 #include "../Sema/BuiltinRegistry.h"
 #include "../Sema/SemType.h"
 #include <sstream>
 
 namespace Aura {
 
-std::string CodeGenerator::genMemberAccess(const MemberAccessExpr& e, FunctionGenContext& c) {
+std::string CgExprEmitter::genMemberAccess(const MemberAccessExpr& e, FunctionGenContext& c) {
     // enum 变体访问（Color.Red / ErrorCode.not_found）→ **壳的静态变体单例** `Enum::Variant`
     // 🔴 定死（§4.4-⑨ 改动 4）：形态 1/2 都产出静态单例 ⇒ 一条分支通吃两形态，
     //    且与形态 1 的 `_Tag _tag;` 表示一致（单例值 = tag）。
@@ -21,9 +25,9 @@ std::string CodeGenerator::genMemberAccess(const MemberAccessExpr& e, FunctionGe
             // bug-151：壳名要补**非别名 import** 的模块前缀 —— 裸 `Color::Red` 在本单元
             //   命名空间里不可见（`aura_mod_lib::Color` 才是真名）。`importedTypeCppName`
             //   对跨模块 enum 不补 `*`（壳是值类型），本模块类型返回空串 ⇒ 逐字节不变。
-            const std::string shellNs = env_.bareTypeCppName(id->name);
-            const std::string shell = shellNs.empty() ? safeName(id->name) : shellNs;
-            return shell + "::" + enumVariantCppName(id->name, e.member);
+            const std::string shellNs = C.env->bareTypeCppName(id->name);
+            const std::string shell = shellNs.empty() ? meta::AuraNames::safeName(id->name) : shellNs;
+            return shell + "::" + CgDeclEmitter::enumVariantCppName(id->name, e.member);
         }
         if (auto* ma = dynamic_cast<const MemberAccessExpr*>(e.object.get())) {
             // bug-151：**别名** import 的限定名形态 `lib.Color.Red` —— object 是
@@ -33,8 +37,8 @@ std::string CodeGenerator::genMemberAccess(const MemberAccessExpr& e, FunctionGe
             //   变体访问只可能出现在函数体 ⇒ 恒在 impl 侧，header 不需要该别名）。
             //   变体名仍走 `enumVariantCppName`（撞壳名 ⇒ `_v` 后缀，与壳内声明同源）。
             if (auto* aid = dynamic_cast<const Identifier*>(ma->object.get())) {
-                return safeName(aid->name) + "::" + safeName(ma->member)
-                     + "::" + enumVariantCppName(ma->member, e.member);
+                return meta::AuraNames::safeName(aid->name) + "::" + meta::AuraNames::safeName(ma->member)
+                     + "::" + CgDeclEmitter::enumVariantCppName(ma->member, e.member);
             }
         }
     }
@@ -48,7 +52,7 @@ std::string CodeGenerator::genMemberAccess(const MemberAccessExpr& e, FunctionGe
     if (e.object && e.object->inferredType && e.inferredType
         && dynamic_cast<const FuncSemType*>(e.inferredType)) {
         if (auto* ro = dynamic_cast<const RecordSemType*>(e.object->inferredType)) {
-            if (isRecordMethodValue(*ro, e.member)) {
+            if (C.typeSys->isRecordMethodValue(*ro, e.member)) {
                 if (std::string w = genFnRefCallableObjValue(e, c); !w.empty()) return w;
             }
         }
@@ -67,7 +71,7 @@ std::string CodeGenerator::genMemberAccess(const MemberAccessExpr& e, FunctionGe
             bool hasHeap = false;
             for (size_t k = 0; k < u->variants.size(); ++k) {
                 auto& v = u->variants[k];
-                varCpp.push_back(v ? mapSemType(*v) : "void");
+                varCpp.push_back(v ? C.typeSys->mapSemType(*v) : "void");
                 if (v && isUnionHeapVariant(v.get(), &c.tParams)) hasHeap = true;
                 auto* rec = v ? dynamic_cast<const RecordSemType*>(v.get()) : nullptr;
                 if (!rec) continue;
@@ -79,50 +83,50 @@ std::string CodeGenerator::genMemberAccess(const MemberAccessExpr& e, FunctionGe
                     }
                 }
             }
-            std::string retType = fieldType ? mapSemType(*fieldType) : "void";
+            std::string retType = fieldType ? C.typeSys->mapSemType(*fieldType) : "void";
             std::ostringstream uout;
             uout << "[&]() -> " << retType << " {\n";
             C.out.indentLevel_++;
             // S7-B0：联合字段访问 IIFE 的清理守卫（旧轨返回空串 ⇒ 产物逐字不变）
-            uout << iifeScopeGuardStmt(indentStr());
+            uout << iifeScopeGuardStmt(C.indentStr());
             std::string objExpr = genExpr(*e.object, false, c);
-            uout << indentStr() << "auto _fa_v = (" << objExpr << ");\n";
+            uout << C.indentStr() << "auto _fa_v = (" << objExpr << ");\n";
             if (hasHeap) {
                 // feature-15 S7-B4（G2 点 #6）：`_fa_v` 的根化改走帧槽（IIFE 自带 Scope）。
                 //   本句柄是**纯 RAII 根**（0 个消费点：下方访问全走裸变量 `_fa_v`）
                 //   ⇒ 只 add、不声明 `_fa_rh`。S9-C7：旧轨分支已删除。
-                uout << indentStr() << "_rf_" << C.fn.currentFrameId_
+                uout << C.indentStr() << "_rf_" << C.fn.currentFrameId_
                      << ".add((aura_rt::GcObject**)&_fa_v);\n";
             }
             std::string acc = hasHeap ? "->" : ".";
             if (hit.empty()) {
                 // 防御：正常编译产物不可达（Sema 已拦截无字段联合）
-                uout << indentStr() << "throw aura_rt::make_type_error(\"TypeError: variant has no field '"
+                uout << C.indentStr() << "throw aura_rt::make_type_error(\"TypeError: variant has no field '"
                      << e.member << "'\");\n";
             } else if (hit.size() == 1) {
                 size_t I = hit[0];
-                uout << indentStr() << "if (_fa_v" << acc << "index() != " << I
+                uout << C.indentStr() << "if (_fa_v" << acc << "index() != " << I
                      << ") throw aura_rt::make_type_error(\"TypeError: union ("
                      << u->toString() << ") active variant has no field '" << e.member << "'\");\n";
-                uout << indentStr() << "return _fa_v" << acc << "get<" << I << ">()"
+                uout << C.indentStr() << "return _fa_v" << acc << "get<" << I << ">()"
                      << (!varCpp[I].empty() && varCpp[I][varCpp[I].size()-1] == '*' ? "->" : ".")
-                     << safeName(e.member) << ";\n";
+                     << meta::AuraNames::safeName(e.member) << ";\n";
             } else {
-                uout << indentStr() << "switch (_fa_v" << acc << "index()) {\n";
+                uout << C.indentStr() << "switch (_fa_v" << acc << "index()) {\n";
                 C.out.indentLevel_++;
                 for (size_t I : hit) {
-                    uout << indentStr() << "case " << I << ": return _fa_v" << acc
+                    uout << C.indentStr() << "case " << I << ": return _fa_v" << acc
                          << "get<" << I << ">()"
                          << (!varCpp[I].empty() && varCpp[I][varCpp[I].size()-1] == '*' ? "->" : ".")
-                         << safeName(e.member) << ";\n";
+                         << meta::AuraNames::safeName(e.member) << ";\n";
                 }
-                uout << indentStr() << "default: throw aura_rt::make_type_error(\"TypeError: union ("
+                uout << C.indentStr() << "default: throw aura_rt::make_type_error(\"TypeError: union ("
                      << u->toString() << ") active variant has no field '" << e.member << "'\");\n";
                 C.out.indentLevel_--;
-                uout << indentStr() << "}\n";
+                uout << C.indentStr() << "}\n";
             }
             C.out.indentLevel_--;
-            uout << indentStr() << "}()";
+            uout << C.indentStr() << "}()";
             return uout.str();
         }
     }
@@ -134,7 +138,7 @@ std::string CodeGenerator::genMemberAccess(const MemberAccessExpr& e, FunctionGe
         }
     }
     std::string access = isPointer ? "->" : ".";
-    return obj + access + safeName(e.member);
+    return obj + access + meta::AuraNames::safeName(e.member);
 }
 
 // ============================================================
@@ -143,7 +147,7 @@ std::string CodeGenerator::genMemberAccess(const MemberAccessExpr& e, FunctionGe
 // 激活变体不支持该调用时抛 TypeError（make_type_error）。
 // 注：IIFE 内不能含 co_await（C++ 限制），参数含 co_await 的联合分派 v1 不支持。
 // ============================================================
-std::string CodeGenerator::genUnionDispatch(const MethodCallExpr& e,
+std::string CgExprEmitter::genUnionDispatch(const MethodCallExpr& e,
                                             const UnionSemType& u,
                                             bool isCoroutine, FunctionGenContext& c) {
     // 支持变体判定（镜像 Sema inferMethodCallOnVariant）：
@@ -184,7 +188,7 @@ std::string CodeGenerator::genUnionDispatch(const MethodCallExpr& e,
     // 返回类型：Sema 合并结果（合并为联合时 v1 用 auto 推导，用户需保证各变体返回一致）
     std::string retType = "auto";
     if (e.inferredType && !dynamic_cast<const UnionSemType*>(e.inferredType))
-        retType = mapSemType(*e.inferredType);
+        retType = C.typeSys->mapSemType(*e.inferredType);
     // NoneType 返回（如 append）→ IIFE 返回 void，调用点不 return 值
     const bool retIsVoid = retType == "aura_rt::NoneType";
     if (retIsVoid) retType = "void";
@@ -206,8 +210,8 @@ std::string CodeGenerator::genUnionDispatch(const MethodCallExpr& e,
     out << "[&](auto&&... _as) -> " << retType << " {\n";
     C.out.indentLevel_++;
     // S7-B0：联合分派 IIFE（实参包）的清理守卫（旧轨返回空串 ⇒ 产物逐字不变）
-    out << iifeScopeGuardStmt(indentStr());
-    out << indentStr() << "auto&& _dsp_v" << dspHid << " = (" << obj << ");\n";
+    out << iifeScopeGuardStmt(C.indentStr());
+    out << C.indentStr() << "auto&& _dsp_v" << dspHid << " = (" << obj << ");\n";
     // feature-15 S7-B4（G2 点 #7）：`_dsp_v{id}` 的根化改走帧槽（IIFE 自带 Scope）。
     //   4 个消费点（下方 `.get()->index()` / `.get()->get<I>()`）统一经 `dspHandle` 收口：
     //   新 = 裸名 `_dsp_v{id}`，旧 = `_dsp_h{id}.get()`。两种形态取的是同一地址
@@ -216,10 +220,10 @@ std::string CodeGenerator::genUnionDispatch(const MethodCallExpr& e,
     const std::string dspHandle = g2 ? ("_dsp_v" + std::to_string(dspHid))
                                      : ("_dsp_h" + std::to_string(dspHid) + ".get()");
     if (g2)
-        out << indentStr() << "_rf_" << C.fn.currentFrameId_
+        out << C.indentStr() << "_rf_" << C.fn.currentFrameId_
             << ".add((aura_rt::GcObject**)&_dsp_v" << dspHid << ");\n";
     else
-        out << indentStr() << "aura_rt::GcRootHandle<std::remove_reference_t<decltype(_dsp_v"
+        out << C.indentStr() << "aura_rt::GcRootHandle<std::remove_reference_t<decltype(_dsp_v"
             << dspHid << ")>> _dsp_h" << dspHid << "(_dsp_v" << dspHid
             << ", aura_rt::GcRootScope::ThreadLocal);\n";
     // 单包展开的实参传递（经 _as 包，与 G6 一致：只有一个 \...\）
@@ -230,41 +234,41 @@ std::string CodeGenerator::genUnionDispatch(const MethodCallExpr& e,
     if (sups.size() == 1) {
         // 单支持变体：运行时类型检查 + 直调
         size_t I = sups[0];
-        out << indentStr() << "if (" << dspHandle << "->index() != " << I
+        out << C.indentStr() << "if (" << dspHandle << "->index() != " << I
             << ") throw aura_rt::make_type_error(\"TypeError: variant active variant has no method '"
             << e.method << "'\");\n";
-        out << indentStr();
+        out << C.indentStr();
         if (!retIsVoid) out << "return ";
         // #3：接口视图变体是值类型（Stringer），用 . 访问；其余变体用 ->
         out << dspHandle << "->get<" << I << ">()"
             << (isIfaceView(u.variants[I].get()) ? "." : "->")
-            << safeName(e.method) << "(" << argCallArgs << ")";
+            << meta::AuraNames::safeName(e.method) << "(" << argCallArgs << ")";
         if (retIsVoid)
             out << "; return;\n";
         else
             out << ";\n";
     } else {
         // 多变体：switch 分派，default 抛 TypeError
-        out << indentStr() << "switch (" << dspHandle << "->index()) {\n";
+        out << C.indentStr() << "switch (" << dspHandle << "->index()) {\n";
         C.out.indentLevel_++;
         for (size_t k : sups) {
-            out << indentStr() << "case " << k << ": ";
+            out << C.indentStr() << "case " << k << ": ";
             if (!retIsVoid) out << "return ";
             out << dspHandle << "->get<" << k << ">()"
                 << (isIfaceView(u.variants[k].get()) ? "." : "->")
-                << safeName(e.method) << "(" << argCallArgs << ")";
+                << meta::AuraNames::safeName(e.method) << "(" << argCallArgs << ")";
             if (retIsVoid)
                 out << "; return;\n";
             else
                 out << ";\n";
         }
-        out << indentStr() << "default: throw aura_rt::make_type_error(\"TypeError: variant ("
+        out << C.indentStr() << "default: throw aura_rt::make_type_error(\"TypeError: variant ("
             << u.toString() << ") active variant has no method '" << e.method << "'\");\n";
         C.out.indentLevel_--;
-        out << indentStr() << "}\n";
+        out << C.indentStr() << "}\n";
     }
     C.out.indentLevel_--;
-    out << indentStr() << "}(";
+    out << C.indentStr() << "}(";
     for (size_t i = 0; i < argExprs.size(); ++i) {
         if (i > 0) out << ", ";
         out << argExprs[i];
@@ -277,7 +281,7 @@ std::string CodeGenerator::genUnionDispatch(const MethodCallExpr& e,
 // P4：联合索引分派（v[i]）
 // 支持变体判定：仅数组变体（ListSemType）。生成方式同 genUnionDispatch。
 // ============================================================
-std::string CodeGenerator::genUnionIndexDispatch(const IndexExpr& e,
+std::string CgExprEmitter::genUnionIndexDispatch(const IndexExpr& e,
                                                  const UnionSemType& u,
                                                  bool isCoroutine, FunctionGenContext& c) {
     std::string obj = genExpr(*e.object, isCoroutine, c);
@@ -294,35 +298,35 @@ std::string CodeGenerator::genUnionIndexDispatch(const IndexExpr& e,
 
     std::string retType = "auto";
     if (e.inferredType && !dynamic_cast<const UnionSemType*>(e.inferredType))
-        retType = mapSemType(*e.inferredType);
+        retType = C.typeSys->mapSemType(*e.inferredType);
 
     std::ostringstream out;
     out << "[&]() -> " << retType << " {\n";
     C.out.indentLevel_++;
-    out << indentStr() << "auto&& _dsp_v = (" << obj << ");\n";
+    out << C.indentStr() << "auto&& _dsp_v = (" << obj << ");\n";
     if (sups.size() == 1) {
         size_t I = sups[0];
-        out << indentStr() << "if (_dsp_v->index() != " << I
+        out << C.indentStr() << "if (_dsp_v->index() != " << I
             << ") throw aura_rt::make_type_error(\"TypeError: variant active variant has no index operator\");\n";
-        out << indentStr() << "return (*_dsp_v->get<" << I << ">())["
+        out << C.indentStr() << "return (*_dsp_v->get<" << I << ">())["
             << idx << "];\n";
     } else {
-        out << indentStr() << "switch (_dsp_v->index()) {\n";
+        out << C.indentStr() << "switch (_dsp_v->index()) {\n";
         C.out.indentLevel_++;
         for (size_t k : sups) {
-            out << indentStr() << "case " << k << ": return (*_dsp_v->get<" << k << ">())["
+            out << C.indentStr() << "case " << k << ": return (*_dsp_v->get<" << k << ">())["
                 << idx << "];\n";
         }
-        out << indentStr() << "default: throw aura_rt::make_type_error(\"TypeError: variant active variant has no index operator\");\n";
+        out << C.indentStr() << "default: throw aura_rt::make_type_error(\"TypeError: variant active variant has no index operator\");\n";
         C.out.indentLevel_--;
-        out << indentStr() << "}\n";
+        out << C.indentStr() << "}\n";
     }
     C.out.indentLevel_--;
-    out << indentStr() << "}()";
+    out << C.indentStr() << "}()";
     return out.str();
 }
 
-std::string CodeGenerator::genIndexExpr(const IndexExpr& e, bool isCoroutine, FunctionGenContext& c) {
+std::string CgExprEmitter::genIndexExpr(const IndexExpr& e, bool isCoroutine, FunctionGenContext& c) {
     // P4：联合索引分派
     if (e.object && e.object->inferredType) {
         if (auto* u = dynamic_cast<const UnionSemType*>(e.object->inferredType))
@@ -337,7 +341,7 @@ std::string CodeGenerator::genIndexExpr(const IndexExpr& e, bool isCoroutine, Fu
 // 赋值
 // ============================================================
 
-std::string CodeGenerator::genAssignExpr(const AssignExpr& e, bool isCoroutine, FunctionGenContext& c) {
+std::string CgExprEmitter::genAssignExpr(const AssignExpr& e, bool isCoroutine, FunctionGenContext& c) {
     std::string target = genExpr(*e.target, isCoroutine, c);
     // feature-06（阶段 C）：Callable 目标（CallableSemType 变量/字段/元素）重赋值 →
     // 值包装为 CallableErased（函数形态包装；Callable 值拷贝透传）。目标签名取
@@ -360,7 +364,7 @@ std::string CodeGenerator::genAssignExpr(const AssignExpr& e, bool isCoroutine, 
     }
     // P3b：目标为"含 None 变体的联合"且赋 none() 时，生成 NoneType 值而非 Optional 指针
     std::string value;
-    if (isNoneCallExpr(*e.value)) {
+    if (CgStmtEmitter::isNoneCallExpr(*e.value)) {
         bool unionHasNone = false;
         if (auto* u = dynamic_cast<const UnionSemType*>(e.inferredType)) {
             for (auto& v : u->variants)
@@ -394,7 +398,7 @@ std::string CodeGenerator::genAssignExpr(const AssignExpr& e, bool isCoroutine, 
                 //     缺失 ⇒ 透传（防御）。
                 // 惰性求值：只有「确实要装箱」时才调 genExpr（否则下方透传路径会再生成
                 // 一次，推进 C.fn.erasedCounter_/C.fn.awaitHoistCounter_ 等计数器、污染既有产物）。
-                if (mapSemType(*e.target->inferredType) == "aura_rt::reflect::Any") {
+                if (C.typeSys->mapSemType(*e.target->inferredType) == "aura_rt::reflect::Any") {
                     const SemType* inner = e.value->inferredType;
                     while (auto* ai = dynamic_cast<const AnySemType*>(inner))
                         inner = ai->inner.get();
@@ -406,16 +410,16 @@ std::string CodeGenerator::genAssignExpr(const AssignExpr& e, bool isCoroutine, 
                     // 成 any_store（那要求运行时槽位协议，超出本批范围）。
                 }
             } else if (auto* u = dynamic_cast<const UnionSemType*>(e.target->inferredType))
-                boxed = genUnionBoxing(*u, *e.value, isCoroutine, c);
+                boxed = C.typeSys->genUnionBoxing(*u, *e.value, isCoroutine, c);
             else if (auto* os = dynamic_cast<const OptionalSemType*>(e.target->inferredType)) {
-                std::string elem = os->elementType ? mapSemType(*os->elementType) : "";
+                std::string elem = os->elementType ? C.typeSys->mapSemType(*os->elementType) : "";
                 if (!elem.empty())
-                    boxed = genOptionalTargetInit(*e.value, elem, isCoroutine, c);
+                    boxed = C.typeSys->genOptionalTargetInit(*e.value, elem, isCoroutine, c);
             } else if (auto* gs = dynamic_cast<const GenericSemType*>(e.target->inferredType);
                        gs && gs->name == "Optional") {
-                std::string elem = optionalElemCppName(gs, c);
+                std::string elem = C.typeSys->optionalElemCppName(gs, c);
                 if (!elem.empty())
-                    boxed = genOptionalTargetInit(*e.value, elem, isCoroutine, c);
+                    boxed = C.typeSys->genOptionalTargetInit(*e.value, elem, isCoroutine, c);
             }
         }
         if (!boxed.empty())
@@ -442,8 +446,8 @@ std::string CodeGenerator::genAssignExpr(const AssignExpr& e, bool isCoroutine, 
                     //   `varName`＝cppName 登记）。直接取 `targetId->name`（Aura 原名）在
                     //   内层遮蔽改名后会生成 `s.get() = ...`，而真实声明是 `s_2`
                     //   ⇒ g++ `'s' is not captured`（used/4 实测）。
-                    std::string targetBase = stripGet(resolveCgName(targetId->name));
-                    if (std::string leftBase = stripGet(resolveCgName(leftId->name));
+                    std::string targetBase = stripGet(C.nameScopes->resolveCgName(targetId->name));
+                    if (std::string leftBase = stripGet(C.nameScopes->resolveCgName(leftId->name));
                         targetBase == leftBase && C.syms.stringVarNames_.contains(targetBase)) {
                         std::string rightExpr = genExpr(*binExpr->right, isCoroutine, c);
                         // 用 GcRootHandle 保护 rightExpr 求值期间 targetBase.get() 的裸指针
@@ -540,14 +544,14 @@ std::string CodeGenerator::genAssignExpr(const AssignExpr& e, bool isCoroutine, 
         auto [parentObj, fieldAddr] = decomposeFieldAccess(target);
         (void)fieldAddr;   // 屏障用的字段地址是 `&lhs->a.v.p`（子槽），不是字段首地址
         std::ostringstream oss;
-        oss << "auto " << nv << " = (" << anyVal << ");\n" << indentStr();
-        oss << "auto& " << nf << " = " << target << ";\n" << indentStr();
+        oss << "auto " << nv << " = (" << anyVal << ");\n" << C.indentStr();
+        oss << "auto& " << nf << " = " << target << ";\n" << C.indentStr();
         oss << "aura_rt::GcObject* " << np << " = (" << nv
             << ".kind == aura_rt::reflect::Any::Kind::Ptr) ? " << nv << ".v.p : nullptr;\n"
-            << indentStr();
+            << C.indentStr();
         oss << "aura_rt::gc_write_barrier(" << parentObj << ", ("
             << nf << ".kind == aura_rt::reflect::Any::Kind::Ptr) ? static_cast<void*>(&"
-            << nf << ".v.p) : nullptr, " << np << ");\n" << indentStr();
+            << nf << ".v.p) : nullptr, " << np << ");\n" << C.indentStr();
         oss << nf << " = " << nv;
         return oss.str();
     }
@@ -561,7 +565,7 @@ std::string CodeGenerator::genAssignExpr(const AssignExpr& e, bool isCoroutine, 
         // （实例化为标量时跳过写屏障，static_cast<GcObject*>(int) 非法）
         if (auto* gs = dynamic_cast<const GenericSemType*>(e.value->inferredType)) {
             if (gs->resolvedName.empty()) {
-                return target + " = " + value + ";\n" + indentStr()
+                return target + " = " + value + ";\n" + C.indentStr()
                      + "aura_rt::gc_write_barrier_generic(" + parentObj
                      + ", " + fieldAddr + ", " + value + ")";
             }
@@ -588,13 +592,13 @@ std::string CodeGenerator::genAssignExpr(const AssignExpr& e, bool isCoroutine, 
                               || (gs && gs->name == "Optional");
             }
             if (!boxedToPointer) {
-                return target + " = " + value + ";\n" + indentStr()
+                return target + " = " + value + ";\n" + C.indentStr()
                      + "aura_rt::gc_write_barrier(" + parentObj
                      + ", &(" + target + ".self)"
                      + ", (" + value + ").self)";
             }
         }
-        return target + " = " + value + ";\n" + indentStr()
+        return target + " = " + value + ";\n" + C.indentStr()
              + "aura_rt::gc_write_barrier(" + parentObj
              + ", " + fieldAddr
              + ", static_cast<aura_rt::GcObject*>(" + value + "))";
@@ -607,14 +611,14 @@ std::string CodeGenerator::genAssignExpr(const AssignExpr& e, bool isCoroutine, 
 // 写屏障辅助方法
 // ============================================================
 
-bool CodeGenerator::isGcFieldAssignment(const std::string& target) const {
+bool CgExprEmitter::isGcFieldAssignment(const std::string& target) const {
     // GC 对象字段访问使用 ->（如 obj.get()->field 或 this->field）
     // 局部变量和值类型访问使用 . 或不含 ->，不需要写屏障
     return target.find("->") != std::string::npos;
 }
 
 std::pair<std::string, std::string>
-CodeGenerator::decomposeFieldAccess(const std::string& target) const {
+CgExprEmitter::decomposeFieldAccess(const std::string& target) const {
     auto arrowPos = target.rfind("->");
     if (arrowPos == std::string::npos) {
         return {target, "&(" + target + ")"};
@@ -628,7 +632,7 @@ CodeGenerator::decomposeFieldAccess(const std::string& target) const {
 // 错误传播 !  / 管道 |>
 // ============================================================
 
-std::string CodeGenerator::genErrorPropagation(const ErrorPropagationExpr& e,
+std::string CgExprEmitter::genErrorPropagation(const ErrorPropagationExpr& e,
                                                 bool isCoroutine, FunctionGenContext& c) {
     // plan §4.6: ! 操作符不生成额外代码
     // 异常自然传播，C++ 异常机制自动处理
@@ -647,14 +651,14 @@ std::string CodeGenerator::genErrorPropagation(const ErrorPropagationExpr& e,
     return result;
 }
 
-std::string CodeGenerator::genPipeExpr(const PipeExpr& e, bool isCoroutine) {
+std::string CgExprEmitter::genPipeExpr(const PipeExpr& e, bool isCoroutine) {
     // x |> f(y) → f(x, y) 或 f(x)
     // 简化：暂不支持，直接展开
     (void)e; (void)isCoroutine;
     return "/* pipe_expr */";
 }
 
-std::string CodeGenerator::genConditionalExpr(const ConditionalExpr& e, bool isCoroutine,
+std::string CgExprEmitter::genConditionalExpr(const ConditionalExpr& e, bool isCoroutine,
                                               FunctionGenContext& c) {
     // 直接映射 C++ 三元：只求值选中的分支，整体为单表达式右值。
     // GC 安全：分配发生在选中分支内，外层由既有 let/实参/赋值上下文成根保护。
@@ -665,10 +669,10 @@ std::string CodeGenerator::genConditionalExpr(const ConditionalExpr& e, bool isC
     // 填充 ctx().ret.elem（feature-15 S3a-1：原成员），供 none() 分支回退取用，避免防御性报错误触发。
     std::string savedReturnElem = c.ret.elem;
     const ASTNode* other = nullptr;
-    if (isNoneCallExpr(*e.thenBranch)) other = e.elseBranch.get();
-    else if (isNoneCallExpr(*e.elseBranch)) other = e.thenBranch.get();
+    if (CgStmtEmitter::isNoneCallExpr(*e.thenBranch)) other = e.elseBranch.get();
+    else if (CgStmtEmitter::isNoneCallExpr(*e.elseBranch)) other = e.thenBranch.get();
     if (other && other->inferredType) {
-        std::string elem = optionalElemCppName(other->inferredType, c);
+        std::string elem = C.typeSys->optionalElemCppName(other->inferredType, c);
         if (!elem.empty()) c.ret.elem = elem;
     }
     std::string result = "(" + genExpr(*e.cond, isCoroutine, c) + " ? "

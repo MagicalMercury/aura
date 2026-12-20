@@ -1,4 +1,8 @@
-#include "CodeGen.h"
+#include "CgStmtEmitter.h"
+#include "CgTypeSystem.h"
+#include "CgNameScopes.h"
+#include "CgDeclEmitter.h"
+#include "CgExprEmitter.h"
 #include "../Sema/BuiltinRegistry.h"
 #include "../Sema/SemType.h"
 #include <sstream>
@@ -166,7 +170,7 @@ int firstCallLineOfStmt(const Stmt& stmt, const CgModuleEnv& env) {
 // 块
 // ============================================================
 
-void CodeGenerator::genBlock(std::ostream& cpp, const BlockStmt& block,
+void CgStmtEmitter::genBlock(std::ostream& cpp, const BlockStmt& block,
                               bool isCoroutine, FunctionGenContext& c, bool opensScope) {
     // feature-14 U5（change.md §3.5「U5 驱动语句生成」）：块作用域帧。
     //
@@ -180,7 +184,7 @@ void CodeGenerator::genBlock(std::ostream& cpp, const BlockStmt& block,
     //   裸块（opensScope=false）不生成 `{}`，块内声明在本层可见、在 C++ 里提升到外层
     //   ⇒ **不得**开新层：否则「内层 let 与外层同名」会漏判（以为不同层），
     //     反而本该同层的重声明又会被当成跨层。
-    if (opensScope) pushCgNameScope();
+    if (opensScope) C.nameScopes->pushCgNameScope();
 
     // feature-15 S6（plan §4.4.2.2 / P0-1）：块级根表守卫。
     //   · 必须在块内任何语句**之前**构造 ⇒ 保证它在块内变量**之后**析构；
@@ -193,7 +197,7 @@ void CodeGenerator::genBlock(std::ostream& cpp, const BlockStmt& block,
     //   S9-C7：旧轨已删，块守卫只取决于「本块确实开了 C++ 作用域」+「本帧已发声明」。
     const bool needGuard = opensScope && C.fn.frameEmitted_;
     if (needGuard) {
-        cpp << indentStr() << "aura_rt::RootFrame::Scope _rfScope_" << C.fn.nextBlockId_++
+        cpp << C.indentStr() << "aura_rt::RootFrame::Scope _rfScope_" << C.fn.nextBlockId_++
             << "(_rf_" << C.fn.currentFrameId_ << ");\n";
     }
 
@@ -206,7 +210,7 @@ void CodeGenerator::genBlock(std::ostream& cpp, const BlockStmt& block,
 
     // bug-184：块层名作用域出栈（与上面的 `if (opensScope) pushCgNameScope()` 成对；
     //   块内语句已全部生成完，此处之后再无引用本块声明的代码）。
-    if (opensScope) popCgNameScope();
+    if (opensScope) C.nameScopes->popCgNameScope();
 
     if (opensScope) {
         // 本块真的开了 C++ `{}` → 块尾（调用方的 `}` 之前、变量析构之前）驱动。
@@ -232,12 +236,12 @@ void CodeGenerator::genBlock(std::ostream& cpp, const BlockStmt& block,
 // 语句调度
 // ============================================================
 
-void CodeGenerator::genStmt(std::ostream& cpp, const Stmt& stmt,
+void CgStmtEmitter::genStmt(std::ostream& cpp, const Stmt& stmt,
                              bool isCoroutine, FunctionGenContext& c) {
     // feature-21 Phase 6（§2.15）：`CodeSpliceStmt` 应在 AnnotatePass 中被原地铺开；
     // 走到代码生成即为未解析泄漏 ⇒ 兜底报内部错误且不写任何 C++ 文本。
     if (dynamic_cast<const CodeSpliceStmt*>(&stmt)) {
-        error(stmt, "internal error: unresolved code splice");
+        C.error(stmt, "internal error: unresolved code splice");
         return;
     }
     // ---- 🔴 feature-18 P4a 批 3（A9-1）：语句级调用点行号注入（方案 B）----
@@ -250,9 +254,9 @@ void CodeGenerator::genStmt(std::ostream& cpp, const Stmt& stmt,
     //    本注入是纯噪音；② **它会改变生成码文本** ⇒ 在不注入 collector 的编译路径上
     //    （`test_helpers.h:135` 的 `compileSource`）**打破大量既有产物断言**。
     if (C.mod.metaCollector_) {
-        int callLine = firstCallLineOfStmt(stmt, env_);
+        int callLine = firstCallLineOfStmt(stmt, *C.env);
         if (callLine > 0)
-            writeLine(cpp, "aura_rt::setFrameLine(" + std::to_string(callLine) + ");");
+            C.writeLine(cpp, "aura_rt::setFrameLine(" + std::to_string(callLine) + ");");
     }
     if (auto* b = dynamic_cast<const BlockStmt*>(&stmt))
         { for (auto& s : b->stmts) if (s) genStmt(cpp, *s, isCoroutine, c); return; }
@@ -308,7 +312,7 @@ void CodeGenerator::genStmt(std::ostream& cpp, const Stmt& stmt,
 //   g++ `cannot convert 'NoneType' to 'GcString*'`。补本分支后同一路径产
 //   `make_none<GcString*>()`（Optional 位）/ `aura_rt::None`（全值 variant 位），
 //   与 none() 逐字一致（无需在 genOptionalTargetInit 另开分支）。
-bool CodeGenerator::isNoneCallExpr(const ASTNode& e) {
+bool CgStmtEmitter::isNoneCallExpr(const ASTNode& e) {
     if (dynamic_cast<const NoneLiteral*>(&e)) return true;
     if (auto* ce = dynamic_cast<const CallExpr*>(&e)) {
         if (auto* id = dynamic_cast<const Identifier*>(ce->callee.get()))
