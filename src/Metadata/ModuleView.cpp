@@ -2,6 +2,8 @@
 #include "AuraNames.h"
 #include "../Sema/BuiltinRegistry.h"
 
+#include <cctype>
+
 namespace Aura::meta {
 
 namespace {
@@ -14,6 +16,22 @@ bool isBuiltinTypeName(const std::string& name) {
         if (iface && iface->name == name) return true;
     }
     return false;
+}
+
+// bug-215 ①：消歧段的模块身份（C++ 合法、确定、无歧义）。优先真实 nsName（跨模块
+//   前缀照旧用它）；内置伪模块（nsName/moduleName 均空）退到净化后的模块路径。
+std::string adapterModuleSegment(const ModuleEntry* e, const SymbolKey& iface) {
+    if (e) {
+        if (!e->id.nsName.empty()) return AuraNames::safeName(e->id.nsName);
+        if (!e->id.moduleName.empty()) return AuraNames::safeName(e->id.moduleName);
+    }
+    const std::string& raw = e ? e->id.path : iface.modulePath;
+    std::string clean;
+    clean.reserve(raw.size());
+    for (unsigned char c : raw)
+        clean += (std::isalnum(c) || c == '_') ? static_cast<char>(c) : '_';
+    if (clean.empty()) clean = "mod";
+    return AuraNames::safeName(clean);
 }
 
 } // namespace
@@ -164,11 +182,29 @@ bool ModuleView::adapterOwnedHere(const SymbolKey& rec, const SymbolKey& iface) 
     return owner && owner->id.path == selfPath_;
 }
 
+std::string ModuleView::adapterDisambigSuffix(const SymbolKey& rec,
+                                              const SymbolKey& iface) const {
+    const ModuleSummary* owner = ctx_->adapterOwner(rec, iface);
+    if (!owner) return {};
+    // 冲突判据：**同一个 owner** 声明的、同一 record 的 impl 里，存在裸名相同但身份不同的
+    //   接口（`a.Shape` vs `b.Shape` / 本地 `Shape` vs `lib.Shape` / 内置 `Stringer` vs
+    //   同名用户接口）。owner 自身之外的 impl 属于别的模块命名空间，不与本模块适配器撞名。
+    const std::string ifaceSafe = AuraNames::safeName(iface.name);
+    for (const ImplFact& im : owner->impls) {
+        if (!(im.record == rec) || im.iface == iface) continue;
+        if (AuraNames::safeName(im.iface.name) != ifaceSafe) continue;
+        const ModuleEntry* e = ctx_->entry(iface.modulePath);
+        return "__" + adapterModuleSegment(e, iface);
+    }
+    return {};
+}
+
 std::string ModuleView::adapterCppName(const SymbolKey& rec, const SymbolKey& iface,
                                        const std::string& method, bool wantImpl) const {
     const ModuleSummary* owner = ctx_->adapterOwner(rec, iface);
     if (!owner) return {};                                // 0 或多个：调用方报内部错误
-    const std::string bare = AuraNames::safeName(rec.name) + AuraNames::safeName(iface.name);
+    const std::string bare = AuraNames::safeName(rec.name) + AuraNames::safeName(iface.name)
+        + adapterDisambigSuffix(rec, iface);
     // 跨模块 owner：前缀用真实 nsName（`aura_mod_x::`，既有产物口径；别名 `a::` 形态
     //   仅 str/Comparable 等旧路径用 `safeName(canonicalName)` 拼，见 ExprCall/ExprBinary）。
     const std::string full = owner->id.path == selfPath_

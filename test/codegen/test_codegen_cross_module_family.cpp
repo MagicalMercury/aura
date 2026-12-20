@@ -1815,3 +1815,190 @@ TEST(CodeGenCrossModule, NonAliasedImportLocalSameNameInterfaceIdentityRun) {
     }
     std::filesystem::remove_all(dir);
 }
+
+// ============================================================
+// bug-215 ①：同一 record 同时 impl 两个**裸名相同、模块不同**的别名导入接口
+//   （`a.Shape` 与 `b.Shape`）。修前：适配器 C++ 名都按裸接口名拼成 `BoxShape`
+//   ⇒ 只生成 1 个适配器、第二个 impl 的 view/方法缺失，g++ `conversion from
+//   'aura_mod_a::Shape' to 'aura_mod_b::Shape'`。
+//   修后：仅冲突时追加接口模块身份段（`BoxShape__aura_mod_a` / `BoxShape__aura_mod_b`），
+//   两个适配器均生成且各自 view() 返回对应接口视图；视图赋值 + 视图调用 + record 直调
+//   都指向正确适配器，编译链接运行输出 `7,B7` / `7:B7`。
+// ============================================================
+TEST(CodeGenCrossModule, AliasedDualSameNameInterfaceAdaptersRun) {
+    auto dir = cmfTempDir();
+    writeCmFile(dir, "modA.aura",
+        "pub interface Shape { area() -> int }\n");
+    writeCmFile(dir, "modB.aura",
+        "pub interface Shape { kind() -> string }\n");
+    std::string entry = writeCmFile(dir, "modC.aura",
+        "import \"modA.aura\" as a\n"
+        "import \"modB.aura\" as b\n"
+        "type Box = { v: int }\n"
+        "fun (self Box impl a.Shape) area() -> int { return self.v }\n"
+        "fun (self Box impl b.Shape) kind() -> string { return \"B\" + str(self.v) }\n"
+        "fun main(io: Io) {\n"
+        "    let x: Box = { v = 7 }\n"
+        "    let sa: a.Shape = x\n"
+        "    let sb: b.Shape = x\n"
+        "    io.println(str(sa.area()) + \",\" + sb.kind())\n"
+        "    io.println(str(x.area()) + \":\" + x.kind())\n"
+        "}\n");
+    Aura::DiagnosticEngine diag;
+    auto units = compileModuleGraph(entry, diag);
+    EXPECT_FALSE(diag.hasErrors());
+    const Aura::CompileUnit* c = unitOf(units, "modC");
+    EXPECT_TRUE(c != nullptr);
+    if (c) {
+        // 两个适配器都生成且 C++ 名不同（消歧段 = 接口所属模块 nsName）
+        EXPECT_TRUE(has(c->header, "struct BoxShape__aura_mod_modA"));
+        EXPECT_TRUE(has(c->header, "struct BoxShape__aura_mod_modB"));
+        // 各自 view() 返回对应接口视图类型
+        EXPECT_TRUE(has(c->header, "a::Shape view("));
+        EXPECT_TRUE(has(c->header, "b::Shape view("));
+        // 两个 impl 方法定义各归各的适配器
+        EXPECT_TRUE(has(c->impl, "BoxShape__aura_mod_modA::areaImpl("));
+        EXPECT_TRUE(has(c->impl, "BoxShape__aura_mod_modB::kindImpl("));
+        // 视图赋值 IIFE 指向各自适配器
+        EXPECT_TRUE(has(c->impl, "gcConstruct<BoxShape__aura_mod_modA>"));
+        EXPECT_TRUE(has(c->impl, "gcConstruct<BoxShape__aura_mod_modB>"));
+        // record 直调（ExprMethodCall 的 impl 直调面）同样按身份选对适配器
+        EXPECT_TRUE(has(c->impl, "return BoxShape__aura_mod_modA::areaImpl(_a"));
+        EXPECT_TRUE(has(c->impl, "return BoxShape__aura_mod_modB::kindImpl(_a"));
+        // 反面：冲突时不残留裸名适配器
+        EXPECT_FALSE(has(c->header, "struct BoxShape "));
+    }
+    const std::string outDir = cmfOutDir(dir, "cli");
+    const int genRc = cmfAurac(entry, outDir);
+    EXPECT_EQ(genRc, 0);
+    if (genRc == 0) {
+        int buildRc = -1, runRc = -1;
+        const std::string output = cmfCompileAndRun(outDir, buildRc, runRc);
+        if (buildRc != 0) {
+            aura_test::fail(__FILE__, __LINE__, "bug215-a g++ build failed; modC.cpp:\n"
+                + Aura::readFile(outDir + "/modC.aura.cpp"));
+        } else {
+            EXPECT_EQ(runRc, 0);
+            EXPECT_TRUE(has(output, "7,B7"));
+            EXPECT_TRUE(has(output, "7:B7"));
+        }
+    }
+    std::filesystem::remove_all(dir);
+}
+
+// ============================================================
+// bug-215 ① 同型变体（本地同名接口 + 别名导入同名接口）：
+//   本地 `interface Shape` 与 `import "modA.aura" as a` 的 `a.Shape` 同裸名；
+//   本地 record Box 同时 impl 两者 ⇒ 适配器名分别为 `BoxShape__aura_mod_modC`
+//   （接口归属本模块）与 `BoxShape__aura_mod_modA`（导入模块）；本地接口走 AST 版
+//   genIfaceAdapter、导入接口走 SemType 版，两者都在且互不覆盖。运行输出 `8,14`。
+// ============================================================
+TEST(CodeGenCrossModule, LocalAndAliasedSameNameInterfaceAdaptersRun) {
+    auto dir = cmfTempDir();
+    writeCmFile(dir, "modA.aura",
+        "pub interface Shape { area() -> int }\n");
+    std::string entry = writeCmFile(dir, "modC.aura",
+        "import \"modA.aura\" as a\n"
+        "interface Shape { tag() -> int }\n"
+        "type Box = { v: int }\n"
+        "fun (self Box impl Shape) tag() -> int { return self.v + 1 }\n"
+        "fun (self Box impl a.Shape) area() -> int { return self.v * 2 }\n"
+        "fun main(io: Io) {\n"
+        "    let x: Box = { v = 7 }\n"
+        "    let la: Shape = x\n"
+        "    let ia: a.Shape = x\n"
+        "    io.println(str(la.tag()) + \",\" + str(ia.area()))\n"
+        "}\n");
+    Aura::DiagnosticEngine diag;
+    auto units = compileModuleGraph(entry, diag);
+    EXPECT_FALSE(diag.hasErrors());
+    const Aura::CompileUnit* c = unitOf(units, "modC");
+    EXPECT_TRUE(c != nullptr);
+    if (c) {
+        EXPECT_TRUE(has(c->header, "struct BoxShape__aura_mod_modC"));
+        EXPECT_TRUE(has(c->header, "struct BoxShape__aura_mod_modA"));
+        EXPECT_TRUE(has(c->header, "static Shape view("));
+        EXPECT_TRUE(has(c->header, "a::Shape view("));
+        EXPECT_TRUE(has(c->impl, "BoxShape__aura_mod_modC::tagImpl("));
+        EXPECT_TRUE(has(c->impl, "BoxShape__aura_mod_modA::areaImpl("));
+        EXPECT_TRUE(has(c->impl, "gcConstruct<BoxShape__aura_mod_modC>"));
+        EXPECT_TRUE(has(c->impl, "gcConstruct<BoxShape__aura_mod_modA>"));
+        EXPECT_FALSE(has(c->header, "struct BoxShape "));
+    }
+    const std::string outDir = cmfOutDir(dir, "cli");
+    const int genRc = cmfAurac(entry, outDir);
+    EXPECT_EQ(genRc, 0);
+    if (genRc == 0) {
+        int buildRc = -1, runRc = -1;
+        const std::string output = cmfCompileAndRun(outDir, buildRc, runRc);
+        if (buildRc != 0) {
+            aura_test::fail(__FILE__, __LINE__, "bug215-local-alias g++ build failed; modC.cpp:\n"
+                + Aura::readFile(outDir + "/modC.aura.cpp"));
+        } else {
+            EXPECT_EQ(runRc, 0);
+            EXPECT_TRUE(has(output, "8,14"));
+        }
+    }
+    std::filesystem::remove_all(dir);
+}
+
+// ============================================================
+// bug-215 ① 同型变体（非别名导入 + 别名导入同名接口）：
+//   `import "modA.aura"`（非别名）与 `import "modB.aura" as b` 同导出 Shape；
+//   record Box 同时 impl 两者 ⇒ 适配器 `BoxShape__aura_mod_modA` / `BoxShape__aura_mod_modB`。
+//   同时锁住 TypeMap 的限定名基名修复：`let sb: b.Shape` 必须生成 `b::Shape`
+//   （修前被非别名 import 的裸名归属翻译成 `b::aura_mod_modA::Shape` 坏 C++）。
+//   运行输出 `7,K7`。
+// ============================================================
+TEST(CodeGenCrossModule, NonAliasedAndAliasedSameNameInterfaceAdaptersRun) {
+    auto dir = cmfTempDir();
+    writeCmFile(dir, "modA.aura",
+        "pub interface Shape { area() -> int }\n");
+    writeCmFile(dir, "modB.aura",
+        "pub interface Shape { kind() -> string }\n");
+    std::string entry = writeCmFile(dir, "modC.aura",
+        "import \"modA.aura\"\n"
+        "import \"modB.aura\" as b\n"
+        "type Box = { v: int }\n"
+        "fun (self Box impl Shape) area() -> int { return self.v }\n"
+        "fun (self Box impl b.Shape) kind() -> string { return \"K\" + str(self.v) }\n"
+        "fun main(io: Io) {\n"
+        "    let x: Box = { v = 7 }\n"
+        "    let sa: Shape = x\n"
+        "    let sb: b.Shape = x\n"
+        "    io.println(str(sa.area()) + \",\" + sb.kind())\n"
+        "}\n");
+    Aura::DiagnosticEngine diag;
+    auto units = compileModuleGraph(entry, diag);
+    EXPECT_FALSE(diag.hasErrors());
+    const Aura::CompileUnit* c = unitOf(units, "modC");
+    EXPECT_TRUE(c != nullptr);
+    if (c) {
+        EXPECT_TRUE(has(c->header, "struct BoxShape__aura_mod_modA"));
+        EXPECT_TRUE(has(c->header, "struct BoxShape__aura_mod_modB"));
+        EXPECT_TRUE(has(c->header, "aura_mod_modA::Shape view("));
+        EXPECT_TRUE(has(c->header, "b::Shape view("));
+        EXPECT_TRUE(has(c->impl, "BoxShape__aura_mod_modA::areaImpl("));
+        EXPECT_TRUE(has(c->impl, "BoxShape__aura_mod_modB::kindImpl("));
+        EXPECT_TRUE(has(c->impl, "gcConstruct<BoxShape__aura_mod_modA>"));
+        EXPECT_TRUE(has(c->impl, "gcConstruct<BoxShape__aura_mod_modB>"));
+        // 反面：限定名基名修复前的坏 C++ 形态不得出现
+        EXPECT_FALSE(has(c->header + c->impl, "b::aura_mod_modA"));
+        EXPECT_FALSE(has(c->header, "struct BoxShape "));
+    }
+    const std::string outDir = cmfOutDir(dir, "cli");
+    const int genRc = cmfAurac(entry, outDir);
+    EXPECT_EQ(genRc, 0);
+    if (genRc == 0) {
+        int buildRc = -1, runRc = -1;
+        const std::string output = cmfCompileAndRun(outDir, buildRc, runRc);
+        if (buildRc != 0) {
+            aura_test::fail(__FILE__, __LINE__, "bug215-plain-alias g++ build failed; modC.cpp:\n"
+                + Aura::readFile(outDir + "/modC.aura.cpp"));
+        } else {
+            EXPECT_EQ(runRc, 0);
+            EXPECT_TRUE(has(output, "7,K7"));
+        }
+    }
+    std::filesystem::remove_all(dir);
+}

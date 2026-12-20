@@ -640,25 +640,49 @@ bool CgDeclEmitter::ifaceMethodHasAdapterImpl(const std::string& ifaceName,
     // feature-24 批 3.5（裁定 ①）：限定接口名（`lib.Shape`）先归一为裸名 —— AST 接口
     //   `i->name` 与导出表 `exports->types` 键都是裸名。
     const std::string ifaceBare = adapterRefIfaceBare(ifaceName);
-    // ① 本模块 AST 接口（含 BuiltinRegistry 的 auraiInterfaces）。
+    // bug-215 ①：限定拼写的**模块段**必须参与匹配。旧实现剥成裸名后按 import 声明序找
+    //   第一个导出同名接口的模块 ⇒ `impl b.Shape` 的方法被查进 a 模块（a.Shape 无该方法
+    //   ⇒ 误判「无适配器方法」），导致 b.Shape 的 `methodImpl` 定义/直调退回旧路径。
+    //   这里取最后一个 `.` / `::` 之前的部分（与 adapterRefIfaceBare 同一刀法）；模块段可
+    //   匹配 import 的 alias / moduleName / nsName（别名 `a.Shape`、非别名投影
+    //   `aura_mod_a.Shape`）。无模块段 = 既有行为（本地 AST 接口 → import 声明序）。
+    std::string ifaceMod;
+    {
+        std::string s = ifaceName;
+        if (const size_t lt = s.find('<'); lt != std::string::npos) s = s.substr(0, lt);
+        std::size_t sep = std::string::npos;
+        if (const auto dot = s.rfind('.'); dot != std::string::npos) sep = dot;
+        if (const auto colon = s.rfind("::");
+            colon != std::string::npos && (sep == std::string::npos || colon + 1 > sep))
+            sep = colon;
+        if (sep != std::string::npos) ifaceMod = s.substr(0, sep);
+    }
+    // ① 本模块 AST 接口（含 BuiltinRegistry 的 auraiInterfaces）。带模块段的拼写只可能
+    //    指向导入模块（本地接口无法用模块段限定），跳过本模块接口。
     //    跳过判据与 `genIfaceAdapter` 的 `for (auto& m : iface.methods)` 循环**逐字同源**
     //    （DeclGen.cpp 的 `m.defaultBody || CppBridge || ifaceMethodHasFreeGeneric`）。
-    for (const auto* i : C.types.allIfaces_) {
-        if (!i || i->name != ifaceBare) continue;
-        for (const auto& m : i->methods) {
-            if (m.name != method) continue;
-            if (m.defaultBody || m.bodyKind == InterfaceMethodSig::BodyKind::CppBridge
-                || ifaceMethodHasFreeGeneric(*i, m))
-                return false;
-            return true;
+    if (ifaceMod.empty()) {
+        for (const auto* i : C.types.allIfaces_) {
+            if (!i || i->name != ifaceBare) continue;
+            for (const auto& m : i->methods) {
+                if (m.name != method) continue;
+                if (m.defaultBody || m.bodyKind == InterfaceMethodSig::BodyKind::CppBridge
+                    || ifaceMethodHasFreeGeneric(*i, m))
+                    return false;
+                return true;
+            }
+            return false;   // 接口命中但方法不在其方法表
         }
-        return false;   // 接口命中但方法不在其方法表
     }
     // ② 导入接口（`genIfaceAdapterFromSemType` 的产物面）：跳过判据同源（hasDefault / hasCppImpl）。
     //   feature-24 批 4：查导入 summary 的 Interface TypeFact + MethodFact（替代旧
     //   `exports->types` 的 InterfaceSemType 条目）。
     for (const auto& imp : C.mod.imports_) {
         if (imp.isBuiltin) continue;
+        // bug-215 ①：带模块段时只认目标 import；裸名维持既有「声明序首个命中」
+        if (!ifaceMod.empty()
+            && !(imp.alias == ifaceMod || imp.modName == ifaceMod || imp.nsName == ifaceMod))
+            continue;
         const meta::TypeFact* tf = C.env->exportedTypeFromPath(imp.path, ifaceBare);
         if (!tf) continue;
         const bool ifaceFact = tf->kind == meta::TypeFact::Kind::Interface

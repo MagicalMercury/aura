@@ -531,7 +531,9 @@ void CgStmtEmitter::genForStmt(std::ostream& cpp, const ForStmt& stmt,
             //   别名（`lib.Fib` ⇒ `lib::Fib`，含 `::`）与本模块 record（`C.types.registeredTypes_`
             //   命中）都原样返回 ⇒ 这两类产物逐字节不变。
             const std::string recCpp = C.env->recordClassName(meta::AuraNames::safeName(recName));
-            std::string adName = recCpp + "Iterator";
+            // bug-215 ①：仅冲突时追加消歧段（与 genIfaceAdapter 定义同源；无冲突为空串）
+            std::string adName = recCpp + "Iterator"
+                + C.env->adapterDisambigSuffix(recName, "Iterator");
             C.writeLine(cpp, "auto _it_raw = [&]() -> auto {");
             // feature-15 S7-B3：本 IIFE 是 S7-B0 审计**漏掉的第 12 处**（见
             //   scripts/f15_s7b0_scan.md），体内含 G2 点 #23 的帧槽登记 ⇒ 必须自带清理守卫，

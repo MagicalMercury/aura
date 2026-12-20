@@ -252,15 +252,16 @@ bool CgModuleEnv::isExportedIfaceFromPath(const std::string& path,
     return tf && isInterfaceFact(*tf);
 }
 
-CgModuleEnv::AdapterRef CgModuleEnv::adapterRef(const std::string& recSpelling,
-                                                const std::string& ifaceSpelling,
-                                                const std::string& method,
-                                                bool wantImpl) const {
-    AdapterRef out;
-    if (!view_ || !xmod_) return out;
-    const std::optional<SymbolKey> recKey = view_->resolveTypeName(recSpelling);
-    if (!recKey) return out;
-    std::optional<SymbolKey> ifaceKey = view_->resolveTypeName(ifaceSpelling);
+bool CgModuleEnv::resolveAdapterKeys(const std::string& recSpelling,
+                                     const std::string& ifaceSpelling,
+                                     std::optional<SymbolKey>& recKey,
+                                     std::optional<SymbolKey>& ifaceKey) const {
+    recKey.reset();
+    ifaceKey.reset();
+    if (!view_ || !xmod_) return false;
+    recKey = view_->resolveTypeName(recSpelling);
+    if (!recKey) { recKey.reset(); return false; }
+    ifaceKey = view_->resolveTypeName(ifaceSpelling);
     if (!ifaceKey) {
         // 内置接口（interfaces.aurai）不在 summary；身份键约定 {"builtin:interfaces", name}
         std::string bare = ifaceSpelling;
@@ -273,13 +274,43 @@ CgModuleEnv::AdapterRef CgModuleEnv::adapterRef(const std::string& recSpelling,
                 break;
             }
     }
-    if (!ifaceKey) return out;
+    if (!ifaceKey) { recKey.reset(); return false; }
+    return true;
+}
+
+CgModuleEnv::AdapterRef CgModuleEnv::adapterRef(const std::string& recSpelling,
+                                                const std::string& ifaceSpelling,
+                                                const std::string& method,
+                                                bool wantImpl) const {
+    AdapterRef out;
+    if (!resolveAdapterKeys(recSpelling, ifaceSpelling, out.recKey, out.ifaceKey)) return out;
     out.resolved = true;
-    const ModuleSummary* owner = xmod_->adapterOwner(*recKey, *ifaceKey);
+    const ModuleSummary* owner = xmod_->adapterOwner(*out.recKey, *out.ifaceKey);
     out.hasOwner = owner != nullptr;
     out.ownedHere = owner && owner->id.path == view_->selfPath();
-    if (owner) out.cppName = view_->adapterCppName(*recKey, *ifaceKey, method, wantImpl);
+    if (owner) {
+        out.cppName = view_->adapterCppName(*out.recKey, *out.ifaceKey, method, wantImpl);
+        out.disambigSuffix = view_->adapterDisambigSuffix(*out.recKey, *out.ifaceKey);
+    }
     return out;
+}
+
+std::string CgModuleEnv::adapterCacheKey(const std::string& recSpelling,
+                                         const std::string& ifaceSpelling) const {
+    std::optional<SymbolKey> rk, ik;
+    if (resolveAdapterKeys(recSpelling, ifaceSpelling, rk, ik) && rk && ik) {
+        // bug-215 ①：含接口身份（模块路径 + 本地名），同裸名不同模块的接口不再互相吞掉
+        return "id:" + rk->modulePath + "\x1f" + rk->name + "\x1f"
+             + ik->modulePath + "\x1f" + ik->name;
+    }
+    return "sp:" + recSpelling + "\x1f" + ifaceSpelling;
+}
+
+std::string CgModuleEnv::adapterDisambigSuffix(const std::string& recSpelling,
+                                               const std::string& ifaceSpelling) const {
+    std::optional<SymbolKey> rk, ik;
+    if (!resolveAdapterKeys(recSpelling, ifaceSpelling, rk, ik) || !rk || !ik) return {};
+    return view_ ? view_->adapterDisambigSuffix(*rk, *ik) : std::string();
 }
 
 std::vector<std::string> CgModuleEnv::implTypeArgsOf(const std::string& recSpelling,
@@ -463,7 +494,9 @@ std::string CgModuleEnv::implAdapterFullName(const std::string& recordKey,
     std::string ifaceBare = ifaceName;
     if (const auto dot = ifaceBare.rfind('.'); dot != std::string::npos)
         ifaceBare = ifaceBare.substr(dot + 1);
-    const std::string bare = CodeGenerator::safeName(recBare) + ifaceBare;
+    // bug-215 ①：冲突消歧段（无冲突为空串，既有产物逐字节不变）
+    const std::string bare = CodeGenerator::safeName(recBare) + ifaceBare
+        + adapterDisambigSuffix(recordKey, ifaceName);
     return recNs.empty() ? bare : (recNs + "::" + bare);
 }
 
@@ -474,7 +507,9 @@ CgModuleEnv::AdapterName CgModuleEnv::adapterNameFor(const std::string& recordKe
     std::string ifaceBare = ifaceName;
     if (const auto dot = ifaceBare.rfind('.'); dot != std::string::npos)
         ifaceBare = ifaceBare.substr(dot + 1);
-    out.bare = CodeGenerator::safeName(recordKey) + ifaceBare;
+    // bug-215 ①：冲突消歧段（无冲突为空串，既有产物逐字节不变）
+    out.bare = CodeGenerator::safeName(recordKey) + ifaceBare
+        + adapterDisambigSuffix(recordKey, ifaceName);
     if (!localRecordHasImpl(recordKey))
         out.ns = recordNsOf(recordKey);
     return out;

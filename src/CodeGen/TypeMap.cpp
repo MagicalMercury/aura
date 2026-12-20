@@ -220,7 +220,32 @@ std::string CgTypeSystem::mapType(const TypeExpr& type) {
         if (auto* en = dynamic_cast<const EnumSemType*>(n->inferredType))
             C.decls->registerImportedEnumAnnotation(*n, *en);
 
-        std::string base = mapNamedType(n->name);
+        // bug-215 ①（同裸名不同模块接口 · 非别名+别名同存）：限定拼写 `alias.Name` 的
+        //   目标模块由前缀唯一确定，基名**不得**再经 mapNamedType 的「非别名 import 裸名
+        //   归属」被翻译成另一个模块的同名类型（实测 `import "a.aura"` 与
+        //   `import "b.aura" as b` 同有 Shape 时，`let s: b.Shape` 会拼出
+        //   `b::aura_mod_a::Shape` 坏 C++）。前缀直接命中某 import 且该模块导出同名类型时，
+        //   基名用本地名，后续 `*` / 前缀判据逐字不变（无同名冲突的既有产物零漂移）。
+        bool qualifiedImported = false;
+        if (!n->namespacePrefix.empty()) {
+            std::string auraFull, cppFull;
+            for (auto& ns : n->namespacePrefix) {
+                auraFull += ns + ".";
+                cppFull += ns + "::";
+            }
+            auraFull += n->name;
+            cppFull += n->name;
+            for (const auto& imp : C.mod.imports_) {
+                if (imp.isBuiltin) continue;
+                const bool hit = (!imp.alias.empty() && auraFull == imp.alias + "." + n->name)
+                    || (!imp.nsName.empty() && cppFull == imp.nsName + "::" + n->name)
+                    || (!imp.modName.empty() && auraFull == imp.modName + "." + n->name);
+                if (!hit) continue;
+                if (C.env->exportedTypeFromPath(imp.path, n->name)) qualifiedImported = true;
+                break;
+            }
+        }
+        std::string base = qualifiedImported ? n->name : mapNamedType(n->name);
         if (!n->typeArgs.empty()) {
             bool hadStar = base.size() > 1 && base.back() == '*';
             if (hadStar) base.pop_back();

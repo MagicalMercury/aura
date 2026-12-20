@@ -189,7 +189,9 @@ std::string CgTypeSystem::genRecordToViewIIFE(const std::string& expr,
                             || C.env->localRecordHasImpl(recName);
         const std::string adNs = localImpl ? std::string() : C.env->recordNsOf(recName);
         adName = (adNs.empty() ? std::string() : (adNs + "::"))
-               + meta::AuraNames::safeName(recBare) + ifaceBaseName;
+               + meta::AuraNames::safeName(recBare) + ifaceBaseName
+               // bug-215 ①：仅冲突时追加消歧段（与 genIfaceAdapter 定义同源；无冲突为空串）
+               + C.env->adapterDisambigSuffix(recName, viewCppType);
     }
     // feature-15 S7-B4（G2 点 #42）：`_ah` 的根化改走帧槽（IIFE 自带 Scope，退出即清槽；
     //   产物直线代码，运行期只 add 一次）。旧轨 g2=false ⇒ 原句柄 + `.get()` 逐字保留。

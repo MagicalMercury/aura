@@ -82,9 +82,21 @@ public:
         bool hasOwner = false;
         bool ownedHere = false;
         std::string cppName;
+        // bug-215 ①：解析到的身份键（缓存键 / 消歧段查询用；resolved 时恒有值）
+        std::optional<meta::SymbolKey> recKey;
+        std::optional<meta::SymbolKey> ifaceKey;
+        // bug-215 ①：仅冲突时非空的适配器名消歧段（由 ModuleView 单一来源给出）
+        std::string disambigSuffix;
     };
     AdapterRef adapterRef(const std::string& recSpelling, const std::string& ifaceSpelling,
                           const std::string& method, bool wantImpl) const;
+    // bug-215 ①：适配器去重键 = {record, iface} 身份（不再用 record + 裸接口名拼接）
+    [[nodiscard]] std::string adapterCacheKey(const std::string& recSpelling,
+                                              const std::string& ifaceSpelling) const;
+    // bug-215 ①：仅冲突时的适配器名消歧段（无冲突返回空串；legacy 拼名点同源消费，
+    //   保证「无冲突产物逐字节不变、有冲突定义与全部引用同一名字」）
+    [[nodiscard]] std::string adapterDisambigSuffix(const std::string& recSpelling,
+                                                    const std::string& ifaceSpelling) const;
     // impl 声明携带的接口类型实参（ImplFact.implDecl->implTypeArgs → C++ 串；泛型接口
     //   适配器实例化用：`impl Comparable<Pt>` → {"Pt*"}；非泛型/未命中返回空）。
     std::vector<std::string> implTypeArgsOf(const std::string& recSpelling,
@@ -148,6 +160,11 @@ public:
                                        const std::string& ifaceSpelling) const;
 
 private:
+    // bug-215 ①：record/iface 拼写 → 身份键（adapterRef / adapterCacheKey /
+    //   adapterDisambigSuffix 共用；内置接口回退 {"builtin:interfaces", name}）
+    bool resolveAdapterKeys(const std::string& recSpelling, const std::string& ifaceSpelling,
+                            std::optional<meta::SymbolKey>& recKey,
+                            std::optional<meta::SymbolKey>& ifaceKey) const;
     const meta::ModuleView* view_ = nullptr;
     const meta::CrossModuleContext* xmod_ = nullptr;
     CgContext* C_ = nullptr;

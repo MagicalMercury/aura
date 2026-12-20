@@ -50,6 +50,10 @@ public:
     bool adapterOwnedHere(const SymbolKey& rec, const SymbolKey& iface) const;
     std::string adapterCppName(const SymbolKey& rec, const SymbolKey& iface,
                                const std::string& method, bool wantImpl) const;
+    // bug-215 ①：同一 record 的 impl 中出现**同裸接口名、不同接口身份**时，适配器名追加
+    //   稳定的模块消歧段（`__<接口所属模块 C++ 身份>`）；无冲突返回空串（既有产物零漂移）。
+    //   命名规则单一来源：struct 定义与全部引用点都从这里取（legacy 拼名点消费同一段）。
+    std::string adapterDisambigSuffix(const SymbolKey& rec, const SymbolKey& iface) const;
 private:
     const CrossModuleContext* ctx_;
     std::string selfPath_;

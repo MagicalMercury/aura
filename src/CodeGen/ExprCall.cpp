@@ -451,7 +451,9 @@ std::string CgExprEmitter::genCallExpr(const CallExpr& e, bool isCoroutine,
                         recBare = recBare.substr(sc + 2);
                     const std::string adName =
                         (aref.ownedHere ? meta::AuraNames::safeName(recBare)
-                                        : C.env->recordClassName(meta::AuraNames::safeName(recName))) + "Stringer";
+                                        : C.env->recordClassName(meta::AuraNames::safeName(recName))) + "Stringer"
+                        // bug-215 ①：仅冲突时的消歧段（与 genIfaceAdapter 定义同源；无冲突为空串）
+                        + C.env->adapterDisambigSuffix(recName, "Stringer");
                     std::vector<std::pair<std::string, const SemType*>> stArgs;
                     stArgs.emplace_back(argExprs[0], e.args[0]->inferredType);
                     // P1 视图分派：同比较运算符，适配器由 gcConstruct 分配（{0} 已保护），
@@ -674,7 +676,8 @@ std::string CgExprEmitter::genCallExpr(const CallExpr& e, bool isCoroutine,
                         aref.hasOwner && !aref.cppName.empty())
                         adName = aref.cppName;
                     else
-                        adName = recCpp + ifaceBare;
+                        adName = recCpp + ifaceBare
+                               + C.env->adapterDisambigSuffix(recName, ifaceName);
                     // feature-15 S7-B4（G2 点 #8）：`_ah` 的根化改走帧槽（IIFE 自带 Scope，
                     //   产物直线代码）；消费点（gcConstruct 实参）经 `ahUse` 收口。
                     //   旧轨 g2=false ⇒ 原句柄 + `.get()` 逐字保留。

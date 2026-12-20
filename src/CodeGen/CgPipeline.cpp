@@ -466,7 +466,9 @@ CompileUnit CodeGenerator::Impl::generate(const Program& program, const Generate
                 ? aref.ownedHere
                 : (C.types.registeredTypes_.contains(rec) || C.env->localRecordHasImpl(rec));
             if (!ownedHere) continue;
-            std::string key = rec + i->name;
+            // bug-215 ①：去重键 = {record, 接口身份}（不再用 record + 裸接口名——同裸名
+            //   不同模块的接口会被错误去重，第二个适配器永不生成）。
+            const std::string key = C.env->adapterCacheKey(rec, i->name);
             if (C.types.ifaceAdapterCache_.contains(key)) continue;
             C.types.ifaceAdapterCache_.insert(key);
             C.decls->genIfaceAdapter(header, rec, *i);
@@ -503,7 +505,10 @@ CompileUnit CodeGenerator::Impl::generate(const Program& program, const Generate
             ifaceMod = ifaceName.substr(0, dot);
             ifaceBare = ifaceName.substr(dot + 1);
         }
-        if (C.types.ifaceAdapterCache_.contains(rec + ifaceBare)) continue;
+        // bug-215 ①：去重键与上面的本地接口循环同源（含接口身份）——本地同名接口 + 导入
+        //   同名接口、以及两个不同模块的同名接口都互不吞掉；同一接口的别名重复只生成一次。
+        const std::string adapterKey = C.env->adapterCacheKey(rec, ifaceName);
+        if (C.types.ifaceAdapterCache_.contains(adapterKey)) continue;
         for (const auto& imp : C.mod.imports_) {
             if (imp.isBuiltin) continue;
             // 非限定拼写（无点）只匹配非别名导入（别名 import 的接口源码拼写必带别名前缀）
@@ -519,7 +524,7 @@ CompileUnit CodeGenerator::Impl::generate(const Program& program, const Generate
                 || (tf->type
                     && dynamic_cast<const InterfaceSemType*>(tf->type.get()) != nullptr);
             if (!ifaceFact) continue;
-            C.types.ifaceAdapterCache_.insert(rec + ifaceBare);
+            C.types.ifaceAdapterCache_.insert(adapterKey);
             // 别名形态：SemType name = `lib.Shape`（与 Sema qualifyRecordTypes 同形，
             //   mapSemType 产 `lib::Shape`）；非别名形态 = 裸名。
             const std::string viewName = ifaceMod.empty() ? ifaceBare : ifaceName;

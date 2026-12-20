@@ -134,7 +134,9 @@ std::string CgExprEmitter::genBinaryExpr(const BinaryExpr& e, bool isCoroutine,
                     {"==", "equal"}, {"!=", "ne"},
                 };
                 // 名字口径与既有产物一致：`safeName(canonicalName) + "Comparable"`。
-                std::string adapter = meta::AuraNames::safeName(lt->canonicalName) + "Comparable";
+                // bug-215 ①：仅冲突时追加消歧段（与 genIfaceAdapter 定义同源；无冲突为空串）。
+                std::string adapter = meta::AuraNames::safeName(lt->canonicalName) + "Comparable"
+                    + C.env->adapterDisambigSuffix(lt->canonicalName, "Comparable");
                 const std::string& method = kOpToMethod.at(e.op);
                 std::vector<std::pair<std::string, const SemType*>> cmpArgs;
                 cmpArgs.emplace_back(left, e.left->inferredType);
