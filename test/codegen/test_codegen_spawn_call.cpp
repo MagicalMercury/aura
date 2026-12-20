@@ -548,3 +548,158 @@ TEST(CodeGenSpawnCall, ThreadAutoBindViewParamRuns) {
     EXPECT_TRUE(out.find("area=9") != std::string::npos);
     EXPECT_TRUE(out.find("done") != std::string::npos);
 }
+
+// ============================================================
+// bug-223（协程版同名自动绑定）：外层 record 变量 `sh: Sq` 绑定接口视图形参 `sh: Shape`
+//   （无实参）。修复前直接传 sh.get()（Sq*）→ g++ no match。修复后 record→view IIFE；
+//   body 形参是值结构体 → `sh.area()`（外层同名视图根登记被屏蔽）。
+// ============================================================
+TEST(CodeGenSpawnCall, CoroutineAutoBindRecordToViewParamRuns) {
+    const char* src =
+        "interface Shape { area() -> int }\n"
+        "type Sq = { s: int }\n"
+        "fun (self Sq impl Shape) area() -> int { return self.s * self.s }\n"
+        "fun main(io: Io) {\n"
+        "    let sq: Sq = { s = 3 }\n"
+        "    let sh: Sq = sq\n"
+        "    sync {\n"
+        "        spawn (sh: Shape, io: Io) {\n"
+        "            gc_force()\n"
+        "            io.println(\"area=\" + str(sh.area()))\n"
+        "        }\n"
+        "    }\n"
+        "    io.println(\"done\")\n"
+        "}\n";
+    Aura::DiagnosticEngine diag;
+    Aura::CompileUnit unit = compileSource(src, diag, "main");
+    ASSERT_FALSE(diag.hasErrors());
+    ASSERT_TRUE(!unit.impl.empty());
+    // record→view 适配器物化；body 形参 sh 是值结构体（不是 ViewRoot）→ `sh.area()`
+    EXPECT_TRUE(unit.impl.find("SqShape::view(") != std::string::npos);
+    EXPECT_TRUE(unit.impl.find("sh.area()") != std::string::npos);
+    EXPECT_TRUE(unit.impl.find("sh.get().area()") == std::string::npos);
+    const std::string dir = makeTmpDir("b223_coroautorec");
+    TempDirGuard guard(dir);
+    int brc = -1, rrc = -1;
+    const std::string out = buildAndRun(unit, dir, "main", brc, rrc);
+    EXPECT_EQ(brc, 0);
+    EXPECT_EQ(rrc, 0);
+    EXPECT_TRUE(out.find("area=9") != std::string::npos);
+    EXPECT_TRUE(out.find("done") != std::string::npos);
+}
+
+// ============================================================
+// bug-223（线程版同名自动绑定）：外层 record `sh: Sq` + `sync thread { spawn (sh: Shape, io: Io) }`
+//   修复前走 crossThreadCaptureItem 的堆根分支 → GcRootHandle<Sq*> + `sh.get()->area()`。
+//   修复后 ViewRoot<Shape> Global 根捕获 + record→view IIFE，body `sh.get().area()`。
+// ============================================================
+TEST(CodeGenSpawnCall, ThreadAutoBindRecordToViewParamRuns) {
+    const char* src =
+        "interface Shape { area() -> int }\n"
+        "type Sq = { s: int }\n"
+        "fun (self Sq impl Shape) area() -> int { return self.s * self.s }\n"
+        "fun main(io: Io) {\n"
+        "    let sq: Sq = { s = 3 }\n"
+        "    let sh: Sq = sq\n"
+        "    sync thread {\n"
+        "        spawn (sh: Shape, io: Io) {\n"
+        "            gc_force()\n"
+        "            io.println(\"area=\" + str(sh.area()))\n"
+        "        }\n"
+        "    }\n"
+        "    io.println(\"done\")\n"
+        "}\n";
+    Aura::DiagnosticEngine diag;
+    Aura::CompileUnit unit = compileSource(src, diag, "main");
+    ASSERT_FALSE(diag.hasErrors());
+    ASSERT_TRUE(!unit.impl.empty());
+    // 捕获形态：ViewRoot<Shape> Global 根（不是堆指针 GcRootHandle<Sq*> 捕获）
+    EXPECT_TRUE(unit.impl.find("sh = aura_rt::ViewRoot<Shape>(") != std::string::npos);
+    EXPECT_TRUE(unit.impl.find("sh = aura_rt::GcRootHandle") == std::string::npos);
+    EXPECT_TRUE(unit.impl.find("SqShape::view(") != std::string::npos);
+    // body：视图值访问 `.`
+    EXPECT_TRUE(unit.impl.find("sh.get().area()") != std::string::npos);
+    EXPECT_TRUE(unit.impl.find("sh.get()->area()") == std::string::npos);
+    const std::string dir = makeTmpDir("b223_threadautorec");
+    TempDirGuard guard(dir);
+    int brc = -1, rrc = -1;
+    const std::string out = buildAndRun(unit, dir, "main", brc, rrc);
+    EXPECT_EQ(brc, 0);
+    EXPECT_EQ(rrc, 0);
+    EXPECT_TRUE(out.find("area=9") != std::string::npos);
+    EXPECT_TRUE(out.find("done") != std::string::npos);
+}
+
+// ============================================================
+// bug-223（协程版同名视图变量自动绑定）：外层 `sh: Shape = sq`（ViewRoot）绑定 `sh: Shape`。
+//   修复前传裸 ViewRoot<Shape> → no match + body 误生 `.get()`。修复后传 `sh.get()`；
+//   body 形参是值结构体 → `sh.area()`。
+// ============================================================
+TEST(CodeGenSpawnCall, CoroutineAutoBindViewParamRuns) {
+    const char* src =
+        "interface Shape { area() -> int }\n"
+        "type Sq = { s: int }\n"
+        "fun (self Sq impl Shape) area() -> int { return self.s * self.s }\n"
+        "fun main(io: Io) {\n"
+        "    let sq: Sq = { s = 3 }\n"
+        "    let sh: Shape = sq\n"
+        "    sync {\n"
+        "        spawn (sh: Shape, io: Io) {\n"
+        "            io.println(\"area=\" + str(sh.area()))\n"
+        "        }\n"
+        "    }\n"
+        "    io.println(\"done\")\n"
+        "}\n";
+    Aura::DiagnosticEngine diag;
+    Aura::CompileUnit unit = compileSource(src, diag, "main");
+    ASSERT_FALSE(diag.hasErrors());
+    ASSERT_TRUE(!unit.impl.empty());
+    // 实参取外层 ViewRoot 的最新视图值：`}(sh.get(), io))`
+    EXPECT_TRUE(unit.impl.find("sh.get(), io") != std::string::npos);
+    // body 形参是值结构体 → `sh.area()`（外层同名视图根登记被屏蔽）
+    EXPECT_TRUE(unit.impl.find("sh.area()") != std::string::npos);
+    EXPECT_TRUE(unit.impl.find("sh.get().area()") == std::string::npos);
+    const std::string dir = makeTmpDir("b223_coroautoview");
+    TempDirGuard guard(dir);
+    int brc = -1, rrc = -1;
+    const std::string out = buildAndRun(unit, dir, "main", brc, rrc);
+    EXPECT_EQ(brc, 0);
+    EXPECT_EQ(rrc, 0);
+    EXPECT_TRUE(out.find("area=9") != std::string::npos);
+    EXPECT_TRUE(out.find("done") != std::string::npos);
+}
+
+// ============================================================
+// bug-224：sync thread 内 spawn 未声明 `io: Io` 形参但 body 引用外层 io
+//   → 自动 `&io` 捕获（对齐协程版 #46 的自动追加 `Io& io` 形参）。
+//   修复前生成码无 `&io` → g++ `'io' is not captured`。
+// ============================================================
+TEST(CodeGenSpawnCall, ThreadImplicitIoCaptureRuns) {
+    const char* src =
+        "interface Shape { area() -> int }\n"
+        "type Sq = { s: int }\n"
+        "fun (self Sq impl Shape) area() -> int { return self.s * self.s }\n"
+        "fun main(io: Io) {\n"
+        "    let sq: Sq = { s = 3 }\n"
+        "    sync thread {\n"
+        "        spawn (sh: Shape) {\n"
+        "            io.println(\"area=\" + str(sh.area()))\n"
+        "        }(sq)\n"
+        "    }\n"
+        "    io.println(\"done\")\n"
+        "}\n";
+    Aura::DiagnosticEngine diag;
+    Aura::CompileUnit unit = compileSource(src, diag, "main");
+    ASSERT_FALSE(diag.hasErrors());
+    ASSERT_TRUE(!unit.impl.empty());
+    // 捕获列表末尾自动 `&io`
+    EXPECT_TRUE(unit.impl.find(", &io]() mutable") != std::string::npos);
+    const std::string dir = makeTmpDir("b224_threadio");
+    TempDirGuard guard(dir);
+    int brc = -1, rrc = -1;
+    const std::string out = buildAndRun(unit, dir, "main", brc, rrc);
+    EXPECT_EQ(brc, 0);
+    EXPECT_EQ(rrc, 0);
+    EXPECT_TRUE(out.find("area=9") != std::string::npos);
+    EXPECT_TRUE(out.find("done") != std::string::npos);
+}

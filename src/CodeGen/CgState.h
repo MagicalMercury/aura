@@ -319,6 +319,14 @@ struct CgSymbolState {
     //   （原独立名字集已删除；本表登记范围与之逐点一致，见 S9-C3 门禁实证）。
     std::unordered_map<std::string, std::string> gcRootTypes_;
 
+    // bug-223：record 变量名（safeName）→ record 拼写（C++ 类名去 `*`，如 "Sq" /
+    //   "aura_mod_x::Sq"）——供 spawn 同名自动绑定「接口视图形参 + 外层 record」调用
+    //   genRecordToViewIIFE 时反查 record 名。只补 gcRootTypes_ 值为
+    //   `decltype(<name>_raw)` 的形态（函数/方法 record 形参：类型表不存具体类型串）；
+    //   其余形态（let record、spawn 堆形参等）直接从 gcRootTypes_ 的 C++ 类型串推导，
+    //   不依赖本表。函数级隔离：clearVarTrackingState() 清空（与 gcRootTypes_ 同域）。
+    std::unordered_map<std::string, std::string> recordVarSpellings_;
+
     // channel 类型变量名集合（用于 genMethodCall 的 co_await 判定和 genForStmt 展开）
     std::set<std::string> channelVarNames_;
 

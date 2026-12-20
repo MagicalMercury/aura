@@ -60,7 +60,7 @@ struct ImplRef {
 
 class SemAnalyzer {
 public:
-    SemAnalyzer(DiagnosticEngine& diag);
+    explicit SemAnalyzer(DiagnosticEngine& diag);
     // feature-21 Phase 7（S3）：`unique_ptr<ct::Evaluator>` 是不完整类型 ⇒ 析构必须
     // 显式声明、定义放 .cpp（那里 Evaluator.h 已可见）。
     ~SemAnalyzer();

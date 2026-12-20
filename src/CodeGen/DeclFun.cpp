@@ -19,6 +19,7 @@ void CgDeclEmitter::clearVarTrackingState() {
     C.types.valueTypeVarNames_.clear();
     C.syms.stringVarNames_.clear();
     C.syms.gcRootTypes_.clear();
+    C.syms.recordVarSpellings_.clear();   // bug-223：record 形参拼写表（函数级隔离）
     C.syms.viewRootVarNames_.clear();
     C.syms.viewRootTypes_.clear();
     C.syms.anyValueVarNames_.clear();   // D13：Any 变量名集合（函数级隔离）
@@ -63,6 +64,19 @@ void CgDeclEmitter::registerRawParamTracking(const Param& p) {
         // feature-15 S9-C2/S9-C3（形态统一 + 判据归一）：形参/接收者已是 `FrameSlot<T>` 薄句柄
         //   （带 `.get()`，与 let 变量同形态）⇒ 登记类型表即可；类型表是唯一判据。
         C.syms.gcRootTypes_[varName] = "decltype(" + varName + "_raw)";
+        // bug-223：record 形参（`Sq*` 等具体指针类型）→ 记录去 `*` 的 record 拼写。
+        //   gcRootTypes_ 值是 `decltype(_raw)`，推导不出类名；spawn 同名自动绑定
+        //   「接口视图形参 + 外层 record」需要 record 名做 record→view 转换。仅在
+        //   能确认 record 类型（ModuleView typeFact 命中 Record；泛型未绑定 T 不命中）
+        //   时登记。
+        if (ptype.size() > 1 && ptype.back() == '*') {
+            const std::string base = ptype.substr(0, ptype.size() - 1);
+            if (C.env) {
+                const meta::TypeFact* tf = C.env->typeFact(base);
+                if (tf && tf->kind == meta::TypeFact::Kind::Record)
+                    C.syms.recordVarSpellings_[varName] = base;
+            }
+        }
     }
 }
 
@@ -158,6 +172,7 @@ void CgDeclEmitter::genFunDecl(std::ostream& h, std::ostream& cpp,
     C.types.valueTypeVarNames_.clear();
     C.syms.stringVarNames_.clear();
     C.syms.gcRootTypes_.clear();
+    C.syms.recordVarSpellings_.clear();   // bug-223：record 形参拼写表（函数级隔离）
     C.syms.viewRootVarNames_.clear();
     C.syms.viewRootTypes_.clear();
     C.syms.anyValueVarNames_.clear();   // D13：Any 变量名集合（函数级隔离）

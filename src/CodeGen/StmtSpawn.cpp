@@ -9,6 +9,37 @@
 
 namespace Aura {
 
+namespace {
+
+// bug-223（2026-12-20）：spawn 同名自动绑定——形参是接口视图、外层同名变量是 record 时，
+//   生成 record→视图值 IIFE（与显式实参 bug-217 ③ 同源 genRecordToViewIIFE）。
+//   返回空串 = 外层不是可推导的 record 变量（调用方沿用既有逻辑）。
+//   record 拼写来源（沿用 CodeGen 既有登记，不新造第二套类型状态）：
+//     · 外层 record 变量在 gcRootTypes_ 登记的 C++ 类型串（如 `Sq*` / `aura_mod_x::Sq*`
+//       → 去尾 `*`）；genRecordToViewIIFE 的 env 解析支持裸名 / alias / nsName 前缀；
+//     · gcRootTypes_ 值为 `decltype(<name>_raw)` 的形态（函数/方法 record 形参）→ 查
+//       C.syms.recordVarSpellings_（DeclFun::registerRawParamTracking 登记）。
+std::string spawnAutobindRecordToViewExpr(CgContext& C, const std::string& pname,
+                                          const std::string& viewCpp) {
+    std::string recName;
+    if (const auto it = C.syms.gcRootTypes_.find(pname); it != C.syms.gcRootTypes_.end()) {
+        const std::string& gt = it->second;
+        if (gt.rfind("decltype(", 0) != 0) {
+            recName = gt;
+            if (!recName.empty() && recName.back() == '*') recName.pop_back();
+        }
+    }
+    if (recName.empty()) {
+        if (const auto it = C.syms.recordVarSpellings_.find(pname);
+            it != C.syms.recordVarSpellings_.end())
+            recName = it->second;
+    }
+    if (recName.empty()) return "";
+    return C.typeSys->genRecordToViewIIFE(pname + ".get()", recName, viewCpp);
+}
+
+} // namespace
+
 void CgStmtEmitter::genSpawnStmt(std::ostream& cpp, const SpawnStmt& stmt,
                                   bool /*isCoroutine*/, FunctionGenContext& c) {
     // === 调用形态：spawn func(args) / spawn obj.method(args) ===
@@ -194,6 +225,19 @@ void CgStmtEmitter::genSpawnStmt(std::ostream& cpp, const SpawnStmt& stmt,
         if (C.typeSys->isIfaceViewTypeName(C.typeSys->mapParamType(*spV.type)))
             C.types.valueTypeVarNames_.insert(spV.name);
     }
+    // bug-223：协程版 lambda 形参是**值结构体**（Shape），而外层同名视图变量在
+    //   viewRootVarNames_ 中（genIdentifier 判 `.get()` 的依据）——bug-217 ② 只在
+    //   body 登记 valueTypeVarNames_、未屏蔽同名视图根登记 ⇒ 外层视图变量同名自动绑定
+    //   时 body 的形参 sh 被误生成 `sh.get().area()`（`'struct Shape' has no member
+    //   named 'get'`）。body 期间按参数名屏蔽 viewRootVarNames_/viewRootTypes_，体后恢复。
+    //   （线程版形参本身是 ViewRoot 捕获，不屏蔽。）
+    auto savedSpawnViewRootVarsS = C.syms.viewRootVarNames_;
+    auto savedSpawnViewRootTypesS = C.syms.viewRootTypes_;
+    for (auto& spVR : stmt.params) {
+        const std::string spName = meta::AuraNames::safeName(spVR.name);
+        C.syms.viewRootVarNames_.erase(spName);
+        C.syms.viewRootTypes_.erase(spName);
+    }
     // 屏蔽参数名：闭包参数可能与外层同名 GC 根变量冲突（类型表无
     // 作用域清理），否则参数被误判生成 .get()；块结束（实参生成前）guard 析构恢复外层状态
     {
@@ -215,6 +259,8 @@ void CgStmtEmitter::genSpawnStmt(std::ostream& cpp, const SpawnStmt& stmt,
     }
     C.syms.callableObjVars_ = savedSpawnCallableVarsS;   // bug-75: 恢复外层集合
     C.types.valueTypeVarNames_ = savedSpawnValueTypeVarsS;   // bug-217 ②: 恢复外层集合
+    C.syms.viewRootVarNames_ = savedSpawnViewRootVarsS;    // bug-223: 恢复外层视图根登记
+    C.syms.viewRootTypes_ = savedSpawnViewRootTypesS;
     C.fn.ioInScope_ = savedIoInScope;
 
     c.insideSyncBlock = savedInsideSyncBlockSpawnBlock;   // 🔴 bug-98（A″）：恢复外层 sync 块语义
@@ -244,7 +290,22 @@ void CgStmtEmitter::genSpawnStmt(std::ostream& cpp, const SpawnStmt& stmt,
             // 同名自动绑定：外层 GC 根变量 → 传 .get() 裸指针（guards 已析构，
             // 类型表已恢复外层状态）
             std::string pname = meta::AuraNames::safeName(param.name); // 同名自动绑定
-            out << (C.syms.gcRootTypes_.count(pname) > 0 ? pname + ".get()" : pname);
+            std::string argExpr;
+            // bug-223：接口视图形参——外层视图变量传最新视图值 `.get()`；外层 record
+            //   变量走 record→view IIFE（genRecordToViewIIFE，与显式实参 217 ③ 同源）。
+            //   修复前：视图变量传裸 ViewRoot<Shape>、record 变量传 Sq* → g++ no match。
+            if (param.type) {
+                const std::string paramCpp = C.typeSys->mapParamType(*param.type);
+                if (C.typeSys->isIfaceViewTypeName(paramCpp)) {
+                    if (C.syms.viewRootVarNames_.contains(pname))
+                        argExpr = pname + ".get()";
+                    else
+                        argExpr = spawnAutobindRecordToViewExpr(C, pname, paramCpp);
+                }
+            }
+            if (argExpr.empty())
+                argExpr = C.syms.gcRootTypes_.count(pname) > 0 ? pname + ".get()" : pname;
+            out << argExpr;
         }
     }
     if (!hasIo && bodyRefsIo) out << ", io";   // #46：仅 body 实际引用 io 时传 io
@@ -756,7 +817,8 @@ void CgStmtEmitter::genSpawnAsThread(std::ostream& cpp, const SpawnStmt& stmt, F
 
     // 生成捕获列表：显式参数按值捕获
     // io 特殊处理：引用捕获（Io 通常不可拷贝，且共享底层 iocp）
-    cpp << C.indentStr() << "_stx.submit([";
+    // bug-224（2026-12-20）：`_stx.submit([` 的写出后移到参数循环 + io 校验之后——
+    //   外层无 io 的错误路径不再写出半截代码（原校验在写捕获列表之后）。
     bool hasIo = false;
     bool explicitArgs = !stmt.args.empty();
     std::vector<std::string> captureItems;   // 非 io 参数捕获项（裸名 或 init-capture）
@@ -857,28 +919,55 @@ void CgStmtEmitter::genSpawnAsThread(std::ostream& cpp, const SpawnStmt& stmt, F
             }
         } else {
             // 同名自动绑定（args 空 或 数量不匹配兜底——bug-21 Sema 已拦截数量不匹配，兜底为死代码）
-            // bug-72：外层同名变量若为 GC 根 / 视图根 → Global 根 init-capture（裸名值捕获的
-            // ThreadLocal 副本跨线程析构会摘错根链表 → 后续扫根 GC UAF）
-            // feature-15 S8（G4）：真 GC 根改裸值捕获 + body 首行帧槽化（记入 g4SlotParams）
-            if (g4SlotVar(stmt.params[i].name)) g4SlotParams.push_back(stmt.params[i].name);
-            captureItems.push_back(crossThreadCaptureItem(stmt.params[i].name));
+            // bug-223：接口视图形参 + 外层 record 变量 → 不走 crossThreadCaptureItem 的
+            //   堆根分支（会捕获 GcRootHandle<Sq*>，与视图形参不匹配且无 record→view），
+            //   改 ViewRoot<paramCpp> Global 根捕获 + record→view IIFE（复用 bug-221
+            //   viewParams 三表登记）。外层视图变量保留 crossThreadCaptureItem 的
+            //   viewRoot 分支（当前正常）。
+            const bool outerIsViewVar = C.syms.viewRootVarNames_.contains(pname);
+            const std::string recViewExpr = (paramIsIfaceView && !outerIsViewVar)
+                ? spawnAutobindRecordToViewExpr(C, pname, paramCpp) : std::string();
+            if (!recViewExpr.empty()) {
+                captureItems.push_back(pname + " = aura_rt::ViewRoot<" + paramCpp + ">("
+                                       + recViewExpr + ", aura_rt::GcRootScope::Global)");
+                viewParams.push_back({stmt.params[i].name, pname, paramCpp});
+                valueGuards.emplace_back(C, pname);
+            } else {
+                // bug-72：外层同名变量若为 GC 根 / 视图根 → Global 根 init-capture（裸名值捕获的
+                // ThreadLocal 副本跨线程析构会摘错根链表 → 后续扫根 GC UAF）
+                // feature-15 S8（G4）：真 GC 根改裸值捕获 + body 首行帧槽化（记入 g4SlotParams）
+                if (g4SlotVar(stmt.params[i].name)) g4SlotParams.push_back(stmt.params[i].name);
+                captureItems.push_back(crossThreadCaptureItem(stmt.params[i].name));
+            }
         }
     }
-    // #46 兜底：线程形态 spawn 显式声明 io 参数（&io 引用捕获）但外层无 io → 干净报错
-    if (hasIo && !C.fn.ioInScope_) {
+    // bug-224（2026-12-20）：sync thread 版补 #46——形参未声明 io 但 body 引用外层 io 时，
+    //   捕获列表末尾按需追加 `&io`（与 genSpawnStmt 自动追加 `Io& io` 形参同口径；线程版
+    //   走引用捕获、无形参）。IdRefCollector 穿透嵌套 spawn/语言闭包保守收集。
+    bool bodyRefsIo = false;
+    if (!hasIo) {
+        std::set<std::string> refs;
+        IdRefCollector ioCol(refs);
+        for (auto& s : stmt.body) if (s) ioCol.collectStmt(*s);
+        bodyRefsIo = refs.contains("io");
+    }
+    // #46 兜底：显式声明 io 形参 / body 引用需捕获，但外层无 io → 干净报错
+    //   （bug-224 起前移到写任何 cpp 之前，避免错误路径留下半截 `_stx.submit([`）
+    if ((hasIo || bodyRefsIo) && !C.fn.ioInScope_) {
         C.error(stmt, "spawn requires an 'io' variable in the enclosing scope; "
                     "add an 'io: Io' parameter to the enclosing function");
         C.mod.ioSync_ = oldIoSync;
         c.isCoroutine = savedCoroFlag;
         return;
     }
+    cpp << C.indentStr() << "_stx.submit([";
     // 值捕获列表
     for (size_t i = 0; i < captureItems.size(); ++i) {
         if (i > 0) cpp << ", ";
         cpp << captureItems[i];
     }
     // io 引用捕获（最后添加）
-    if (hasIo) {
+    if (hasIo || bodyRefsIo) {
         if (!captureItems.empty()) cpp << ", ";
         cpp << "&io";
     }
@@ -906,6 +995,11 @@ void CgStmtEmitter::genSpawnAsThread(std::ostream& cpp, const SpawnStmt& stmt, F
     // 直接映射 init-capture 句柄（move 进线程池队列时注册正确迁移）
     std::string savedClosureHandle = C.syms.currentClosureThisHandle_;
     std::string savedMethodHandle = c.methodThisHandle;
+    // bug-224（2026-12-20）：io 形参（显式声明或 body 引用自动捕获 `&io`）在 lambda 作用域
+    //   内可见 → body 生成期间置 C.fn.ioInScope_（save/restore），供嵌套 spawn 判定
+    //   （与 genSpawnStmt 的 #46 维护同款）。
+    bool savedIoInScope = C.fn.ioInScope_;
+    if (hasIo || bodyRefsIo) C.fn.ioInScope_ = true;
     // bug-75: spawn 形参中的函数类型（fun 值）注册进 C.syms.callableObjVars_ —— body 内对
     // 形参的直呼 g(x) 命中 ExprCall isFunValueCall -> g->invoke(g, x)。spawn lambda
     // 形参实为裸 aura_rt::CallableObj<R,...>*（非 GcRootHandle），直呼即坏 C++。
@@ -950,6 +1044,7 @@ void CgStmtEmitter::genSpawnAsThread(std::ostream& cpp, const SpawnStmt& stmt, F
     C.syms.viewRootTypes_ = savedSpawnViewRootTypesT2;
     C.syms.currentClosureThisHandle_ = savedClosureHandle;
     c.methodThisHandle = savedMethodHandle;
+    C.fn.ioInScope_ = savedIoInScope;   // bug-224：恢复外层 io 作用域标记
     C.out.indentLevel_--;
     cpp << "\n";
 

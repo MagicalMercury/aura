@@ -625,9 +625,23 @@ void SemAnalyzer::checkSpawnStmt(const SpawnStmt& stmt) {
         for (auto& p : stmt.params) {
             if (p.name == "io")
                 continue;
-            if (!symtab_.lookup(p.name)) {
+            Symbol* outer = symtab_.lookup(p.name);
+            if (!outer) {
                 error(stmt, "cannot bind spawn parameter '" + p.name
                       + "': no outer variable of that name");
+                continue;
+            }
+            // bug-223（2026-12-20）：同名绑定补类型校验——与显式实参同口径 isAssignable
+            //   （record→接口视图 / 视图→视图判定兼容；`let sh: int` + `spawn (sh: Shape)`
+            //   在修复前只查存在性被放行 → g++ `no match` 坏 C++）。p.type 为空/解析失败
+            //   时跳过（防御）。
+            if (p.type && outer->type) {
+                auto paramTy = resolveType(*p.type);
+                if (paramTy && !isAssignable(*paramTy, *outer->type)) {
+                    error(stmt, "spawn parameter type mismatch: expected '"
+                          + paramTy->toString() + "', got '"
+                          + outer->type->toString() + "'");
+                }
             }
         }
     }

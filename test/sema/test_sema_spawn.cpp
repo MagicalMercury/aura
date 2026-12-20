@@ -612,3 +612,63 @@ TEST(SemaSpawn, TryInsideSpawnBodyAllowed) {
         diag);
     EXPECT_FALSE(diag.hasErrors());
 }
+
+// ============================================================
+// bug-223：spawn 同名自动绑定的类型校验（此前只查存在性 → `let sh: int` +
+//   `spawn (sh: Shape)` 放行 → g++ `no match` 坏 C++）。与显式实参同口径
+//   isAssignable；record→接口视图 / 视图→视图判定兼容。
+// ============================================================
+TEST(SemaSpawn, AutoBindTypeMismatchDiagnosed) {
+    Aura::DiagnosticEngine diag;
+    analyzeSource(
+        "interface Shape { area() -> int }"
+        " type Sq = { s: int }"
+        " fun (self Sq impl Shape) area() -> int { return self.s * self.s }"
+        " fun main(io: Io) {"
+        "  let sh: int = 3"
+        "  sync {"
+        "   spawn (sh: Shape, io: Io) { io.println(\"x\") }"
+        "  }"
+        " }",
+        diag);
+    EXPECT_TRUE(diag.hasErrors());
+    // 形参类型 toString 为 `interface Shape`（与显式实参 spawn argument type mismatch 同源）
+    EXPECT_TRUE(hasErrorContaining(diag,
+        "spawn parameter type mismatch: expected 'interface Shape', got 'int'"));
+}
+
+TEST(SemaSpawn, AutoBindRecordToViewCompatible) {
+    // 外层 record → 接口视图形参：isAssignable 兼容（与显式实参 (sq) 同口径），不误报
+    Aura::DiagnosticEngine diag;
+    analyzeSource(
+        "interface Shape { area() -> int }"
+        " type Sq = { s: int }"
+        " fun (self Sq impl Shape) area() -> int { return self.s * self.s }"
+        " fun main(io: Io) {"
+        "  let sq: Sq = { s = 3 }"
+        "  let sh: Sq = sq"
+        "  sync {"
+        "   spawn (sh: Shape, io: Io) { io.println(\"area=\" + str(sh.area())) }"
+        "  }"
+        " }",
+        diag);
+    EXPECT_FALSE(diag.hasErrors());
+}
+
+TEST(SemaSpawn, AutoBindViewToViewCompatible) {
+    // 外层视图变量 → 接口视图形参：视图→视图兼容
+    Aura::DiagnosticEngine diag;
+    analyzeSource(
+        "interface Shape { area() -> int }"
+        " type Sq = { s: int }"
+        " fun (self Sq impl Shape) area() -> int { return self.s * self.s }"
+        " fun main(io: Io) {"
+        "  let sq: Sq = { s = 3 }"
+        "  let sh: Shape = sq"
+        "  sync {"
+        "   spawn (sh: Shape, io: Io) { io.println(\"area=\" + str(sh.area())) }"
+        "  }"
+        " }",
+        diag);
+    EXPECT_FALSE(diag.hasErrors());
+}
