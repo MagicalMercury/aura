@@ -3,7 +3,7 @@ type: bug_report
 module: src/CodeGen/StmtSpawn.cpp（genSpawnStmt 的 FrameIdGuard 生命周期 + 视图形参类型表登记）
 sub_module: spawn 显式实参的 GC 根化 IIFE 引用协程 lambda 内的 `_rf_N`（未声明）+ 接口视图形参体内方法调用发 `->`
 status:
-  - pending_fix
+  - fixed
 severity:
   - medium
 discover_date: 2026-12-15
@@ -20,7 +20,7 @@ tags:
   - pending
 ---
 
-# [ ] bug-217 —— spawn 显式实参 GC 根化 IIFE 引用未声明的 `_rf_N` + 接口视图形参体内发 `->`
+# [x] bug-217 —— spawn 显式实参 GC 根化 IIFE 引用未声明的 `_rf_N` + 接口视图形参体内发 `->`
 
 > **一句话摘要**：`spawn (sh: Shape) { ... }(sq)`（record 实参 → 接口视图转换）实测生成坏 C++：
 > ① 实参根化/视图转换 IIFE 写在 lambda **外**，却用了 spawn lambda 体内的帧号 `_rf_3`
@@ -127,3 +127,15 @@ aura_rt::RootFrame _rf_2;                       // sync 域帧
 - **② 视图形参 valueType** 仍复现（独立形态）：`f206_viewvar.aura`（`let v: Shape = sq; spawn (sh: Shape){ sh.area() }(v)`）build=1，仅 `sh->area()` 错。根因坐标：`StmtSpawn.cpp` 形参循环只登记 `callableObjVars_`/屏蔽 `gcRootTypes_`，未登记 `C.types.valueTypeVarNames_`（对比 `CgDeclEmitter::registerRawParamTracking` `DeclFun.cpp:50-56`；`ExprMethodCall.cpp:618` 只认该表）。**不要加 `viewRootVarNames_`**（会生成 `sh.get()`；spawn 形参是裸 `Shape` 值结构体，根由 bug-206 的 `_rf.add(&sh.self)` 负责）。
 - **③ 新发现（原笔记未记）**：`f206v.aura` 还报 `:165` `no match for call to '(lambda) (Sq*&, aura_rt::Io&)'` —— 显式实参 `sq` 仍是 `Sq*`，**未做 record→接口视图的隐式转换**（`StmtSpawn.cpp:239-248` 的 `gcArgs` 仅 `genExpr` + `genGcRootedArgs`；普通调用点有 `genRecordToViewIIFE` 如 `StmtLet.cpp:839`）。修 217 时需一并处理（或另立条目）。
 - 完整记录：探针在 `scripts/_tmp/lead_b217_218/`，分析 `scripts/f24_b217_b218_investigation.md`。
+
+
+## 8. 修复记录（2026-12-20，`30091a7`；含排查第 ③ 面）
+
+- **改动**：`src/CodeGen/StmtSpawn.cpp`（`genSpawnStmt`；+45/-2）：
+  1. **① 帧号**：构造 `FrameIdGuard` 前保存外层 `currentFrameId_`/`frameEmitted_`；lambda 体与收尾 `}(` 写完、生成显式实参前恢复（`FrameIdGuard` 栈/析构不变）。`_rfScope_iife_3(_rf_2)` + `_rf_2.add(...)` 正确。
+  2. **② 视图形参**：body 生成期间把接口视图形参按 Aura 原名（与 `ExprMethodCall` 的 `id->name` 同形）登记 `C.types.valueTypeVarNames_`，body 后恢复整个集合；不碰 `viewRootVarNames_`（根化仍由 bug-206 `_rf.add(&sh.self)`）。生成 `sh.area()`（`.`）。
+  3. **③ record→view 实参**：显式实参在形参为接口视图且实参 inferred 为 `RecordSemType` 时调用 `genRecordToViewIIFE(argCode, rt->canonicalName, mapParamType(...))`；视图值实参原样传、不二次包装；转换后的实参用 `makeIfaceViewMarker` 标记后交给 `genGcRootedArgs`。Sema 无需改动（`checkSpawnStmt` 已校验并填 `inferredType`）。
+- **测试**（`test/codegen/test_codegen_spawn_call.cpp` +105 行，3 个 compile+run）：`ExplicitHeapArgIifeUsesOuterFrameRuns`、`ExplicitViewParamUsesDotRuns`、`ExplicitRecordToViewArgRuns`；既有断言 0 改动。
+- **验收（Lead 独立复跑 2026-12-20）**：三套 build no work；`aura_tests` **2324/2324/0**（含 218 的 +1 rt 与 217 +3）；used 6/6；md5 未变；example 23 产物与 `scripts/_tmp/b215fix_lead_ab/` **23/23 逐字节一致**（无漂移）；探针 `f206v.aura`→`area=9`/`done`、`f206_viewvar.aura`→`area=9`/`done`（Lead 用 `scripts/_tmp/b217b218_lead_p/` 重跑）。
+- **残留（另立 bug-221）**：`sync thread` block-form spawn 的接口视图形参仍是同类坏形态（`genSpawnAsThread` 未登记 valueType、未做 record→view 转换）—— 探针 `scripts/_tmp/b217_fix/f206_thread_view.aura` 仍 `undefined reference to Sq::area()`（Lead 复核确认）。见 `issues/bugs/bug-221-sync-thread-spawn-view-param-bad-cpp.md`。
+- 证据：`scripts/f24_b217_b218_fix_notes.md`；探针 `scripts/_tmp/b217_fix/`、`scripts/_tmp/b217b218_lead_p/`。

@@ -3,7 +3,7 @@ type: bug_report
 module: runtime/builtin/sync_context.h（wait_all 让出循环）+ runtime/task.cpp（EventLoop::run 的 processIocp 条件）
 sub_module: `sync` 块内 `spawn` 任务做异步 IO（`io.read_file`）⇒ 主协程 yield 循环始终 ready ⇒ 事件循环永不 poll IOCP ⇒ 任务永不恢复 ⇒ 30s 死锁
 status:
-  - pending_fix
+  - fixed
 severity:
   - medium
 discover_date: 2026-12-15
@@ -19,7 +19,7 @@ tags:
   - pending
 ---
 
-# [ ] bug-218 —— sync 内 spawn 任务做异步 IO：事件循环饿死 IOCP ⇒ 死锁
+# [x] bug-218 —— sync 内 spawn 任务做异步 IO：事件循环饿死 IOCP ⇒ 死锁
 
 > **一句话摘要**：`sync { spawn (io: Io) { let r = io.read_file(p); ... } }` 主线程的
 > `wait_all()` 每轮 `co_await yield_now()` 立即把主协程排回 ready 队列，而 `EventLoop::run`
@@ -108,3 +108,10 @@ fun main(io: Io) throws {
 - 修法方向（未实施）：方案 A = Win32 `EventLoop::run` 每轮都 poll IOCP（`ready_` 空时 1ms 阻塞、非空时零超时 poll；保留 `kGcWakeupKey` 伪完成包过滤与 `decPending()`）；方案 B = `wait_all` 让出不自旋成恒 ready（风险更高）。回归重点：bug-144 channel 互等、`sync thread`、`used 1..6`、`rt` 全类。
 - 分析记录：`scripts/f24_b217_b218_investigation.md`；探针 `scripts/_tmp/lead_b217_218/b218/`。
 **主人寄语**：这个可能会被feature19处理掉吗？想想还有没有别的方法？感觉这几个方案分别再性能、语义上不占优啊。
+
+## 8. 修复记录（2026-12-20，`30091a7`）
+
+- **改动**：`runtime/task.cpp`（+20/-6）、`runtime/event_loop.h`（+3/-1）：Win32 下 `EventLoop::run` 每轮都消费 IOCP —— 在 `ready_m_` 锁下读 `hasReady`；`ready_` 为空时 `processIocp(1)`（保持 1ms 阻塞），非空时 `processIocp(0)` 零超时 poll（`processIocp(unsigned timeoutMs)` 私有签名）。`kGcWakeupKey` 伪完成包过滤与 `decPending()` 语义不变；非 Win32 的 `cv_.wait_for` 三条谓词分支未动。未改 `sync_context.h`/`win_iocp.*`。
+- **测试**：新增 `test/rt/test_event_loop_iocp.cpp`（`#ifdef _WIN32`，102 行）：`EventLoop.PollsIocpWhileReadyQueueStaysNonEmpty` —— overlapped `ReadFile` 关联 IOCP + `registerCallback` + `incPending`，主任务只 `co_await yield_now()`（有界 20000 轮防挂死），断言完成且 `bytes==5`。
+- **验收（Lead 独立复跑 2026-12-20）**：三套 build no work；`aura_tests` **2324/2324/0**；used 6/6；example 23 产物 23/23 零漂移；探针 `scripts/_tmp/lead_b217_218/b218/b205c.aura` gen rc=0、run rc=0，输出 **`read len=82`** + `done`（文件 `data_small.txt` 实际 82 字节；worker 另用 81/80 字节对照文件验证 `read len=81/80`）；修复前为 30s `deadlock detected` rc=1（Lead 12:09→12:10 记录）；bug-144 channel 互等（`example/used/test_channel.aura`）worker 复跑通过（末行 `ALL CHANNEL TESTS PASSED`）。
+- 证据：`scripts/f24_b217_b218_fix_notes.md`；探针/日志 `scripts/_tmp/lead_b217_218/`、`scripts/_tmp/b217b218_lead_p/`。
