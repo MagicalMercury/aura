@@ -310,7 +310,7 @@ public:
     //   ⚠️ 判据必须查导出表的 SemType 种类（InterfaceSemType），不能只比名字 ——
     //      导出表里还有 record（带 `*` 到不了这里）/ enum / 类型别名，误判会让
     //      `genLetStmt` 对 enum 值走 record→view 物化（gcConstruct 坏 C++）。
-    //   实现放 CodeGen.cpp：只有那里持有 `ModuleExports` 完整定义。
+    //   实现见 TypeMap.cpp（CgTypeSystem；批 10-B 起原 CodeGen.cpp 已删除）。
     [[nodiscard]] bool isImportedIfaceViewTypeName(const std::string& cppType) const;
 private:
     CgContext& C;

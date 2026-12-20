@@ -227,7 +227,7 @@ public:
     // genLetStmt 需要与「具名函数调用返回 CallableObj」同判定（否则按 auto 声明
     // ⇒ 调用点 `f()` 生成直呼 ⇒ g++ 'f' cannot be used as a function）。
 
-    // feature-14 P2（§3.5 隐式 future）：future 表的登记/注销/解析入口，见 CodeGen.cpp。
+    // feature-14 P2（§3.5 隐式 future）：future 表的登记/注销/解析入口，见 StmtGen.cpp。
     //（两表本身在 FunctionGenContext：ctx().futureVars / ctx().futureAliasOf）
     void registerFutureVar(const std::string& name, FunctionGenContext& c);
 

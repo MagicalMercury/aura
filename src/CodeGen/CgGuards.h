@@ -7,7 +7,7 @@
 //   · 原嵌套类 DeclWhereScope / IoSyncScope / FrameIdGuard 与文件尾的
 //     IterVarGuard / CgNameScopeGuard 统一迁入本头（CodeGen.h 不再定义）；
 //   · 名字作用域 push/pop 与根帧发射抽为内联共享 helper（单一实现）；
-//   · FrameIdGuard 的构造/析构实现仍在 CodeGen.cpp（`FrameIdGuard::` 限定名）。
+//   · FrameIdGuard 的构造/析构实现见 CgContext.cpp（`FrameIdGuard::` 限定名；批 10-A 从 CodeGen.cpp 搬入）。
 // ============================================================
 #include "CgContext.h"
 
@@ -99,7 +99,7 @@ struct IoSyncScope {
 };
 
 // P0-2：帧上下文 RAII 守卫（构造 push + 发帧声明，析构 pop 恢复外层帧上下文）。
-//   构造/析构实现见 CodeGen.cpp（`FrameIdGuard::FrameIdGuard` / `~FrameIdGuard`）。
+//   构造/析构实现见 CgContext.cpp（`FrameIdGuard::FrameIdGuard` / `~FrameIdGuard`）。
 struct FrameIdGuard {
     CgContext& C;
     FrameIdGuard(CgContext& c, std::ostream& out);

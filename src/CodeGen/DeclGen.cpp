@@ -6,6 +6,7 @@
 #include "../Sema/BuiltinRegistry.h"
 #include "../Sema/SemType.h"
 #include <algorithm>
+#include <cstring>         // feature-24 批 10-B：fillVariantPayload 的 float 位模式 memcpy（原 CodeGen.cpp 顶部 include）
 #include <functional>
 #include <regex>
 #include <set>
@@ -964,6 +965,214 @@ void CgDeclEmitter::genIfaceAdapterFromSemType(
     refImplMethods.reserve(emit.size());
     for (const auto* m : emit) refImplMethods.push_back(m->name);
     emitIfaceAdapterRefTrait(h, iface.name, recCpp, adapterName, refImplMethods);
+}
+
+// ============================================================
+// feature-21 P8（阶段 3 / D3，change.md §3.4 末段）：enum 变体的收集记录填充
+//
+// 取值口径 = design §5.1 五行表（判据顺序固定：字面量种类 → AST 形态）：
+//   形态 1（无 payload）        → valueKind 0、scalar 0
+//   绑定 int / bool             → valueKind 1、scalar = 值（bool 走 I64：Any 无 Bool 通道）
+//   绑定 float                  → valueKind 2、scalar = **double 位模式**（memcpy）
+//   绑定 string / record        → valueKind 3、运行期 getter（`_valgetter_<V>`，与 DeclEnum 同源）
+//   其余值语义（另一 enum 壳 / None）→ valueKind 1、scalar = `_Tag` 整数（唯一无损表示）
+// ⚠️ `getterName` 只在 `valueKind == 3` 时非空；`getterNs` 由调用点填（本函数不碰）。
+// ============================================================
+void CgDeclEmitter::fillVariantPayload(EnumVariantRec& r, const EnumVariantSem& v,
+                                       uint32_t variantIndex) {
+    r.name = v.name;
+    r.tag  = v.hasExplicitValue ? static_cast<uint32_t>(v.intValue) : variantIndex;
+    const ASTNode* ve = v.valueExpr;
+    if (!ve) { r.valueKind = 0; r.scalar = 0; return; }          // 形态 1：无 payload
+    r.valueTypeName = v.valueType ? CgExprEmitter::anyTypeNameOf(*v.valueType) : std::string();
+    if (auto* il = dynamic_cast<const IntLiteral*>(ve)) {
+        r.valueKind = 1; r.scalar = il->value; return;
+    }
+    if (auto* bl = dynamic_cast<const BoolLiteral*>(ve)) {
+        r.valueKind = 1; r.scalar = bl->value ? 1 : 0; return;   // bool 走 I64（Any 无 Bool 通道）
+    }
+    if (auto* fl = dynamic_cast<const FloatLiteral*>(ve)) {
+        r.valueKind = 2; double d = fl->value;
+        std::memcpy(&r.scalar, &d, sizeof(double)); return;       // 位模式（design §5.1）
+    }
+    if (dynamic_cast<const StringLiteral*>(ve) || dynamic_cast<const RecordExpr*>(ve)) {
+        r.valueKind = 3;                                          // 指针类
+        r.getterName = "_valgetter_" + meta::AuraNames::safeName(v.name);          // 与 §2 3.5 的生成名同源
+        return;
+    }
+    // 其余 = 值语义（另一 enum 壳 / None）：按 `_Tag` 整数走 I64（唯一无损表示）
+    r.valueKind = 1; r.scalar = static_cast<int64_t>(v.intValue);
+}
+
+// ============================================================
+// 调度
+// ============================================================
+
+// ============================================================
+// feature-21 P8（B1）：TypeExpr → Aura 类型名（供 kParamTable/kFieldTable 的 TypeInfo 取址）
+//
+// 为什么不用 mapType：mapType 产出 **C++ 名**（"int32_t" / "aura_rt::GcString*"），而
+//   typeIndexOf_ 的键是 **Aura 名**（"int" / "string" / "Point"）。二者不可互推。
+// 返回 "" ⇒ 渲染 nullptr（仅 void/未知类型允许，见铁律 7）。
+// ============================================================
+std::string CgDeclEmitter::auraTypeNameOf(const TypeExpr& t) {
+    if (auto* n = dynamic_cast<const NamedType*>(&t)) {
+        std::string s;
+        for (const auto& p : n->namespacePrefix) s += p + ".";
+        s += n->name;
+        if (!n->typeArgs.empty()) {
+            s += "<";
+            for (size_t i = 0; i < n->typeArgs.size(); ++i) {
+                if (i) s += ", ";
+                s += n->typeArgs[i] ? CgDeclEmitter::auraTypeNameOf(*n->typeArgs[i]) : std::string("?");
+            }
+            s += ">";
+        }
+        return s;
+    }
+    if (auto* l = dynamic_cast<const ListType*>(&t))
+        return "Array<" + (l->elementType ? CgDeclEmitter::auraTypeNameOf(*l->elementType) : std::string("?")) + ">";
+    if (auto* g = dynamic_cast<const GenericTypeRef*>(&t))
+        return g->name;
+    return "";
+}
+
+void CgDeclEmitter::genDecl(std::ostream& h, std::ostream& cpp,
+                             const Decl& decl, CompileUnit& /*unit*/,
+                             bool declarationsOnly) {
+    // ============================================================
+    // 🔵 feature-21 Phase 5（P5-6，change.md §8.5 / M10 / K2）：`#type` 合成 `MetaTypeRec`
+    //
+    // ⚠️ **M10 插入点写死**：必须在下面 `if (isComptimeDecl(decl)) return;` **之前** ——
+    //    `isComptimeDecl` 对 `MetaTypeDecl` 直接返回 true（`AST/Stmt.h:687`），放它之后
+    //    ⇒ `#type` 永远到不了插入点（v4 的「`isComptimeDecl` 特判处」是错的）。
+    // ⚠️ 门控（审查 🔴-6）：仅 **A 遍**（`declarationsOnly`）+ 仅 **`C.mod.reflectUsed_`** + 仅 **`pub`**
+    //    + `C.mod.metaCollector_` 非空 —— 四项缺一不收集（零成本：无 import reflect 时产物逐字节不变）。
+    // ⚠️ **K2：与同名 `type E` 不去重**（允许两条）：
+    //    · `#type` 走本分支（`kind` 带 bit10 = CompileTime，`typeByName` 第一轮只认 bit10 ⇒ D31 优先）；
+    //    · 普通 `type E` 仍走 `generate()` 末尾按 `C.types.registeredTypes_` 的收集（kind = Record/Enum）。
+    //    多一条普通记录对 `kTypeCount` 无害（索引稳定、`#type` 在前），B7' 期望 `kind()=="type"`。
+    // ⚠️ `kind` 写**等值字面量** `(1u << 10)` 而非 `aura_rt::meta::TypeKindBits::CompileTime`：
+    //    `src/` **不 include runtime 头**（全仓零命中）⇒ 照 §8.5 的写法会「未声明」编不过；
+    //    与下方 `rec.flags` 的 `1u << 0` / `1u << 1` 同款既有惯例（Y4 的位值见 `runtime/meta.h`）。
+    // ============================================================
+    if (auto* md = dynamic_cast<const MetaTypeDecl*>(&decl)) {
+        // 仅 A 遍 + 仅 reflectUsed + 仅 pub + C.mod.metaCollector_ 非空（审查 🔴-6）
+        if (declarationsOnly && C.mod.reflectUsed_ && md->isPublic && C.mod.metaCollector_) {
+            MetaTypeRec rec;
+            rec.name = md->name;
+            rec.kind = static_cast<uint32_t>(1u << 10);   // TypeKindBits::CompileTime（Y4：全限定枚举在 runtime/meta.h）
+            rec.nsName = "";     // Y6：`#type` 无 C++ `_desc`（纯编译期声明）⇒ nsName 空；kTypeTable 的 desc = nullptr，GC 不追踪
+            C.mod.metaCollector_->collectType(std::move(rec));
+        }
+        return;                                   // 其余 #type 仍跳过
+    }
+    // feature-21：编译期声明一律不生成（`#fun` / `#` 接收者方法 / `#type` / `#const`）
+    if (isComptimeDecl(decl)) return;
+    if (auto* t = dynamic_cast<const TypeDecl*>(&decl)) {
+        // 类型声明在 A 遍生成（B 遍跳过，避免重复）
+        if (declarationsOnly)
+            { C.decls->genTypeDecl(h, cpp, *t); return; }
+        return;
+    }
+    if (auto* i = dynamic_cast<const InterfaceDecl*>(&decl)) {
+        // 接口声明在 A 遍生成；适配器在第三遍 A 之后统一生成
+        // （需 record struct 已完整定义，见 genDecl 后的 iface 收尾循环）
+        if (declarationsOnly)
+            { C.decls->genInterfaceDecl(h, *i); return; }
+        return;
+    }
+    if (auto* f = dynamic_cast<const FunDecl*>(&decl)) {
+        // ---- feature-18 P3 §3.5(c)：收集挂钩（**仅 A 遍** —— B 遍会重复；
+        //      现成范式：类型声明在 A 遍生成、B 遍跳过，`CodeGen.cpp:487-489`）----
+        // ⚠️ P3 原排除 `main` 的理由（**历史，已被 P4a 批 1 推翻**）：其 C++ 名是 `aura_main`
+        //    （`namedFnCppName` 不做该映射、`C.mod.declaredFunNames_` 存的是 "aura_main"）⇒ 物化 thunk
+        //    会生成对 `main` 的错误直呼；且 main 不是一等函数值。
+        // 🔴 feature-18 P4a 批 1（A2，change.md §3.1.2 修法B / CP1c）：**main 也收集** ——
+        //    理由：`genFunDecl` **会**为 main 走生成路径（`CodeGen.cpp:592-602` 还要据它产入口）
+        //    ⇒ 若 main 无 seq，P4a 的 `FrameGuard` 注入（批 2）在 `C.fn.frameSeqOf_` 里**查不到编号**
+        //    ⇒ 帧表缺 main 行、且其后编号整体错位（`kModuleBase + seq` 与全局 index 不再恒等）。
+        //    · `isFrame = true`（帧表**要**有 main 行）；
+        //    · `materialize` 列**走空占位**、**不生成 thunk**：main 的形参是 `io: Io`（非
+        //      int/float/bool）⇒ 下方 thunk 生成循环在 `sigOk` 判负处 `continue`（`:509`）
+        //      ⇒ 本记录被 `pruneUnmaterialized` **降级**（A1：`thunkName` 清空 ⇒ 表项渲染
+        //      `nullptr`，A1b）⇒ 既不会「错误直呼 main」，也不产生悬空表项；
+        //    · `name` 用 **"main"**（用户可见名，change.md §9-N3）；**不是** `aura_main`；
+        //    · 构造器不动（`!m->isConstructor` 保留 —— change.md §3.1.2 缺口 D：构造器走
+        //      `genConstructor` 早退，P4a 既不收集也不注入，留 P4b）。
+        if (declarationsOnly && C.mod.metaCollector_) {
+            MetaSymbolRec rec;
+            rec.name    = f->name;                              // 裁定②：函数 = 裸名
+            rec.file    = C.mod.sourceFile_;                          // 与 Error.file 同源
+            rec.defLine = static_cast<uint32_t>(decl.line);     // §9-V1：ASTNode::line
+            rec.kind    = 0;                                    // SymbolKind::Fn
+            // flags：本阶段只定义两位（余位恒 0 —— §3.5(c)/O26-②）。
+            // ⚠️ 实测差异（见回报 §6）：change.md §3.5(c) 直接写 `kSymThrows` / `kSymCoroutine`，
+            //   但这两个枚举量定义在 `runtime/meta.h` 的 `aura_rt::meta` 中，而 `src/`
+            //   **从不 include runtime 头**（全仓零命中）⇒ 照抄**编不过**。故此处写等值字面量
+            //   （bit0 = throws、bit1 = coroutine，与 runtime/meta.h 的 SymbolFlags 对齐）。
+            rec.flags   = (f->throws ? (1u << 0) : 0u)
+                        | (C.env->isCoroutineFn(f->name) ? (1u << 1) : 0u);
+            rec.ownerName = "";                                 // 函数无 owner
+            rec.nsName    = C.mod.nsName_;                            // 🔴 O26-①：genDecl 内 `unit` 被注释掉（B9）
+            rec.isFrame   = true;                               // §3.2.2：函数/方法恒进帧表
+            // feature-21 P8（B1）：返回类型 + 形参表
+            rec.returnTypeName = f->returnType ? CgDeclEmitter::auraTypeNameOf(*f->returnType) : std::string();
+            for (const auto& p : f->params) {
+                ParamRec pr;
+                pr.name = p.name;
+                pr.typeName = p.type ? CgDeclEmitter::auraTypeNameOf(*p.type) : std::string();
+                if (p.type) {
+                    const std::string ct = C.typeSys->mapParamType(*p.type);
+                    pr.isGc = CgTypeSystem::isGcPointerType(ct);      // 与 DeclGen.cpp:102 同判据（'*' 结尾）
+                }
+                pr.hasDefault = (p.defaultExpr != nullptr);
+                rec.params.push_back(std::move(pr));
+            }
+            // 🔴 feature-18 P4a 批 1（A3，change.md §3.1.3）：把本模块 seq 记进 `C.fn.frameSeqOf_`（B 遍注入查）。
+            //   ⚠️ 键**必须**在 `std::move(rec)` **之前**取 —— `collectSymbol` 是**按值收**，
+            //     move 之后调用方这份 `rec.name` 已是空串（而 `rec.seqInModule` 也仍是默认 0，
+            //     **不能**用它代替返回值）。本键 == `rec.name` == `f->name`（函数 = 裸名）。
+            const std::string symKey = rec.name;
+            C.fn.frameSeqOf_[symKey] = C.mod.metaCollector_->collectSymbol(std::move(rec));
+        }
+        C.decls->genFunDecl(h, cpp, *f, declarationsOnly);
+        return;
+    }
+    if (auto* m = dynamic_cast<const MethodDecl*>(&decl)) {
+        // ---- feature-18 P3 §3.5(c)：收集挂钩（仅 A 遍）----
+        // ⚠️ 构造器不收集：其物化形态是 `kind=2`（`genCallableObjValueWrap` 的 `_ctor` 转发），
+        //    与本批的 kind=0/1 模板不同；`change.md §3.5(c)` 未覆盖该形态（本批不涉及）。
+        if (declarationsOnly && C.mod.metaCollector_ && !m->isConstructor) {
+            MetaSymbolRec rec;
+            rec.name    = m->receiverType + "." + m->name;      // 裁定②：方法 = ReceiverType.method
+            rec.file    = C.mod.sourceFile_;
+            rec.defLine = static_cast<uint32_t>(decl.line);
+            rec.kind    = 1;                                    // SymbolKind::Method
+            rec.flags   = (m->throws ? (1u << 0) : 0u)
+                        | (C.env->isCoroutineMethod(m->receiverType, m->name)
+                               ? (1u << 1) : 0u);
+            rec.ownerName = m->receiverType;
+            rec.nsName    = C.mod.nsName_;
+            rec.isFrame   = true;
+            // feature-21 P8（B1）：方法同样带返回类型与形参表（kMethodTable 行要用）
+            rec.returnTypeName = m->returnType ? CgDeclEmitter::auraTypeNameOf(*m->returnType) : std::string();
+            for (const auto& p : m->params) {
+                ParamRec pr;
+                pr.name = p.name;
+                pr.typeName = p.type ? CgDeclEmitter::auraTypeNameOf(*p.type) : std::string();
+                if (p.type) pr.isGc = CgTypeSystem::isGcPointerType(C.typeSys->mapParamType(*p.type));
+                pr.hasDefault = (p.defaultExpr != nullptr);
+                rec.params.push_back(std::move(pr));
+            }
+            // 🔴 feature-18 P4a 批 1（A3，change.md §3.1.3）：同函数侧 —— 键 = `rec.name`
+            //   （= `ReceiverType.method`）；同样必须在 `std::move(rec)` 之前取。
+            const std::string symKey = rec.name;
+            C.fn.frameSeqOf_[symKey] = C.mod.metaCollector_->collectSymbol(std::move(rec));
+        }
+        C.decls->genMethodDecl(h, cpp, *m, declarationsOnly);
+        return;
+    }
 }
 
 } // namespace Aura

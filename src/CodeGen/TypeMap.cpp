@@ -1157,4 +1157,108 @@ std::string CgTypeSystem::genDeferredSelectExpr(
         + genDeferredSelectExpr(fullName, deferredPtrFieldNames, idx + 1, k) + ")";
 }
 
+// ============================================================
+// feature-24 批 6：旧跨模块辅助已迁入 CgModuleEnv（单源查询，见 CgModuleEnv.h）。
+// ============================================================
+
+// bug-153：record 的成员是否**方法**（而非字段）—— 方法值物化的唯一判据（见 CodeGen.h）。
+//   为什么需要统一：`recordMethods_` 只登记**本模块**声明的方法（`CodeGen.cpp` 第一遍，
+//   键 = `MethodDecl::receiverType`），跨模块 record 的方法名根本不在表里 ⇒ 三个消费点
+//   （`genMemberAccess` / `genFnRefCallableObjValue` / `genErasedInitValue`）各自查表
+//   会全 miss ⇒ 回退通用成员访问，生成 `p.get()->get`（g++：方法引用无法转 CallableObj）。
+bool CgTypeSystem::isRecordMethodValue(const RecordSemType& rec,
+                                        const std::string& member) const {
+    std::string recKey = rec.canonicalName;
+    if (const size_t lt = recKey.find('<'); lt != std::string::npos) recKey = recKey.substr(0, lt);
+    // ① 方法存在性（feature-24 批 5：本地/导入统一查 ModuleView，替代只收本地方法的
+    //   recordMethods_；字段与方法同名时仍按方法处理，与改动前一致）
+    if (C.env->method(recKey, member)) return true;
+    // ② 字段优先（镜像 Sema `inferMemberAccess` 的 record 分支：先查字段再查方法表）——
+    //    函数类型的**字段**（闭包槽）绝不能按方法包装，否则生成 `cap_recv->f(...)` 坏 C++。
+    for (const auto& f : rec.fields)
+        if (f.name == member) return false;
+    // ③ 既非本模块方法、又非字段 ⇒ 跨模块方法（Sema 侧由 `findRecordMethod` 经
+    //    `importedMethods_` 命中才可能返回 FuncSemType）。
+    return true;
+}
+
+// bug-147 遗留（接口类型名·L3）：`cppType` 是否为某个 import 导出的**接口值视图**。
+//   跨模块接口在 C++ 侧住在依赖模块命名空间里（lib 的 header 生成
+//   `namespace aura_mod_x { struct Shape { 方法Fn..., GcObject* self }; }`），
+//   `importedTypeCppName` 对接口不补 `*` ⇒ 形态正是 `ns::Iface`。
+bool CgTypeSystem::isImportedIfaceViewTypeName(const std::string& cppType) const {
+    if (cppType.empty()) return false;
+    for (const auto& imp : C.mod.imports_) {
+        if (imp.isBuiltin) continue;
+        // 前缀有两种形态，必须都认：
+        //   ① 非别名 import（以及 genRecordToViewIIFE 拼出的适配器名）走 `aura_mod_x::`；
+        //   ② **别名** import 的 mapType 走 `alias::` —— 产物顶部生成了
+        //      `namespace alias = aura_mod_x;`（见 mapType 的 namespacePrefix 分支），
+        //      实测 `let s: lib.Shape` 的类型正是 `lib::Shape`。
+        const std::string nsPrefix = imp.nsName + "::";
+        const std::string aliasPrefix = imp.alias.empty() ? std::string() : (imp.alias + "::");
+        std::string rest;
+        if (cppType.rfind(nsPrefix, 0) == 0) rest = cppType.substr(nsPrefix.size());
+        else if (!aliasPrefix.empty() && cppType.rfind(aliasPrefix, 0) == 0)
+            rest = cppType.substr(aliasPrefix.size());
+        else continue;
+        if (const auto lt = rest.find('<'); lt != std::string::npos) rest = rest.substr(0, lt);
+        if (C.env->isExportedIfaceFromPath(imp.path, rest)) return true;
+    }
+    return false;
+}
+
+// bug-147 遗留（接口类型名·L3）：带命名空间前缀的**接口**标注（别名 import 的 `lib.Shape`）。
+//   跨模块接口在 C++ 侧是**值视图** `ns::Shape`（= { 方法Fn..., GcObject* self }），
+//   与本地接口同一形态 ⇒ `mapType` 的命名空间前缀分支**不得补 `*`**
+//   （补了会生成 `Shape* s_raw = p.get();`，g++ `cannot convert 'Pt*' to 'Shape*'`）。
+//   判据 = 该标注所属 import 的**导出表种类**（`exports->types[name]` 是 InterfaceSemType）。
+//   ⚠️ 为什么不用 `n.inferredType`：类型标注节点的回填只保证在**类型解析过**的路径上，
+//      而 `mapType` 还有「函数签名/字段声明」等不经 resolveType 的调用点 ⇒ 单靠它会漏
+//      （实测别名 let 形态就是漏的）。导出表判据与查询点无关，恒可用。
+bool CgTypeSystem::isImportedIfaceTypeName(const NamedType& n) const {
+    if (n.namespacePrefix.empty()) return false;
+    if (n.inferredType && dynamic_cast<const InterfaceSemType*>(n.inferredType) != nullptr)
+        return true;
+    std::string auraFull;    // `lib.Shape`（源码形态）
+    std::string cppFull;     // `aura_mod_x::Shape`（C++ 形态）
+    for (auto& ns : n.namespacePrefix) { auraFull += ns + "."; cppFull += ns + "::"; }
+    auraFull += n.name;
+    cppFull += n.name;
+    for (const auto& imp : C.mod.imports_) {
+        if (imp.isBuiltin || imp.alias.empty()) continue;
+        if (auraFull != (imp.alias + "." + n.name) && cppFull != (imp.nsName + "::" + n.name))
+            continue;
+        return C.env->isExportedIfaceFromPath(imp.path, n.name);
+    }
+    return false;
+}
+
+// feature-24 批 5（B7）：带命名空间前缀的**非 record** 导入类型（enum / interface /
+//   类型别名 —— `using` 已含完整类型或值视图）标注：`mapType` 的命名空间前缀分支
+//   不补 `*`（别名 import 的函数别名曾生成 `lib::Mapper*` → g++ cannot convert）。
+//   record（含别名到 record，TypeFact::kind==Record 或底层 RecordSemType）仍是堆指针。
+bool CgTypeSystem::isImportedValueLikeTypeName(const NamedType& n) const {
+    if (n.namespacePrefix.empty()) return false;
+    std::string auraFull, cppFull;
+    for (const auto& ns : n.namespacePrefix) {
+        auraFull += ns + ".";
+        cppFull += ns + "::";
+    }
+    auraFull += n.name;
+    cppFull += n.name;
+    for (const auto& imp : C.mod.imports_) {
+        if (imp.isBuiltin) continue;
+        if (auraFull != (imp.alias + "." + n.name)
+            && cppFull != (imp.nsName + "::" + n.name))
+            continue;
+        const meta::TypeFact* tf = C.env->exportedTypeFromPath(imp.path, n.name);
+        if (!tf) continue;
+        const bool isRecord = tf->kind == meta::TypeFact::Kind::Record
+            || (tf->type && dynamic_cast<const RecordSemType*>(tf->type.get()) != nullptr);
+        return !isRecord;
+    }
+    return false;
+}
+
 } // namespace Aura

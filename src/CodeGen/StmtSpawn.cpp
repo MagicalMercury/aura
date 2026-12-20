@@ -909,4 +909,82 @@ std::string CgStmtEmitter::crossThreadGlobalArg(const std::string& rawName) cons
     return cn;
 }
 
+// ============================================================
+// feature-15 S8（G4 跨线程，帧级 Global）
+//
+// 目标：把「每变量一个 Global 句柄」降为「每 lambda 一帧 + 每变量一个帧槽」。
+// 旧轨（未选 G4）：`[x = GcRootHandle<T>(x.get(), Global)]` —— Global 根节点每个变量一个。
+// 新轨（选 G4）：  `[_sp_cap_x = x.get()]` + body 首行
+//                  `aura_rt::FrameSlot<decltype(_sp_cap_x)> x(_rf_N, _sp_cap_x);`
+//                  —— 捕获项只是**裸值**（不注册根），真正的根是 lambda 体内的**栈局部**帧槽。
+//
+// ⚠️ 三个硬约束（违反即引入悬垂，见 scripts/f15_s9_s8_step1_survey.md §2/§3）：
+//   ① **绝不能** `add(&this->cap_x)`：捕获值在 lambda 对象 / GC 堆闭包里，地址会被
+//      compact 搬移 ⇒ 必须先复制到 lambda 体的**栈局部**再登记（下方 slotDecls 正是这条）。
+//   ② 类型串用 `decltype(<捕获项>)`（lambda 体内可见）；不能用 `C.syms.gcRootTypes_` 的
+//      `decltype(<raw>)`（`<raw>` 是外层变量，lambda 体内不可见 ⇒ 坏 C++）。
+//   ③ 只在捕获源**确为 GC 根**时生效：自由变量看 `C.syms.gcRootTypes_`；receiver 看
+//      `receiverSourceIsRooted()`（裸 `this` 的接口默认方法/视图上下文**保留 Global**）；
+//      viewRoot（复合偏移语义）与显式堆实参（临时值无外层变量持有）**保留 Global**。
+// ============================================================
+bool CgStmtEmitter::g4Enabled() const {
+    // S9-C7: the G4 group bit is gone; gating is now just "we are inside a frame".
+    return C.fn.frameEmitted_;
+}
+
+std::string CgStmtEmitter::crossThreadCapName(const std::string& name) const {
+    return "_sp_cap_" + meta::AuraNames::safeName(name);
+}
+
+bool CgStmtEmitter::g4SlotVar(const std::string& name) const {
+    // feature-15 S9-C3（判据迁移）：判据统一到类型表 `C.syms.gcRootTypes_`（原独立名字集已删）——
+    //   两者登记范围逐点一致（S9-C3 阶段 1 门禁实证：6 样本 × 两轨产物 md5 全同）。
+    return C.stmts->g4Enabled() && C.syms.gcRootTypes_.count(meta::AuraNames::safeName(name)) > 0;
+}
+
+std::string CgStmtEmitter::crossThreadSlotDecls(const std::vector<std::string>& names) const {
+    if (!C.stmts->g4Enabled()) return "";
+    std::string out;
+    for (auto& n : names) {
+        const std::string cn = meta::AuraNames::safeName(n);
+        // 只有真 GC 根（外层 FrameSlot / GcRootHandle 持根）才帧槽化；
+        // viewRoot 走 C.syms.viewRootVarNames_（不在类型表）⇒ 自动跳过，保留 Global。
+        // feature-15 S9-C3：判据统一到类型表（原名字集已删，登记范围逐点一致）。
+        if (C.syms.gcRootTypes_.count(cn) == 0) continue;
+        out += C.indentStr() + "aura_rt::FrameSlot<decltype(" + C.stmts->crossThreadCapName(cn) + ")> " + cn
+             + "(_rf_" + std::to_string(C.fn.currentFrameId_) + ", " + C.stmts->crossThreadCapName(cn) + ");\n";
+    }
+    return out;
+}
+
+bool CgStmtEmitter::receiverSourceIsRooted(const FunctionGenContext& c) const {
+    // receiverThisSourceExpr 三分支：① 闭包/spawn 物化句柄 `.get()`（有根）；
+    // ② 方法入口句柄 `_this`（G1 裸针 + 外层帧槽）/`_this.get()`（有根）；
+    // ③ 裸 `this` —— 接口默认方法 / 视图 this 上下文：`this` 是成员函数隐式指针，
+    //    **没有任何句柄/帧槽持有它** ⇒ 窗口内无根 ⇒ 该上下文保留 Global。
+    return !C.syms.currentClosureThisHandle_.empty() || !c.methodThisHandle.empty();
+}
+
+std::string CgStmtEmitter::spawnThisCaptureItem(const FunctionGenContext& c) const {
+    if (C.stmts->g4Enabled() && C.stmts->receiverSourceIsRooted(c))
+        return "_sp_this_raw = " + C.exprs->receiverThisSourceExpr(c);
+    return "_sp_this = aura_rt::GcRootHandle<" + c.receiverCppType + "*>("
+         + C.exprs->receiverThisSourceExpr(c) + ", aura_rt::GcRootScope::Global)";
+}
+
+std::string CgStmtEmitter::spawnThisSlotDecl(const FunctionGenContext& c) const {
+    if (C.stmts->g4Enabled() && C.stmts->receiverSourceIsRooted(c))
+        return "aura_rt::FrameSlot<decltype(_sp_this_raw)> _sp_this_f(_rf_"
+             + std::to_string(C.fn.currentFrameId_) + ", _sp_this_raw);";
+    return "aura_rt::GcRootHandle<" + c.receiverCppType + "*> _sp_this_f(_sp_this.get(), "
+           "aura_rt::GcRootScope::Global);";
+}
+
+std::string CgStmtEmitter::spawnThisHandleName(const FunctionGenContext& c) const {
+    // 线程形态旧轨直接用 init-capture 的 `_sp_this` 句柄；G4 新轨捕获的是裸值
+    // `_sp_this_raw`（无 `.get()`）⇒ 必须物化出 `_sp_this_f` 帧槽供体内映射。
+    if (C.stmts->g4Enabled() && C.stmts->receiverSourceIsRooted(c)) return "_sp_this_f";
+    return "_sp_this";
+}
+
 } // namespace Aura

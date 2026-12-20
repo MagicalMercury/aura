@@ -321,4 +321,234 @@ bool CgStmtEmitter::isNoneCallExpr(const ASTNode& e) {
     return false;
 }
 
+// ============================================================
+// feature-14 P2（§3.5 隐式 future）——future 变量登记 / 别名链解析
+//
+// 语义：sync 块内 `let a = workerA(io)` 不立即等待——a 绑定 lazy task，
+// 真正的等待推迟到「a 被当值消费」的那一刻（消费点就地 co_await）。
+// 见 change.md §3.5 与 §8.3 约束 1（块外保持现状）。
+// ============================================================
+
+void CgStmtEmitter::registerFutureVar(const std::string& name, FunctionGenContext& c) {
+    if (name.empty()) return;
+    // 重新登记同一名字 → 抹掉旧的别名边（避免 t2 仍指向已换值的源头）
+    C.stmts->clearFutureVar(name, c);
+    c.futureVars.insert(name);
+}
+
+void CgStmtEmitter::clearFutureVar(const std::string& name, FunctionGenContext& c) {
+    if (name.empty()) return;
+    // `name = <新值>` 覆盖同名变量 → 该名字不再是 future（load-store 值语义，
+    // 与 map 的 key-only set 语义一致；GC-2 下析构已完成的帧无副作用）。
+    c.futureAliasOf.erase(name);
+    for (auto it = c.futureAliasOf.begin(); it != c.futureAliasOf.end(); ) {
+        if (it->second == name) it = c.futureAliasOf.erase(it);
+        else ++it;
+    }
+}
+
+// 批 F（bug-203）：消费点已 `co_await` 兑现过的 future，不得在块尾再驱动一次 ——
+//   失败的 task 被二次 `co_await` 会再 throw（`await_resume` 见 has_error_ 仍 true），
+//   导致同一次失败上报两次、第二次还绕过使用点的 try/catch。
+//   按**源头名**（resolveFutureVar 的结果）移除；所有层都删（future 可在外层声明、
+//   内层消费；别名链由调用方解好传入）。
+void CgStmtEmitter::unregisterFutureForDrive(const std::string& name) {
+    if (name.empty()) return;
+    for (auto& frame : C.fn.futureBlockStack_) {
+        auto& names = frame.names;
+        names.erase(std::remove(names.begin(), names.end(), name), names.end());
+    }
+}
+
+// ============================================================
+// feature-14 U5（change.md §3.5「U5 驱动语句生成」）
+//
+// 登记 / 块尾驱动生成。与 registerFutureVar 的关系见 CodeGen.h 的注释：
+//   ctx().futureVars         = 此刻活跃（消费点即 clear）
+//   C.fn.futureBlockStack_   = 本块声明过的全部（块尾驱动用）
+// ============================================================
+
+void CgStmtEmitter::registerFutureForDrive(const std::string& name) {
+    if (name.empty()) return;
+    if (C.fn.futureBlockStack_.empty()) return;   // 防御：块外登记不产生驱动
+    auto& names = C.fn.futureBlockStack_.back().names;
+    for (auto& n : names) if (n == name) return;   // 已登记（同名重声明）→ 幂等
+    names.push_back(name);
+}
+
+void CgStmtEmitter::genFutureDrive(std::ostream& cpp,
+                                   const FutureBlockFrame& frame) {
+    if (frame.names.empty()) return;
+
+
+    // (乙1) 异常语义（change.md §3.5「未消费 future 的异常语义」）：
+    //   驱动**全部** future 到完成（强保证，不因首个异常中断），
+    //   记录**首个** aura_rt::Error 值，其余仅 stderr 记录，末尾重抛。
+    //
+    // GC 根化：Error 内嵌 GcString*（runtime/types.h 的 kind/message），而协程帧
+    //   不在 GC 保守扫描范围（registerStackRoots 全仓仅 task.cpp 一处 = 仅 main 帧）
+    //   → 跨驱动语句存活期间必须显式根化，否则驱动下一个 future 时若触发 compact，
+    //     搬运走的 message（`_u5err<sfx>.message`）会悬垂，末尾 throw 出悬垂指针 → 用户 try-catch UAF。
+    //   形态对齐既有做法 src/CodeGen/StmtTry.cpp（现为 `_tk_hold` + 5 个 Ref 句柄）。
+    //   kind 理论安全（intern_string 注册为全局根），
+    //   但保持一致根化，防将来 kind 来源变化。
+    //
+    // ⚠️ 现在用 `Error _u5err<sfx>` 直存 + 5 个 Ref 句柄绑成员地址
+    //    （非 optional ⇒ 成员地址恒有效 ⇒ 可安全绑 Ref 句柄）。
+    // ⚠️ 无 sync 上下文（C.fn.u5ErrSuffix_ 为空：理论上仅 sync 块内会声明 future，
+    //    此处兜底为「裸驱动，不做异常包裹」，避免生成引用未声明变量的代码）。
+    std::string sfx = C.fn.u5ErrSuffix_;
+    if (!sfx.empty()) {
+        C.writeLine(cpp, "try { co_await " + frame.names[0] + "; } catch (const aura_rt::Error& _u5e" +
+                       sfx + ") {");
+        C.out.indentLevel_++;
+        C.writeLine(cpp, "if (!_u5has" + sfx + ") { _u5has" + sfx + " = true; _u5err" + sfx +
+                       " = _u5e" + sfx + "; }");
+        C.writeLine(cpp, R"(else { std::fprintf(stderr, "[aura_rt] additional sync error\n"); aura_rt::formatErrorStack(_u5e)" + sfx + "); }");
+        C.out.indentLevel_--;
+        C.writeLine(cpp, "}");
+    } else {
+        C.writeLine(cpp, "co_await " + frame.names[0] + ";");
+    }
+    for (size_t i = 1; i < frame.names.size(); ++i) {
+        if (!sfx.empty()) {
+            C.writeLine(cpp, "try { co_await " + frame.names[i] + "; } catch (const aura_rt::Error& _u5e" +
+                           sfx + ") {");
+            C.out.indentLevel_++;
+            C.writeLine(cpp, "if (!_u5has" + sfx + ") { _u5has" + sfx + " = true; _u5err" + sfx +
+                           " = _u5e" + sfx + "; }");
+            C.writeLine(cpp, R"(else { std::fprintf(stderr, "[aura_rt] additional sync error\n"); aura_rt::formatErrorStack(_u5e)" + sfx + "); }");
+            C.out.indentLevel_--;
+            C.writeLine(cpp, "}");
+        } else {
+            C.writeLine(cpp, "co_await " + frame.names[i] + ";");
+        }
+    }
+}
+
+std::string CgStmtEmitter::resolveFutureVar(const std::string& name, FunctionGenContext& c) const {
+    if (name.empty() || !c.futureVars.contains(name)) return {};
+    // 沿别名链走到源头；带步数上限防环（正常登记不会成环，防御性）
+    std::string cur = name;
+    for (int guard = 0; guard < 64; ++guard) {
+        auto it = c.futureAliasOf.find(cur);
+        if (it == c.futureAliasOf.end()) break;
+        if (!c.futureVars.contains(it->second)) break;   // 链尾已被注销
+        if (it->second == cur) break;
+        cur = it->second;
+    }
+    return cur;
+}
+
+// ============================================================
+// feature-18 P4a 批 2（A7）：函数/方法体入口帧注入
+// ============================================================
+
+void CgStmtEmitter::emitEntryFrame(std::ostream& out, const std::string& symKey,
+                                   uint32_t defLine, const ASTNode& node) {
+    // 🔴 **P4a 修正（2026-10-02，主 Agent 定位）：帧注入必须随 meta 收集门控。**
+    //    根因：`C.fn.frameSeqOf_` 只在 A 遍「`declarationsOnly && C.mod.metaCollector_`」时填充
+    //    （`CodeGen.cpp:737/767`）⇒ **`C.mod.metaCollector_ == nullptr` 时它恒为空**。
+    //    而本函数原先**无条件**查表并 `error(...)` ⇒ 在「不注入 collector」的编译路径上
+    //    （`test/framework/test_helpers.h:135` 的 `compileSource` 用默认 `CodeGenConfig{}`）
+    //    **每个函数都报错** ⇒ 实测 **416 个单测转红**（全量 `1419 / 1003 passed / 416 failed`）。
+    //    ⚠️ `aurac` CLI 恒注入 collector ⇒ **掩盖了该缺陷**（批 2/3 的端到端验证因此未发现）。
+    //    ✅ 语义：无元数据表 ⇒ 无 `kModuleBase`/`kSymbolTable` ⇒ **无帧编号可言** ⇒ 不注入
+    //       （与 P3 §4.4 的「门控」语义一致：本特性随元数据表启用）。
+    if (!C.mod.metaCollector_) return;
+
+    auto it = C.fn.frameSeqOf_.find(symKey);
+    if (it == C.fn.frameSeqOf_.end()) {
+        // 🔴 R5（简报 §2）：**禁止静默跳过**。静默 = 该函数无帧 ⇒ Error.stack traceback
+        //   断链，且「缺帧」不改变任何可观测行为 ⇒ **批 4 的单测无法发现**。
+        //   此处记诊断错误 ⇒ main.cpp 的 `diag.hasErrors()` 判负 ⇒ 编译以非 0 退出。
+        C.error(node, "feature-18 frame injection: C.fn.frameSeqOf_ has no seqInModule for symbol '"
+                    + symKey + "'（A 遍收集钩子未登记该符号）—— 帧注入失败，禁止静默继续");
+        return;
+    }
+    // ⚠️ 命名空间必须写全 `aura_rt::meta::symbolIndexAt`（**不是** `aura_rt::symbolIndexAt`）：
+    //    symbolIndexAt 定义在 aura_rt::meta（runtime/meta.h:19 开命名空间、:99 定义）⇒ 写错编不过。
+    // 变量名含定义行号 ⇒ 同一作用域唯一（P4a 每个函数/方法体恒 1 处注入；P4b 的 lambda 另有其行号）。
+    // 编号二元组 (moduleIdx, seqInModule) 为编译期常量，运行期由 symbolIndexAt 换算成全局 index
+    //   （= kModuleBase[moduleIdx] + seqInModule，runtime/meta.h:99-101）。
+    out << "  aura_rt::FrameGuard _lsg_" << defLine
+        << "(aura_rt::meta::symbolIndexAt(" << C.fn.throwSiteModuleIdx_ << "u, "
+        << it->second << "u), " << defLine << "u);\n";
+}
+
+// ============================================================
+// 🔵 feature-18 P4b-1 B5：协程上下文 lambda 的**匿名帧**注入
+//   change.md：裁定④（四处）/ 裁定⑧（两级帧区）/ §3.1.2 缺口 C / §8.2 B0b / §6.2 C6–C8
+// ============================================================
+void CgStmtEmitter::emitAnonFrame(std::ostream& out, const std::string& kindName,
+                                  uint32_t defLine, const ASTNode& node) {
+    // 🔴 **门控（R7 / change.md §0.2 判据②，P4a 的血泪）**：`NullMetadata` ⇒ **零注入**。
+    //   与 `emitEntryFrame`（:905）/ `StmtGen` 的 `setFrameLine` 门控**同源**：
+    //   无元数据表 ⇒ 无 `kFrameTable` / `kAnonFrameBase` ⇒ 编号无从谈起 ⇒ 不发守卫。
+    //   ⚠️ 门控必须**同时**覆盖「登记」与「发射」两件事 —— 只 gate 一侧会留下
+    //      「登记了匿名帧却没有对应 kFrameCount 增量」或反之的错位。
+    (void)node;
+    if (!C.mod.metaCollector_) return;
+
+    // 登记 + 取号（**同源**：同一个 `seq` 既进表、又进注入文本）
+    const uint32_t seq = C.mod.metaCollector_->collectAnonFrame(
+        MetaAnonFrameRec{ "<" + kindName + "@" + std::to_string(defLine) + ">",
+                          C.mod.sourceFile_, defLine });
+    ++C.fn.anonFrameSeq_;   // 仅作本模块计数自证（登记序号以 collector 返回值为准）
+
+    // 注入形态（§3.1.4 N12 的运行时表达式形态 —— 匿名帧走**另一个区**的换算函数）：
+    //     aura_rt::FrameGuard _lsga_<line>_<seq>(
+    //         aura_rt::meta::anonFrameIndexAt(<moduleIdx>u, <seq>u), <line>u);
+    // ⚠️ 命名空间必须写全 `aura_rt::meta::`（同 `symbolIndexAt`，见 :916 的教训）。
+    // ⚠️ RAII：构造 pushFrame、析构 popFrame（异常路径亦配平）—— 与函数帧守卫同一机制。
+    out << C.indentStr() << "aura_rt::FrameGuard _lsga_" << defLine << "_" << seq
+        << "(aura_rt::meta::anonFrameIndexAt(" << C.fn.throwSiteModuleIdx_ << "u, "
+        << seq << "u), " << defLine << "u);\n";
+}
+
+// ============================================================
+// feature-15 S6：帧级根表
+//
+// feature-15 S9-C7：旧轨开关（整程序关闭 + 逐组选择）已删除 ⇒ 帧根表是
+//   **唯一**路径，本函数无条件分配帧 id 并发声明（原 `C.mod.frameRoots_`/`rootGroups_` 门控已移除）。
+// ============================================================
+
+void CgStmtEmitter::emitRootFrame(std::ostream& out) {
+    // feature-24 批 9（S2）：实现抽到 CgGuards.h 的共享 helper（FrameIdGuard 持 CgContext&，
+    //   不再持 CodeGenerator&；两者共用同一实现）。
+    cgEmitRootFrame(C, out);
+}
+
+// ============================================================
+// feature-15 S7-B5（方案 E）：值持有型根的声明文本（帧槽薄句柄 / GcRootHandle）
+//
+// 7 个发射点（#28/#30/#33/#34/#38/#39/#41）的旧轨形态**统一**是
+//   `GcRootHandle<T> name(initExpr, GcRootScope::ThreadLocal)`   ← Value 模式
+// （值拷进句柄的 `val_`，GC compact 原位重写 `val_`，`name.get()` 读 `val_`）。
+// `FrameSlot<T> name(_rf_<id>, initExpr)` 在语义上与之**逐项对齐**：
+//   拷贝进 `value_` ↔ 拷贝进 `val_`；登记 `&value_` 到帧 ↔ 注册 `val_` 到线程局部链；
+//   `get()` 返回 `value_` ↔ `get()` 返回 `val_`。
+// ⇒ 产物侧唯一变化是**声明文本**：所有 `name.get()`、捕获槽类型串（`C.syms.gcRootTypes_`）、
+//   spawn 的 Global 句柄转换、`StmtLet.cpp:916` 的「是否已根」判定**全部不变**。
+//
+// ⚠️ 模板实参必须与旧轨**同串**：`#28/#30/#38` 传的是 `decltype(<raw裸名>)`（如
+//   `decltype(s_raw)`），切到 FrameSlot 后 `<raw裸名>` 仍是那个 `_raw` 变量（声明照旧
+//   保留）⇒ 类型完整、不引用不存在的名字。**不要**换成源码名。
+// ⚠️ `#41` 的 initExpr 是调用侧已有的 `const_cast<T&>(<raw>)` —— 与旧轨同款，
+//   FrameSlot 自身不处理 const（`T` 恒为非 const 指针类型）。
+// ============================================================
+std::string CgStmtEmitter::rootHandleDeclText(const std::string& cppType,
+                                              const std::string& name,
+                                              const std::string& initExpr) const {
+    // S9-C7: the FrameSlot branch is the only one left. The `C.fn.frameEmitted_` test is kept
+    // because a frame-less context (rare, e.g. codegen without a RootFrame skeleton) still
+    // must not reference an undeclared `_rf_N`.
+    if (C.fn.frameEmitted_) {
+        return "aura_rt::FrameSlot<" + cppType + "> " + name + "(_rf_"
+             + std::to_string(C.fn.currentFrameId_) + ", " + initExpr + ")";
+    }
+    return "aura_rt::GcRootHandle<" + cppType + "> " + name + "(" + initExpr
+         + ", aura_rt::GcRootScope::ThreadLocal)";
+}
+
 } // namespace Aura

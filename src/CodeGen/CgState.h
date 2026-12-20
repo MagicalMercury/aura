@@ -10,10 +10,11 @@
 //   CgFuncState    当前函数体 / 帧根 / 块级作用域 / 计数器
 //   CgNameState    C++ 名作用域栈（bug-184；唯一归属）
 //
-// ⚠️ 不进 state 的例外（Lead 裁定 D3）：
-//   · `CgModuleEnv env_` 与 `const meta::CrossModuleContext* xmod_` 仍为
-//     `CodeGenerator` 直接成员（子系统/依赖对象，批 10 再移）；
-//   · `static constexpr uint32_t kSlotsPerModule` 为类级常量（非实例状态），留 `CodeGenerator`；
+// ⚠️ 不进 state 的例外（Lead 裁定 D3；批 10-B 终态）：
+//   · `CgModuleEnv` 与 5 个子系统实例由 `CodeGenerator::Impl` 持有（CgImpl.h；不再作为
+//     `CodeGenerator` 直接成员）；`xmod_` 在 `CgModuleState`（`C.mod.xmod_`）；
+//   · `static constexpr uint32_t kSlotsPerModule` 为类级常量（非实例状态），留 `CodeGenerator`
+//     门面（`StmtControl.cpp` 引用）；
 //   · plan §6.3 列出的 `fnCtx`/`view`/`self` 在当前代码不存在（`FunctionGenContext` 是
 //     各入口的局部量「终态 A」；ModuleView 在 CgModuleEnv/CodeGen 局部构造），不新增。
 // ============================================================

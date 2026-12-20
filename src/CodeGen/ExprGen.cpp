@@ -50,15 +50,6 @@ std::string formatDoubleShortest(double val) {
 } // namespace
 
 // ============================================================
-// escapeStringLiteral — 转义字符串字面量内容，使其可安全嵌入生成的 C++ 源码
-// 不转义则源串中的 "、\、\n、\t、\r 会破坏生成的 C++ 字符串字面量或被解释为控制字符
-// feature-18 P2：提升为成员（供 StmtControl 使用）
-// ============================================================
-std::string CodeGenerator::escapeStringLiteral(const std::string& s) {
-    return meta::AuraNames::escapeStringLiteral(s);
-}
-
-// ============================================================
 // isHeapSemType — 成员方法实现（原 file-static，提升为成员供 StmtGen 使用）
 // ============================================================
 bool CgExprEmitter::isHeapSemType(const SemType* type,
@@ -1446,6 +1437,26 @@ void CgExprEmitter::collectContainerTypes_() {
         }
         C.mod.metaCollector_->collectContainerType(std::move(rec));
     }
+}
+
+// ============================================================
+// feature-15 S7-B0：IIFE 清理守卫
+//   IIFE 的 lambda 体是独立 C++ 作用域，但生成时**完全不经 `genBlock`**（各生成点是手拼
+//   `"[&]() -> X* {"`），因此没有块级 `RootFrame::Scope`。若在里面 `_rf_.add(...)`，槽在 IIFE
+//   返回后仍留在外层帧 ⇒ 表达式位于循环中时每次求值累积一个槽 + 保住一个死对象。
+//   · 注入条件与 genBlock 守卫同款：本帧已发 `_rf_<id>`（C.fn.frameEmitted_）；
+//     否则返回空串 ⇒ 无帧上下文时不生成裸 `_rf_` 引用。
+//   · 帧归属：挂 `C.fn.currentFrameId_`。IIFE 在闭包/spawn 体内时该值已由 FrameIdGuard 切到
+//     它自己的帧；在外层函数体内时就是外层帧 —— 两种情形都正确。
+//   · 语义等价性：IIFE 返回时 Scope 析构清槽 ⇒ `return _raw;` 返回的指针「返回后无根」。
+//     旧路径（`GcRootHandle` 在 IIFE 体内析构）同样如此 ⇒ 不是本批引入的新风险。
+// ============================================================
+std::string CgExprEmitter::iifeScopeGuardStmt(const std::string& indent) {
+    // S9-C7: unconditional (the old G2 gate is gone; C.fn.frameEmitted_ still decides).
+    if (!C.fn.frameEmitted_) return "";
+    return indent + "aura_rt::RootFrame::Scope _rfScope_iife_"
+         + std::to_string(C.fn.nextBlockId_++) + "(_rf_"
+         + std::to_string(C.fn.currentFrameId_) + ");\n";
 }
 
 } // namespace Aura

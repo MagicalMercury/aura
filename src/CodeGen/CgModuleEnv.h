@@ -7,9 +7,9 @@
 //   · 批 4 的旧表 1–19 派生点；**批 6（D2/D3）已删除全部旧表**：`initFromSummary` 只绑定
 //     视角与生成期 `declaredFunNames_`，其余查询按需从 `ModuleSummary`/`ModuleView` 派生
 //     （见文件后半：9 个旧辅助迁入的新名查询 + 6 张旧表的精确等价派生查询）；
-//   · 批 4 尚无 `CgContext`（批 9 才拆类）：构造方式与 plan 的 `CgModuleEnv(CgContext&)`
-//     不同 —— 由 `CodeGenerator::generate` 传入 `CodeGenerator&`（friend 读生成期状态），
-//     批 9 拆类时收敛；`view_` 由 `initFromSummary` 设置（可重复初始化）。
+//   · 批 10-A 起 `initFromSummary(view, CgContext& c)` 传 `CgContext&`（原 `CodeGenerator&`）；
+//     批 10-B 起 `CgModuleEnv` 实例由 `CodeGenerator::Impl` 持有（CgImpl.h）；
+//     `view_` 由 `initFromSummary` 设置（可重复初始化）。
 // ============================================================
 #include "../Metadata/ModuleView.h"
 #include "../Metadata/ModuleSummary.h"

@@ -4,8 +4,8 @@
 //               批 10-A（P5-2）：加 6 个子系统指针 + 输出/诊断辅助声明
 //
 // `CgContext` 持有诊断引擎引用 + 六组状态（CgState.h）+ 子系统指针（批 10-A）。
-// `CodeGenerator` 以 `CgContext C;` 为成员（`C(diag)` 初始化），所有成员方法经
-// `C.<group>.field_` / `C.diag` 访问状态，跨子系统调用经 `C.<ptr>->`。
+// `CodeGenerator::Impl` 以 `CgContext C;` 为成员（`C(diag)` 初始化；CgImpl.h），所有子系统
+// 方法经 `C.<group>.field_` / `C.diag` 访问状态，跨子系统调用经 `C.<ptr>->`。
 // ============================================================
 #include "CgState.h"
 
@@ -35,7 +35,7 @@ struct CgContext {
     CgFuncState fn;
     CgNameState names;
 
-    // feature-24 批 10-A（P5-2）：子系统指针（CodeGenerator ctor 接线；默认 nullptr）
+    // feature-24 批 10-A（P5-2）：子系统指针（`CodeGenerator::Impl` 构造体接线；默认 nullptr）
     CgModuleEnv*   env = nullptr;
     CgTypeSystem*  typeSys = nullptr;
     CgNameScopes*  nameScopes = nullptr;
