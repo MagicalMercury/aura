@@ -63,4 +63,11 @@ tags:
 - 探针目录：`scripts/_tmp/b11_postg/`（现有）、待补 `bug220/`
 
 ---
-**当前状态**：`2026-12-20` 登记（pending_fix；bug-215 ① 修复时登记的残留边界；Lead 记录，待排修/待裁）
+**当前状态**：`2026-12-20` 登记（pending_fix；Lead 已复现并补充调研，已派 `f24-b7-impl` 与 bug-219 一起修）
+
+## 6. 2026-12-20 Lead 复现与调研补充（HEAD `a1e10d4`；探针 `scripts/_tmp/lead_b219_220/b220/`）
+
+- 实测 **`main_both.aura`**（`a.Shape`+`b.Shape` 均由本地 `Box` impl；`f1 @ where a.Shape`、`f2 @ where b.Shape`）：build=1，`redefinition of 'struct aura_mod_main_both::ShapeAdapterRef<aura_mod_main_both::Box*>'`（主模板 1 次 `:41`，特化 2 次 `:42`/`:69`）。
+- 实测 **`main_one.aura`**（只有 `f1 @ where a.Shape`，但 `Box` 也 impl `b.Shape`）：**同样 build=1** —— 两接口都通过裸名 gate 被发射同名特化。⇒ 触发条件比本文 §1 更宽：**只要一个 `where` 引用 + 同一 record 还有另一同名接口 impl** 就复现，不要求两个 where 调用点。
+- 根因确认：`adapterRefNeededIfaces_`/`adapterRefIfaceEmitted_` 裸名键（`CgState.h:200-211`）；`collectAdapterRefNeeded`（`DeclGen.cpp:702-715`）写 `adapterRefIfaceBare(b.name)`；`emitIfaceAdapterRefTrait`（`DeclGen.cpp:600-637`）gate/主模板/特化/trait 名全按裸名；`ExprMethodCall.cpp:1200-1245` 的 `adapterRefIfaceEmitted_.contains(bare)` 与 `ifaceMethodHasAdapterImpl(bare, e.method)` 按裸名（绕过 bug-215① 的模块段匹配；`b.Shape.kind()` 会因首 import `a.Shape` 无 `kind` 而 miss）。
+- 修法见 `scripts/f24_b219_b220_investigation.md` / 修复简报 `scripts/f24_b219_b220_fix_brief.md`。

@@ -73,4 +73,13 @@ error: cannot convert 'Pair::to_string' from type 'aura_rt::GcString* (Pair::)()
 - 相关 bug 笔记：`issues/bugs/bug-216-cross-module-impl-method-value-link-error.md` §5 第 4 条、bug-130、bug-176
 
 ---
-**当前状态**：`2026-12-20` 登记（pending_fix；feature-24 批 11 后续 bug-216 复验时发现并独立登记；Lead 已复核）
+**当前状态**：`2026-12-20` 登记（pending_fix；Lead 已补充链路调研，已派 `f24-b7-impl` 与 bug-220 一起修）
+
+## 6. 2026-12-20 链路调研补充（Lead 实测，HEAD `a1e10d4`；探针 `scripts/_tmp/lead_b219_220/b219/`）
+
+同一根因的更多失败形态（当前均 build=1）：
+- `let c: Callable = lib.inc`（别名模块函数）→ `lib->inc`；`= math.sqrt`（内置成员）→ `math->sqrt`；`= lib.Pair`（别名构造器值）→ `lib->Pair`。
+- `fun make(p: Pair) -> Callable { return p.to_string }` / `return lib.inc` → 裸成员/`lib->inc`（`return inc` 正常）。
+- `take(lib.inc)`（Callable 实参）→ `lib->inc`（`take(p.to_string)` 正常）；`c = lib.inc` → `lib->inc`（`c = p.to_string` 正常）。
+- `[p.to_string]` / `[lib.inc]`（`[Callable]` 列表元素）→ 裸成员/`lib->inc`。
+根因补充：`src/Sema/CanonicalPropagation.cpp:318-334` 目标 `CallableSemType` 时把 `MemberAccessExpr.inferredType` 覆盖成 `CallableSemType`（只豁免 Identifier/FunExpr，注释自称 MemberAccess 同族应保留）；`genErasedInitValue`（`ExprClosureArgs.cpp:912-1060`）的 `CallableSemType` 分支/`FuncSemType` 分支未覆盖别名命名空间成员/构造器/内置模块成员，fallback 到 `genExpr`；返回位（`StmtControl.cpp:252-258`）/实参位（`ExprCall.cpp:790-796`）门控在折叠后跳过包装。汇总见 `scripts/f24_b219_b220_investigation.md`。
