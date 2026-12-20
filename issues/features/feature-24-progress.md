@@ -172,7 +172,7 @@
    - bug-216：✅ 主现象已修（feature-24 批 5 `0ab5763`；别名/非别名均 `mv=Pair(4)`）→ 笔记 `fixed` + §8 修复记录；残余 `let c: Callable = p.to_string` 仍坏（本地同形也失败）→ 新登记 **bug-219**（pending_fix）。
    - bug-217 / bug-218：按主人裁定不测（与 f24 跨文件信息传递无关）。
    - 收尾：`scripts/_tmp/b11_base` worktree 已删除；`src/AST/AstWalk.h` 悬空 `CoroDecide.cpp` 注释已改；READMEs/17-compile-time.md `ModuleExports::*` 引用已改 `ModuleSummary::*`；ARCHITECTURE.md `CoroDecide.cpp` 引用已改 `CoroAnalysis.cpp`/`ExprClosure.cpp`；注释变更后重编 `build`/`test/build` 并复跑 `aura_tests` **2317/2317/0**。
-4. GitHub feature-24 issue #78 已同步关闭 + progress 评论（2026-12-20，见 §4）。bug-215 ① 已修（`2a03482`）；剩余 pending：bug-219、bug-220（trait 名边界）、bug-217/218（只读排查已记录，待裁定是否排修）。
+4. GitHub feature-24 issue #78 已同步关闭 + progress 评论（2026-12-20，见 §4）。bug-215 ① 已修（`2a03482`）；**bug-217/218 修复已派 `f24-b6-scout`**（主人 2026-12-20 指示；简报 `scripts/f24_b217_b218_fix_brief.md`，先 217 后 218）；剩余 pending：bug-219、bug-220（trait 名边界）。
 5. 可选：GitHub feature-24 issue #78 的进度评论补到批 11（由主人决定）。
 
 ## 6. 关键文件索引（行号 2026-12-16/17）
