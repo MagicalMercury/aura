@@ -1,7 +1,6 @@
 #include <algorithm>
 
 #include "CgExprEmitter.h"
-#include "CodeGen.h"
 #include "CgTypeSystem.h"
 #include "CgNameScopes.h"
 #include "CgDeclEmitter.h"

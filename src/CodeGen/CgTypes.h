@@ -342,8 +342,9 @@ struct FutureBlockFrame {
 // ============================================================
 // GenerateOptions — feature-24 批 4（plan §5.4 / change.md §批 4）
 //
-// `selfPath` 是批 4 过渡字段：CodeGen 构造 ModuleView 时用的 self 路径（默认回落
-//   sourcePath；测试里 sourcePath 为空而 xmod 键非空时显式给，保持旧 sourceFile_ 语义）。
+// `selfPath` 是保留字段：CodeGen 构造 ModuleView 时用的 self 路径（空则回落 sourcePath）；
+//   测试驱动（test/framework/module_graph.h 的 generateSingleFileInXmod 等）把 self 键与
+//   sourcePath 分开传，故保留。
 // ============================================================
 struct GenerateOptions {
     std::string moduleName = "main";
@@ -353,7 +354,7 @@ struct GenerateOptions {
     std::string sourcePath;               // 旧 generate 的 sourcePath（Error.file 真实来源）
     MetadataSink metaCollector = NullMetadata;
     const meta::CrossModuleContext* xmod = nullptr;   // 元数据上下文（必填）
-    // ---- 批 4 过渡辅助：xmod self 键（空 ⇒ 回落 sourcePath；保留到批 6）----
+    // ---- 保留字段：xmod self 键（空 ⇒ 回落 sourcePath；测试驱动显式传）----
     std::string selfPath;
 };
 
