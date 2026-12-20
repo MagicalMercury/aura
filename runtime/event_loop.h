@@ -27,7 +27,9 @@ public:
 
 private:
     void processReady();   // 批量恢复就绪协程
-    void processIocp();    // 轮询 IOCP 完成包
+    // bug-218：轮询 IOCP 完成包。timeoutMs=1：ready 为空时阻塞等 1ms（既有行为）；
+    //   timeoutMs=0：ready 非空时零超时 poll（消耗在途 I/O 完成包，不饿死 spawn 协程）。
+    void processIocp(unsigned timeoutMs);
 
     std::queue<std::coroutine_handle<>> ready_;
     std::mutex ready_m_;

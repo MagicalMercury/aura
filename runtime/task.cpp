@@ -88,11 +88,24 @@ void EventLoop::run(task<void>& mainTask) {
         // 2.5 阶段 2.2：响应 GC STW（协程全挂起时主线程在 IOCP 轮询不响应——停靠缺口）
         gc.safepoint();
 
+        // 3. I/O 轮询
+#ifdef _WIN32
+        // bug-218：Win32 下**每轮**都消费 IOCP 完成包——
+        //   · ready_ 为空：保留 1ms 阻塞等待（既有行为，避免忙等）；
+        //   · ready_ 非空：零超时 poll（`sync { spawn ... }` 的 wait_all 每轮 `yield_now`
+        //     把主协程排回 ready_，旧逻辑 `if (ready_.empty())` 下 processIocp 永不执行
+        //     ⇒ spawn 任务的异步 IO 完成包不被消费 ⇒ 30s deadlock）。
+        {
+            bool hasReady = false;
+            {
+                std::lock_guard<std::mutex> lk(ready_m_);
+                hasReady = !ready_.empty();
+            }
+            processIocp(hasReady ? 0u : 1u);
+        }
+#else
         // 3. 无就绪协程 + 有待处理 I/O → 轮询 IOCP
         if (ready_.empty()) {
-#ifdef _WIN32
-            processIocp();
-#else
             // ============================================================
             // 批 18：非 IOCP 平台（Linux/macOS）的事件循环等待
             //
@@ -118,8 +131,8 @@ void EventLoop::run(task<void>& mainTask) {
                 std::lock_guard<std::mutex> g(ready_m_);
                 return !ready_.empty() || !running_ || pending_count_.load() == 0;
             });
-#endif
         }
+#endif
     }
 
     running_ = false;
@@ -174,10 +187,11 @@ void EventLoop::processReady() {
 }
 
 #ifdef _WIN32
-void EventLoop::processIocp() {
+void EventLoop::processIocp(unsigned timeoutMs) {
     // P2：10ms→1ms——GC 发起 Finalize 后主线程最坏阻塞从 10ms 降到 1ms；
     //     broadcastInterrupt 的伪完成包（kGcWakeupKey）可进一步强制立即返回
-    auto result = IoCompletionPort::instance().getCompletion(1);
+    // bug-218：timeoutMs=0 时 GetQueuedCompletionStatus 立即返回（ready_ 非空轮的零超时 poll）。
+    auto result = IoCompletionPort::instance().getCompletion(static_cast<DWORD>(timeoutMs));
     if (result.valid) {
         // P2：GC 唤醒伪完成包——不回调、不减 pending，直接返回；
         //     外层循环的 gc.safepoint() 立即执行 → Finalize 分支停靠

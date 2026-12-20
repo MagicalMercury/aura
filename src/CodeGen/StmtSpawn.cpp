@@ -136,6 +136,10 @@ void CgStmtEmitter::genSpawnStmt(std::ostream& cpp, const SpawnStmt& stmt,
     //   捕获列表不含 `_rf_`）⇒ 必须有自己的帧，否则体内引用外层 `_rf_N` 会
     //   `'_rf_N' is not captured`（S6-B1 漏项，S7-B0 扫描补）。
     //   无帧上下文时 emitRootFrame 不分配 id ⇒ 不生成裸 `_rf_` 引用。
+    // bug-217 ①：显式实参生成在 lambda **外**（sync 域帧）——先保存外层帧上下文，
+    //   lambda 体 + closing 完成后、生成实参前恢复（FrameIdGuard 的栈不动，析构仍恢复同一外层值）。
+    const uint32_t savedOuterFrameIdForArgs = C.fn.currentFrameId_;
+    const bool savedOuterFrameEmittedForArgs = C.fn.frameEmitted_;
     FrameIdGuard _fg(C, out);
     // bug-206（批 G）：协程帧内首段就地根化显式形参（先于任何挂起点；见上方注释）。
     for (const auto& r : spawnParamRoots) {
@@ -180,6 +184,16 @@ void CgStmtEmitter::genSpawnStmt(std::ostream& cpp, const SpawnStmt& stmt,
         if (C.typeSys->isFunctionTypedParam(spS))
             C.syms.callableObjVars_.insert(meta::AuraNames::safeName(spS.name));
     }
+    // bug-217 ②：接口视图形参在 lambda 体内是**值结构体**（裸 `Shape` / `lib::Shape`）——
+    //   登记 valueTypeVarNames_（ExprMethodCall 的 `.`/`->` 判据；键用 Aura 原名，与
+    //   `id->name` 同形，与 DeclFun::registerRawParamTracking 同源）。不登记 viewRootVarNames_
+    //   （那会生成 `sh.get()`；视图 self 根化由 bug-206 的 `_rf.add(&sh.self)` 负责）。
+    auto savedSpawnValueTypeVarsS = C.types.valueTypeVarNames_;
+    for (auto& spV : stmt.params) {
+        if (!spV.type) continue;
+        if (C.typeSys->isIfaceViewTypeName(C.typeSys->mapParamType(*spV.type)))
+            C.types.valueTypeVarNames_.insert(spV.name);
+    }
     // 屏蔽参数名：闭包参数可能与外层同名 GC 根变量冲突（类型表无
     // 作用域清理），否则参数被误判生成 .get()；块结束（实参生成前）guard 析构恢复外层状态
     {
@@ -200,6 +214,7 @@ void CgStmtEmitter::genSpawnStmt(std::ostream& cpp, const SpawnStmt& stmt,
             if (s) genStmt(out, *s, true, c);
     }
     C.syms.callableObjVars_ = savedSpawnCallableVarsS;   // bug-75: 恢复外层集合
+    C.types.valueTypeVarNames_ = savedSpawnValueTypeVarsS;   // bug-217 ②: 恢复外层集合
     C.fn.ioInScope_ = savedIoInScope;
 
     c.insideSyncBlock = savedInsideSyncBlockSpawnBlock;   // 🔴 bug-98（A″）：恢复外层 sync 块语义
@@ -207,6 +222,10 @@ void CgStmtEmitter::genSpawnStmt(std::ostream& cpp, const SpawnStmt& stmt,
     c.methodThisHandle = savedMethodHandle;
     out << C.indentStr() << "    co_return;\n";
     out << C.indentStr() << "}(";
+    // bug-217 ①：以下生成显式实参（genExpr / genGcRootedArgs / record→view IIFE）落在 lambda 外，
+    //   帧号必须是外层帧（否则 IIFE 引用未声明的 spawn lambda 帧 `_rf_N`）。
+    C.fn.currentFrameId_ = savedOuterFrameIdForArgs;
+    C.fn.frameEmitted_ = savedOuterFrameEmittedForArgs;
 
     // 实参：同名自动绑定 or 显式传入
     if (!stmt.args.empty()) {
@@ -243,8 +262,32 @@ void CgStmtEmitter::genSpawnStmt(std::ostream& cpp, const SpawnStmt& stmt,
         // 调用；实参 inferredType 由 bug-21 Sema 校验（inferExpr）提供。
         std::vector<std::pair<std::string, const SemType*>> gcArgs;
         gcArgs.reserve(stmt.args.size());
-        for (const auto & arg : stmt.args)
-            gcArgs.emplace_back(C.exprs->genExpr(*arg, true, c), arg->inferredType);
+        // bug-217 ③：显式实参 record → 接口视图转换（与普通调用点 / let 同源
+        //   genRecordToViewIIFE）。仅当形参是接口视图且实参 inferred 为 record 时转换；
+        //   视图值实参（InterfaceSemType）透传不二次包装。转换后的实参用 InterfaceSemType
+        //   标记（makeIfaceViewMarker）交给 genGcRootedArgs，避免把视图值当堆指针包 GcRootHandle。
+        std::vector<std::unique_ptr<SemType>> viewArgMarkers;
+        viewArgMarkers.reserve(stmt.args.size());
+        for (size_t i = 0; i < stmt.args.size(); ++i) {
+            const auto& arg = stmt.args[i];
+            std::string argCode = C.exprs->genExpr(*arg, true, c);
+            const SemType* argType = arg->inferredType;
+            if (i < stmt.params.size() && stmt.params[i].type
+                && !(!c.receiverName.empty() && stmt.params[i].name == c.receiverName)) {
+                const std::string paramCpp = C.typeSys->mapParamType(*stmt.params[i].type);
+                if (C.typeSys->isIfaceViewTypeName(paramCpp)) {
+                    if (const auto* rt = dynamic_cast<const RecordSemType*>(arg->inferredType)) {
+                        if (!rt->canonicalName.empty()) {
+                            argCode = C.typeSys->genRecordToViewIIFE(
+                                argCode, rt->canonicalName, paramCpp);
+                            viewArgMarkers.push_back(C.exprs->makeIfaceViewMarker(paramCpp));
+                            argType = viewArgMarkers.back().get();
+                        }
+                    }
+                }
+            }
+            gcArgs.emplace_back(std::move(argCode), argType);
+        }
         std::string callText = C.exprs->genGcRootedArgs(gcArgs, out.str(), true, c);
         C.flushHoistPrefix(cpp);   // #31：实参协程 outer 前缀先落盘
         cpp << callText << ";\n";

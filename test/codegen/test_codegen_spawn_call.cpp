@@ -322,3 +322,108 @@ TEST(CodeGenSpawnCall, BlockFormStillRunsCollectorOff) {
     EXPECT_EQ(rrc, 0);
     EXPECT_TRUE(out.find("block ran") != std::string::npos);
 }
+
+// ============================================================
+// bug-217 ①：显式实参根化 IIFE 必须用**外层帧**（不是 spawn lambda 的帧号）
+//   `spawn (x: Sq) { ... }(sq)`：sq 是堆类型实参 ⇒ genGcRootedArgs 生成 IIFE；修复前
+//   IIFE 在 lambda 外却引用 lambda 帧 `_rf_N` ⇒ `'_rf_N' was not declared`。
+// ============================================================
+TEST(CodeGenSpawnCall, ExplicitHeapArgIifeUsesOuterFrameRuns) {
+    const char* src =
+        "type Sq = { s: int }\n"
+        "fun main(io: Io) {\n"
+        "    let sq: Sq = { s = 3 }\n"
+        "    sync {\n"
+        "        spawn (x: Sq) {\n"
+        "            gc_force()\n"
+        "            io.println(\"x=\" + str(x.s))\n"
+        "        }(sq)\n"
+        "    }\n"
+        "    io.println(\"done\")\n"
+        "}\n";
+    Aura::DiagnosticEngine diag;
+    Aura::CompileUnit unit = compileSource(src, diag, "main");
+    ASSERT_FALSE(diag.hasErrors());
+    ASSERT_TRUE(!unit.impl.empty());
+    // 实参 IIFE 带 `_rfScope_iife_`（外层帧）——真编译/运行验证帧号已声明（修复前 g++ 报错）
+    EXPECT_TRUE(unit.impl.find("_rfScope_iife_") != std::string::npos);
+    const std::string dir = makeTmpDir("b217_heaparg");
+    TempDirGuard guard(dir);
+    int brc = -1, rrc = -1;
+    const std::string out = buildAndRun(unit, dir, "main", brc, rrc);
+    EXPECT_EQ(brc, 0);
+    EXPECT_EQ(rrc, 0);
+    EXPECT_TRUE(out.find("x=3") != std::string::npos);
+    EXPECT_TRUE(out.find("done") != std::string::npos);
+}
+
+// ============================================================
+// bug-217 ②：spawn 接口视图形参在 lambda 体内是值结构体 ⇒ 方法调用用 `.`（不是 `->`）
+//   隔离形态：先 `let v: Shape = sq` 再作显式实参（不经 record→view 转换）。
+// ============================================================
+TEST(CodeGenSpawnCall, ExplicitViewParamUsesDotRuns) {
+    const char* src =
+        "interface Shape { area() -> int }\n"
+        "type Sq = { s: int }\n"
+        "fun (self Sq impl Shape) area() -> int { return self.s * self.s }\n"
+        "fun main(io: Io) {\n"
+        "    let sq: Sq = { s = 3 }\n"
+        "    let v: Shape = sq\n"
+        "    sync {\n"
+        "        spawn (sh: Shape) {\n"
+        "            io.println(\"area=\" + str(sh.area()))\n"
+        "        }(v)\n"
+        "    }\n"
+        "    io.println(\"done\")\n"
+        "}\n";
+    Aura::DiagnosticEngine diag;
+    Aura::CompileUnit unit = compileSource(src, diag, "main");
+    ASSERT_FALSE(diag.hasErrors());
+    ASSERT_TRUE(!unit.impl.empty());
+    EXPECT_TRUE(unit.impl.find("sh.area()") != std::string::npos);
+    EXPECT_TRUE(unit.impl.find("sh->area()") == std::string::npos);
+    const std::string dir = makeTmpDir("b217_viewparam");
+    TempDirGuard guard(dir);
+    int brc = -1, rrc = -1;
+    const std::string out = buildAndRun(unit, dir, "main", brc, rrc);
+    EXPECT_EQ(brc, 0);
+    EXPECT_EQ(rrc, 0);
+    EXPECT_TRUE(out.find("area=9") != std::string::npos);
+    EXPECT_TRUE(out.find("done") != std::string::npos);
+}
+
+// ============================================================
+// bug-217 ③（组合）：显式实参 record → 接口视图转换（genRecordToViewIIFE）
+//   `spawn (sh: Shape) { ... }(sq)`：sq 是 record，须先用 SqShape 适配器物化成 Shape 视图。
+// ============================================================
+TEST(CodeGenSpawnCall, ExplicitRecordToViewArgRuns) {
+    const char* src =
+        "interface Shape { area() -> int }\n"
+        "type Sq = { s: int }\n"
+        "fun (self Sq impl Shape) area() -> int { return self.s * self.s }\n"
+        "fun main(io: Io) {\n"
+        "    let sq: Sq = { s = 3 }\n"
+        "    sync {\n"
+        "        spawn (sh: Shape) {\n"
+        "            gc_force()\n"
+        "            io.println(\"area=\" + str(sh.area()))\n"
+        "        }(sq)\n"
+        "    }\n"
+        "    io.println(\"done\")\n"
+        "}\n";
+    Aura::DiagnosticEngine diag;
+    Aura::CompileUnit unit = compileSource(src, diag, "main");
+    ASSERT_FALSE(diag.hasErrors());
+    ASSERT_TRUE(!unit.impl.empty());
+    EXPECT_TRUE(unit.impl.find("sh.area()") != std::string::npos);
+    EXPECT_TRUE(unit.impl.find("sh->area()") == std::string::npos);
+    EXPECT_TRUE(unit.impl.find("SqShape::view(") != std::string::npos);
+    const std::string dir = makeTmpDir("b217_recordview");
+    TempDirGuard guard(dir);
+    int brc = -1, rrc = -1;
+    const std::string out = buildAndRun(unit, dir, "main", brc, rrc);
+    EXPECT_EQ(brc, 0);
+    EXPECT_EQ(rrc, 0);
+    EXPECT_TRUE(out.find("area=9") != std::string::npos);
+    EXPECT_TRUE(out.find("done") != std::string::npos);
+}
