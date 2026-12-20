@@ -20,7 +20,7 @@
 | 8 | `#mod` 限定名 + C2 + D1 收尾 | ✅ | `a4542af` | `aura_tests` 2305/2305/0（+9：`test_mod_qualifier.cpp`）；used 6/6；test.aura md5 未变；example 全量 23 产物 A/B 与批 7 逐字节一致（23/23）；CLI `#lib.double(21)`/`#lib.T{...}`/`#reflect.type(#lib.T)`/`#const D = #lib.double(21)`/r2case2 均通过；既有断言改动 0 条（仅 11 文件 driver 补谓词后置调用） |
 | 9 | CodeGen 拆分 S1–S2 | ✅ | `50fc2e4` | `aura_tests` 2305/2305/0（未增用例）；used 6/6；test.aura md5 未变；example 全量 23 产物 A/B 与批 8 逐字节一致（**23/23，零漂移**）；三套构建 no work；纯结构（CgTypes/CgGuards/CgState/CgContext + 字段迁入 `C.`） |
 | 10-A | CodeGen 拆分 S3 前半：5 子系统类化 | ✅ | `ec778b1` | `aura_tests` 2305/2305/0；used 6/6；test.aura md5 未变；example 全量 23 产物 A/B 与批 9 逐字节一致（23/23 零漂移）；三套构建 no work；纯结构（CgTypeSystem 41/CgNameScopes 5/CgDeclEmitter 36/CgStmtEmitter 48/CgExprEmitter 83 定义；CgContext 子系统指针 + 输出辅助；无 Impl） |
-| 10-B | CodeGen 拆分 S3 后半：Impl 门面 + 清理 | ⏳ | — | — |
+| 10-B | CodeGen 拆分 S3 后半：Impl 门面 + 清理 | ✅ | `772561e` | `aura_tests` 2305/2305/0；used 6/6；test.aura md5 未变；example 全量 23 产物 A/B 与批 10-A 逐字节一致（23/23 零漂移）；三套构建 no work；CodeGen.h 86 行薄门面 + `unique_ptr<Impl>` + `CgImpl`/`CgPipeline`；`CodeGen.cpp` 已删 |
 | 11 | S4 + 最终验收 | ⏳ | — | — |
 
 > 注：表中 md5 列为旧基线历史记录；2026-12-18 起旧 md5 基线已由主人删除，按当时 HEAD 状态为基线（批 4 `82316c8`；批 5 后为 `0ab5763`，见 §2）。
@@ -30,7 +30,7 @@
 - 构建：`cmake --build build`、`cmake --build test/build`。
   - 测试驱动的 `buildAndRun` 已于 `79ebe06` 统一链接 `build/runtime/libaura_rt.a`（与 main.cpp 一致）；改 `runtime/` 后只需 `cmake --build build`（root 会重建 runtime）。批 0 的 14 假红根因（旧 `runtime/build/libaura_rt.a`）不再复现。
 - 运行：`PATH` 前置 `/c/msys64/ucrt64/bin`，`TEMP=TMP=D:/you/Aura/scripts/_tmp`，`./test/build/aura_tests.exe`。
-- **md5 基线（2026-12-18 主人裁定更新）**：旧的 md5 产物基线已由主人删除（体积过大；历史 `pass=4 fail=18` 不再作为验收闸门）。**以当前 HEAD 状态为新基线**：现 HEAD `ec778b1`（批 10-A；批 9 基线 `50fc2e4`、批 8 基线 `a4542af`、批 7 基线 `36d452a`）；`aura_tests` 2305/2305/0；`used 1..6` 6/6；`example/test.aura` md5 保持 `5f1760a5a360f4139d176434775abddd`。后续批验收 = 既有全量单测不红 + used 6/6 + 新增探针/断言；需要行为 A/B 时用 `git worktree` 在对应基线 HEAD（批 4 为 `82316c8`、批 5 为 `0ab5763`、批 6 为 `c5171d4`、批 7 为 `36d452a`、批 8 为 `a4542af`）临时重建旧编译器，不落大体积产物基线。
+- **md5 基线（2026-12-18 主人裁定更新）**：旧的 md5 产物基线已由主人删除（体积过大；历史 `pass=4 fail=18` 不再作为验收闸门）。**以当前 HEAD 状态为新基线**：现 HEAD `772561e`（批 10-B；批 10-A 基线 `ec778b1`、批 9 基线 `50fc2e4`、批 8 基线 `a4542af`、批 7 基线 `36d452a`）；`aura_tests` 2305/2305/0；`used 1..6` 6/6；`example/test.aura` md5 保持 `5f1760a5a360f4139d176434775abddd`。后续批验收 = 既有全量单测不红 + used 6/6 + 新增探针/断言；需要行为 A/B 时用 `git worktree` 在对应基线 HEAD（批 4 为 `82316c8`、批 5 为 `0ab5763`、批 6 为 `c5171d4`、批 7 为 `36d452a`、批 8 为 `a4542af`）临时重建旧编译器，不落大体积产物基线。
 - `example/test.aura` md5 `5f1760a5a360f4139d176434775abddd`（禁止改变）。
 - used 1..6：`powershell -ExecutionPolicy Bypass -File scripts/f15_used_regression.ps1` → 6/6（批 4 实测 OK）。
 - 基线记录：`scripts/feature24_baseline.md`（含 2026-12-18 新基线段）；批测试输出：`scripts/_tmp/feature24_batch{0,1,2,3,35,36,4}_tests.txt`（历史 md5 记录仅作历史，旧基线已弃用）。
@@ -98,6 +98,16 @@
   - 测试：新增 `test/compile_time/test_mod_qualifier.cpp`（9 用例：Parser 形状/限定求值/import 在后/as reflect/挂载前缀/负例/C2 单/多模块/D1 来源）；既有断言改动 **0 条**（仅 driver 补谓词调用；18 个旧 `by #f` 用例保持）。README `17-compile-time.md` 增 17.3.6 跨模块限定名。用例 **2296 → 2305（+9）**。
   - 验收（Lead 独立复跑 2026-12-19）：`cmake --build build`/`test/build`/`runtime/build` no work；`aura_tests` **2305/2305/0** rc=0；`used 1..6` **6/6**；`example/test.aura` md5 未变；example 全量 23 产物与批 7 逐字节一致（**23/23**）；worker 另跑 CLI 冒烟（`#lib.double(21)`→r=43、`#lib.T{}`→d=42/id=6、`#const D = #lib.double(21)`→d=42、r2case2→1）；`evaluateMountPredicates` 活跃代码 0、`main.cpp` `modulesInternal` 仅注释；`runtime/` 未改。
 
+- **批 10-B 契约（2026-12-20，`772561e`；纯结构，产物 md5 零漂移）**：
+  - `CodeGen.h`（86 行）薄门面：公开 API = ctor/dtor/move ctor/move assign/copy deleted + `generate`/`closureBodyIsCoro`/`errors`/`escapeStringLiteral`/`safeName`/`setThrowSiteModuleIdx` + `static constexpr kSlotsPerModule=256`（`StmtControl.cpp` 仍引用）；私有仅 `struct Impl; std::unique_ptr<Impl> impl_;`；include 仅 `CgTypes.h` + `<cstdint>/<memory>/<string>/<vector>` + 3 前向声明。`errors()`/`setThrowSiteModuleIdx`/`closureBodyIsCoro` 均头内转声明、定义在 `CgImpl.cpp`。
+  - 新 `CgImpl.h`：`struct CodeGenerator::Impl`（成员顺序 `CgContext C; CgModuleEnv env; CgTypeSystem typeSys; CgNameScopes nameScopes; CgDeclEmitter decls; CgStmtEmitter stmts; CgExprEmitter exprs;`，`generate` 声明）。
+  - 新 `CgImpl.cpp`：`CodeGenerator` ctor（`make_unique<Impl>`）/dtor/move ctor+assign（`= default`，完整类型处）；公开 API 转发；`safeName`/`escapeStringLiteral` 静态转发（从 CodeGen.cpp/ExprGen.cpp 移来）；`Impl::Impl` 初始化列表 `C(d), env(), typeSys(C), ...` + 构造体接线 `C.env=&env; ...`；`Impl::~Impl()=default`。
+  - 新 `CgPipeline.cpp`：`CodeGenerator::Impl::generate`（897 行）——原 `CodeGen.cpp:283-1142` 函数体逐字搬（唯一机械改 `env_.initFromSummary(moduleView, C)` → `env.initFromSummary(moduleView, C)`）；匿名命名空间 helper `ifaceSemTypeFromSummary`（原 CodeGen.cpp:252-281）随 `generate` 搬入。
+  - 辅助定义归位：future 6 辅助 + `emitEntryFrame`/`emitAnonFrame`/`emitRootFrame`/`rootHandleDeclText` → `StmtGen.cpp`；g4/spawn 8 辅助 → `StmtSpawn.cpp`；`iifeScopeGuardStmt` → `ExprGen.cpp`；4 个类型名判定 → `TypeMap.cpp`；`fillVariantPayload`/`auraTypeNameOf`/`genDecl` → `DeclGen.cpp`；`CodeGen.cpp` 删除。`CgPipeline.cpp` 补 `BuiltinRegistry.h`/`SemType.h`/`MetaCollect.h`/`MetaEmit.h` 等 include；`DeclGen.cpp` 补 `<cstring>`。
+  - 注释同步：`CgGuards.h` FrameIdGuard 实现→`CgContext.cpp`；`CgState.h` D3→终态；`CgContext.h` 持有者→`Impl`；`CgModuleEnv.h`/`CgTypeSystem.h`/`CgStmtEmitter.h`/`CodeGen.h` 旧注释改终态。`ExprGen.cpp` 仍保留 `#include "CodeGen.h"`（留批 11 清理）。
+  - `GenerateOptions` 过渡字段检查：`crossDefaults`/`crossModuleParamSemTypes`/旧 generate 重载均已在前批删除（grep 仅注释）；`selfPath` 仍有真实消费者（`test/framework/module_graph.h`/`generateSingleFileInXmod`），保留。
+  - 验收（Lead 独立复跑 2026-12-20）：三套 build no work；`aura_tests` **2305/2305/0** rc=0；`used 1..6` **6/6**；`example/test.aura` md5 未变；example 全量 23 产物与批 10-A 基线 `scripts/_tmp/b10a_lead_ab/new/` **逐字节一致（23/23，diff=0 missing=0）**（Lead 重跑到 `scripts/_tmp/b10b_lead_ab/new/`）；`CodeGen.cpp` 已删；`git diff` 仅 `src/CodeGen/`（13 改 + 3 新 + 1 删）；搬迁逐字核对：原 `CodeGen.cpp` 1553 行除 5 个签名/特殊行外全部行在新文件中逐行命中（缺 11 行=include/旧 ctor/转发，属预期）；`git status` 仅 `?? HANDOFF.md`。
+
 - **批 10-A 契约（2026-12-20，`ec778b1`；纯结构，产物 md5 零漂移）**：
   - 5 个子系统类（新头 `CgTypeSystem.h`/`CgNameScopes.h`/`CgDeclEmitter.h`/`CgStmtEmitter.h`/`CgExprEmitter.h`，各持 `CgContext& C`，声明从 `CodeGen.h` 逐条搬入）：`CgTypeSystem`=TypeMap+UnionBoxing+DeclTParams+`isRecordMethodValue`/`isImportedIfaceViewTypeName`/`isImportedIfaceTypeName`/`isImportedValueLikeTypeName`（41 定义）；`CgNameScopes`=CgNameScope.cpp（5）；`CgDeclEmitter`=DeclGen/DeclFun/DeclEnum+`fillVariantPayload`/`auraTypeNameOf`/`genDecl`（36）；`CgStmtEmitter`=Stmt*+future/frame/spawn/`rootHandleDeclText` 辅助（48）；`CgExprEmitter`=Expr*+`closureBodyIsCoro`+`iifeScopeGuardStmt`（83）。`env_.`→`C.env->`；`xmod_`→`C.mod.xmod_`（`CgModuleState::xmod_`）；跨子系统调用 `C.<ptr>->method` / 静态 `Cg<Owner>::method`；未限定 `safeName(`/`escapeStringLiteral(`→`meta::AuraNames::...`（`CodeGenerator::` 静态转发保留）。
   - `CgContext`（`CgContext.h`）增 6 子系统指针（`env`/`typeSys`/`nameScopes`/`decls`/`stmts`/`exprs`，默认 nullptr）与输出/诊断辅助声明（`error`/`newline`/`indent`/`dedent`/`writeLine`/`flushHoistPrefix`/`flushClosureHeader`/`indentStr`）；实现与 `FrameIdGuard` 构造/析构搬到新 `CgContext.cpp`；调用点改 `C.<helper>`。
@@ -122,6 +132,7 @@
 - 批 4 已提交 `82316c8`（31 文件：新增 `src/CodeGen/CgModuleEnv.h`/`CgModuleEnv.cpp`/`CgTypes.h`、`test/framework/module_graph.h`；改 `src/CodeGen/{CodeGen.h,CodeGen.cpp,DeclEnum.cpp,DeclFun.cpp,DeclGen.cpp,ExprCall.cpp,ExprClosureArgs.cpp,ExprMethodCall.cpp}`、`src/main.cpp`、`test/framework/test_helpers.h`、13 个 codegen 测试驱动、4 个 compile_time 测试驱动）。未夹带 `gh_issue_sync.py` 重命名（仍在 index）。
 - 批 4 复核（2026-12-17 Lead 独立复跑）：`cmake --build build` / `cmake --build test/build` 成功（no work）；`aura_tests.exe` **2267/2267/0**；used 1..6 **6/6**；`src/CodeGen` 非注释 `exports` 命中 **0**（`CodeGenImport`+`exports` 源码 0）；`example/test.aura` md5 未变；旧产物字节对照：`box_local.cpp` md5 一致、`where2` 6 个产物全部 identical（`scripts/_tmp/b4smoke` vs `scripts/_tmp/b35probe`）。
 - GitHub 同步（2026-12-17）：feature 主文件 `status` 由 `implementing` 改为 `in_progress`（原值不在 `gh_issue_sync.py` 的 LIVE 集合，会被直接跳过）；`python gh_issue_sync.py --only feature-24 --apply` 更新 #78 正文与标签（`status:designing` → `status:in_progress`，新建该 label）；并贴进度评论 https://github.com/MagicalMercury/aura/issues/78#issuecomment-7807574422 。`-progress.md` 不被脚本同步（脚本明确跳过），进度摘要通过评论同步。
+- 批 10-B 已提交 `772561e`（13 改 + 3 新增 `CgImpl.h`/`CgImpl.cpp`/`CgPipeline.cpp` + 删 `CodeGen.cpp`，全部 `src/CodeGen/`；见 §3 批 10-B 契约；无测试/README/runtime 改动）。
 - 批 10-A 已提交 `ec778b1`（31 改 + 6 新增 `CgContext.cpp`/`CgTypeSystem.h`/`CgNameScopes.h`/`CgDeclEmitter.h`/`CgStmtEmitter.h`/`CgExprEmitter.h`，全部 `src/CodeGen/`；见 §3 批 10-A 契约；无测试/README/runtime 改动）。
 - 批 9 已提交 `50fc2e4`（29 改 + 3 新增 `CgState.h`/`CgContext.h`/`CgGuards.h`，全部 `src/CodeGen/`；见 §3 批 9 契约；无测试/README/runtime 改动；`?? HANDOFF.md` 未夹带）。
 - 批 8 已提交 `a4542af`（36 文件：新增 `test_mod_qualifier.cpp` + AST/Parser/CT/Sema/main/测试 driver + README；见 §3 批 8 契约；`runtime/` 未改）。
@@ -134,7 +145,7 @@
 ## 5. 下一步（按序）
 
 1. **批 10-A 已完成并提交 `ec778b1`**（子系统类化；Lead 独立复验通过，产物零漂移）。主人 2026-12-20 放行批 10–11。
-2. 下一步：**批 10-B**（`Impl` 薄门面 + `CgImpl.h/.cpp`/`CgPipeline.cpp` + 辅助定义归位 + 删 `CodeGen.cpp`）已派 `f24-b7-impl`（轮换；简报 `scripts/f24_b10b_impl_brief.md`），待其完成+Lead 复验；之后批 11（S4 门面定稿 + 最终验收）。
+2. 下一步：**批 11**（残余清理 + 31 项缺口对照 + 多文件探针 1–12 + 确定性/并发探针 + 最终验收）已派 `f24-b6-scout`（轮换；简报 `scripts/f24_b11_impl_brief.md`），待其完成+Lead 复验；之后 Lead 更新 feature/plan 状态并做最终汇报。
 3. 可选：GitHub feature-24 issue #78 的进度评论补到批 10（由主人决定）。
 
 ## 6. 关键文件索引（行号 2026-12-16/17）
@@ -147,6 +158,7 @@
 - 批 6 简报：`scripts/f24_b6_impl_brief.md`；批 6 worker notes：`scripts/f24_b6_worker_notes.md`；批 6 A/B 产物：`scripts/_tmp/b6_ab/`（旧 HEAD c0e7823 worktree 已清理）
 - 批 7 简报：`scripts/f24_b7_impl_brief.md`；批 7 worker notes：`scripts/f24_b7_worker_notes.md`；批 7 A/B 产物：`scripts/_tmp/b7_ab/`（旧 HEAD c5171d4 worktree 已清理）
 - 批 8 简报：`scripts/f24_b8_impl_brief.md`；批 8 worker notes：`scripts/f24_b8_worker_notes.md`；批 8 A/B 产物：`scripts/_tmp/b8_lead_ab/`（与 `b7_ab/new` 对比 23/23 一致）
+- 批 10-B 简报：`scripts/f24_b10b_impl_brief.md`；批 10-B worker notes：`scripts/f24_b10b_worker_notes.md`；批 10-B 产物：`scripts/_tmp/b10b_lead_ab/new/`（Lead 重跑，与 `b10a_lead_ab/new/` 23/23 一致）
 - 批 10-A 简报：`scripts/f24_b10a_impl_brief.md`；批 10-A worker notes：`scripts/f24_b10a_worker_notes.md`；批 10-A 产物：`scripts/_tmp/b10a_lead_ab/new/`（Lead 重跑，与 `b9_lead_ab/new/` 23/23 一致）
 - 批 9 简报：`scripts/f24_b9_impl_brief.md`；批 9 worker notes：`scripts/f24_b9_worker_notes.md`（字段归属完整表/守卫旧→新/验证记录）；批 9 产物：`scripts/_tmp/b9_lead_ab/new/`（Lead 重跑，与 `b8_lead_ab/` 23/23 一致）
 - 批 3.6 简报：`scripts/f24_b36_where_bound_method_return_brief.md`；批 4 简报：`scripts/f24_b4_codegen_summary_brief.md`；批 4 worker notes：`scripts/f24_b4_worker_notes.md`；批 4 独立 md5 记录：`scripts/_tmp/feature24_batch4_md5.txt`；批 3.6 探针：`scripts/_tmp/lead_b36_probe/`；批 3 简报：`scripts/f24_b3_sema_brief.md`；批 1/2 简报：`scripts/f24_b1_metadata_brief.md`、`scripts/f24_b2_summary_brief.md`
