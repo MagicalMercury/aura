@@ -156,7 +156,7 @@
 
 1. **批 11 清理已提交 `106ae7d`**（CoroDecide 归位等；Lead 独立复验通过）。探针 p5 暴露 A7/A8 遗漏（非别名 import + 本地同名类型身份），旧基线也坏（既有缺陷，feature-24 应闭环未闭环）。
 2. **11-FIX 已派 `f24-b7-impl`**（轮换；简报 `scripts/f24_b11_fix_p5_brief.md`）：修 `TypeProjector` 非别名导入类型身份 + 审计 Sema/CodeGen 消费点 + 补 Sema/CodeGen 测试 + 探针 p5 gen/build/run（期望 `x,9`）；完成后 Lead 独立复验、提交、回填 31 项对照 A7/A8、README/ARCHITECTURE 文档收尾、清理 worktree `scripts/_tmp/b11_base`、更新 feature/plan 状态并做最终汇报。
-3. **主人新增待办（11-FIX 后执行）**：复验 `plan/CT_ROUND3_FIX_PLAN.md` 批 G 后新登记的 4 个 pending bug —— bug-215（别名限定接口名边界/where lib.Shape 归一）、bug-216（跨模块 impl 方法值链接）、bug-217（spawn 显式实参 `_rf_N` + 接口视图形参发 `->`）、bug-218（sync 内 spawn 异步 IO 死锁）——看 feature-24 是否已顺带修复。简报已写：`scripts/f24_b11_postg_bugs_brief.md`（待 11-FIX 后派 `f24-b6-scout`；报告 `scripts/f24_b11_postg_bugs_check.md`；已修的 bug 笔记由 Lead 更新 `[x]` + 修复记录）。
+3. **主人新增待办（11-FIX 后执行，范围已收窄）**：只复验与「跨文件信息传递」相关的 2 个 pending bug —— **bug-215**（① 同名不同模块接口 `a.Shape`/`b.Shape` 适配器撞名；② `where { T impl lib.Shape }` 跨模块约束归一）与 **bug-216**（跨模块 impl 方法值 `let f = p.to_string` 链接失败）。**不测** bug-217（spawn `_rf_N`/视图形参，本地 CodeGen）、bug-218（runtime sync wait_all 饿死 IOCP）——与 f24 无关（主人 2026-12-20 裁定）。简报：`scripts/f24_b11_postg_bugs_brief.md`（待 11-FIX 后派 `f24-b6-scout`；报告 `scripts/f24_b11_postg_bugs_check.md`；已修的 bug 笔记由 Lead 更新 `[x]` + 修复记录）。
 4. 可选：GitHub feature-24 issue #78 的进度评论补到批 11（由主人决定）。
 
 ## 6. 关键文件索引（行号 2026-12-16/17）
