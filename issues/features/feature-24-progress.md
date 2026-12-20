@@ -23,7 +23,7 @@
 | 10-B | CodeGen 拆分 S3 后半：Impl 门面 + 清理 | ✅ | `772561e` | `aura_tests` 2305/2305/0；used 6/6；test.aura md5 未变；example 全量 23 产物 A/B 与批 10-A 逐字节一致（23/23 零漂移）；三套构建 no work；CodeGen.h 86 行薄门面 + `unique_ptr<Impl>` + `CgImpl`/`CgPipeline`；`CodeGen.cpp` 已删 |
 | 11 | S4 残余清理（CoroDecide 归位 + include/注释）+ 探针/确定性/并发/31 项对照 | ✅ | `106ae7d` | `aura_tests` 2305/2305/0；used 6/6；test.aura md5 未变；example 23 产物 A/B 与批 10-B 逐字节一致；确定性两次构建 23/23；并发 8 进程×3 轮通过；探针 1–12 + 8b 完成（**p5 ⚠️ → 11-FIX**）；31 项对照 31✅（A7/A8 需按 11-FIX 回填） |
 | 11-FIX | A7/A8 遗漏：非别名 import + 本模块同名类型身份（探针 p5） | ✅ | `12c1351` | `aura_tests` **2317/2317/0**（+12：Sema 9、CodeGen 3；改既有断言 3 行=`test_type_projector.cpp` 非别名块）；used 6/6；test.aura md5 未变；example 23 产物 A/B 与批 11 零漂移；p5 修后 gen+build+run `x,9`；Record/Enum/Interface 三同型闭环 |
-| 11-验收 | 31 项对照回填 + 最终验收与文档收尾 | ⏳ | — | — |
+| 11-验收 | 31 项对照回填 + 最终验收与文档收尾 | ✅ | `573c81f`/`9b0f4df` 等 docs | 31 项全 ✅（A7/A8 已按 11-FIX 回填）、N1–N4 4/4 ✅；READMEs/17 + ARCHITECTURE 陈旧引用同步；bug-215/216 复验：**215② 已修 / 215① 仍待修**、**216 主现象已修**、残余新登记 **bug-219**；bug 笔记已更新；旧基线 worktree 已清、`AstWalk.h` 悬空注释已修；最终 `aura_tests` 2317/2317/0、used 6/6、test.aura md5 未变 |
 
 > 注：表中 md5 列为旧基线历史记录；2026-12-18 起旧 md5 基线已由主人删除，按当时 HEAD 状态为基线（批 4 `82316c8`；批 5 后为 `0ab5763`，见 §2）。
 
@@ -165,8 +165,13 @@
 
 1. **批 11 清理已提交 `106ae7d`**（CoroDecide 归位等；Lead 独立复验通过）。探针 p5 暴露 A7/A8 遗漏（非别名 import + 本地同名类型身份），旧基线也坏（既有缺陷，feature-24 应闭环未闭环）。
 2. **11-FIX 已完成并提交 `12c1351`**（Lead 独立复验通过：2317/2317/0、used 6/6、md5 未变、example 23/23、p5 `x,9`）；A7/A8 对照已回填（`scripts/f24_b11_gap_audit.md`）。
-3. **已派 `f24-b6-scout`**（轮换；11-FIX 后）：复验 bug-215/bug-216（跨文件信息传递两项；不测 217/218），报告 `scripts/f24_b11_postg_bugs_check.md`；完成后 Lead 按实测更新 bug 笔记（已修→`[x]`+修复记录）并做最终验收/文档收尾（README/ARCHITECTURE 陈旧引用、worktree `scripts/_tmp/b11_base` 清理、feature/plan 状态、GitHub 同步可选）。
-4. 可选：GitHub feature-24 issue #78 的进度评论补到批 11（由主人决定）。
+3. **bug-215 / bug-216 复验已完成**（`f24-b6-scout` 执行 + Lead 独立复跑 `scripts/_tmp/postg_lead/`，报告 `scripts/f24_b11_postg_bugs_check.md`）：
+   - bug-215 ②（`where { T impl lib.Shape }`）：✅ 已修（feature-24 批 3.5 `432f588`；`u=7,d=7`）→ 笔记 §8 已记；bug-215 ①（同名不同模块接口适配器撞名）：❌ 仍可复现（build=1；`BoxShape` 只生成 1 个；根因 `ModuleView::adapterCppName` + `ifaceAdapterCache_` 键 `rec+ifaceBare`）→ 状态保持 `pending_fix` 待主人决定是否排修。
+   - bug-216：✅ 主现象已修（feature-24 批 5 `0ab5763`；别名/非别名均 `mv=Pair(4)`）→ 笔记 `fixed` + §8 修复记录；残余 `let c: Callable = p.to_string` 仍坏（本地同形也失败）→ 新登记 **bug-219**（pending_fix）。
+   - bug-217 / bug-218：按主人裁定不测（与 f24 跨文件信息传递无关）。
+   - 收尾：`scripts/_tmp/b11_base` worktree 已删除；`src/AST/AstWalk.h` 悬空 `CoroDecide.cpp` 注释已改；READMEs/17-compile-time.md `ModuleExports::*` 引用已改 `ModuleSummary::*`；ARCHITECTURE.md `CoroDecide.cpp` 引用已改 `CoroAnalysis.cpp`/`ExprClosure.cpp`；注释变更后重编 `build`/`test/build` 并复跑 `aura_tests` **2317/2317/0**。
+4. 剩余可选：GitHub feature-24 issue #78 的进度评论/状态同步（由主人决定；`gh_issue_sync.py` 不扫 progress 文件）。
+5. 可选：GitHub feature-24 issue #78 的进度评论补到批 11（由主人决定）。
 
 ## 6. 关键文件索引（行号 2026-12-16/17）
 

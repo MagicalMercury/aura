@@ -313,12 +313,12 @@ struct ExprWalker {
 // 用于 genFunExpr 中的捕获/协程/mutable 推导
 //
 // 这些 walker 是纯 AST 遍历工具，不依赖 CodeGenerator 状态，
-// 可被 CodeGen/CoroDecide/Sema 等任意模块复用。
+// 可被 CodeGen/Sema 等任意模块复用。
 // ============================================================
 
 // IoDetector 已移除（bug-78）：闭包体挂起点判定改用 CodeGenerator::closureBodyIsCoro
 // （复用 CoroScanner：io.async / channel send|receive / 协程函数与协程闭包调用 / 嵌套
-// 闭包穿透），消除原「仅语句级 io.xxx」启发式的漏判面。实现见 src/CodeGen/CoroDecide.cpp。
+// 闭包穿透），消除原「仅语句级 io.xxx」启发式的漏判面。实现见 CgExprEmitter::closureBodyIsCoro（src/CodeGen/ExprClosure.cpp）。
 
 // AssignTargetCollector — 检测指定名称的捕获变量是否在赋值表达式左侧出现
 // 用于决定闭包是否需要 mutable 关键字

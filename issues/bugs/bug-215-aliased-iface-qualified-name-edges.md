@@ -87,4 +87,15 @@ tags:
 - 探针对照：`scripts/_tmp/b25/e1y_alias.aura`（bug-209 正例，无 where）
 
 ---
-**当前状态**：`2026-12-15` 登记（pending_fix，批 G 收尾遗留；Lead 裁定：晚上收口后如还有时间再处理或另行排批）
+**当前状态**：`2026-12-20` 复验：**② 已修复**（feature-24 批 3.5 `432f588` 的 `where { T impl lib.Shape }` 限定名归一）；**① 适配器撞名仍未修**，保持 `pending_fix`（待排修/待裁）。
+
+## 8. 复验记录（2026-12-20，HEAD `12c1351`；`f24-b6-scout` 执行、Lead 独立重跑）
+
+- **② `where { T impl lib.Shape }` —— ✅ 已修复**（feature-24 批 3.5 `432f588`：Parser 接受限定接口名 + `adapterRefIfaceBare` 归一到裸接口名，`emitIfaceAdapterRefTrait`/`ifaceMethodHasAdapterImpl`/`adapterRefNeededIfaces_` 同口径）：
+  - 别名探针 `scripts/_tmp/b11_postg/bug215_where_alias/`（`fun (self LSq impl lib.Shape) area()`、`where { T impl lib.Shape }`）：gen/build/run=0，输出 **`u=7,d=7`**；header 含 `ShapeAdapterRef`（主模板 + `LSq*` 特化）、`ShapeAdapterRef<T>::areaImpl(_a0_0)`；`lib.ShapeAdapterRef` 命中 0（合法 C++ 标识符）。
+  - 非别名对照 `bug215_where_plain/`：同样 gen/build/run=0、`u=7,d=7`。
+  - Lead 独立复跑：`scripts/_tmp/postg_lead/where_alias/` → `u=7,d=7` rc=0。
+- **① 同名不同模块接口适配器撞名 —— ❌ 未修复（可复现）**：
+  - 探针 `scripts/_tmp/b11_postg/bug215_a/{a.aura,b.aura,main.aura}`（本地 `Box` 同时 `impl a.Shape` 与 `impl b.Shape`）：gen=0；build=1，只生成 1 个 `BoxShape`（`static a::Shape view` + `areaImpl`，无 `b::Shape` 适配器/`kindImpl`）；g++：`conversion from 'aura_mod_a::Shape' to non-scalar type 'aura_mod_b::Shape'`（`main.aura.cpp:55`）。Lead 独立复跑确认 build=1。
+  - 根因（调研用）：`ModuleView::adapterCppName`（`src/Metadata/ModuleView.cpp:170-171`）适配器名 = `safeName(rec.name)+safeName(iface.name)`，不同模块同名接口都得到 `BoxShape`；`CgPipeline.cpp:469-472`（本地接口循环）与 `:506-522`（导入接口循环）的 `ifaceAdapterCache_` 键 `rec + ifaceBare` 把第二个 impl 去重。修法方向见 §3 ①（需评估产物零漂移影响）。
+- 证据：`scripts/f24_b11_postg_bugs_check.md`；探针 `scripts/_tmp/b11_postg/`；Lead 复跑 `scripts/_tmp/postg_lead/`。

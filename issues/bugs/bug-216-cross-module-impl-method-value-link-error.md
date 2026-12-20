@@ -3,7 +3,7 @@ type: bug_report
 module: src/CodeGen/ExprClosureArgs.cpp（genCallableObjValueWrap / genErasedWrap kind3 的方法值转发）
 sub_module: 跨模块 impl 方法作**方法值**（`let f = p.to_string`）仍生成 `cap_recv->to_string()`（成员只有声明）⇒ 链接 undefined
 status:
-  - pending_fix
+  - fixed
 severity:
   - medium
 discover_date: 2026-12-15
@@ -20,7 +20,7 @@ tags:
   - link-error
 ---
 
-# [ ] bug-216 —— 跨模块 impl 方法作方法值仍链接失败（`let f = p.to_string`）
+# [x] bug-216 —— 跨模块 impl 方法作方法值仍链接失败（`let f = p.to_string`）
 
 > **一句话摘要**：bug-210 修好了 `p.to_string()` 的**直接调用**（改发依赖模块适配器的
 > `aura_mod_x::PtStringer::to_stringImpl(p)`），但**方法值**形态 `let f = p.to_string` 走另一条
@@ -94,11 +94,11 @@ struct __mv_1 final : aura_rt::CallableObj<aura_rt::GcString*> {
 
 ## 5. 回归验证清单（待修时补）
 
-- [ ] `scripts/_tmp/b27/f210/f210m.aura` 编译链接通过，输出 `mv=Pair(4)`
-- [ ] 非别名形态（`import "f210lib.aura"` + `let f = p.to_string`）同样通过
-- [ ] 本地 impl 方法值（bug-171 既有路径）产物零漂移
-- [ ] `Callable` 目标形态（`let c: Callable = p.to_string`）能链接运行
-- [ ] `CodeGen` / `CodeGenCrossModule` 相关族不回归；全量由 Lead 跑
+- [x] 主探针编译链接通过，输出 `mv=Pair(4)`（原 `b27` 探针已不存在，按 §1 重建于 `scripts/_tmp/b11_postg/bug216/`；2026-12-20 HEAD `12c1351` 复验）
+- [x] 非别名形态（`import "f210lib.aura"` + `let f = p.to_string`）同样通过（`bug216_plain`，`mv=Pair(4)`）
+- [x] 本地 impl 方法值（bug-171 既有路径）不回归（全量 `aura_tests` 2317/2317/0 + example 23 产物零漂移）
+- [ ] `Callable` 目标形态（`let c: Callable = p.to_string`）仍失败（本地同形也失败）→ 独立登记 **bug-219**
+- [x] `CodeGen` / `CodeGenCrossModule` 相关族不回归；全量 `aura_tests` 2317/2317/0（Lead 独立复跑）
 
 ## 6. 附加资源
 
@@ -108,4 +108,14 @@ struct __mv_1 final : aura_rt::CallableObj<aura_rt::GcString*> {
 - bug-210 笔记：`issues/bugs/bug-210-cross-module-impl-method-direct-call-undefined.md` §8
 
 ---
-**当前状态**：`2026-12-15` 登记（pending_fix；批 G bug-210 修复时发现，Lead 裁定是否排批）
+**当前状态**：`2026-12-20` 已修（`fixed`；主现象随 feature-24 修复，见 §8 修复记录；`Callable` 目标形态残余另立 bug-219）
+
+## 8. 修复记录（feature-24，复验 2026-12-20）
+
+- **修复归属**：feature-24 跨模块 impl 方法值路径落地（批 5 `0ab5763`，plan §10.3 探针 2 / A2；`b5probe/p2` 当时已运行输出 `Pt(7)`）。之后 `CgModuleEnv`/`adapterRef` 等重构未破坏。
+- **复验（HEAD `12c1351`，2026-12-20；`f24-b6-scout` 执行、Lead 独立重跑）**：
+  - 别名：`scripts/_tmp/b11_postg/bug216/f210m.aura`（按 §1 原文重建）gen/build/run=0，输出 **`mv=Pair(4)`**；生成码 `aura_mod_f210lib::PairStringer::to_stringImpl(__c->cap_recv)`，无 `->to_string()`。
+  - 非别名：`bug216_plain` 同样 `mv=Pair(4)`。
+  - 本地 impl 方法值既有路径：全量 `aura_tests` 2317/2317/0（Lead 复跑）、example 23 产物零漂移。
+- **残余**：§5 第 4 条 `let c: Callable = p.to_string` 仍生成坏 C++（本地同形也失败，属通用 `Callable` 目标方法值包装路径，非跨模块独有）→ 新登记 **bug-219**（`issues/bugs/bug-219-method-value-to-callable-bad-cpp.md`）。
+- 证据：`scripts/f24_b11_postg_bugs_check.md`；探针 `scripts/_tmp/b11_postg/`；Lead 复跑 `scripts/_tmp/postg_lead/`。
