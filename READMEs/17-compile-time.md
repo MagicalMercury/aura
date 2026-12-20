@@ -516,12 +516,12 @@ fun main(io: Io) throws {
 | :-- | :-- |
 | **union 签名分支不检查** | callable 持有多份签名（union 返回）时走 `CallInfer.cpp` 的 union 分支，该分支没有 `genericMap` ⇒ 这些签名上的 `where` 不求值。 |
 | **泛型转发维持既有诊断** | `T` 转发给未绑定的 `U` 时仍报 `cannot infer type parameter(s)`；`where` 不另做检查、也不兜底。 |
-| **跨模块泛型 `type` 的 `where` 已检查（Phase 8）** | `ModuleExports::typeWhere` / `typeParams` 随导入带回 `Symbol::where` ⇒ 导入方的 `lib.Grid<Q>` 实例化点照常校验（此前只在定义模块内校验）。 |
+| **跨模块泛型 `type` 的 `where` 已检查（Phase 8）** | `ModuleSummary::TypeFact::where` / `typeParams` 经导入投影带回 `Symbol::where` ⇒ 导入方的 `lib.Grid<Q>` 实例化点照常校验（此前只在定义模块内校验）。 |
 | **`#type` 只做结构校验** | `#type` / `#fun` 的 `where` 只走目标名 / 接口名 / 位置校验，**不做**实例化点求值。 |
 | **接口泛型实参已精确比较（Phase 8）** | `implHas` 逐项 `resolveType` + `equals`：`impl Iterator<int>` 与 `Iterator<string>` **不再等价**；同实参照常通过。调用方给不出实参（`impl Iterator` 裸界）时同名接口**唯一**实现才命中，多份不猜（宁可报错）。 |
 | **内置标量走内置表（规范级豁免）** | **规范**：`int` / `float` / `bool` → `Comparable`；`string` → `Comparable` + `Stringer`（与 `MetaMountChecker.cpp` 的 `builtinImpl` 逐字对应）；这是**内置豁免**，不是隐式 `impl`。**为什么**：标量不是用户声明，无法写 `fun (self int impl Comparable<int>)`，若不给豁免则所有标量比较都会在 `where { T impl Comparable }` 下报错。**用户 record 仍需显式 `impl`**，否则报 `does not implement`（`MetaMountChecker.cpp` 的 `builtinImpl`，Phase 8 未改）。 |
 | **`Callable` 标注形态下 `where` 已可达（Phase 8）** | `let m: Callable = <泛型闭包>` 的 origins **不再**因未绑定泛型被擦除（`callableOriginsFromType` 保留 origins）⇒ 调用点照常求值 `where`；擦除只发生在生成 C++ 包装一侧（`ExprClosure`）。 |
-| **跨模块 impl 关系已导出（Phase 8）** | `ModuleExports::impls` 随模块导出并在导入方合并（键 `alias::recordKey`）⇒ 拿另一模块的 `lib::User` 当 `impl Cmp` 的正例不再误报。 |
+| **跨模块 impl 关系已导出（Phase 8）** | `ModuleSummary::impls`（`ImplFact{record, iface}`，`SymbolKey` 身份）经 `CrossModuleContext` 在导入方可见⇒ 拿另一模块的 `lib::User` 当 `impl Cmp` 的正例不再误报。 |
 | **泛型侧 `#reflect.Type` 只有三个字段** | `name` / `kind` / `id`——**不含** `params`（与挂载侧 `#reflect.Target` 的 `name`/`kind`/`params` 不同）；`kind` 对内置标量恒为 `"prim"`，`id` 对内置标量为 `0`。 |
 | **跨模块 `by #f` 的谓词必须 `pub`** | `DeclIndex::fun` 跨模块只返回 `pub` 条目 ⇒ 非 `pub` 的 `#fun` 会报 `unknown compile-time function '#f'`。 |
 

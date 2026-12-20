@@ -89,7 +89,7 @@ d:\you\Aura\
 │       ├── DeclGen.cpp           # 声明生成 (struct/interface/函数/方法/ctor/入口)
 │       ├── StmtGen.cpp           # 语句生成（含值类型跟踪、spawn 显式参数 lambda）
 │       ├── ExprGen.cpp           # 表达式生成（含跨模块 ns::ctor 调用）
-│       └── CoroDecide.cpp        # 协程判定
+│       └── ExprClosure.cpp       # 闭包生成 + 闭包体协程判定（closureBodyIsCoro）
 │
 ├── runtime/                      # 运行时库 (libaura_rt.a)
 │   ├── CMakeLists.txt            # 独立构建
@@ -240,9 +240,9 @@ ExprGen.cpp ── 表达式生成  ──────────────�
   · genBinaryExpr → and→&&, or→||, string+ → concat       │
   · genIndexExpr → (*arr)[idx]                             │
                                                           │
-CoroDecide.cpp ── 协程判定  ──────────────────────────────┤
-  · decideCoro(FunDecl|MethodDecl) → Plain | Coroutine    │
-  · isSuspendingCall (io.* → true, 协程函数 → true)       │
+ExprClosure.cpp ── 闭包生成 + 闭包体挂起点判定 ────────────┤
+  · closureBodyIsCoro → CoroScanner（io.*/协程调用/嵌套闭包）│
+  · 具名函数/方法协程事实来自 CoroAnalysis → ModuleSummary │
 ```
 
 ### 4.2 已实现的功能清单
@@ -257,7 +257,7 @@ CoroDecide.cpp ── 协程判定  ──────────────�
 | 函数生成 | `DeclGen.cpp` | 普通函数 + 协程函数（`task<T>`）|
 | 模板函数体 | `DeclGen.cpp` | 有泛型参数时体写入 `.h` |
 | 构造函数 | `DeclGen.cpp` | `User* User_ctor(params) → gc_alloc + return`，模板入 `.h` |
-| 协程判定 | `CoroDecide.cpp` | 扫描 `io.*` 调用和协程函数调用 |
+| 协程判定 | `src/Metadata/CoroAnalysis.cpp` + `ExprClosure.cpp` | 具名函数/方法事实写入 ModuleSummary；闭包体用 `closureBodyIsCoro`（CoroScanner） |
 | 字符串拼接 | `ExprGen.cpp` | `a + b` 检测字符串侧 → `concat(a, b)` |
 | bool 拼接 | `ExprGen.cpp` | `concat(str, true)` → `concat(str, bool_to_string(true))` |
 | 递归闭包 | `ExprGen.cpp` | `let f = fun(...) { ... f(...) }` → 加 `&` 引用捕获 |
@@ -684,7 +684,7 @@ cmake --build build
 | 精确标记 | TypeDescriptor + ptrFieldOffsets + InlineArrayField |
 | 模板体入 .h | 跨模块实例化必须可见 |
 | `as` 别名屏蔽原名 | 有 alias 时不生成原名别名 |
-| 函数着色消除 | 编译期扫描调用图自动判定（CoroDecide.cpp） |
+| 函数着色消除 | 编译期扫描调用图自动判定（`CoroAnalysis.cpp`；闭包体 `closureBodyIsCoro`） |
 | 异常传播 | `throw { k=..., m=... }` → `throw aura_rt::Error(...)` |
 | 运行时独立库 | `runtime/` 独立编译为 `libaura_rt.a` |
 | 结构化并发 | `sync` + `spawn` → `when_all` |
