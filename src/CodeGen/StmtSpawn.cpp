@@ -777,6 +777,16 @@ void CgStmtEmitter::genSpawnAsThread(std::ostream& cpp, const SpawnStmt& stmt, F
     std::vector<std::pair<std::string, std::string>> heapInitNames; // (name, cppType)
     // feature-15 S8（G4）：同名绑定且为真 GC 根的参数名（body 首行帧槽化回原名）
     std::vector<std::string> g4SlotParams;
+    // bug-221：接口视图显式形参（sync thread 版）——跨线程捕获形态是 ViewRoot<T> Global 根
+    //   （视图 = { fnPtr, self } 复合值，裸值捕获的 self 在 worker 线程 GC 不可见）；
+    //   body 期间登记 valueTypeVarNames_（`.` 访问，同 genSpawnStmt 217 ②）与
+    //   viewRootVarNames_/viewRootTypes_（`sh.get()` 取最新 self，同 crossThreadCaptureItem）。
+    struct SpawnThreadViewParam {
+        std::string auraName;   // Aura 原名（valueTypeVarNames_ 键，ExprMethodCall 按 id->name 判）
+        std::string cppName;    // safeName（viewRootVarNames_ / viewRootTypes_ 键）
+        std::string viewType;   // 视图 C++ 类型（ViewRoot<T> 的 T）
+    };
+    std::vector<SpawnThreadViewParam> viewParams;
     for (size_t i = 0; i < stmt.params.size(); ++i) {
         if (stmt.params[i].name == "io") {
             hasIo = true;
@@ -786,6 +796,11 @@ void CgStmtEmitter::genSpawnAsThread(std::ostream& cpp, const SpawnStmt& stmt, F
         if (!c.receiverName.empty() && stmt.params[i].name == c.receiverName)
             continue;
         std::string pname = meta::AuraNames::safeName(stmt.params[i].name);
+        // bug-221：形参 C++ 类型（io 名称特殊态之外统一算；视图判定同 genSpawnStmt）
+        const std::string paramCpp = stmt.params[i].type
+            ? C.typeSys->mapParamType(*stmt.params[i].type) : std::string();
+        const bool paramIsIfaceView = !paramCpp.empty()
+            && C.typeSys->isIfaceViewTypeName(paramCpp);
         // bug-10：显式实参 init-capture。args[i] 索引与 params[i] 位置对齐（io 在 params
         // 中占位，如 (io,x)(io,3) 中 args[0]=io 对应 params[0]=io），跳过 io 时勿收缩索引。
         if (explicitArgs && i < stmt.args.size() && stmt.args[i]) {
@@ -805,6 +820,24 @@ void CgStmtEmitter::genSpawnAsThread(std::ostream& cpp, const SpawnStmt& stmt, F
                 captureItems.push_back(pname + " = aura_rt::GcRootHandle<" + typeName
                                        + ">(" + expr + ", aura_rt::GcRootScope::Global)");
                 heapInitNames.emplace_back(pname, typeName);
+            } else if (paramIsIfaceView) {
+                // bug-221（2026-12-20）：接口视图显式形参——实参为 record 时先转视图值
+                //   （genRecordToViewIIFE，与 genSpawnStmt bug-217 ③ / 普通调用同源）；
+                //   视图值实参（genExpr 已是视图值，如外层 ViewRoot 变量 → `.get()`）透传。
+                //   捕获为 ViewRoot<paramCpp> Global 根（跨线程安全：提交线程构造、worker
+                //   线程使用/析构，Global 根与线程无关）；body 内参数名经 viewRootVarNames_
+                //   生成 `.get()` 取最新 self。（修复前：record 实参落堆分支 →
+                //   GcRootHandle<Sq*> + `sh.get()->area()` 坏 C++；视图实参落裸值分支 →
+                //   self 无跨线程根。）
+                std::string argExpr = C.exprs->genExpr(*stmt.args[i], false, c);
+                const auto* rt = argTy ? dynamic_cast<const RecordSemType*>(argTy) : nullptr;
+                if (rt && !rt->canonicalName.empty())
+                    argExpr = C.typeSys->genRecordToViewIIFE(argExpr, rt->canonicalName, paramCpp);
+                captureItems.push_back(pname + " = aura_rt::ViewRoot<" + paramCpp + ">("
+                                       + argExpr + ", aura_rt::GcRootScope::Global)");
+                viewParams.push_back({stmt.params[i].name, pname, paramCpp});
+                // 形参是视图（值结构体），屏蔽外层同名 GC 根类型表残留（同值类型分支）
+                valueGuards.emplace_back(C, pname);
             } else if (argTy && C.exprs->isHeapSemType(argTy, &c.tParams) && !CgExprEmitter::isIfaceView(argTy)) {
                 // 堆类型实参：init-capture 持 GcRootHandle Global 根（对齐 ExprClosure
                 // L479-484 跨线程捕获先例——ThreadLocal 根对跨线程闭包不安全，须 Global）。
@@ -882,6 +915,18 @@ void CgStmtEmitter::genSpawnAsThread(std::ostream& cpp, const SpawnStmt& stmt, F
     for (auto& spT2 : stmt.params)
         if (C.typeSys->isFunctionTypedParam(spT2))
             C.syms.callableObjVars_.insert(meta::AuraNames::safeName(spT2.name));
+    // bug-221：接口视图形参 body 期间登记（save/restore 整表，同 genSpawnStmt 217 ②）：
+    //   · valueTypeVarNames_（Aura 原名）→ ExprMethodCall/ExprAccess 判 `.` 访问；
+    //   · viewRootVarNames_/viewRootTypes_（safeName → 视图 C++ 类型）→ genIdentifier 判
+    //     `.get()`（ViewRoot 包裹，取最新 self）。
+    auto savedSpawnValueTypeVarsT2 = C.types.valueTypeVarNames_;
+    auto savedSpawnViewRootVarsT2 = C.syms.viewRootVarNames_;
+    auto savedSpawnViewRootTypesT2 = C.syms.viewRootTypes_;
+    for (const auto& vp : viewParams) {
+        C.types.valueTypeVarNames_.insert(vp.auraName);
+        C.syms.viewRootVarNames_.insert(vp.cppName);
+        C.syms.viewRootTypes_[vp.cppName] = vp.viewType;
+    }
     if (needsThisCapture) C.syms.currentClosureThisHandle_ = spawnThisHandleName(c);
     // 显式参数已在 Sema 中注册为只读符号，此处直接生成体
     // feature-15 S6-B1：spawn 线程体是**逃逸** lambda（提交线程池）⇒ 必须有自己的帧。
@@ -899,6 +944,10 @@ void CgStmtEmitter::genSpawnAsThread(std::ostream& cpp, const SpawnStmt& stmt, F
         }
     }
     C.syms.callableObjVars_ = savedSpawnCallableVarsT2;   // bug-75: 恢复外层集合
+    // bug-221：恢复接口视图形参登记的外层三表
+    C.types.valueTypeVarNames_ = savedSpawnValueTypeVarsT2;
+    C.syms.viewRootVarNames_ = savedSpawnViewRootVarsT2;
+    C.syms.viewRootTypes_ = savedSpawnViewRootTypesT2;
     C.syms.currentClosureThisHandle_ = savedClosureHandle;
     c.methodThisHandle = savedMethodHandle;
     C.out.indentLevel_--;
