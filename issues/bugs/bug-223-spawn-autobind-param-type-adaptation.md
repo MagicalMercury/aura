@@ -103,4 +103,4 @@ fun (self Sq impl Shape) area() -> int { return self.s * self.s }
 - 探针（`scripts/_tmp/lead_verify_b223_b224/`）：`autobind_record_coro`/`autobind_record_thread`/`autobind_view_coro` → `area=9`+`done`；`autobind_view_thread` → `area=9`+`done`（不回归）；`autobind_mismatch` → GEN=1 仅 Sema 诊断 `spawn parameter type mismatch: expected 'interface Shape', got 'int'`；221 回归 7 探针全过（`f206_thread_view`、`b221_viewvar_thread`、`b221_autobind_view_thread`、`f206v`、`f206_viewvar`、`f206_recordarg`、`probe_spawn_thread_callable`）。
 - 注：提交 `57c3bd8` 同时含工作区既有 `SemAnalyzer.h` 构造 `explicit` 1 行（非本批需求，无行为变化）。
 
-**残留**：外层 record 来自非 DeclFun 形参且 `gcRootTypes_` 为 `decltype(...)` 的绑定形态（`match` 绑定、闭包形参等）未登记 `recordVarSpellings_`，同名绑定 record→视图形参仍可能坏 C++（另案）。
+**残留**：外层 record 来自非 DeclFun 形参且 `gcRootTypes_` 为 `decltype(...)` 的绑定形态（`match` 绑定、闭包形参等）未登记 `recordVarSpellings_`，同名绑定 record→视图形参仍可能坏 C++（另案；**主人 2026-12-20 裁定：暂不修**）。
