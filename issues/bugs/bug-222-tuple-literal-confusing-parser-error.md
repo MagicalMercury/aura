@@ -3,7 +3,7 @@ type: bug_report
 module: src/Parser/ExprParser.cpp（parsePrimary 的括号表达式分支）
 sub_module: `(a, b)` 元组字面量（语言不支持该语法）被 Parser 报成 `expected ')' after expression (got ",")` + 次生 `expected expression (got ",")`，未说明「元组只能由多值返回产生」
 status:
-  - pending_fix
+  - fixed
 severity:
   - low
 discover_date: 2026-12-20
@@ -14,10 +14,10 @@ tags:
   - parser
   - tuple
   - diagnostic
-  - pending
+  - fixed
 ---
 
-# [ ] bug-222 —— 元组字面量 `(a, b)` 的 Parser 诊断应明确「不支持；元组由多值返回产生」
+# [x] bug-222 —— 元组字面量 `(a, b)` 的 Parser 诊断应明确「不支持；元组由多值返回产生」
 
 > **一句话摘要**：Aura 未提供元组**字面量**语法（`READMEs/03-types.md:307-330`：元组只能由多值返回 `return a, b` 打包产生）；但源码写 `(a, b)` 时 Parser 在 `parsePrimary` 的 `(` 分支只期待 `)`，报 `expected ')' after expression (got ",")`，随后级联 `expected expression (got ",")`——用户看不出真实原因。
 
@@ -73,4 +73,21 @@ error: expected expression (got ",")
 - 代码：`src/Parser/ExprParser.cpp:424-428`（parsePrimary 括号分支）；`src/Parser/TypeParser.cpp:180-195`（类型元组 `TupleTypeExpr`，合法）。
 
 ---
-**当前状态**：`2026-12-20` 登记（pending_fix；主人裁定：应为合理诊断，不做元组字面量语法扩展）
+**当前状态**：`2026-12-20` 已修（fixed；提交 `8747fda`，见 §7 修复记录；主人裁定：应为合理诊断，不做元组字面量语法扩展）
+
+## 7. 修复记录（2026-12-20，提交 `8747fda`，f24-b7-impl 实施 + Lead 独立复验）
+
+**修法**（`src/Parser/ExprParser.cpp:424-448`，`parsePrimary` 的 `(` 分支，+24/-1）
+- `check(TokType::LParen)` + 记录 `(` token 位置；`parseExpr()` 后若 `check(TokType::Comma)`：
+  - `!suppressFollowupErrors_` 时 `diag_.error(lparenTok.line, lparenTok.col, "tuple literals are not supported; tuples are produced only by multi-value returns (e.g. 'return a, b')")`（直接 `diag_.error`，不追加 `(got ...)`）；
+  - `while (match(TokType::Comma)) { if (!check(TokType::RParen) && !atEnd()) (void)parseExpr(); }` 消费剩余逗号表达式，随后 `consume(TokType::RParen, "expected ')' after expression")`（缺 `)` 仍按既有策略报告）；
+  - 返回已解析的首个表达式（与旧实现 `consume` 报错后仍 `return expr` 一致；此时 diag 已有错误，主流程不进 Sema/CodeGen）。
+- 未改 `TypeParser`（类型位置 `(T1, T2)` 的 `TupleTypeExpr`）、`return a, b` 逗号列表、Sema/CodeGen。
+
+**新增测试**（`test/parser/test_parser_error.cpp`，既有断言 0 改动）：
+`ParserError.TupleLiteralDiagnosticClean`（`let t: (int, string) = (1, "a")` + 后续 `let u = 3`：`errorCount()==1`、诊断文本、无 `expected expression (got ",")`/无 `expected ')' after expression`、后续 let 仍解析）、`ParserError.TupleLiteralExpressionPositionsDiagnosed`（实参/列表/return/三元各 `errorCount()==1` 无噪声 + 正常对照 `(a+b)*2`/`f(a,b)`/`[a,b]`/类型 `(int, string)` 不报错）。
+
+**Lead 独立复验**
+- `aura_tests.exe`：**2342 tests, 2342 passed, 0 failed**（EXIT=0）；`build`/`test/build` 成功（no work）。
+- `f15_used_regression.ps1` ok=6 bad=0；`example/test.aura` md5 `5f1760a5a360f4139d176434775abddd` 未变；example 全量 23 产物 A/B **23/23 diff=0**（`scripts/_tmp/f24_b222_lead_ab/`）。
+- 探针：`tuple_callable.aura` → GEN=1、errors=1、noise=0，首条 `error: tuple literals are not supported; tuples are produced only by multi-value returns (e.g. 'return a, b')`；`tuple_ret_callable.aura`（多值返回对照）→ GEN=0、输出 `Pair(4)`/`9`。
