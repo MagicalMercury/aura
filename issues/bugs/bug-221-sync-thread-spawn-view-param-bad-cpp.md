@@ -3,7 +3,7 @@ type: bug_report
 module: src/CodeGen/StmtSpawn.cpp（genSpawnAsThread / sync thread 块内 block-form spawn）
 sub_module: `sync thread { spawn (sh: Shape, io: Io) { ... sh.area() ... }(sq, io) }` 接口视图形参生成 `sh.get()->area()`（坏 C++/链接 undefined `Sq::area()`）；`genSpawnAsThread` 未登记视图 valueType、未做 record→view 显式实参转换
 status:
-  - pending_fix
+  - fixed
 severity:
   - medium
 discover_date: 2026-12-20
@@ -18,10 +18,10 @@ tags:
   - sync-thread
   - interface-view
   - bad-cpp
-  - pending
+  - fixed
 ---
 
-# [ ] bug-221 —— `sync thread` 内 block-form spawn 的接口视图形参仍是坏 C++
+# [x] bug-221 —— `sync thread` 内 block-form spawn 的接口视图形参仍是坏 C++
 
 > **一句话摘要**：bug-217 修好了协程 block-form spawn 的「视图形参 valueType / record→view 实参转换 / 帧号」，但 `sync thread` 块内走的是 **`genSpawnAsThread`**（另一条生成路径）：它的形参没有登记 `C.types.valueTypeVarNames_`（→ `sh.get()->area()`），也没有把 record 实参转成接口视图；`sync thread` 用 `(sh: Shape, io: Io)(sq, io)` 形态时生成 `sh.get()->area()`，链接报 `undefined reference to 'Sq::area()'`。
 
@@ -67,4 +67,24 @@ fun main(io: Io) {
 - 相关代码：`src/CodeGen/StmtSpawn.cpp` 的 `genSpawnAsThread` 与 `genSpawnStmt`（217 修复处）。
 
 ---
-**当前状态**：`2026-12-20` 登记（pending_fix；bug-217 修复时附加探针发现，Lead 复核确认；待排修/待裁）
+**当前状态**：`2026-12-20` 已修（fixed；提交 `c165542`，见 §6 修复记录）
+
+## 6. 修复记录（2026-12-20，提交 `c165542`，f24-b6-scout 实施 + Lead 独立复验）
+
+**修法**（`src/CodeGen/StmtSpawn.cpp` `genSpawnAsThread`，+49 行）
+- 接口视图显式形参（`mapParamType` 经 `isIfaceViewTypeName`）：实参 `RecordSemType` 且 canonicalName 非空 → `genRecordToViewIIFE` 转视图值（与 `genSpawnStmt` bug-217 ③ 同源）；视图实参（外层 ViewRoot 变量经 `genExpr` 取 `.get()`）透传。
+- 捕获为 `pname = aura_rt::ViewRoot<paramCpp>(expr, Global)`（跨线程安全：提交线程构造、worker 线程使用/析构；不登记 `gcRootTypes_`/`heapInitNames`），并 `valueGuards` 屏蔽外层同名 GC 根表残留。
+- body 期间 save/restore 三表并登记：`valueTypeVarNames_`（Aura 原名 → `.` 访问）、`viewRootVarNames_` + `viewRootTypes_`（safeName → 视图 C++ 类型 → `sh.get()` 取最新 self）。
+- 未改 `genSpawnStmt`/`crossThreadCaptureItem`/runtime。
+
+**新增测试**（`test/codegen/test_codegen_spawn_call.cpp`，既有断言 0 改动，compile+run）：`ThreadExplicitRecordToViewParamRuns`（`ViewRoot<Shape>`/`SqShape::view`/`sh.get().area()`，反面断言无 `GcRootHandle` 捕获/无 `sh.get()->area()`）、`ThreadExplicitViewVarArgRuns`、`ThreadAutoBindViewParamRuns`。
+
+**Lead 独立复验**
+- `aura_tests.exe`：**2340 tests, 2340 passed, 0 failed**（EXIT=0）；`build`/`test/build`/`runtime/build` 均成功（no work）。
+- `f15_used_regression.ps1` ok=6 bad=0；`example/test.aura` md5 `5f1760a5a360f4139d176434775abddd` 未变。
+- example 全量 23 产物 A/B vs `scripts/_tmp/b217b218_lead_ab/`：**23/23 diff=0**（Lead 新产物 `scripts/_tmp/f24_b221_lead_ab/`）。
+- 探针（Lead 复跑 `scripts/_tmp/lead_verify_b221/final/`）：`f206_thread_view` → `area=9`+`done`（GEN=0/RUN=0；生成 `sh = aura_rt::ViewRoot<Shape>(…, Global)`、`SqShape::view(_ad)`、`sh.get().area()`）；`f206v`/`f206_viewvar` → `area=9`+`done`；`f206_recordarg` → `x=3`+`done`；`b221_viewvar_thread`/`b221_autobind_view_thread` → `area=9`+`done`；`probe_spawn_thread_callable` → `Pair(4)`+`done`。
+
+**残留**（子代理发现，另案/未修）
+- 同名自动绑定 + 外层 record 作视图形参（`let sh: Sq` 无实参 `spawn (sh: Shape, ...)`，Sema 同名绑定不校验类型）：线程版该路径仍按旧堆捕获、无 record→view。
+- 无 `io: Io` 形参的 sync thread spawn 引用 io 仍既有 `'io' is not captured`（不属本条）。
