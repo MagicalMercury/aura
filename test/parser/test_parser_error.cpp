@@ -345,3 +345,79 @@ TEST(ParserError, InterfaceUnexpectedKeywordAfterMethod) {
     ASSERT_TRUE(id != nullptr);
     EXPECT_GE(id->methods.size(), (size_t)1);
 }
+
+// ============================================================
+// bug-222（2026-12-20）：元组字面量 `(a, b)` 的明确诊断（Parser 层）
+//   Aura 未提供元组字面量语法：元组只由多值返回 `return a, b` 打包产生（READMEs/03-types.md
+//   §307-330）；类型位置 `(T1, T2)` 仍由 TypeParser 的 TupleTypeExpr 支持。
+//   旧实现 parsePrimary 的 `(` 分支只期待 ')' ⇒ `(a, b)` 报 `expected ')' after expression
+//   (got ",")` + 次生 `expected expression (got ",")`。修后：报一条
+//   `tuple literals are not supported; ...` 并恢复消费到 ')'（errorCount()==1），后续语句仍解析。
+// ============================================================
+TEST(ParserError, TupleLiteralDiagnosticClean) {
+    DiagnosticEngine diag;
+    auto prog = parseSource(
+        "fun main(io: Io) {\n"
+        "    let t: (int, string) = (1, \"a\")\n"
+        "    let u = 3\n"
+        "}\n", diag);
+    ASSERT_TRUE(prog != nullptr);
+    EXPECT_TRUE(diag.hasErrors());
+    EXPECT_EQ(diag.errorCount(), 1);
+    EXPECT_TRUE(hasErrorContaining(diag,
+        "tuple literals are not supported; tuples are produced only by multi-value returns (e.g. 'return a, b')"));
+    EXPECT_FALSE(hasErrorContaining(diag, "expected expression (got \",\")"));
+    EXPECT_FALSE(hasErrorContaining(diag, "expected ')' after expression"));
+    // 恢复：后续语句 `let u = 3` 仍被解析（main 函数体内存在）
+    auto* fn = as<FunDecl>(declAt(*prog, 0));
+    ASSERT_TRUE(fn != nullptr);
+    ASSERT_TRUE(fn->body != nullptr);
+    bool foundU = false;
+    for (auto& st : fn->body->stmts) {
+        if (auto* ld = as<LetDecl>(st.get()); ld && ld->name == "u") { foundU = true; break; }
+    }
+    EXPECT_TRUE(foundU);
+}
+
+// ============================================================
+// bug-222 补充：任意表达式位置的 `(a, b)` 都报同一条清晰诊断且无级联；括号分组 `(expr)`、
+//   调用 `f(a, b)`、列表 `[a, b]`、类型位置 `(int, string)` 不回归。
+// ============================================================
+TEST(ParserError, TupleLiteralExpressionPositionsDiagnosed) {
+    const char* kTupleMsg =
+        "tuple literals are not supported; tuples are produced only by multi-value returns (e.g. 'return a, b')";
+    const char* kCases[] = {
+        // 函数实参位
+        "fun f(a: int, b: int) { }\nfun g() { f((1, 2), 3) }\n",
+        // 列表元素位（多元素元组同样只报一条）
+        "fun g() { let xs = [(1, 2, 3)] }\n",
+        // return 括号形式（元组仍只由不带括号的 `return a, b` 产生）
+        "fun g() -> int { return (1, 2) }\n",
+        // 三元分支位
+        "fun g(flag: bool) -> int { let c = flag ? (1, 2) : 3; return c }\n",
+    };
+    for (const char* src : kCases) {
+        DiagnosticEngine diag;
+        auto prog = parseSource(src, diag);
+        ASSERT_TRUE(prog != nullptr);
+        EXPECT_EQ(diag.errorCount(), 1);
+        EXPECT_TRUE(hasErrorContaining(diag, kTupleMsg));
+        EXPECT_FALSE(hasErrorContaining(diag, "expected expression (got \",\")"));
+        EXPECT_FALSE(hasErrorContaining(diag, "expected ')' after expression (got \",\")"));
+    }
+    // 正常对照（合法括号分组 / 调用 / 列表 / 类型位置元组）：不报错
+    {
+        DiagnosticEngine diag;
+        auto prog = parseSource(
+            "fun f(a: int, b: int) { }\n"
+            "fun g(a: int, b: int) -> int {\n"
+            "    let t: (int, string) = x\n"
+            "    let xs = [a, b]\n"
+            "    let y = (a + b) * 2\n"
+            "    let z = f(a, b)\n"
+            "    return y\n"
+            "}\n", diag);
+        ASSERT_TRUE(prog != nullptr);
+        EXPECT_FALSE(diag.hasErrors());
+    }
+}

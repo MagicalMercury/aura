@@ -421,8 +421,30 @@ std::unique_ptr<ASTNode> Parser::parsePrimary() {
         return n;
     }
 
-    if (match(TokType::LParen)) {
+    if (check(TokType::LParen)) {
+        Token lparenTok = advance();   // 记 '(' 位置（bug-222 诊断归属整条元组字面量）
         auto expr = parseExpr();
+        // bug-222（2026-12-20）：括号内遇逗号 ⇒ 元组字面量（Aura 不支持该语法——元组只由
+        //   多值返回 `return a, b` 打包产生，元组类型 `(T1, T2)` 走 TypeParser）。旧实现只
+        //   期待 ')'，`(a, b)` 在逗号处报 `expected ')' after expression (got ",")`，上层继续
+        //   解析遇 `,` 又报 `expected expression (got ",")`（两条噪声、无真实原因）。
+        //   修法：报一条明确诊断（不追加 (got ...) —— 直接走 diag_.error，位置取 '('），
+        //   然后恢复消费剩余逗号分隔表达式直至 ')'（缺 ')' 仍按既有 consume 策略报错），
+        //   使正常 `(a, b)` 只产生这一条诊断（errorCount()==1），后续语句/声明继续解析。
+        if (check(TokType::Comma)) {
+            if (!suppressFollowupErrors_)
+                diag_.error(lparenTok.line, lparenTok.col,
+                            "tuple literals are not supported; tuples are produced only by "
+                            "multi-value returns (e.g. 'return a, b')");
+            while (match(TokType::Comma)) {
+                if (!check(TokType::RParen) && !atEnd()) (void)parseExpr();
+            }
+            consume(TokType::RParen, "expected ')' after expression");
+            // 恢复取舍：返回已解析的首个表达式（非 nullptr）——与旧实现 `consume` 报错后
+            // 仍 `return expr` 的恢复策略一致（上层不会因 nullptr 再报一次错）；此时 diag
+            // 已有错误，主流程不会进入 Sema/CodeGen。诊断/恢复只在此处，不改 TypeParser。
+            return expr;
+        }
         consume(TokType::RParen, "expected ')' after expression");
         return expr;
     }
