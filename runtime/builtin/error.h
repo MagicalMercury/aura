@@ -6,6 +6,8 @@
 
 #include "../types.h"
 #include "string.h"
+#include <cstdint>
+#include <limits>
 
 namespace aura_rt {
 
@@ -81,6 +83,22 @@ inline Error make_runtime_error(const char* msg) {
 inline Error make_runtime_error(GcString* msg) {
     return Error{intern_string("RuntimeError"), msg,
                  nullptr, nullptr, 0, kSiteRuntimeError};
+}
+
+// ── FC4-1b（N-25 / legacy 90）：整数除法/取模的运行期安全 helper ──
+//   生成代码的 int `/` `%` 直接发这两个函数（ExprBinary.cpp），把除零 / INT_MIN÷-1
+//   转成可捕获 RuntimeError（原裸 C++ 运算符在 Windows 上是 0xC0000094/0xC0000095 原生异常）。
+//   int_mod 的 INT_MIN % -1 数学结果为 0（C++ 该表达式是 UB），直接返回 0。
+inline int32_t int_div(int32_t a, int32_t b) {
+    if (b == 0) throw make_runtime_error("integer division by zero");
+    if (a == std::numeric_limits<int32_t>::min() && b == -1)
+        throw make_runtime_error("integer overflow in division");
+    return a / b;
+}
+inline int32_t int_mod(int32_t a, int32_t b) {
+    if (b == 0) throw make_runtime_error("integer modulo by zero");
+    if (a == std::numeric_limits<int32_t>::min() && b == -1) return 0;
+    return a % b;
 }
 
 // ── 功能未实现 ──

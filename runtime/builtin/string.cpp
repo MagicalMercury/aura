@@ -527,10 +527,15 @@ GcString* GcString::append(bool val) {
 // GcString::slice — 零拷贝子串
 // ============================================================
 GcString* GcString::slice(int32_t start, int32_t len) const {
-    if (start < 0 || len < 0 || start + len > length) {
-        std::fprintf(stderr, "slice: out of range (start=%d, len=%d, length=%d)\n",
-                     start, len, length);
-        std::abort();
+    // FC4-1b（N-03）：越界改抛可捕获 IndexError（原 fprintf + abort 原生终止）。
+    //   边界比较避免 start + len 的 int32 溢出：非负前提下 start > length ||
+    //   len > length - start 与 start + len > length 等价。
+    if (start < 0 || len < 0 || start > length || len > length - start) {
+        char buf[96];
+        std::snprintf(buf, sizeof(buf),
+                      "slice: out of range (start=%d, len=%d, length=%d)",
+                      start, len, length);
+        throw make_index_error(buf);
     }
     // Bug 3 修复：alloc 可能触发 compaction 移动 this，
     // 此时 s->parent = this 会指向旧地址（已释放）。

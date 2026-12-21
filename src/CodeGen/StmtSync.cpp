@@ -255,19 +255,24 @@ void CgStmtEmitter::genSyncForStmt(std::ostream& cpp, const SyncForStmt& stmt, b
         C.writeLine(cpp, "aura_rt::ThreadPool::instance().ensureStarted();");
 
         // for 循环头（复用协程版的 range/数组遍历生成逻辑）
+        // FC4-1b（N-02）：1/2/3 参统一发 runtime 零分配 range 视图 make_range_for；
+        //   StmtSync 两处原只处理 1/2 参（3 参漏整个 for 头）且 2 参 iota 在 start>end
+        //   时不终止 —— 一并统一。
         bool isRangeCall = false;
         if (auto* call = dynamic_cast<const CallExpr*>(stmt.iterable.get())) {
             if (auto* id = dynamic_cast<const Identifier*>(call->callee.get()); id && id->name == "range") {
                 isRangeCall = true;
-                if (call->args.size() == 1) {
-                    std::string end = C.exprs->genExpr(*call->args[0], false, c);
+                if (call->args.size() >= 1 && call->args.size() <= 3) {
+                    const bool hasStart = call->args.size() >= 2;
+                    std::string start = hasStart
+                        ? C.exprs->genExpr(*call->args[0], false, c) : std::string("0");
+                    std::string end = C.exprs->genExpr(
+                        *call->args[hasStart ? 1 : 0], false, c);
+                    std::string step = call->args.size() == 3
+                        ? C.exprs->genExpr(*call->args[2], false, c) : std::string("1");
                     cpp << C.indentStr() << "for (auto " << var
-                        << " : std::views::iota(0, " << end << ")) {\n";
-                } else if (call->args.size() == 2) {
-                    std::string start = C.exprs->genExpr(*call->args[0], false, c);
-                    std::string end   = C.exprs->genExpr(*call->args[1], false, c);
-                    cpp << C.indentStr() << "for (auto " << var
-                        << " : std::views::iota(" << start << ", " << end << ")) {\n";
+                        << " : aura_rt::make_range_for<int32_t>(" << start << ", " << end
+                        << ", " << step << ")) {\n";
                 }
             }
         }
@@ -431,15 +436,18 @@ void CgStmtEmitter::genSyncForStmt(std::ostream& cpp, const SyncForStmt& stmt, b
     if (auto* call = dynamic_cast<const CallExpr*>(stmt.iterable.get())) {
         if (auto* id = dynamic_cast<const Identifier*>(call->callee.get()); id && id->name == "range") {
             isRangeCall = true;
-            if (call->args.size() == 1) {
-                std::string end = C.exprs->genExpr(*call->args[0], true, c);
+            // FC4-1b（N-02）：同步协程 for 的 range 头同源统一为 make_range_for（1/2/3 参）。
+            if (call->args.size() >= 1 && call->args.size() <= 3) {
+                const bool hasStart = call->args.size() >= 2;
+                std::string start = hasStart
+                    ? C.exprs->genExpr(*call->args[0], true, c) : std::string("0");
+                std::string end = C.exprs->genExpr(
+                    *call->args[hasStart ? 1 : 0], true, c);
+                std::string step = call->args.size() == 3
+                    ? C.exprs->genExpr(*call->args[2], true, c) : std::string("1");
                 forBuf << C.indentStr() << "for (auto " << var
-                       << " : std::views::iota(0, " << end << ")) {\n";
-            } else if (call->args.size() == 2) {
-                std::string start = C.exprs->genExpr(*call->args[0], true, c);
-                std::string end   = C.exprs->genExpr(*call->args[1], true, c);
-                forBuf << C.indentStr() << "for (auto " << var
-                       << " : std::views::iota(" << start << ", " << end << ")) {\n";
+                       << " : aura_rt::make_range_for<int32_t>(" << start << ", " << end
+                       << ", " << step << ")) {\n";
             }
         }
     }

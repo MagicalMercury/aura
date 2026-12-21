@@ -199,6 +199,8 @@ int runGtest(const std::string& filter) {
 
     int passed = 0;
     int failed = 0;
+    int xfailed = 0;
+    int xpassed = 0;
     std::vector<std::string> failedNames;
     for (const auto& suite : suiteOrder) {
         auto& tests = groups[suite];
@@ -210,7 +212,25 @@ int runGtest(const std::string& filter) {
             std::printf("[ RUN      ] %s\n", full.c_str());
             std::fflush(stdout);
             runOneCase(*t);
-            if (aura_test::failures().empty()) {
+            const bool testFailed = !aura_test::failures().empty();
+            if (t->xfail) {
+                if (testFailed) {
+                    // xfail 失败：计 xfailed，不计 failed、不影响退出码；保留断言失败信息
+                    ++xfailed;
+                    for (auto& f : aura_test::failures()) {
+                        std::printf("%s:%d: Failure\n%s\n", f.file.c_str(), f.line,
+                                    f.msg.c_str());
+                    }
+                    std::printf("[  XFAIL   ] %s (expected failure)\n", full.c_str());
+                } else {
+                    // xfail 通过：计 xpassed 并视为失败（退出码非 0、列入失败名单）
+                    ++xpassed;
+                    ++failed;
+                    failedNames.push_back(full);
+                    std::printf("[  XPASSED  ] %s\n", full.c_str());
+                    std::printf("    XPASSED：该用例已修复，请把 TEST_XFAIL 改成 TEST\n");
+                }
+            } else if (!testFailed) {
                 ++passed;
                 std::printf("[       OK ] %s (0 ms)\n", full.c_str());
             } else {
@@ -233,6 +253,13 @@ int runGtest(const std::string& filter) {
                 plural(suiteCount, "test suite", "test suites").c_str());
     std::printf("[  PASSED  ] %d %s.\n", passed,
                 plural(passed, "test", "tests").c_str());
+    // FC4-0：xfailed / xpassed 单列（xpassed 已计入 failed 与失败名单）
+    if (xfailed > 0)
+        std::printf("[  XFAILED ] %d %s.\n", xfailed,
+                    plural(xfailed, "test", "tests").c_str());
+    if (xpassed > 0)
+        std::printf("[  XPASSED  ] %d %s.\n", xpassed,
+                    plural(xpassed, "test", "tests").c_str());
     if (failed > 0) {
         std::printf("[  FAILED  ] %d %s, listed below:\n", failed,
                     plural(failed, "test", "tests").c_str());
@@ -295,24 +322,39 @@ int main(int argc, char* argv[]) {
     auto& tests = aura_test::registry();
     int passed = 0;
     int failed = 0;
+    int xfailed = 0;
+    int xpassed = 0;
     std::string currentSuite;
 
     for (auto& t : tests) {
         if (!filter.empty() && t.suite != filter) continue;
         runOneCase(t);
-        if (aura_test::failures().empty()) {
-            ++passed;
-            if (t.suite != currentSuite) {
-                currentSuite = t.suite;
-                std::printf("\n[----------] %s\n", t.suite.c_str());
+        const bool testFailed = !aura_test::failures().empty();
+        if (t.suite != currentSuite) {
+            currentSuite = t.suite;
+            std::printf("\n[----------] %s\n", t.suite.c_str());
+        }
+        if (t.xfail) {
+            if (testFailed) {
+                // xfail 失败：计 xfailed，不计 failed、不影响退出码；保留断言失败信息
+                ++xfailed;
+                std::printf("[  XFAIL   ] %s.%s\n", t.suite.c_str(), t.name.c_str());
+                for (auto& f : aura_test::failures()) {
+                    std::printf("    %s:%d: %s\n", f.file.c_str(), f.line,
+                                f.msg.c_str());
+                }
+            } else {
+                // xfail 通过：计 xpassed 并视为失败（退出码非 0、列入失败名单）
+                ++xpassed;
+                ++failed;
+                std::printf("[  XPASSED  ] %s.%s\n", t.suite.c_str(), t.name.c_str());
+                std::printf("    XPASSED：该用例已修复，请把 TEST_XFAIL 改成 TEST\n");
             }
+        } else if (!testFailed) {
+            ++passed;
             std::printf("[  PASSED  ] %s.%s\n", t.suite.c_str(), t.name.c_str());
         } else {
             ++failed;
-            if (t.suite != currentSuite) {
-                currentSuite = t.suite;
-                std::printf("\n[----------] %s\n", t.suite.c_str());
-            }
             std::printf("[  FAILED  ] %s.%s\n", t.suite.c_str(), t.name.c_str());
             for (auto& f : aura_test::failures()) {
                 std::printf("    %s:%d: %s\n", f.file.c_str(), f.line,
@@ -321,7 +363,8 @@ int main(int argc, char* argv[]) {
         }
     }
 
-    std::printf("\n[==========] %d tests, %d passed, %d failed\n",
-                (int)tests.size(), passed, failed);
+    // FC4-0：汇总行保持原前缀，追加 xfailed/xpassed（xpassed 已计入 failed）
+    std::printf("\n[==========] %d tests, %d passed, %d failed, %d xfailed, %d xpassed\n",
+                (int)tests.size(), passed, failed, xfailed, xpassed);
     return failed == 0 ? 0 : 1;
 }

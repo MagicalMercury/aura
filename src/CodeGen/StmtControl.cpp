@@ -470,27 +470,25 @@ void CgStmtEmitter::genForStmt(std::ostream& cpp, const ForStmt& stmt,
 
     IterVarGuard iterGuard(C, meta::AuraNames::safeName(stmt.itemName));
 
-    // 检测 range() 调用 — 展开为 std::views::iota 或 step 循环
+    // 检测 range() 调用 — FC4-1b（N-02）：1/2/3 参统一发 runtime 零分配 range 视图
+    //   `make_range_for`（与 RangeIter 共享 range_has_next 判据）：负步长倒序、
+    //   start>end 空区间、step==0 构造即抛可捕获 RuntimeError（原 2 参 iota 在
+    //   start>end 时永不终止；3 参 `var < end` 对负步长空循环且每轮重复求值 end/step）。
+    //   参数表达式在视图构造时求值一次（对齐 `let it = range(...)` 语义）。
     if (auto* call = dynamic_cast<const CallExpr*>(stmt.iterable.get())) {
         if (auto* id = dynamic_cast<const Identifier*>(call->callee.get()); id && id->name == "range") {
             std::string var = meta::AuraNames::safeName(stmt.itemName);
-            if (call->args.size() == 1) {
-                std::string end = C.exprs->genExpr(*call->args[0], isCoroutine, c);
+            if (call->args.size() >= 1 && call->args.size() <= 3) {
+                const bool hasStart = call->args.size() >= 2;
+                std::string start = hasStart
+                    ? C.exprs->genExpr(*call->args[0], isCoroutine, c) : std::string("0");
+                std::string end = C.exprs->genExpr(
+                    *call->args[hasStart ? 1 : 0], isCoroutine, c);
+                std::string step = call->args.size() == 3
+                    ? C.exprs->genExpr(*call->args[2], isCoroutine, c) : std::string("1");
                 cpp << C.indentStr() << "for (auto " << var
-                    << " : std::views::iota(0, " << end << ")) {\n";
-            } else if (call->args.size() == 2) {
-                std::string start = C.exprs->genExpr(*call->args[0], isCoroutine, c);
-                std::string end   = C.exprs->genExpr(*call->args[1], isCoroutine, c);
-                cpp << C.indentStr() << "for (auto " << var
-                    << " : std::views::iota(" << start << ", " << end << ")) {\n";
-            } else if (call->args.size() == 3) {
-                std::string start = C.exprs->genExpr(*call->args[0], isCoroutine, c);
-                std::string end   = C.exprs->genExpr(*call->args[1], isCoroutine, c);
-                std::string step  = C.exprs->genExpr(*call->args[2], isCoroutine, c);
-                cpp << C.indentStr() << "for (auto " << var
-                    << " = " << start
-                    << "; " << var << " < " << end
-                    << "; " << var << " += " << step << ") {\n";
+                    << " : aura_rt::make_range_for<int32_t>(" << start << ", " << end
+                    << ", " << step << ")) {\n";
             }
             if (stmt.body) genBlock(cpp, *stmt.body, isCoroutine, c, /*opensScope=*/true);
             C.writeLine(cpp, "aura_rt::gc_safepoint();");  // L2 safepoint

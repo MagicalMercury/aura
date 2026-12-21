@@ -52,6 +52,10 @@ for i in range(0, 10, 2) {
     io.println(str(i))   // 0 2 4 6 8
 }
 
+for i in range(10, 0, -2) {
+    io.println(str(i))   // 10 8 6 4 2（负步长倒序）
+}
+
 // for-in — 通道遍历
 for val in ch {
     io.println(str(val))
@@ -72,4 +76,4 @@ for ch in s {
 }
 ```
 
-`range()` 返回 `Iterator<int>` 泛型迭代器类型，支持 1/2/3 参数形式。`channel<T>` 支持 `for val in ch` 迭代接收。任何显式 `impl Iterator<T>` 的 record（实现 `next()`）及 `map`/`filter`/`from` 产生的迭代器都支持 `for-in` 遍历。
+`range()` 返回 `Iterator<int>` 泛型迭代器类型，支持 1/2/3 参数形式（`range(start, end, step)`；`step` 可为负 → 倒序，如 `range(10, 0, -2)`；`start > end` 且步长为正时为空序列；`step == 0` 在运行期抛可捕获的 `RuntimeError`，消息含 `range step cannot be 0`）。`channel<T>` 支持 `for val in ch` 迭代接收。任何显式 `impl Iterator<T>` 的 record（实现 `next()`）及 `map`/`filter`/`from` 产生的迭代器都支持 `for-in` 遍历。

@@ -23,6 +23,9 @@ struct TestCase {
     std::string suite;
     std::string name;
     std::function<void()> fn;
+    // FC4-0：xfail 用例（已知缺陷回归网）——失败计 xfailed（不计 failed、不影响退出码）；
+    //   修复后断言通过计 xpassed 并视为失败（提示把 TEST_XFAIL 改成 TEST）。
+    bool xfail = false;
 };
 
 inline std::vector<TestCase>& registry() {
@@ -31,8 +34,8 @@ inline std::vector<TestCase>& registry() {
 }
 
 inline bool registerTest(const char* suite, const char* name,
-                         std::function<void()> fn) {
-    registry().push_back(TestCase{suite, name, std::move(fn)});
+                         std::function<void()> fn, bool xfail = false) {
+    registry().push_back(TestCase{suite, name, std::move(fn), xfail});
     return true;
 }
 
@@ -190,6 +193,13 @@ std::string formatValue(const A& a, const B& b) {
     static void suite##_##name();                                             \
     static const bool suite##_##name##_registered =                           \
         aura_test::registerTest(#suite, #name, suite##_##name);               \
+    static void suite##_##name()
+
+// FC4-0：xfail 用例注册宏（模式与 TEST 相同；失败计 xfailed，修好后通过计 xpassed 并报失败）
+#define TEST_XFAIL(suite, name)                                               \
+    static void suite##_##name();                                             \
+    static const bool suite##_##name##_registered =                           \
+        aura_test::registerTest(#suite, #name, suite##_##name, true);         \
     static void suite##_##name()
 
 } // namespace aura_test

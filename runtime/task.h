@@ -19,6 +19,7 @@
 #include <cstdio>
 #include <exception>
 #include <optional>            // feature-18 G-1：optional<GcRootHandle<…>> 懒激活根包
+#include <type_traits>         // FC4-1a：协程形参根登记的编译期形态判定
 #include <utility>
 #include <vector>
 
@@ -54,6 +55,90 @@ void scheduleOnEventLoop(std::coroutine_handle<> h);  // 由 task.cpp 实现
 inline constexpr int kMaxChainDepth = 512;
 inline thread_local int g_chainDepth = 0;   // 只增不降，超限归零
 
+// ============================================================
+// FC4-1a（N-01 根因 B，2026-12-21）：协程帧形参根的 promise 构造期登记
+//
+// 背景：生成代码把 GC 指针形参的根登记 `_rf_N.add((GcObject**)&ch)` 放在协程体
+//   首行（首次 resume 才执行，src/CodeGen/StmtSpawn.cpp:176-179）；`sync { spawn }`
+//   任务在事件循环队列中延迟首次 resume，期间另一任务的 gc_force() compact 搬走
+//   对象 ⇒ 帧内形参副本仍是旧地址（x_g2/p8 0xC0000005）。
+//   C++ 协程 promise 的模板构造函数在 initial_suspend 之前以 lvalue 引用收到
+//   **帧内形参副本**（Lead 探针 scripts/_tmp/fc4_1a_lead/promise_ctor_probe.cpp 实测
+//   g++：promise ctor 的 &arg 与 body 内 &arg 逐位相同）⇒ 在这里登记即可消除窗口。
+//
+// 登记形态对齐 CodeGen 的 spawnParamRoots（src/CodeGen/StmtSpawn.cpp:85-107）：
+//   ① GC 指针形参（record* / GcString* / Channel<T>* / ...）：&arg
+//   ② 接口视图形参（struct { ...; GcObject* self; }）：&arg.self
+//   ③ Any 形参（struct Any { ... union { ... GcObject* p; } v; }）：&arg.v.p
+//   其余（int / float / bool / Io / Io& / GcRootHandle / ...）跳过。
+// 仅当至少一个形参可根化时才 emplace RootFrame（无 GC 形参的协程零 RootFrame 开销）。
+// ============================================================
+
+// 是否 GC 指针形参（先判 is_pointer 再判基类，避免对非类类型实例化 is_base_of）。
+template <typename U>
+inline constexpr bool isCoroutineParamGcPtr() {
+    if constexpr (std::is_pointer_v<U>) {
+        return std::is_base_of_v<GcObject, std::remove_pointer_t<U>>;
+    } else {
+        return false;
+    }
+}
+
+// 接口视图形参：有可访问成员 `self` 且可转 GcObject*（与 types.h is_iface_view 同判据）。
+template <typename U, typename = void>
+struct isCoroutineParamIfaceView : std::false_type {};
+template <typename U>
+struct isCoroutineParamIfaceView<U, std::void_t<
+    decltype(std::declval<U&>().self),
+    std::enable_if_t<std::is_convertible_v<decltype(std::declval<U&>().self), GcObject*>>
+>> : std::true_type {};
+
+// Any 形参：有可访问成员 `v.p` 且可转 GcObject*（对齐 spawnParamRoots 的 Any 形态）。
+template <typename U, typename = void>
+struct isCoroutineParamAny : std::false_type {};
+template <typename U>
+struct isCoroutineParamAny<U, std::void_t<
+    decltype(std::declval<U&>().v.p),
+    std::enable_if_t<std::is_convertible_v<decltype(std::declval<U&>().v.p), GcObject*>>
+>> : std::true_type {};
+
+// A 是否「可根化」的协程形参类型（按 remove_cvref 后的形态判定）。
+template <typename A>
+inline constexpr bool coroutineParamRootable() {
+    using U = std::remove_cvref_t<A>;
+    return isCoroutineParamGcPtr<U>() || isCoroutineParamIfaceView<U>::value ||
+           isCoroutineParamAny<U>::value;
+}
+
+// 登记单个形参的 GC 槽地址（与 spawnParamRoots 同序：GC 指针 → 视图 → Any）。
+//   · GC 指针：形参副本自身即槽（const 形参用 const_cast 取可写地址——compact 需回写）；
+//   · 视图：`&arg.self`；· Any：`&arg.v.p`（非可根化分支被 if constexpr 丢弃，不实例化）。
+template <typename A>
+inline void rootCoroutineParam(RootFrame& rf, A& arg) {
+    using U = std::remove_cvref_t<A>;
+    if constexpr (isCoroutineParamGcPtr<U>()) {
+        U* slot = const_cast<U*>(std::addressof(arg));
+        rf.add(reinterpret_cast<GcObject**>(slot));
+    } else if constexpr (isCoroutineParamIfaceView<U>::value) {
+        U& u = const_cast<U&>(arg);
+        rf.add(reinterpret_cast<GcObject**>(std::addressof(u.self)));
+    } else if constexpr (isCoroutineParamAny<U>::value) {
+        U& u = const_cast<U&>(arg);
+        rf.add(reinterpret_cast<GcObject**>(std::addressof(u.v.p)));
+    }
+}
+
+// 登记全部可根化形参；仅当至少一个可根化时才 emplace（else 分支零动作/零分配）。
+template <typename... Args>
+inline void registerCoroutineParamRoots(std::optional<RootFrame>& roots, Args&... args) {
+    if constexpr ((coroutineParamRootable<Args>() || ...)) {
+        roots.emplace();
+        (rootCoroutineParam(*roots, args), ...);
+    } else {
+        (void)sizeof...(args);
+    }
+}
+
 // promise_type 基类（共享逻辑）
 struct task_promise_base {
     // feature-18：异常以 **Error 值** 承载（红线：绝不保留 std::exception_ptr 路径）
@@ -75,6 +160,13 @@ struct task_promise_base {
     std::optional<aura_rt::GcRootHandle<GcObject*>>        extraH_;
     std::optional<aura_rt::GcRootHandle<GcString*>>        fileH_;
     std::optional<aura_rt::GcRootHandle<Array<uint64_t>*>> stackH_;
+    // ── FC4-1a（N-01 根因 B）：协程帧形参根 ──
+    //   在 promise 构造函数（initial_suspend 之前）登记帧内形参副本的 GC 槽地址，
+    //   消除「首次 resume 前另一个任务 gc_force() compact 搬走对象」的窗口。
+    //   仅当存在可根化形参时 engage（无 GC 形参的协程零 RootFrame 开销）；
+    //   RootFrame 走全局侵入链 + mutex（root_frame.h:9-13），跨线程/挂起无需迁移。
+    //   生命周期 = promise（整个协程帧存活期），析构自动摘链。
+    std::optional<RootFrame> paramRoots_;
     //  ⚠️ 声明顺序：这 5 个必须在 `error_` **之后** —— 逆序析构 ⇒ 先注销句柄、再销毁 error_。
     //  ⚠️ 跨线程前提：Ref 注册到**当前线程**根链，本设计假定「unhandled_exception 执行线程
     //     == promise 销毁线程」（协作式事件循环下成立：帧由 task 持有，resume 与析构同线程；
@@ -161,6 +253,14 @@ struct task_promise_base {
 template <>
 struct task<void> {
     struct promise_type : detail::task_promise_base {
+        // FC4-1a（N-01 根因 B）：协程形参根的 promise 构造期登记（initial_suspend 之前）。
+        //   0 参协程走默认构造；非 GC 形参协程不 emplace RootFrame（零注册开销）。
+        promise_type() = default;
+        template <typename... Args>
+            requires (sizeof...(Args) > 0)
+        explicit promise_type(Args&... args) {
+            detail::registerCoroutineParamRoots(this->paramRoots_, args...);
+        }
         // 自定义 operator new：记录协程帧大小，供 GC 保守扫描使用
         // 避免 GC 读取固定 4096 字节范围越过实际帧边界（ASAN heap-buffer-overflow）
         static void* operator new(std::size_t n) {
@@ -243,6 +343,14 @@ template <typename T>
 struct task {
     struct promise_type : detail::task_promise_base {
         T value_;
+        // FC4-1a（N-01 根因 B）：同 task<void>::promise_type；value_ 保持与隐式默认构造
+        //   一致的默认初始化语义（不额外赋值/清零）。
+        promise_type() = default;
+        template <typename... Args>
+            requires (sizeof...(Args) > 0)
+        explicit promise_type(Args&... args) {
+            detail::registerCoroutineParamRoots(this->paramRoots_, args...);
+        }
 
         // 自定义 operator new：记录协程帧大小（同 task<void>）
         static void* operator new(const std::size_t n) {

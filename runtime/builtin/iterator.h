@@ -30,6 +30,7 @@
 
 #include "../types.h"
 #include "../gc/gc.h"
+#include "error.h"         // FC4-1b（N-02）：make_runtime_error（range step==0）
 #include "optional.h"
 #include "array.h"
 #include "callable.h"      // feature-06：CallableObj（MapFnIter/FilterFnIter/FuncFnIter 指针槽）
@@ -131,6 +132,19 @@ struct ViewRoot {
 };
 
 // ============================================================
+// FC4-1b（N-02）：range 区间「是否有下一项」唯一判据
+//   RangeIter::nextFn 与 for-in 零分配视图 RangeForView 共用（避免再复制第三份步长语义）：
+//     · step > 0：升序 cur < end；step < 0：降序 cur > end；step == 0：无下一项（兜底；
+//       step==0 已由 make_range / make_range_for 入口直接抛 RuntimeError）。
+// ============================================================
+template <typename T>
+inline bool range_has_next(T cur, T end, T step) {
+    if (step > T(0)) return cur < end;
+    if (step < T(0)) return cur > end;
+    return false;
+}
+
+// ============================================================
 // RangeIter<T> — 对应 std::ranges::iota_view（惰性递增）
 // ============================================================
 template <typename T>
@@ -143,7 +157,7 @@ struct RangeIter : GcObject {
     }
     static Optional<T>* nextFn(GcObject* self) {
         auto* r = static_cast<RangeIter<T>*>(self);
-        if (r->step_ > 0 ? r->cur_ >= r->end_ : r->cur_ <= r->end_) return make_none<T>();
+        if (!range_has_next(r->cur_, r->end_, r->step_)) return make_none<T>();
         T v = r->cur_;
         r->cur_ += r->step_;
         return make_optional<T>(v);
@@ -153,8 +167,48 @@ struct RangeIter : GcObject {
 
 template <typename T>
 inline Iterator<T> make_range(T start, T end, T step = 1) {
+    // FC4-1b（N-02）：step==0 拒绝（可捕获 RuntimeError，对齐 Python range(...,0)）；
+    //   否则 RangeIter::nextFn 在 start>end 时 cur<=end 恒真 → 死循环。
+    if (step == T(0))
+        throw make_runtime_error("range step cannot be 0");
     return RangeIter<T>::view(
         gcConstruct<RangeIter<T>>(&RangeIter<T>::desc(), start, end, step));
+}
+
+// ============================================================
+// FC4-1b（N-02）：for-in 专用零分配 range 视图
+//   `for (auto x : aura_rt::make_range_for<int32_t>(start, end, step))`：
+//   只含 start/end/step 三个值（不落 GC 堆，保持老 for-in 性能路径）；结束判据与
+//   RangeIter 共用 range_has_next（负步长倒序 / start>end 空区间；step==0 构造即抛）。
+// ============================================================
+template <typename T>
+struct RangeForView {
+    T cur_;
+    T end_;
+    T step_;
+    struct Iterator {
+        T cur_;
+        T step_;
+        T operator*() const { return cur_; }
+        Iterator& operator++() { cur_ += step_; return *this; }
+    };
+    struct Sentinel {
+        T end_;
+        T step_;
+    };
+    friend bool operator==(const Iterator& it, const Sentinel& s) {
+        return !range_has_next(it.cur_, s.end_, s.step_);
+    }
+    friend bool operator!=(const Iterator& it, const Sentinel& s) { return !(it == s); }
+    Iterator begin() const { return Iterator{cur_, step_}; }
+    Sentinel end() const { return Sentinel{end_, step_}; }
+};
+
+template <typename T>
+inline RangeForView<T> make_range_for(T start, T end, T step = 1) {
+    if (step == T(0))
+        throw make_runtime_error("range step cannot be 0");
+    return RangeForView<T>{start, end, step};
 }
 
 // ============================================================

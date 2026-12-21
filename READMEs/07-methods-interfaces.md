@@ -280,6 +280,9 @@ m.collect()   // 此刻才求值 → [0, 2, 4, 6, 8]
 | `range(5)` | 0, 1, 2, 3, 4 |
 | `range(2, 5)` | 2, 3, 4 |
 | `range(1, 10, 2)` | 1, 3, 5, 7, 9 |
+| `range(10, 0, -2)` | 10, 8, 6, 4, 2（负步长倒序） |
+
+`start > end` 且步长为正时为空序列；`step == 0` 在运行期抛可捕获的 `RuntimeError`（消息含 `range step cannot be 0`）。
 
 ```aura
 for i in range(5) { io.println(str(i)) }     // 0 1 2 3 4

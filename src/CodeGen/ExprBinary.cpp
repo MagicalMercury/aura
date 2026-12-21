@@ -308,6 +308,21 @@ std::string CgExprEmitter::genBinaryExpr(const BinaryExpr& e, bool isCoroutine,
         }
     }
 
+    // FC4-1b（N-25 / legacy 90）：整数 `/` `%` 发 runtime 安全 helper ——
+    //   除零 / INT_MIN÷-1 抛可捕获 RuntimeError（原裸 C++ 运算符是 0xC0000094/0xC0000095
+    //   原生异常）；int_mod 的 INT_MIN % -1 返回 0。仅两侧 inferredType 都是 int 时生效；
+    //   float 除法 / 泛型 T / 其它保持原样。
+    if (e.op == "/" || e.op == "%") {
+        auto isIntTy = [](const SemType* t) {
+            const auto* p = dynamic_cast<const PrimSemType*>(t);
+            return p && p->kind == PrimSemType::Int;
+        };
+        if (isIntTy(e.left->inferredType) && isIntTy(e.right->inferredType)) {
+            return std::string(e.op == "/" ? "aura_rt::int_div(" : "aura_rt::int_mod(")
+                 + left + ", " + right + ")";
+        }
+    }
+
     // 逻辑运算符映射
     std::string op = e.op;
     if (op == "and") op = "&&";

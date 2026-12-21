@@ -173,6 +173,17 @@ struct Channel : GcObject {
     }
 
     void try_flush(std::coroutine_handle<> skip = {}) {
+        // FC4-1a（N-01 根因 C，2026-12-21）：本函数持裸 `this`（Channel*）并会 resume
+        //   其他协程（配对唤醒 / 关闭唤醒）。被恢复的协程若在本次 try_flush 内触发
+        //   GC/compact，Channel 被搬移 ⇒ 本函数栈上的 `this` 变悬垂，后续访问
+        //   `senders_`/`receivers_`/`len_`/`buf_` 等即 0xC0000005（p8 实测：sender
+        //   在 try_flush 嵌套 resume 中执行 gc_force() 后，try_flush 的 while 条件读到
+        //   已释放页；此时 awaiter 根句柄与帧形参根都已正确更新到新地址）。
+        //   成员函数 `this` 无法被 GcRootHandle 自动更新 ⇒ 用 GcCompactSuspendGuard 在
+        //   try_flush 执行期间禁 compact（对齐 array.tcc/string.cpp 同款做法：标记-清除
+        //   照常，仅延迟搬移；compactPending_ 由 alloc 入口在 guard 析构后的安全窗口补执行）。
+        //   只改 compact 时机，不改配对/唤醒顺序与语义。
+        GcCompactSuspendGuard compactGuard;
         // ⚠️ feature-18 P4b-2（B5 / change.md §3.3.1b）：本函数**不跑在调度边界上** ——
         //   它被 `send_awaiter::await_ready`（同步路径，当前协程**从未挂起**）、
         //   `recv_awaiter::await_resume`（恢复执行中）与 `Channel::close`（用户直接调用）
@@ -210,9 +221,23 @@ struct Channel : GcObject {
     }
 
     // --- send awaiter ---
+    // FC4-1a（N-01 修复，2026-12-21）：`ch` 原为裸 `Channel*` —— `Channel` 是 GcObject，
+    //   可被 compact 搬移；挂起协程的 awaiter 住在协程帧里，GC 不扫描/不更新这个裸成员
+    //   ⇒ `await_resume` 等使用旧地址（N-01 4 探针 0xC0000005）。
+    //   改持 `GcRootHandle<Channel<T>*>`（Value 模式 · GcRootScope::Global）：
+    //   · 构造即登记根；拷贝构造 = 独立登记；移动构造 = 接管源根注册（handles.h:43-97）；
+    //     源析构（Moved）不注销目标根。compact 时 GC 直接改写句柄内 val_ 槽。
+    //   · 选 Global（非 ThreadLocal）：Global 根容器有锁、注册/注销线程无关
+    //     （roots.cpp:149-160）；ThreadLocal 根链挂在构造线程 tl_roots_（roots.cpp:31-52），
+    //     moveRootNode/unregisterRootThreadLocal 用当前线程链表操作节点 ⇒ 协程若被
+    //     其它线程恢复/销毁会破坏链表（详细调度分析见 scripts/fc4_baseline.md FC4-1a 段）。
+    //   · 成员访问必须 `ch.get()->`（GcRootHandle::operator-> 返回 T**，gc.h:125-129）。
+    //   · 本批只根化 `ch`；`value`/`result` 仍为裸 T（指针型 T 的窗口分析见回报遗留项）。
     struct send_awaiter {
-        Channel* ch;
+        GcRootHandle<Channel<T>*> ch;
         T value;
+        send_awaiter(Channel* c, T v)
+            : ch(c, GcRootScope::Global), value(std::move(v)) {}
         bool await_ready() {
             // 批 D（D3，2026-12-14，缺陷 9.11）：向已关闭 channel `send` 原先 `return true`
             //   ⇒ 静默成功、值被丢弃（消费端少收数据却完全无感）。对齐
@@ -220,11 +245,11 @@ struct Channel : GcObject {
             //   的「已关闭时抛 RuntimeError」承诺：此处直接抛。覆盖全部 send 路径——
             //   协程 send 生成 `co_await ch->send(v)`（ExprMethodCall.cpp:469-493），
             //   同步成功（buffer 有空位）与挂起（await_suspend 配对）两分支都必先经 await_ready。
-            if (ch->closed_) throw make_runtime_error("send on closed channel");
-            if (ch->len_ < ch->cap_) {
+            if (ch.get()->closed_) throw make_runtime_error("send on closed channel");
+            if (ch.get()->len_ < ch.get()->cap_) {
                 // 有空位 → 入队
-                ch->push_buffer(std::move(value));
-                ch->try_flush();
+                ch.get()->push_buffer(std::move(value));
+                ch.get()->try_flush();
                 return true;
             }
             return false; // 需挂起
@@ -236,9 +261,9 @@ struct Channel : GcObject {
             //   C-2/R4：`snapshotStack` noexcept。
             snapshotStack(h.address());
             // 值先进 GC 可见的槽位，再挂队（`senders_` 只留整数槽位号）
-            const size_t slot = ch->acquire_slot();
-            ch->sendPool_->data()[slot] = std::move(value);
-            ch->senders_.push_back({h, slot});
+            const size_t slot = ch.get()->acquire_slot();
+            ch.get()->sendPool_->data()[slot] = std::move(value);
+            ch.get()->senders_.push_back({h, slot});
             // 🔴 bug-144 根治（2026-12-12）：**挂起前立即尝试配对**。
             //   原实现只在 send/receive/close 入口调 `try_flush()`；一旦双方都停在队列里
             //   （典型：consumer 先挂起、producer 随后挂起），**再没有任何一方会触发配对**
@@ -246,21 +271,24 @@ struct Channel : GcObject {
             //   传 `skip=h`：`try_flush` 不得 resume 本协程（在 await_suspend 中 resume 自己是 UB）。
             //   配对成功时本 handle 会从 senders_ 中消失 ⇒ 返回 false（不挂起），
             //   `await_resume` 立即继续（值是空的 awaiter，无副作用）。
-            ch->try_flush(h);
-            for (const auto& s : ch->senders_) if (s.handle == h) return true;   // 仍待发 ⇒ 挂起
-            return false;                                                        // 已配对 ⇒ 不挂起
+            ch.get()->try_flush(h);
+            for (const auto& s : ch.get()->senders_) if (s.handle == h) return true;   // 仍待发 ⇒ 挂起
+            return false;                                                              // 已配对 ⇒ 不挂起
         }
         void await_resume() {}
     };
 
-    send_awaiter send(T val) { return send_awaiter{this, std::move(val)}; }
+    send_awaiter send(T val) { return send_awaiter(this, std::move(val)); }
 
     // --- receive awaiter ---
+    // FC4-1a（N-01 修复）：`ch` 同 `send_awaiter` 改持 `GcRootHandle<Channel<T>*>`（Global）。
     struct recv_awaiter {
-        Channel* ch;
+        GcRootHandle<Channel<T>*> ch;
         T result{};
+        explicit recv_awaiter(Channel* c)
+            : ch(c, GcRootScope::Global), result{} {}
         bool await_ready() {
-            return ch->len_ > 0 || ch->closed_;
+            return ch.get()->len_ > 0 || ch.get()->closed_;
         }
         bool await_suspend(std::coroutine_handle<> h) {
             // 🔴 feature-18 P4b-2（B4 / §3.3.3 挂起面）：挂起 = 移出（快照）。
@@ -268,24 +296,24 @@ struct Channel : GcObject {
             //   `resumeWithRestoreScoped(r)` 唤醒 ⇒ 同键）。
             //   C-2/R4：`snapshotStack` noexcept。
             snapshotStack(h.address());
-            ch->receivers_.push_back(h);
+            ch.get()->receivers_.push_back(h);
             // 🔴 bug-144 根治：挂起前立即尝试配对（理由见 `send_awaiter::await_suspend`）。
             //   `skip=h` 防 resume 自己；配对成功 ⇒ 值已进 buffer_ ⇒ 返回 false 不挂起，
             //   `await_resume` 从 buffer_ 取值继续。
-            ch->try_flush(h);
-            for (const auto& r : ch->receivers_) if (r == h) return true;   // 仍待收 ⇒ 挂起
-            return false;                                                    // 已配对 ⇒ 不挂起
+            ch.get()->try_flush(h);
+            for (const auto& r : ch.get()->receivers_) if (r == h) return true;   // 仍待收 ⇒ 挂起
+            return false;                                                         // 已配对 ⇒ 不挂起
         }
         T await_resume() {
-            if (ch->len_ > 0) {
-                result = ch->pop_buffer();
-                ch->try_flush();
+            if (ch.get()->len_ > 0) {
+                result = ch.get()->pop_buffer();
+                ch.get()->try_flush();
             }
             return std::move(result);
         }
     };
 
-    recv_awaiter receive() { return recv_awaiter{this}; }
+    recv_awaiter receive() { return recv_awaiter(this); }
 
     void close() {
         closed_ = true;
