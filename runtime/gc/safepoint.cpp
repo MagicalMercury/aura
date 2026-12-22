@@ -150,26 +150,33 @@ void GcHeap::safepoint() {
     if (threadCount <= 1) {
         gcPending_.store(false);
         // A+C 结合：双布尔结合判断
-        // needCompactOnly：compactPending_ 延迟请求（exchange 消费）
+        // hadDeferredCompact：compactPending_ 延迟请求（exchange 消费）
         // needFullGc：GC 阈值/碎片率/分配失败率触发（优先级高于 needCompactOnly）
-        //   - needFullGc 为 true：走正常 GC 路径，minorGc 内 shouldCompact 处理 compact
-        //   - needFullGc 为 false 且 needCompactOnly 为 true：只 compact，跳过 mark-sweep
-        //   - 两者同时 true：needFullGc 优先（compact 由 minorGc 内部处理，不会丢失）
-        bool needCompactOnly = compactPending_.exchange(false, std::memory_order_acq_rel);
+        //   - needFullGc 为 true：走正常 GC 路径
+        //     · FC4-1c（缺口 A）：hadDeferredCompact 且 guard==0 时强制 Major ——
+        //       sweepPhaseAll 覆盖小页 compact/reclaim + 中页 compact + 大页 sweep 全部范围；
+        //       否则并发单 kind 选级（Minor/Mixed/SweepLarge）会把其他范围的延迟请求丢掉。
+        //     · hadDeferredCompact 且 guard>0：本轮不会搬运，入口处重新置 pending，避免丢失。
+        //   - needFullGc 为 false 且 hadDeferredCompact：只 compact，跳过 mark-sweep
+        bool hadDeferredCompact = compactPending_.exchange(false, std::memory_order_acq_rel);
         // forceGc 强制 major：exchange 消费 → forceGcPending_（单线程 initiator 专用）
         bool forceMajor = forceGcRequested_.exchange(false, std::memory_order_acq_rel);
         forceGcPending_ = forceMajor;
+        const bool guardActiveSnapshot = compactSuspendedCount_.load() > 0;
         bool needFullGc = forceMajor ||
                           (youngBytes_ >= kYoungThreshold / 2) ||
                           (oldBytes_ >= kOldThreshold) ||
-                          (shouldCompactMedium() && !compactSuspendedCount_.load()) ||
-                          (shouldSweepLargePages() && !compactSuspendedCount_.load());
+                          (shouldCompactMedium() && !guardActiveSnapshot) ||
+                          (shouldSweepLargePages() && !guardActiveSnapshot);
         if (needFullGc) {
-            // 正常 GC 路径：minorGc 内 shouldCompact 会处理 compact
-            // 注：needCompactOnly 已被 exchange 消费，若 minorGc 内 compact 被延迟
-            //     会重新 store(true)，下次 tryAlloc 再次走 safepoint
+            const bool guardActive = compactSuspendedCount_.load() > 0;
+            const bool forceMajorForPendingCompact = hadDeferredCompact && !guardActive;
+            if (hadDeferredCompact && guardActive) {
+                // Guard 仍活跃，本轮不会执行搬运 ⇒ 重新置 pending（不丢失）
+                compactPending_.store(true, std::memory_order_release);
+            }
             if (concurrentGcEnabled_) {
-                startConcurrentGc();  // P2：SATB 并发标记（单线程：快照+标记+收尾，内部计时）
+                startConcurrentGc(forceMajorForPendingCompact);  // P2：SATB 并发标记（单线程：快照+标记+收尾，内部计时）
             } else {
                 // P3：计时 + 事件记录（保守版：保留原顺序多段执行，kind 按首个触发）
                 auto t0 = std::chrono::steady_clock::now();
@@ -177,8 +184,12 @@ void GcHeap::safepoint() {
                 size_t liveBefore = youngObjects_.size() + oldObjects_.size();
                 size_t bytesBefore = youngBytes_ + oldBytes_;
                 uint8_t kind0 = 3;
-                if (forceGcPending_) { kind0 = 2; setGcEventTrigger(4); majorGc(); forceGcPending_ = false; }
-                else {
+                if (forceGcPending_ || forceMajorForPendingCompact) {
+                    kind0 = 2;
+                    setGcEventTrigger(forceGcPending_ ? 4 : 2);
+                    majorGc();
+                    forceGcPending_ = false;
+                } else {
                     if (youngBytes_ >= kYoungThreshold / 2) { kind0 = 0; setGcEventTrigger(0); minorGc(); }
                     if (shouldCompactMedium() && !compactSuspendedCount_.load()) { kind0 = 1; setGcEventTrigger(1); mixedGc(); }
                     if (oldBytes_ >= kOldThreshold) { kind0 = 2; setGcEventTrigger(2); majorGc(); }
@@ -188,11 +199,17 @@ void GcHeap::safepoint() {
                 uint64_t use = std::chrono::duration_cast<std::chrono::microseconds>(te.time_since_epoch()).count();
                 recordGcEvent(kind0, us0, use, use, use, use, liveBefore, bytesBefore);
             }
-        } else if (needCompactOnly) {
+        } else if (hadDeferredCompact) {
             // A+C 路径：只 compact，跳过 mark-sweep
             // compact 不依赖 marked 标志，可独立执行（搬运已死对象浪费空间，下次 GC 回收）
             if (compactSuspendedCount_.load() > 0) {
                 compactPending_.store(true, std::memory_order_release);  // Guard 仍活跃，重新延迟
+            } else if (shouldCompactMedium() || shouldSweepLargePages()) {
+                // 复核（FC4-1c）：needFullGc 评估时若 guard>0，中/大页阈值条件被门禁挡掉；
+                // 若此处 guard 已释放 → 延迟请求可能仍有中/大页范围未处理 ⇒ 保留 pending，
+                // 下次分配重新走 safepoint（届时 needFullGc 为 true → 强制 Major 覆盖全范围）。
+                // 必须先于小页分支判断：若小页也超阈值，直接 compact(Young/All) 会漏掉中/大页。
+                compactPending_.store(true, std::memory_order_release);
             } else if (shouldCompact(CompactScope::Young)) {
                 compact(CompactScope::Young);
             } else if (shouldCompact(CompactScope::All)) {
@@ -242,17 +259,24 @@ void GcHeap::safepoint() {
         // 所有其他线程已停止，执行 GC
         gcPending_.store(false);
         // A+C 结合：双布尔结合判断（与单线程路径一致）
-        bool needCompactOnly = compactPending_.exchange(false, std::memory_order_acq_rel);
+        // FC4-1c（缺口 A）：与单线程分支同口径 —— hadDeferredCompact 且 guard==0 时
+        //   强制 Major 覆盖全部压缩范围；guard>0 时重新置 pending。
+        bool hadDeferredCompact = compactPending_.exchange(false, std::memory_order_acq_rel);
         bool forceMajor = forceGcRequested_.exchange(false, std::memory_order_acq_rel);
         forceGcPending_ = forceMajor;
+        const bool guardActiveSnapshot = compactSuspendedCount_.load() > 0;
         bool needFullGc = forceMajor ||
                           (youngBytes_ >= kYoungThreshold / 2) ||
                           (oldBytes_ >= kOldThreshold) ||
-                          (shouldCompactMedium() && !compactSuspendedCount_.load()) ||
-                          (shouldSweepLargePages() && !compactSuspendedCount_.load());
+                          (shouldCompactMedium() && !guardActiveSnapshot) ||
+                          (shouldSweepLargePages() && !guardActiveSnapshot);
         if (needFullGc) {
+            const bool guardActive = compactSuspendedCount_.load() > 0;
+            const bool forceMajorForPendingCompact = hadDeferredCompact && !guardActive;
+            if (hadDeferredCompact && guardActive)
+                compactPending_.store(true, std::memory_order_release);
             if (concurrentGcEnabled_) {
-                startConcurrentGc();  // P2：SATB 并发标记（含收尾；内部计时，唤醒由下方统一执行）
+                startConcurrentGc(forceMajorForPendingCompact);  // P2：SATB 并发标记（含收尾；内部计时，唤醒由下方统一执行）
             } else {
                 // P3：计时 + 事件记录（保守版：保留原顺序多段执行）
                 auto t0 = std::chrono::steady_clock::now();
@@ -260,8 +284,12 @@ void GcHeap::safepoint() {
                 size_t liveBefore = youngObjects_.size() + oldObjects_.size();
                 size_t bytesBefore = youngBytes_ + oldBytes_;
                 uint8_t kind0 = 3;
-                if (forceGcPending_) { kind0 = 2; setGcEventTrigger(4); majorGc(); forceGcPending_ = false; }
-                else {
+                if (forceGcPending_ || forceMajorForPendingCompact) {
+                    kind0 = 2;
+                    setGcEventTrigger(forceGcPending_ ? 4 : 2);
+                    majorGc();
+                    forceGcPending_ = false;
+                } else {
                     if (youngBytes_ >= kYoungThreshold / 2) { kind0 = 0; setGcEventTrigger(0); minorGc(); }
                     if (shouldCompactMedium() && !compactSuspendedCount_.load()) { kind0 = 1; setGcEventTrigger(1); mixedGc(); }
                     if (oldBytes_ >= kOldThreshold) { kind0 = 2; setGcEventTrigger(2); majorGc(); }
@@ -271,8 +299,12 @@ void GcHeap::safepoint() {
                 uint64_t use = std::chrono::duration_cast<std::chrono::microseconds>(te.time_since_epoch()).count();
                 recordGcEvent(kind0, us0, use, use, use, use, liveBefore, bytesBefore);
             }
-        } else if (needCompactOnly) {
+        } else if (hadDeferredCompact) {
             if (compactSuspendedCount_.load() > 0) {
+                compactPending_.store(true, std::memory_order_release);
+            } else if (shouldCompactMedium() || shouldSweepLargePages()) {
+                // 同单线程分支：评估被 guard 门禁挡掉时，此处若 guard 已释放则保留 pending；
+                // 必须先于小页分支，避免小页 compact 漏掉中/大页延迟请求
                 compactPending_.store(true, std::memory_order_release);
             } else if (shouldCompact(CompactScope::Young)) {
                 compact(CompactScope::Young);
@@ -535,19 +567,27 @@ GcString* gc_stats_string() {
 //     → 并发标记 → Finalize（线程再次停于 safepoint）→ 收尾 → 唤醒
 // 正确性：根快照在 STW 完成（无并发）；标记期间 mutator 新根指向的对象 ∈
 //          {已标记字段值, born-marked}（SATB + born-marked 闭合，见 plan §2）。
-void GcHeap::startConcurrentGc() {
+void GcHeap::startConcurrentGc(bool forceMajorForPendingCompact) {
     // P3：计时起点（入口，级别判定前）
     auto t0 = std::chrono::steady_clock::now();
     uint64_t us0 = std::chrono::duration_cast<std::chrono::microseconds>(t0.time_since_epoch()).count();
     size_t liveBefore = youngObjects_.size() + oldObjects_.size();
     size_t bytesBefore = youngBytes_ + oldBytes_;
 
-    // ---- 级别判定（优先级：Minor > Mixed > Major > SweepLarge，与现有顺序一致）----
+    // ---- 级别判定（优先级：forceGc/延迟 pending 强制 Major > Minor > Mixed > Major > SweepLarge）----
     if (forceGcPending_) {
         // forceGc 强制 major（多线程 initiator 路径）
         pendingGcKind_ = 2;
         setGcEventTrigger(4);
         forceGcPending_ = false;
+    } else if (forceMajorForPendingCompact) {
+        // FC4-1c（缺口 A）：hadDeferredCompact 被消费且 guard==0 ⇒ 本轮必须覆盖全部
+        //   压缩范围（小页 compact/reclaim + 中页 compact + 大页 sweep），只有 Major
+        //   的 sweepPhaseAll 同时覆盖；否则单 kind 选级（Minor/Mixed/SweepLarge）会丢
+        //   其他范围延迟请求。仅本次消费了 pending 时由调用方传 true，无 pending 时
+        //   既有选级顺序与产物零变化。
+        pendingGcKind_ = 2;
+        setGcEventTrigger(2);
     } else if (youngBytes_ >= kYoungThreshold / 2) {
         pendingGcKind_ = 0;
         setGcEventTrigger(0);

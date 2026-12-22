@@ -181,6 +181,15 @@ static_assert(sizeof(CompactEntry) <= 56);  // 紧凑存储
 // ============================================================
 // GcCompactSuspendGuard — RAII guard：构造时禁 compact，析构时恢复
 // 用于 runtime 函数内部 alloc 期间保护已有指针不被 compact 移动
+//
+// ⚠️ 使用硬规矩（业主 2026-12-22，必须遵守）：本 guard 暂停全堆 compact（mark-sweep
+//   照常但页无法合并/归还），会推迟压缩请求并放大碎片率/峰值堆。**使用前必须给出证明**：
+//   ① 有害程度较轻（持有窗口短、期间分配量小、释放后能及时补做 compact 且碎片回落），
+//   或者 ② 最坏/极坏情况不常见（guard 持有跨度不会包住长时间用户代码/大分配循环）；
+//   否则禁止使用，应改用根化裸指针（GcRootHandle / RootFrame / FrameSlot 等）这类
+//   不暂停全堆 compact 的方案。禁止把可嵌套 resume 用户协程/回调的长执行段包在 guard 内
+//   而不给出上述证明。反例与量化证据见 scripts/fc4_guard_proof.md（Channel::try_flush
+//   的 guard：对抗场景 guard 跨度 343ms、碎片 99%，且曾暴露 pending 丢失缺口）。
 // ============================================================
 class GcCompactSuspendGuard {
 public:
@@ -513,7 +522,10 @@ public:
     // liveBefore/bytesBefore 必须为 GC 执行前的值（执行体在 GC 前取样传入）
     // 触发：根扫描（线程已停，STW）→ 释放线程 → 并行标记消费（Marking，mutator 并发）
     //        → 收尾（Finalize，短暂 STW）
-    void  startConcurrentGc();
+    // FC4-1c（缺口 A）：forceMajorForPendingCompact=true 时强制本轮选 Major，
+    //   覆盖被消费的 deferred compact 请求的全部压缩范围（小页/中页/大页）。
+    //   仅在本次 safepoint 确实消费了 compactPending_ 且 guard==0 时传 true。
+    void  startConcurrentGc(bool forceMajorForPendingCompact = false);
     // 阶段 3 收尾：补扫 born-marked + 消费 SATB + drain 标记栈 + sweep + compact
     void  finalizeMarking();
     // born-marked 封装（alloc 路径调用，替代直接 setMarked(false)）

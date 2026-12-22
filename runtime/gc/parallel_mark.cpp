@@ -215,10 +215,17 @@ void GcHeap::finalizeMarking() {
         case 1:  // Mixed
             ++mixedGcCount_;
             sweepPhaseYoung();
-            compactMediumPages();
-            // 引用更新已从 compactMediumPages 内部移出——独立调用路径必须补上
-            updateMediumPageReferences();
-            reclaimExcessMediumPages();
+            // FC4-1c（缺口 B）：门禁与 mixedGc（mark_sweep.cpp:727-737）/sweepPhaseAll
+            // （:620-645）同口径 —— guard 活跃时整段跳过并置 pending，避免搬运中页使
+            // 持 guard 线程的裸指针/内部指针悬垂。
+            if (compactSuspendedCount_.load() > 0) {
+                compactPending_.store(true, std::memory_order_release);
+            } else {
+                compactMediumPages();
+                // 引用更新已从 compactMediumPages 内部移出——独立调用路径必须补上
+                updateMediumPageReferences();
+                reclaimExcessMediumPages();
+            }
             break;
         case 2:  // Major
             ++gcCount_;
@@ -226,9 +233,14 @@ void GcHeap::finalizeMarking() {
             rememberedSet_.clear();
             break;
         default:  // 3: SweepLarge
-            sweepLargePages();
-            // 引用更新已从 sweepLargePages 内部移出——独立调用路径必须补上
-            updateMediumPageReferences();
+            // 同 sweepPhaseAll 大页门禁：guard 活跃时跳过并置 pending
+            if (compactSuspendedCount_.load() > 0) {
+                compactPending_.store(true, std::memory_order_release);
+            } else {
+                sweepLargePages();
+                // 引用更新已从 sweepLargePages 内部移出——独立调用路径必须补上
+                updateMediumPageReferences();
+            }
             break;
     }
     // 5. 清标志（phase_=Idle 由 startConcurrentGc 与唤醒一起做）
