@@ -434,3 +434,11 @@
 - **PCH**：`test/CMakeLists.txt` 新增 `aura_test_pch` 构建目标，把 `runtime/aura_rt.h` 预编译为 `<build>/test_pch/aura_rt.h.gch`（`DEPENDS` runtime 全部头，flag 与测试命令一致），并注入 `AURA_TEST_PCH_DIR`；新增 `test/framework/aura_pch.h::auraTestPchInclude()`，所有 g++ 命令在 `-I runtime` 之前加该 `-I`。`g++ -H` 验证命中 `! .../aura_rt.h.gch`。
 - **计时**：`test/framework/test_main.cpp` 每用例输出 `(N ms)`，suite/总计输出真实 ms，末尾输出 `[  SLOWEST ]` 最慢 5 个用例名+耗时（普通模式与 gtest 模式均覆盖）。
 - **实测**：PCH 构建约 3.3s（131MB）；单 TU `-fsyntax-only` 0.983s→0.332s、完整编译+链接 1.417s→0.805s；全量 **2455/2453/0/2/0，EXIT=0**，总耗时 **244.1s**（wall 245.3s），对照改动前 290.1s 约 −15.8%。新输出 Top 5：`CodeGenB35.GenericCtorAliasAndPlainUnannotatedRun` 7472ms、`CodeGenCrossModule.AliasedDualSameNameInterfaceAdaptersRun` 4885ms、`CodeGenCrossModule.NonAliasedAndAliasedSameNameInterfaceWhereTraitsRun` 4867ms、`CodeGenCrossModule.NonAliasedAndAliasedSameNameInterfaceAdaptersRun` 4855ms、`CodeGenCrossModule.CallableTargetNonAliasedBuiltinAndCtorRefsRun` 4827ms；其余见 `scripts/fc4_test_perf_result.md`。进一步提速需减少 compile+run 用例数或并行测试类别，本轮未做。
+
+---
+
+## 16. 补记（2026-12-22/23）：测试合并 + 4 线程并行（compile-heavy 套件）
+
+- **合并（commit `0ba95be`）**：`f24-b6-scout` 将其余单文件 compile+run 用例合并（g1 14.1→9.4s、g2 7.5→1.3s、g4 4.5→1.5s、runtime_safety 4.4→1.4s、n01 2.4→1.5s、path_arg 2.5→1.3s、spawn_let 6.4→2.3s、xfail 19.6→11.0s；b35/spawn_call 全多文件或断言局部生成码故未合并，只改临时目录复用），Lead 独立全量复验：**2455/2453/0/2/0，EXIT=0，total 195.9s**（244.1s→约 −19.8%）。另清理 `scripts/_tmp`：9.8GB→约 592MB（保留 `fc4_b1b_ab/`、`fc4_b6_ab/`、顶层脚本）。
+- **4 线程并行（本轮）**：`test/framework/test_main.cpp` 普通运行模式对 16 个 compile-heavy 套件（`CodeGenB35/CrossModule/Meta/SpawnCall/SpawnLetCoro/SyncThread/PathArgLifetime/Fc4G1/G2/G3/G4/G6/Xfail/RuntimeSafety/N01/ChannelRoot`）使用 4 工作线程池（`std::thread` + atomic 取下一个 test），其他 test 仍在主线程串行；结果按原注册顺序打印；`total elapsed` 改输出墙钟时间（各 test 的 `(N ms)` 为自身耗时，含等待共享 fixture）。`failures()` 改为 `thread_local`；各测试临时目录 helper 加 `thread id` 后缀并改为 `thread_local`（`fc4_proc.h`、b35/cross_module/enum_import/concurrency_gc/meta/frames/path/spawn_call/spawn_let/sync_thread）；gtest/CLion 模式仍串行。
+- **踩坑**：首轮并行因若干 helper 的 `static const std::string dirStr` 不是 `thread_local`（另一线程拿到同一路径）触发 `Permission denied`；改为 `static thread_local` 后通过。并行全量 **2455/2453/0/2/0，EXIT=0，wall 75.9s**（195.9s 串行 → 约 −61%；相对最初 290.1s 约 −74%）；`scripts/_tmp` 无残留 work 目录。
