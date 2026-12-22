@@ -465,10 +465,10 @@ void CgStmtEmitter::genForStmt(std::ostream& cpp, const ForStmt& stmt,
     //   `for (auto i : ...) { T i = ...; }` 的 i 与体首层 let 同处一个 C++ 作用域
     //   ⇒ 同名遮蔽 ⇒ 内层必须改 `i_1`。
     //   迭代变量本身是外层 ⇒ 保留原名（register 而非 declare），产物零漂移。
-    CgNameScopeGuard cgForScope(C);
+    [[maybe_unused]] CgNameScopeGuard cgForScope(C);
     C.nameScopes->registerCgName(stmt.itemName);
 
-    IterVarGuard iterGuard(C, meta::AuraNames::safeName(stmt.itemName));
+    [[maybe_unused]] IterVarGuard iterGuard(C, meta::AuraNames::safeName(stmt.itemName));
 
     // 检测 range() 调用 — FC4-1b（N-02）：1/2/3 参统一发 runtime 零分配 range 视图
     //   `make_range_for`（与 RangeIter 共享 range_has_next 判据）：负步长倒序、

@@ -183,7 +183,7 @@ struct Channel : GcObject {
         //   try_flush 执行期间禁 compact（对齐 array.tcc/string.cpp 同款做法：标记-清除
         //   照常，仅延迟搬移；compactPending_ 由 alloc 入口在 guard 析构后的安全窗口补执行）。
         //   只改 compact 时机，不改配对/唤醒顺序与语义。
-        GcCompactSuspendGuard compactGuard;
+        [[maybe_unused]] GcCompactSuspendGuard compactGuard;
         // ⚠️ feature-18 P4b-2（B5 / change.md §3.3.1b）：本函数**不跑在调度边界上** ——
         //   它被 `send_awaiter::await_ready`（同步路径，当前协程**从未挂起**）、
         //   `recv_awaiter::await_resume`（恢复执行中）与 `Channel::close`（用户直接调用）
