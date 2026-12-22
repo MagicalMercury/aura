@@ -28,6 +28,7 @@
 #include "../gc/gc.h"            // gc_tryAlloc / gc_write_barrier
 #include "../gc/ptr_layout.h"    // GcPtrLayout<T>（元素形态判据，与 array.tcc 同源）
 #include "../coro_snapshot.h"    // feature-18 P4b-2（B4/B5）：挂起面快照 + 同步唤醒路径的 scoped 恢复
+#include "../task.h"             // FC4-1d：复用协程形参根判据 detail::isCoroutineParam*（GC 指针/视图/Any）
 #include "error.h"               // 批 D（D3，2026-12-14）：send 到已关闭通道抛 make_runtime_error
 
 namespace aura_rt {
@@ -154,18 +155,24 @@ struct Channel : GcObject {
             ++sendUsed_;
             return s;
         }
-        if (sendUsed_ == sendCap_) {
-            // 扩容 2×：新块 → 复制有效槽 → 换指针（write barrier）→ 旧块交给 GC
-            const size_t newCap = sendCap_ == 0 ? 4 : sendCap_ * 2;
-            auto* nb = gc_tryAlloc<ChannelBuf<T>>(&ChannelBuf<T>::desc(),
-                                                 sizeof(ChannelBuf<T>) + newCap * sizeof(T));
-            nb->len = static_cast<int32_t>(newCap);
-            for (size_t i = 0; i < sendCap_; ++i) nb->data()[i] = std::move(sendPool_->data()[i]);
-            gc_write_barrier(this, &sendPool_, nb);
-            sendPool_ = nb;
-            sendCap_ = newCap;
-        }
-        return sendUsed_++;
+        if (sendUsed_ != sendCap_) return sendUsed_++;
+        // 扩容 2×：新块 → 复制有效槽 → 换指针（write barrier）→ 旧块交给 GC
+        // FC4-1d（2026-12-22）：本分支的 `gc_tryAlloc` 是 GC 触发点（可 major GC + compact）——
+        //   分配可能搬移 Channel 自身 ⇒ 分配之后不得再用入口的裸 `this`（也不得跨分配缓存
+        //   成员引用）。入口建 ThreadLocal 同步局部根 self（本函数是同步作用域，构造/析构同
+        //   线程），此后所有成员访问、写屏障 parent 与字段地址一律走最新 `self.get()`。
+        //   前两条快速路径（freeSlots_ / 未满）无 GC 分配，不登记根。
+        const size_t newCap = sendCap_ == 0 ? 4 : sendCap_ * 2;
+        GcRootHandle<Channel<T>*> self(this, GcRootScope::ThreadLocal);
+        auto* nb = gc_tryAlloc<ChannelBuf<T>>(&ChannelBuf<T>::desc(),
+                                             sizeof(ChannelBuf<T>) + newCap * sizeof(T));
+        nb->len = static_cast<int32_t>(newCap);
+        for (size_t i = 0; i < self.get()->sendCap_; ++i)
+            nb->data()[i] = std::move(self.get()->sendPool_->data()[i]);
+        gc_write_barrier(self.get(), &self.get()->sendPool_, nb);
+        self.get()->sendPool_ = nb;
+        self.get()->sendCap_ = newCap;
+        return self.get()->sendUsed_++;
     }
     void release_slot(size_t s) {
         freeSlots_.push_back(s);
@@ -173,23 +180,20 @@ struct Channel : GcObject {
     }
 
     void try_flush(std::coroutine_handle<> skip = {}) {
-        // FC4-1a（N-01 根因 C，2026-12-21）：本函数持裸 `this`（Channel*）并会 resume
-        //   其他协程（配对唤醒 / 关闭唤醒）。被恢复的协程若在本次 try_flush 内触发
-        //   GC/compact，Channel 被搬移 ⇒ 本函数栈上的 `this` 变悬垂，后续访问
-        //   `senders_`/`receivers_`/`len_`/`buf_` 等即 0xC0000005（p8 实测：sender
-        //   在 try_flush 嵌套 resume 中执行 gc_force() 后，try_flush 的 while 条件读到
-        //   已释放页；此时 awaiter 根句柄与帧形参根都已正确更新到新地址）。
-        //   成员函数 `this` 无法被 GcRootHandle 自动更新 ⇒ 用 GcCompactSuspendGuard 在
-        //   try_flush 执行期间禁 compact（对齐 array.tcc/string.cpp 同款做法：标记-清除
-        //   照常，仅延迟搬移；compactPending_ 由 alloc 入口在 guard 析构后的安全窗口补执行）。
-        //   只改 compact 时机，不改配对/唤醒顺序与语义。
-        // ⚠️ 业主硬规矩（2026-12-22）：使用暂停 compact 的 guard 前必须证明「有害程度
-        //   较轻」或「最坏/极坏情况不常见」（见 runtime/gc/gc.h 的 GcCompactSuspendGuard
-        //   文档注释）。本处 guard 已被量化证明存在有界风险：try_flush 会嵌套 resume 用户
-        //   协程，guard 持有跨度由用户代码决定（对抗场景最长 343ms、碎片 99%、并触发
-        //   pending 丢失缺口），详见 scripts/fc4_guard_proof.md。本处仅为临时安全网，
-        //   计划在 FC4-1d 改为根化 this 后移除。
-        [[maybe_unused]] GcCompactSuspendGuard compactGuard;
+        // FC4-1a（N-01 根因 C，2026-12-21）：本函数会 resume 其他协程（配对唤醒 / 关闭唤醒）；
+        //   被恢复的协程若在本次 try_flush 内触发 GC/compact，Channel 被搬移 ⇒ 裸 `this`
+        //   （Channel*）悬垂，后续访问 `senders_`/`receivers_`/`len_`/`buf_` 等即 0xC0000005。
+        //   当时用 GcCompactSuspendGuard 在 try_flush 期间禁 compact 兜底；但该 guard 的持有
+        //   跨度包含被嵌套 resume 的用户协程（对抗场景 343ms / 碎片 99%，见
+        //   scripts/fc4_guard_proof.md），不满足 runtime/gc/gc.h:183-192 的业主硬规矩。
+        // FC4-1d（2026-12-22）：**移除 guard、根化 this**，try_flush 期间可正常 compact：
+        //   · 入口建同步局部根 `GcRootHandle<Channel<T>*> self(this, ThreadLocal)`。
+        //     try_flush 只跑在同步路径上（await_ready / await_suspend / await_resume / close），
+        //     嵌套 resume 是同线程同步执行、不跨线程 ⇒ 满足 ThreadLocal 根的「构造/析构同线程」约束。
+        //   · 所有成员访问一律 `self.get()->`；**每次 resume 返回后重新 `self.get()`**，
+        //     不跨 resume 持有成员引用/迭代器/裸 this（compact 会搬移 Channel 并原地改写根槽）。
+        //   · 配对/唤醒顺序、skip、bug-144 两段唤醒与关闭唤醒语义保持不变。
+        GcRootHandle<Channel<T>*> self(this, GcRootScope::ThreadLocal);
         // ⚠️ feature-18 P4b-2（B5 / change.md §3.3.1b）：本函数**不跑在调度边界上** ——
         //   它被 `send_awaiter::await_ready`（同步路径，当前协程**从未挂起**）、
         //   `recv_awaiter::await_resume`（恢复执行中）与 `Channel::close`（用户直接调用）
@@ -197,12 +201,12 @@ struct Channel : GcObject {
         //   抹成对方的（空/残影）⇒ 本协程后续 `FrameGuard` 析构误 pop ⇒ 栈双向错乱。
         //   ⇒ 三处唤醒一律用 **`resumeWithRestoreScoped`**（存自己 → 换入对方 → resume → 换回自己）。
         // 配对等待的发送方和接收方
-        while (!senders_.empty() && !receivers_.empty()) {
-            auto s = senders_.front(); senders_.pop_front();
-            auto r = receivers_.front(); receivers_.pop_front();
+        while (!self.get()->senders_.empty() && !self.get()->receivers_.empty()) {
+            auto s = self.get()->senders_.front(); self.get()->senders_.pop_front();
+            auto r = self.get()->receivers_.front(); self.get()->receivers_.pop_front();
             // 值从 sendPool_ 取出（sender 挂起时值的存放处）
-            push_buffer(std::move(sendPool_->data()[s.slot]));
-            release_slot(s.slot);
+            self.get()->push_buffer(std::move(self.get()->sendPool_->data()[s.slot]));
+            self.get()->release_slot(s.slot);
             if (s.handle && s.handle != skip && !s.handle.done()) resumeWithRestoreScoped(s.handle);   // P4b-2 B5：同步唤醒路径
             if (r && r != skip && !r.done())              resumeWithRestoreScoped(r);          // P4b-2 B5：同步唤醒路径
         }
@@ -213,14 +217,15 @@ struct Channel : GcObject {
         //   阻塞 receive；producer 随后 send 全部塞进 buffer 直到满）。实测 = p144b 30s 挂死。
         //   唤醒一个即可：receiver 恢复后在 `await_resume` 取走数据，若仍有数据会继续同步消费。
         //   `skip`：不得 resume 自己（await_suspend 中 resume 自己 = UB）。
-        if (len_ > 0 && !receivers_.empty() && receivers_.front() != skip) {
-            auto r = receivers_.front(); receivers_.pop_front();
+        if (self.get()->len_ > 0 && !self.get()->receivers_.empty() &&
+            self.get()->receivers_.front() != skip) {
+            auto r = self.get()->receivers_.front(); self.get()->receivers_.pop_front();
             if (r && !r.done()) resumeWithRestoreScoped(r);                    // P4b-2 B5：同步唤醒路径
         }
         // 关闭时唤醒所有接收方
-        if (closed_ && senders_.empty() && len_ == 0) {
-            while (!receivers_.empty()) {
-                auto r = receivers_.front(); receivers_.pop_front();
+        if (self.get()->closed_ && self.get()->senders_.empty() && self.get()->len_ == 0) {
+            while (!self.get()->receivers_.empty()) {
+                auto r = self.get()->receivers_.front(); self.get()->receivers_.pop_front();
                 if (r && r != skip && !r.done()) resumeWithRestoreScoped(r);                    // P4b-2 B5：同步唤醒路径
             }
         }
@@ -238,7 +243,9 @@ struct Channel : GcObject {
     //     moveRootNode/unregisterRootThreadLocal 用当前线程链表操作节点 ⇒ 协程若被
     //     其它线程恢复/销毁会破坏链表（详细调度分析见 scripts/fc4_baseline.md FC4-1a 段）。
     //   · 成员访问必须 `ch.get()->`（GcRootHandle::operator-> 返回 T**，gc.h:125-129）。
-    //   · 本批只根化 `ch`；`value`/`result` 仍为裸 T（指针型 T 的窗口分析见回报遗留项）。
+    //   · FC4-1a 只根化 `ch`；FC4-1d（2026-12-22）补根化 `value`/`result`：`acquire_slot`
+    //     扩容的 gc_tryAlloc 与 `try_flush` 的嵌套 resume 都是 GC/compact 触发点，裸 T 会悬垂
+    //     （形态判据复用 task.h 的 detail::isCoroutineParam*，见 await_suspend/await_resume）。
     struct send_awaiter {
         GcRootHandle<Channel<T>*> ch;
         T value;
@@ -266,20 +273,52 @@ struct Channel : GcObject {
             //   `resumeWithRestoreScoped(s.handle)` 唤醒 ⇒ 同键）。
             //   C-2/R4：`snapshotStack` noexcept。
             snapshotStack(h.address());
-            // 值先进 GC 可见的槽位，再挂队（`senders_` 只留整数槽位号）
-            const size_t slot = ch.get()->acquire_slot();
-            ch.get()->sendPool_->data()[slot] = std::move(value);
-            ch.get()->senders_.push_back({h, slot});
-            // 🔴 bug-144 根治（2026-12-12）：**挂起前立即尝试配对**。
-            //   原实现只在 send/receive/close 入口调 `try_flush()`；一旦双方都停在队列里
-            //   （典型：consumer 先挂起、producer 随后挂起），**再没有任何一方会触发配对**
-            //   ⇒ 永久互等（Windows 死锁 / Linux 静默退出）。
-            //   传 `skip=h`：`try_flush` 不得 resume 本协程（在 await_suspend 中 resume 自己是 UB）。
-            //   配对成功时本 handle 会从 senders_ 中消失 ⇒ 返回 false（不挂起），
-            //   `await_resume` 立即继续（值是空的 awaiter，无副作用）。
-            ch.get()->try_flush(h);
-            for (const auto& s : ch.get()->senders_) if (s.handle == h) return true;   // 仍待发 ⇒ 挂起
-            return false;                                                              // 已配对 ⇒ 不挂起
+            // FC4-1d（2026-12-22）：`acquire_slot` 在 sendPool_ 满时走 `gc_tryAlloc` 扩容
+            //   （GC/compact 触发点）。该分配期间 `value`（awaiter 成员，住在协程帧里、GC 不
+            //   扫描）必须被根住，否则元素对象被搬移/回收后 value 悬垂，写入 sendPool_ 的是
+            //   旧地址（scripts/fc4_1d_result.md 实测：acquire_slot 根化后仍在此处崩）。
+            //   形态判据直接复用 runtime/task.h 的协程形参根判据（detail::isCoroutineParam*，
+            //   与 CodeGen spawnParamRoots 同源）：
+            //     ① GC 指针 T → Value 根 valueRoot（ThreadLocal，本同步作用域）；存根更新后的值；
+            //     ② 接口视图 T（含 GcObject* self）→ Ref 根 value.self（compact 原地改写成员）；
+            //     ③ Any T（含 .v.p）→ Ref 根 value.v.p；
+            //     ④ 纯值 T 不登记根（零开销）。
+            //   acquire_slot 返回后 value 在写入 GC 可见的 sendPool_ 前是唯一活跃引用。视图/Any
+            //   的成员已被 Ref 根原地更新，直接搬入槽位即可。
+            auto finish = [&](size_t slot) {
+                // 值先进 GC 可见的槽位，再挂队（`senders_` 只留整数槽位号）
+                ch.get()->senders_.push_back({h, slot});
+                // 🔴 bug-144 根治（2026-12-12）：**挂起前立即尝试配对**。
+                //   原实现只在 send/receive/close 入口调 `try_flush()`；一旦双方都停在队列里
+                //   （典型：consumer 先挂起、producer 随后挂起），**再没有任何一方会触发配对**
+                //   ⇒ 永久互等（Windows 死锁 / Linux 静默退出）。
+                //   传 `skip=h`：`try_flush` 不得 resume 本协程（在 await_suspend 中 resume 自己是 UB）。
+                //   配对成功时本 handle 会从 senders_ 中消失 ⇒ 返回 false（不挂起），
+                //   `await_resume` 立即继续（值是空的 awaiter，无副作用）。
+                ch.get()->try_flush(h);
+                for (const auto& s : ch.get()->senders_) if (s.handle == h) return true;   // 仍待发 ⇒ 挂起
+                return false;                                                              // 已配对 ⇒ 不挂起
+            };
+            if constexpr (detail::isCoroutineParamGcPtr<T>()) {
+                GcRootHandle<T> valueRoot(value, GcRootScope::ThreadLocal);
+                const size_t slot = ch.get()->acquire_slot();
+                ch.get()->sendPool_->data()[slot] = valueRoot.get();   // 根更新后的新地址
+                return finish(slot);
+            } else if constexpr (detail::isCoroutineParamIfaceView<T>::value) {
+                GcRootHandle<GcObject*> valueRoot(value.self);
+                const size_t slot = ch.get()->acquire_slot();
+                ch.get()->sendPool_->data()[slot] = std::move(value);  // value.self 已被原地更新
+                return finish(slot);
+            } else if constexpr (detail::isCoroutineParamAny<T>::value) {
+                GcRootHandle<GcObject*> valueRoot(value.v.p);
+                const size_t slot = ch.get()->acquire_slot();
+                ch.get()->sendPool_->data()[slot] = std::move(value);  // value.v.p 已被原地更新
+                return finish(slot);
+            } else {
+                const size_t slot = ch.get()->acquire_slot();
+                ch.get()->sendPool_->data()[slot] = std::move(value);
+                return finish(slot);
+            }
         }
         void await_resume() {}
     };
@@ -313,7 +352,27 @@ struct Channel : GcObject {
         T await_resume() {
             if (ch.get()->len_ > 0) {
                 result = ch.get()->pop_buffer();
-                ch.get()->try_flush();
+                // FC4-1d（2026-12-22）：`try_flush` 会嵌套 resume 其他协程（配对/唤醒），被恢复
+                //   的协程可能触发 GC/compact。`result` 是 awaiter 成员（协程帧、GC 不扫描），
+                //   pop_buffer 取出后元素对象只由它持有 ⇒ try_flush 期间必须根住（判据同
+                //   send_awaiter::await_suspend，复用 task.h detail::isCoroutineParam*）：
+                //     ① GC 指针 T → Value 根，try_flush 后回写 result；
+                //     ② 接口视图 T → Ref 根 result.self（原地更新）；③ Any T → Ref 根 result.v.p；
+                //     ④ 纯值 T 零开销。
+                //   无 guard 后此窗口实测会崩（scripts/fc4_1d_result.md 红证据）。
+                if constexpr (detail::isCoroutineParamGcPtr<T>()) {
+                    GcRootHandle<T> resultRoot(result, GcRootScope::ThreadLocal);
+                    ch.get()->try_flush();
+                    result = resultRoot.get();
+                } else if constexpr (detail::isCoroutineParamIfaceView<T>::value) {
+                    GcRootHandle<GcObject*> resultRoot(result.self);
+                    ch.get()->try_flush();
+                } else if constexpr (detail::isCoroutineParamAny<T>::value) {
+                    GcRootHandle<GcObject*> resultRoot(result.v.p);
+                    ch.get()->try_flush();
+                } else {
+                    ch.get()->try_flush();
+                }
             }
             return std::move(result);
         }
