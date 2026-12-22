@@ -17,6 +17,7 @@
 // ============================================================
 #include "framework/test_framework.h"
 #include "framework/test_helpers.h"
+#include "framework/aura_pch.h"
 
 #include "CodeGen/MetaCollect.h"   // MetaCollector / MetaMerger / MetaSymbolRec
 #include "CodeGen/MetaEmit.h"      // emitMetaHeader / emitMetaImpl
@@ -731,7 +732,8 @@ TEST(CodeGenMeta, MultiModuleLinksAndRuns) {
 
     // ---- 真调 g++（绝对路径；语义与 main.cpp:588-595 一致）----
     const std::string repo = kRepoRoot;
-    std::string cmd = "g++ -std=gnu++20 -fcoroutines -w -I \"" + dir + "\" -I \"" +
+    std::string cmd = "g++ -std=gnu++20 -fcoroutines -O0 -w -I \"" + dir + "\"" +
+                      ::aura_test::auraTestPchInclude() + " -I \"" +
                       repo + "/runtime\"";
     for (const std::string& c : cppPaths) cmd += " \"" + c + "\"";
     cmd += " \"" + repo + "/build/runtime/libaura_rt.a\" -o \"" + dir + "/a.exe\" 2>&1";

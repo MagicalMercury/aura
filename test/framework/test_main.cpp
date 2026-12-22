@@ -19,6 +19,8 @@
 // ============================================================
 #include "test_framework.h"
 
+#include <algorithm>
+#include <chrono>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -180,6 +182,28 @@ void runOneCase(const aura_test::TestCase& t) {
     }
 }
 
+struct TestTiming {
+    std::string fullName;
+    long long ms = 0;
+};
+
+long long elapsedMs(std::chrono::steady_clock::time_point start) {
+    return std::chrono::duration_cast<std::chrono::milliseconds>(
+        std::chrono::steady_clock::now() - start).count();
+}
+
+void printSlowest(const std::vector<TestTiming>& timings) {
+    if (timings.empty()) return;
+    std::vector<TestTiming> sorted = timings;
+    std::stable_sort(sorted.begin(), sorted.end(),
+                     [](const TestTiming& a, const TestTiming& b) { return a.ms > b.ms; });
+    const size_t n = std::min<size_t>(5, sorted.size());
+    std::printf("[  SLOWEST ] %zu slowest tests by elapsed time:\n", n);
+    for (size_t i = 0; i < n; ++i)
+        std::printf("  %zu. %s - %lld ms\n", i + 1, sorted[i].fullName.c_str(), sorted[i].ms);
+    std::fflush(stdout);
+}
+
 int runGtest(const std::string& filter) {
     std::vector<std::string> suiteOrder;
     std::map<std::string, std::vector<const aura_test::TestCase*>> groups;
@@ -202,16 +226,24 @@ int runGtest(const std::string& filter) {
     int xfailed = 0;
     int xpassed = 0;
     std::vector<std::string> failedNames;
+    std::vector<TestTiming> timings;
+    long long totalMs = 0;
     for (const auto& suite : suiteOrder) {
         auto& tests = groups[suite];
         const int n = static_cast<int>(tests.size());
         std::printf("[----------] %d %s from %s\n", n,
                     plural(n, "test", "tests").c_str(), suite.c_str());
+        long long suiteMs = 0;
         for (const auto* t : tests) {
             const std::string full = t->suite + "." + t->name;
             std::printf("[ RUN      ] %s\n", full.c_str());
             std::fflush(stdout);
+            const auto start = std::chrono::steady_clock::now();
             runOneCase(*t);
+            const long long ms = elapsedMs(start);
+            timings.push_back(TestTiming{full, ms});
+            suiteMs += ms;
+            totalMs += ms;
             const bool testFailed = !aura_test::failures().empty();
             if (t->xfail) {
                 if (testFailed) {
@@ -221,18 +253,18 @@ int runGtest(const std::string& filter) {
                         std::printf("%s:%d: Failure\n%s\n", f.file.c_str(), f.line,
                                     f.msg.c_str());
                     }
-                    std::printf("[  XFAIL   ] %s (expected failure)\n", full.c_str());
+                    std::printf("[  XFAIL   ] %s (%lld ms, expected failure)\n", full.c_str(), ms);
                 } else {
                     // xfail 通过：计 xpassed 并视为失败（退出码非 0、列入失败名单）
                     ++xpassed;
                     ++failed;
                     failedNames.push_back(full);
-                    std::printf("[  XPASSED  ] %s\n", full.c_str());
+                    std::printf("[  XPASSED  ] %s (%lld ms)\n", full.c_str(), ms);
                     std::printf("    XPASSED：该用例已修复，请把 TEST_XFAIL 改成 TEST\n");
                 }
             } else if (!testFailed) {
                 ++passed;
-                std::printf("[       OK ] %s (0 ms)\n", full.c_str());
+                std::printf("[       OK ] %s (%lld ms)\n", full.c_str(), ms);
             } else {
                 ++failed;
                 failedNames.push_back(full);
@@ -240,17 +272,17 @@ int runGtest(const std::string& filter) {
                     std::printf("%s:%d: Failure\n%s\n", f.file.c_str(), f.line,
                                 f.msg.c_str());
                 }
-                std::printf("[  FAILED  ] %s (0 ms)\n", full.c_str());
+                std::printf("[  FAILED  ] %s (%lld ms)\n", full.c_str(), ms);
             }
             std::fflush(stdout);
         }
-        std::printf("[----------] %d %s from %s (0 ms total)\n", n,
-                    plural(n, "test", "tests").c_str(), suite.c_str());
+        std::printf("[----------] %d %s from %s (%lld ms total)\n", n,
+                    plural(n, "test", "tests").c_str(), suite.c_str(), suiteMs);
     }
     std::printf("[----------] Global test environment tear-down\n");
-    std::printf("[==========] %d %s from %d %s ran. (0 ms total)\n", total,
+    std::printf("[==========] %d %s from %d %s ran. (%lld ms total)\n", total,
                 plural(total, "test", "tests").c_str(), suiteCount,
-                plural(suiteCount, "test suite", "test suites").c_str());
+                plural(suiteCount, "test suite", "test suites").c_str(), totalMs);
     std::printf("[  PASSED  ] %d %s.\n", passed,
                 plural(passed, "test", "tests").c_str());
     // FC4-0：xfailed / xpassed 单列（xpassed 已计入 failed 与失败名单）
@@ -268,6 +300,7 @@ int runGtest(const std::string& filter) {
         std::printf("\n %d FAILED %s\n", failed,
                     plural(failed, "TEST", "TESTS").c_str());
     }
+    printSlowest(timings);
     std::fflush(stdout);
     return failed == 0 ? 0 : 1;
 }
@@ -325,10 +358,17 @@ int main(int argc, char* argv[]) {
     int xfailed = 0;
     int xpassed = 0;
     std::string currentSuite;
+    std::vector<TestTiming> timings;
+    long long totalMs = 0;
 
     for (auto& t : tests) {
         if (!filter.empty() && t.suite != filter) continue;
+        const auto start = std::chrono::steady_clock::now();
         runOneCase(t);
+        const long long ms = elapsedMs(start);
+        const std::string full = t.suite + "." + t.name;
+        timings.push_back(TestTiming{full, ms});
+        totalMs += ms;
         const bool testFailed = !aura_test::failures().empty();
         if (t.suite != currentSuite) {
             currentSuite = t.suite;
@@ -338,7 +378,7 @@ int main(int argc, char* argv[]) {
             if (testFailed) {
                 // xfail 失败：计 xfailed，不计 failed、不影响退出码；保留断言失败信息
                 ++xfailed;
-                std::printf("[  XFAIL   ] %s.%s\n", t.suite.c_str(), t.name.c_str());
+                std::printf("[  XFAIL   ] %s (%lld ms)\n", full.c_str(), ms);
                 for (auto& f : aura_test::failures()) {
                     std::printf("    %s:%d: %s\n", f.file.c_str(), f.line,
                                 f.msg.c_str());
@@ -347,15 +387,15 @@ int main(int argc, char* argv[]) {
                 // xfail 通过：计 xpassed 并视为失败（退出码非 0、列入失败名单）
                 ++xpassed;
                 ++failed;
-                std::printf("[  XPASSED  ] %s.%s\n", t.suite.c_str(), t.name.c_str());
+                std::printf("[  XPASSED  ] %s (%lld ms)\n", full.c_str(), ms);
                 std::printf("    XPASSED：该用例已修复，请把 TEST_XFAIL 改成 TEST\n");
             }
         } else if (!testFailed) {
             ++passed;
-            std::printf("[  PASSED  ] %s.%s\n", t.suite.c_str(), t.name.c_str());
+            std::printf("[  PASSED  ] %s (%lld ms)\n", full.c_str(), ms);
         } else {
             ++failed;
-            std::printf("[  FAILED  ] %s.%s\n", t.suite.c_str(), t.name.c_str());
+            std::printf("[  FAILED  ] %s (%lld ms)\n", full.c_str(), ms);
             for (auto& f : aura_test::failures()) {
                 std::printf("    %s:%d: %s\n", f.file.c_str(), f.line,
                             f.msg.c_str());
@@ -366,5 +406,7 @@ int main(int argc, char* argv[]) {
     // FC4-0：汇总行保持原前缀，追加 xfailed/xpassed（xpassed 已计入 failed）
     std::printf("\n[==========] %d tests, %d passed, %d failed, %d xfailed, %d xpassed\n",
                 (int)tests.size(), passed, failed, xfailed, xpassed);
+    std::printf("[==========] total elapsed: %lld ms\n", totalMs);
+    printSlowest(timings);
     return failed == 0 ? 0 : 1;
 }

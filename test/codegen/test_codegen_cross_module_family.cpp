@@ -17,6 +17,7 @@
 // ============================================================
 #include "framework/test_framework.h"
 #include "framework/test_helpers.h"
+#include "framework/aura_pch.h"
 #include "Module/ModuleManager.h"
 #include "Sema/SemAnalyzer.h"
 #include "CodeGen/CodeGen.h"
@@ -1258,8 +1259,8 @@ std::string cmfCompileAndRun(const std::string& outDir, int& buildRc, int& runRc
     runRc = -1;
     if (cpps.empty()) return {};
     const std::string exe = outDir + "/prog.exe";
-    std::string cmd = "g++ -std=gnu++20 -fcoroutines -g -O0 -w -I \"" + outDir +
-                      "\" -I \"" + kCmfRepo + "/runtime\"";
+    std::string cmd = "g++ -std=gnu++20 -fcoroutines -O0 -w -I \"" + outDir +
+                      "\"" + ::aura_test::auraTestPchInclude() + " -I \"" + kCmfRepo + "/runtime\"";
     for (const auto& c : cpps) cmd += " \"" + c + "\"";
     cmd += " \"" + kCmfRepo + "/build/runtime/libaura_rt.a\" -o \"" + exe + "\" 2>&1";
     buildRc = std::system(cmd.c_str());

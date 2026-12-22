@@ -21,6 +21,7 @@
 // ============================================================
 #include "framework/test_framework.h"
 #include "framework/test_helpers.h"
+#include "framework/aura_pch.h"
 
 #include "CodeGen/MetaCollect.h"      // MetaCollector
 #include "Module/ModuleManager.h"     // readFile / writeFile
@@ -93,7 +94,7 @@ private:
 //   ① 单一 .cpp = unit.header + [unit.metaImpl] + unit.impl + footer
 //      （⚠️ metaImpl 必须插在 impl **之前** —— 表先于使用点；漏掉即
 //       `undefined reference to aura_rt::meta::kSymbolCount` 链接错）；
-//   ② `g++ -std=gnu++20 -fcoroutines -g -O0 -w -I runtime … libaura_rt.a`。
+//   ② `g++ -std=gnu++20 -fcoroutines -O0 -w -I runtime … libaura_rt.a`。
 // 返回 exe 的 stdout+stderr；buildRc/runRc 回传退出码（-1 = 未执行到）。
 std::string buildAndRun(const Aura::CompileUnit& unit, const std::string& dir,
                         const std::string& stem, int& buildRc, int& runRc) {
@@ -108,8 +109,9 @@ std::string buildAndRun(const Aura::CompileUnit& unit, const std::string& dir,
     Aura::writeFile(cpp, src);
 
     const std::string exe = dir + "/" + stem + ".exe";
-    std::string cmd = "g++ -std=gnu++20 -fcoroutines -g -O0 -w -I \"" + dir + "\" -I \"" +
-                      kRepo + "/runtime\" \"" + cpp + "\" \"" + kRepo +
+    std::string cmd = "g++ -std=gnu++20 -fcoroutines -O0 -w -I \"" + dir + "\"" +
+                      ::aura_test::auraTestPchInclude() + " -I \"" + kRepo + "/runtime\" \"" +
+                      cpp + "\" \"" + kRepo +
                       "/build/runtime/libaura_rt.a\" -o \"" + exe + "\" 2>&1";
     buildRc = std::system(cmd.c_str());
     const std::string outPath = dir + "/" + stem + ".out";

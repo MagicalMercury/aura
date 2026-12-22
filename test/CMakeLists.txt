@@ -97,6 +97,30 @@ file(GLOB_RECURSE AURA_RT_HEADERS CONFIGURE_DEPENDS
     ${CMAKE_CURRENT_SOURCE_DIR}/../runtime/*.h
     ${CMAKE_CURRENT_SOURCE_DIR}/../runtime/*.tcc)
 
+# ============================================================
+# 测试动态编译用的运行时预编译头（PCH）
+#   测试里大量 g++ 调用每次都会编译 Aura 生成码；生成码统一 include
+#   aura_rt.h（整棵运行头文件树）。这里在构建期预编译一次 aura_rt.h.gch，
+#   测试命令通过 AURA_TEST_PCH_DIR 的 -I 命中它，不再每次重新解析。
+#   头文件变更由 DEPENDS 触发重建；flags 与测试 g++ 命令保持一致
+#   （-std=gnu++20 -fcoroutines -O0 -w，且测试命令禁止 -g）。
+# ============================================================
+set(AURA_TEST_PCH_DIR "${CMAKE_BINARY_DIR}/test_pch")
+set(AURA_TEST_PCH_FILE "${AURA_TEST_PCH_DIR}/aura_rt.h.gch")
+file(TO_CMAKE_PATH "${AURA_TEST_PCH_DIR}" AURA_TEST_PCH_DIR_FWD)
+add_custom_command(
+    OUTPUT "${AURA_TEST_PCH_FILE}"
+    COMMAND "${CMAKE_COMMAND}" -E make_directory "${AURA_TEST_PCH_DIR}"
+    COMMAND "${CMAKE_CXX_COMPILER}" -std=gnu++20 -fcoroutines -O0 -w
+            -I "${CMAKE_CURRENT_SOURCE_DIR}/../runtime"
+            -x c++-header "${CMAKE_CURRENT_SOURCE_DIR}/../runtime/aura_rt.h"
+            -o "${AURA_TEST_PCH_FILE}"
+    DEPENDS ${AURA_RT_HEADERS} "${CMAKE_CURRENT_SOURCE_DIR}/../runtime/aura_rt.h"
+    COMMENT "Precompiling aura_rt.h for test g++ helpers"
+    VERBATIM
+)
+add_custom_target(aura_test_pch ALL DEPENDS "${AURA_TEST_PCH_FILE}")
+
 file(GLOB_RECURSE AURA_TEST_SOURCES RELATIVE ${CMAKE_CURRENT_SOURCE_DIR}
     CONFIGURE_DEPENDS ${CMAKE_CURRENT_SOURCE_DIR}/*.cpp)
 list(FILTER AURA_TEST_SOURCES EXCLUDE REGEX "^build")
@@ -161,7 +185,9 @@ function(aura_add_test_exe name)
     )
     target_compile_definitions(${name} PRIVATE
         AURA_PROJECT_ROOT="${CMAKE_CURRENT_SOURCE_DIR}/.."
+        AURA_TEST_PCH_DIR="${AURA_TEST_PCH_DIR_FWD}"
     )
+    add_dependencies(${name} aura_test_pch)
     target_link_libraries(${name} PRIVATE Threads::Threads aura_gtest_marker)
 endfunction()
 
@@ -182,6 +208,7 @@ foreach(cat IN LISTS AURA_TEST_CATEGORIES)
     )
     target_compile_definitions(aura_tests_${cat}_obj PRIVATE
         AURA_PROJECT_ROOT="${CMAKE_CURRENT_SOURCE_DIR}/.."
+        AURA_TEST_PCH_DIR="${AURA_TEST_PCH_DIR_FWD}"
     )
     aura_add_test_exe(aura_tests_${cat} $<TARGET_OBJECTS:aura_tests_${cat}_obj>)
     add_test(NAME aura_tests_${cat} COMMAND aura_tests_${cat})

@@ -9,6 +9,8 @@
 // ============================================================
 #pragma once
 
+#include "aura_pch.h"
+
 #include <chrono>
 #include <cstdint>
 #include <filesystem>
@@ -281,8 +283,9 @@ inline Fc4CompileRun fc4CompileAndRun(
     }
     if (cpps.empty()) return r;
 
-    std::string buildCmd = "g++ -std=gnu++20 -fcoroutines -g -O0 -w -I " +
-                           fc4Quote(fc4ToSlash(genDir.string())) + " -I " +
+    std::string buildCmd = "g++ -std=gnu++20 -fcoroutines -O0 -w -I " +
+                           fc4Quote(fc4ToSlash(genDir.string())) +
+                           ::aura_test::auraTestPchInclude() + " -I " +
                            fc4Quote(repo + "/runtime");
     for (const auto& c : cpps) buildCmd += " " + fc4Quote(c);
     buildCmd += " " + fc4Quote(repo + "/build/runtime/libaura_rt.a") + " -o " +

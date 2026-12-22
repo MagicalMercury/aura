@@ -12,6 +12,7 @@
 // ============================================================
 #include "framework/test_framework.h"
 #include "framework/test_helpers.h"
+#include "framework/aura_pch.h"
 
 #include "CodeGen/MetaCollect.h"
 #include "Module/ModuleManager.h"
@@ -84,8 +85,9 @@ std::string buildAndRun(const Aura::CompileUnit& unit, const std::string& dir,
     Aura::writeFile(cpp, src);
 
     const std::string exe = dir + "/" + stem + ".exe";
-    std::string cmd = "g++ -std=gnu++20 -fcoroutines -g -O0 -w -I \"" + dir +
-                      "\" -I \"" + kRepo + "/runtime\" \"" + cpp + "\" \"" + kRepo +
+    std::string cmd = "g++ -std=gnu++20 -fcoroutines -O0 -w -I \"" + dir +
+                      "\"" + ::aura_test::auraTestPchInclude() + " -I \"" + kRepo +
+                      "/runtime\" \"" + cpp + "\" \"" + kRepo +
                       "/build/runtime/libaura_rt.a\" -o \"" + exe + "\" 2>&1";
     buildRc = std::system(cmd.c_str());
     const std::string outPath = dir + "/" + stem + ".out";
