@@ -20,6 +20,7 @@
 #include "test_framework.h"
 
 #include <algorithm>
+#include <atomic>
 #include <chrono>
 #include <cstdio>
 #include <cstdlib>
@@ -27,7 +28,9 @@
 #include <filesystem>
 #include <fstream>
 #include <map>
+#include <set>
 #include <string>
+#include <thread>
 #include <vector>
 
 #ifdef _WIN32
@@ -359,17 +362,67 @@ int main(int argc, char* argv[]) {
     int xpassed = 0;
     std::string currentSuite;
     std::vector<TestTiming> timings;
-    long long totalMs = 0;
+    const auto wallStart = std::chrono::steady_clock::now();
 
+    std::vector<const aura_test::TestCase*> selected;
     for (auto& t : tests) {
         if (!filter.empty() && t.suite != filter) continue;
+        selected.push_back(&t);
+    }
+
+    // 需要实际调用 aurac/g++/run 的套件：测试主体主要是在子进程里编译运行，可安全并行。
+    auto isParallelSuite = [](const std::string& suite) {
+        static const std::set<std::string> suites = {
+            "CodeGenB35", "CodeGenCrossModule", "CodeGenMeta",
+            "CodeGenSpawnCall", "CodeGenSpawnLetCoro", "CodeGenSyncThread",
+            "CodeGenPathArgLifetime", "CodeGenFc4G1", "CodeGenFc4G2",
+            "CodeGenFc4G3", "CodeGenFc4G4", "CodeGenFc4G6", "CodeGenFc4Xfail",
+            "CodeGenFc4RuntimeSafety", "CodeGenFc4N01", "CodeGenFc4ChannelRoot",
+        };
+        return suites.find(suite) != suites.end();
+    };
+
+    struct Outcome {
+        long long ms = 0;
+        std::vector<aura_test::Failure> failures;
+    };
+    std::vector<Outcome> outcomes(selected.size());
+    auto runIndex = [&](size_t i) {
         const auto start = std::chrono::steady_clock::now();
-        runOneCase(t);
-        const long long ms = elapsedMs(start);
+        runOneCase(*selected[i]);
+        outcomes[i].ms = elapsedMs(start);
+        outcomes[i].failures = aura_test::failures();   // thread-local 拷贝
+    };
+
+    std::vector<size_t> parallelIndices;
+    for (size_t i = 0; i < selected.size(); ++i) {
+        if (isParallelSuite(selected[i]->suite)) parallelIndices.push_back(i);
+        else runIndex(i);   // 其他套件保持主线程串行
+    }
+    if (!parallelIndices.empty()) {
+        constexpr size_t kWorkers = 4;
+        const size_t nWorkers = std::min(kWorkers, parallelIndices.size());
+        std::atomic<size_t> next{0};
+        std::vector<std::thread> workers;
+        workers.reserve(nWorkers);
+        for (size_t w = 0; w < nWorkers; ++w) {
+            workers.emplace_back([&]() {
+                for (;;) {
+                    const size_t k = next.fetch_add(1);
+                    if (k >= parallelIndices.size()) break;
+                    runIndex(parallelIndices[k]);
+                }
+            });
+        }
+        for (auto& th : workers) th.join();
+    }
+
+    for (size_t i = 0; i < selected.size(); ++i) {
+        const auto& t = *selected[i];
+        const auto& o = outcomes[i];
+        const bool testFailed = !o.failures.empty();
         const std::string full = t.suite + "." + t.name;
-        timings.push_back(TestTiming{full, ms});
-        totalMs += ms;
-        const bool testFailed = !aura_test::failures().empty();
+        timings.push_back(TestTiming{full, o.ms});
         if (t.suite != currentSuite) {
             currentSuite = t.suite;
             std::printf("\n[----------] %s\n", t.suite.c_str());
@@ -378,8 +431,8 @@ int main(int argc, char* argv[]) {
             if (testFailed) {
                 // xfail 失败：计 xfailed，不计 failed、不影响退出码；保留断言失败信息
                 ++xfailed;
-                std::printf("[  XFAIL   ] %s (%lld ms)\n", full.c_str(), ms);
-                for (auto& f : aura_test::failures()) {
+                std::printf("[  XFAIL   ] %s (%lld ms)\n", full.c_str(), o.ms);
+                for (auto& f : o.failures) {
                     std::printf("    %s:%d: %s\n", f.file.c_str(), f.line,
                                 f.msg.c_str());
                 }
@@ -387,16 +440,16 @@ int main(int argc, char* argv[]) {
                 // xfail 通过：计 xpassed 并视为失败（退出码非 0、列入失败名单）
                 ++xpassed;
                 ++failed;
-                std::printf("[  XPASSED  ] %s (%lld ms)\n", full.c_str(), ms);
+                std::printf("[  XPASSED  ] %s (%lld ms)\n", full.c_str(), o.ms);
                 std::printf("    XPASSED：该用例已修复，请把 TEST_XFAIL 改成 TEST\n");
             }
         } else if (!testFailed) {
             ++passed;
-            std::printf("[  PASSED  ] %s (%lld ms)\n", full.c_str(), ms);
+            std::printf("[  PASSED  ] %s (%lld ms)\n", full.c_str(), o.ms);
         } else {
             ++failed;
-            std::printf("[  FAILED  ] %s (%lld ms)\n", full.c_str(), ms);
-            for (auto& f : aura_test::failures()) {
+            std::printf("[  FAILED  ] %s (%lld ms)\n", full.c_str(), o.ms);
+            for (auto& f : o.failures) {
                 std::printf("    %s:%d: %s\n", f.file.c_str(), f.line,
                             f.msg.c_str());
             }
@@ -406,7 +459,8 @@ int main(int argc, char* argv[]) {
     // FC4-0：汇总行保持原前缀，追加 xfailed/xpassed（xpassed 已计入 failed）
     std::printf("\n[==========] %d tests, %d passed, %d failed, %d xfailed, %d xpassed\n",
                 (int)tests.size(), passed, failed, xfailed, xpassed);
-    std::printf("[==========] total elapsed: %lld ms\n", totalMs);
+    // 并行模式下 total 为墙钟时间（各 test 的 (N ms) 仍为各自起止耗时，含等待共享 fixture）
+    std::printf("[==========] total elapsed: %lld ms\n", elapsedMs(wallStart));
     printSlowest(timings);
     return failed == 0 ? 0 : 1;
 }

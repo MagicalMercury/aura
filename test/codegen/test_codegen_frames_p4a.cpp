@@ -387,9 +387,9 @@ MultiOut genMulti(const std::string& entryPath, Aura::DiagnosticEngine& diag) {
 // 临时目录（RAII 收尾；进程级固定目录，覆盖复用）
 std::string makeTempDir(const std::string& tag) {
     (void)tag;
-    static const std::string dirStr = [] {
+    static thread_local const std::string dirStr = [] {
         auto d = std::filesystem::temp_directory_path() /
-                 ("aura_f18p4a4_work_" + std::to_string(::getpid()));
+                 ("aura_f18p4a4_work_" + std::to_string(::getpid()) + aura_test::testThreadTag());
         return d.string();
     }();
     std::error_code ec;

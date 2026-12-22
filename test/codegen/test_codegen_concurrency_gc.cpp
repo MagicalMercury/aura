@@ -473,7 +473,8 @@ namespace {
 // 创建唯一临时目录 + 写模块文件（与 test_sema_modules.cpp 一致）
 std::string cgModTempDir() {
     auto base = std::filesystem::temp_directory_path();
-    auto dir = base / ("aura_cg_mod_" + std::to_string(::getpid()));
+    auto dir = base / ("aura_cg_mod_" + std::to_string(::getpid())
+                       + aura_test::testThreadTag());
     std::filesystem::remove_all(dir);
     std::filesystem::create_directories(dir);
     return dir.string();

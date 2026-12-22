@@ -13,6 +13,8 @@
 
 #include <chrono>
 #include <cstdint>
+#include <functional>
+#include <thread>
 #include <filesystem>
 #include <fstream>
 #include <sstream>
@@ -190,8 +192,12 @@ inline std::filesystem::path fc4SharedWorkDir() {
     auto base = std::filesystem::temp_directory_path(ec);
     if (ec || base.empty())
         base = std::filesystem::path(AURA_PROJECT_ROOT) / "scripts" / "_tmp";
-    static const std::filesystem::path dir =
-        base / ("aura_fc4_work_" + std::to_string(FC4_GETPID()));
+    // 线程局部：并行跑 FC4 套件时每个工作线程使用自己的固定目录（pid + thread id）。
+    static thread_local const std::filesystem::path dir = [&] {
+        const std::string ttag = "_" + std::to_string(
+            std::hash<std::thread::id>{}(std::this_thread::get_id()));
+        return base / ("aura_fc4_work_" + std::to_string(FC4_GETPID()) + ttag);
+    }();
     return dir;
 }
 

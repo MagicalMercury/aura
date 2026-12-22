@@ -29,11 +29,22 @@
 #include "Module/CompilationDriver.h"
 
 #include <algorithm>
+#include <functional>
 #include <map>
 #include <memory>
 #include <sstream>
 #include <string>
+#include <thread>
 #include <vector>
+
+namespace aura_test {
+// 并行测试时给临时工作目录加线程后缀（同一进程内每个工作线程用自己的目录/文件名）。
+inline std::string testThreadTag() {
+    static thread_local const std::string tag =
+        "_" + std::to_string(std::hash<std::thread::id>{}(std::this_thread::get_id()));
+    return tag;
+}
+} // namespace aura_test
 
 namespace Aura {
 // 让 TokType 可被 << 输出，便于 EXPECT_EQ 失败时打印

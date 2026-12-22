@@ -42,7 +42,8 @@ namespace {
 
 std::string cmfTempDir() {
     auto base = std::filesystem::temp_directory_path();
-    auto dir = base / ("aura_cg_cross_module_" + std::to_string(::getpid()));
+    auto dir = base / ("aura_cg_cross_module_" + std::to_string(::getpid())
+                       + aura_test::testThreadTag());
     std::filesystem::remove_all(dir);
     std::filesystem::create_directories(dir);
     return dir.string();

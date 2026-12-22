@@ -49,7 +49,8 @@ struct Failure {
 };
 
 inline std::vector<Failure>& failures() {
-    static std::vector<Failure> f;
+    // 线程局部：并行执行 compile+run 套件时每个工作线程记录自己的断言失败。
+    static thread_local std::vector<Failure> f;
     return f;
 }
 

@@ -69,9 +69,9 @@ bool regionContains(const std::string& s, const std::string& begin,
 std::string makeTmpDir(const std::string& tag) {
     (void)tag;
     // 进程级固定工作目录（固定名覆盖复用，避免每 test 新建目录/文件名）。
-    static const std::string dirStr = [] {
+    static thread_local const std::string dirStr = [] {
         auto d = std::filesystem::temp_directory_path() /
-                 ("aura_b98_work_" + std::to_string(aura_getpid()));
+                 ("aura_b98_work_" + std::to_string(aura_getpid()) + aura_test::testThreadTag());
         return d.string();
     }();
     std::error_code ec;
