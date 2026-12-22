@@ -384,14 +384,18 @@ MultiOut genMulti(const std::string& entryPath, Aura::DiagnosticEngine& diag) {
     return out;
 }
 
-// 临时目录（RAII 收尾；名带 pid）
+// 临时目录（RAII 收尾；进程级固定目录，覆盖复用）
 std::string makeTempDir(const std::string& tag) {
-    auto dir = std::filesystem::temp_directory_path() /
-               ("f18p4a4_" + tag + "_" + std::to_string(::getpid()));
+    (void)tag;
+    static const std::string dirStr = [] {
+        auto d = std::filesystem::temp_directory_path() /
+                 ("aura_f18p4a4_work_" + std::to_string(::getpid()));
+        return d.string();
+    }();
     std::error_code ec;
-    std::filesystem::remove_all(dir, ec);
-    std::filesystem::create_directories(dir, ec);
-    return dir.string();
+    std::filesystem::remove_all(dirStr, ec);
+    std::filesystem::create_directories(dirStr, ec);
+    return dirStr;
 }
 
 class TempDirGuard {

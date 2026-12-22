@@ -7,11 +7,16 @@
 //   · N-31 g2：无 Comparable 约束在编译期被拒绝（Sema 错误含 Comparable，不生成可执行）；
 //   · N-19：-2147483648 运行期输出正确；i2 编译期 `#(2147483647 + 1)` 报 integer overflow；
 //   · 合法对照（ok.aura：direct_eq=true）。
+//
+// 性能：4 个正向单文件场景合并为同一份 Aura 源（kG4SharedSrc）只编译/运行一次，
+// 各 TEST 仍独立断言自己的唯一输出标记（共享结果缓存 g4Shared()）；
+// g2 与 i2 两个负向用例仍各自独立编译（GEN 失败，不调用 g++）。
 // 全部子进程 + 超时（fc4_proc.h）。
 // ============================================================
 #include "framework/test_framework.h"
 #include "framework/fc4_proc.h"
 
+#include <filesystem>
 #include <string>
 
 using namespace aura_test;
@@ -44,40 +49,73 @@ void g4Expect(bool cond, const Fc4CompileRun& r, const std::string& what,
              std::string("expected run output contains '") + needle + "'",      \
              __FILE__, __LINE__)
 
+const char* kG4SharedSrc =
+    "type V = { v: int }\n"
+    "fun (self V impl Comparable<V>) cmp(o: V) -> int { return self.v - o.v }\n"
+    "fun eq<T>(a: T, b: T) -> bool where { T impl Comparable<T> } { return a == b }\n"
+    "fun ne<T>(a: T, b: T) -> bool where { T impl Comparable<T> } { return a != b }\n"
+    "fun lt<T>(a: T, b: T) -> bool where { T impl Comparable<T> } { return a < b }\n"
+    "fun le<T>(a: T, b: T) -> bool where { T impl Comparable<T> } { return a <= b }\n"
+    "fun gt<T>(a: T, b: T) -> bool where { T impl Comparable<T> } { return a > b }\n"
+    "fun ge<T>(a: T, b: T) -> bool where { T impl Comparable<T> } { return a >= b }\n"
+    "fun mkT(a: int, b: string) -> (int, string) { return a, b }\n"
+    "fun main(io: Io) {\n"
+    "    let p = V { v = 1 }\n"
+    "    let q = V { v = 3 }\n"
+    "    let r = V { v = 1 }\n"
+    "    io.println(\"G4_G=\" + str(eq(p, r)) + \",\" + str(ne(p, q))\n"
+    "        + \",\" + str(lt(p, q)) + \",\" + str(le(p, r))\n"
+    "        + \",\" + str(gt(q, p)) + \",\" + str(ge(r, p)))\n"
+    "    io.println(\"G4_I=\" + str(eq(1, 1)) + \",\" + str(ne(1, 2))\n"
+    "        + \",\" + str(lt(1, 2)) + \",\" + str(le(1, 1))\n"
+    "        + \",\" + str(gt(2, 1)) + \",\" + str(ge(1, 1)))\n"
+    "    io.println(\"G4_S=\" + str(eq(\"ab\", \"ab\")) + \",\" + str(lt(\"ab\", \"cd\")))\n"
+    "    let p2 = V { v = 1 }\n"
+    "    let q2 = V { v = 1 }\n"
+    "    io.println(\"G4_DIRECT=\" + str(p2 == q2))\n"
+    "    let ch: channel<(int, string)> = channel(2)\n"
+    "    sync {\n"
+    "        spawn (ch: channel<(int, string)>) {\n"
+    "            let t1 = mkT(1, \"alpha\")\n"
+    "            let t2 = mkT(2, \"beta\")\n"
+    "            ch.send(t1)\n"
+    "            ch.send(t2)\n"
+    "            ch.close()\n"
+    "        }\n"
+    "        spawn (ch: channel<(int, string)>, io: Io) {\n"
+    "            let n = 0\n"
+    "            for t in ch { n = n + 1 }\n"
+    "            io.println(\"G4_TUPLE=\" + str(n))\n"
+    "        }\n"
+    "    }\n"
+    "    let a = -2147483648\n"
+    "    let b = 2147483647\n"
+    "    let c = -2147483647 - 1\n"
+    "    io.println(\"G4_INT=a=\" + str(a) + \" b=\" + str(b) + \" c=\" + str(c))\n"
+    "}\n";
+
+const Fc4CompileRun& g4Shared() {
+    static const Fc4CompileRun shared = [] {
+        auto dir = fc4MakeTempDir("g4_shared");
+        Fc4CompileRun r = fc4CompileAndRun("main.aura", kG4SharedSrc, {}, dir);
+        std::error_code ec;
+        std::filesystem::remove_all(dir, ec);
+        return r;
+    }();
+    return shared;
+}
+
 } // namespace
 
 // ============================================================
 // N-31 g1 + 六种泛型比较（record T=V* / int / string 三种实例化）
 // ============================================================
 TEST(CodeGenFc4G4, GenericSixComparisonsAndIdentity) {
-    const char* src =
-        "type V = { v: int }\n"
-        "fun (self V impl Comparable<V>) cmp(o: V) -> int { return self.v - o.v }\n"
-        "fun eq<T>(a: T, b: T) -> bool where { T impl Comparable<T> } { return a == b }\n"
-        "fun ne<T>(a: T, b: T) -> bool where { T impl Comparable<T> } { return a != b }\n"
-        "fun lt<T>(a: T, b: T) -> bool where { T impl Comparable<T> } { return a < b }\n"
-        "fun le<T>(a: T, b: T) -> bool where { T impl Comparable<T> } { return a <= b }\n"
-        "fun gt<T>(a: T, b: T) -> bool where { T impl Comparable<T> } { return a > b }\n"
-        "fun ge<T>(a: T, b: T) -> bool where { T impl Comparable<T> } { return a >= b }\n"
-        "fun main(io: Io) {\n"
-        "    let p = V { v = 1 }\n"
-        "    let q = V { v = 3 }\n"
-        "    let r = V { v = 1 }\n"
-        "    io.println(\"g_eq=\" + str(eq(p, r)) + \" g_ne=\" + str(ne(p, q))\n"
-        "        + \" g_lt=\" + str(lt(p, q)) + \" g_le=\" + str(le(p, r))\n"
-        "        + \" g_gt=\" + str(gt(q, p)) + \" g_ge=\" + str(ge(r, p)))\n"
-        "    io.println(\"i_eq=\" + str(eq(1, 1)) + \" i_ne=\" + str(ne(1, 2))\n"
-        "        + \" i_lt=\" + str(lt(1, 2)) + \" i_le=\" + str(le(1, 1))\n"
-        "        + \" i_gt=\" + str(gt(2, 1)) + \" i_ge=\" + str(ge(1, 1)))\n"
-        "    io.println(\"s_eq=\" + str(eq(\"ab\", \"ab\")) + \" s_lt=\" + str(lt(\"ab\", \"cd\")))\n"
-        "}\n";
-    auto dir = fc4MakeTempDir("fc4_3_g1");
-    Fc4TempDirGuard guard(dir);
-    auto r = fc4CompileAndRun("main.aura", src, {}, dir);
+    const auto& r = g4Shared();
     G4_RUN_OK(r);
-    G4_OUT(r, "g_eq=true g_ne=true g_lt=true g_le=true g_gt=true g_ge=true");
-    G4_OUT(r, "i_eq=true i_ne=true i_lt=true i_le=true i_gt=true i_ge=true");
-    G4_OUT(r, "s_eq=true s_lt=true");
+    G4_OUT(r, "G4_G=true,true,true,true,true,true");
+    G4_OUT(r, "G4_I=true,true,true,true,true,true");
+    G4_OUT(r, "G4_S=true,true");
 }
 
 // ============================================================
@@ -104,19 +142,9 @@ TEST(CodeGenFc4G4, GenericEqWithoutComparableRejected) {
 // 合法对照（ok.aura）：direct_eq=true
 // ============================================================
 TEST(CodeGenFc4G4, DirectComparableRecordEqStillWorks) {
-    const char* src =
-        "type V = { v: int }\n"
-        "fun (self V impl Comparable<V>) cmp(o: V) -> int { return self.v - o.v }\n"
-        "fun main(io: Io) {\n"
-        "    let p = V { v = 1 }\n"
-        "    let q = V { v = 1 }\n"
-        "    io.println(\"direct_eq=\" + str(p == q))\n"
-        "}\n";
-    auto dir = fc4MakeTempDir("fc4_3_ok");
-    Fc4TempDirGuard guard(dir);
-    auto r = fc4CompileAndRun("main.aura", src, {}, dir);
+    const auto& r = g4Shared();
     G4_RUN_OK(r);
-    G4_OUT(r, "direct_eq=true");
+    G4_OUT(r, "G4_DIRECT=true");
 }
 
 // ============================================================
@@ -128,52 +156,20 @@ TEST(CodeGenFc4G4, DirectComparableRecordEqStillWorks) {
 //   test/rt/test_fc4_gc_value_root.cpp。
 // ============================================================
 TEST(CodeGenFc4G4, TupleChannelElementE2E) {
-    const char* src =
-        "fun mk(a: int, b: string) -> (int, string) { return a, b }\n"
-        "fun main(io: Io) {\n"
-        "    let ch: channel<(int, string)> = channel(2)\n"
-        "    sync {\n"
-        "        spawn (ch: channel<(int, string)>) {\n"
-        "            let t1 = mk(1, \"alpha\")\n"
-        "            let t2 = mk(2, \"beta\")\n"
-        "            ch.send(t1)\n"
-        "            ch.send(t2)\n"
-        "            ch.close()\n"
-        "        }\n"
-        "        spawn (ch: channel<(int, string)>, io: Io) {\n"
-        "            let n = 0\n"
-        "            for t in ch { n = n + 1 }\n"
-        "            io.println(\"tuple_n=\" + str(n))\n"
-        "        }\n"
-        "    }\n"
-        "}\n";
-    auto dir = fc4MakeTempDir("fc4_3_tuple");
-    Fc4TempDirGuard guard(dir);
-    auto r = fc4CompileAndRun("main.aura", src, {}, dir);
+    const auto& r = g4Shared();
     G4_RUN_OK(r);
-    G4_OUT(r, "tuple_n=2");
+    G4_OUT(r, "G4_TUPLE=2");
 }
 
 // ============================================================
 // N-19：-2147483648 运行输出正确；编译期 i2 溢出诊断
 // ============================================================
 TEST(CodeGenFc4G4, IntLiteralBoundaryAndCompileTimeOverflow) {
-    // -2147483648（INT32_MIN）正控运行
-    {
-        const char* src =
-            "fun main(io: Io) {\n"
-            "    let a = -2147483648\n"
-            "    let b = 2147483647\n"
-            "    let c = -2147483647 - 1\n"
-            "    io.println(\"a=\" + str(a) + \" b=\" + str(b) + \" c=\" + str(c))\n"
-            "}\n";
-        auto dir = fc4MakeTempDir("fc4_3_n19_ok");
-        Fc4TempDirGuard guard(dir);
-        auto r = fc4CompileAndRun("main.aura", src, {}, dir);
-        G4_RUN_OK(r);
-        G4_OUT(r, "a=-2147483648 b=2147483647 c=-2147483648");
-    }
-    // i2：`#(2147483647 + 1)` → 编译期 integer overflow
+    // -2147483648（INT32_MIN）正控运行（共享源内）
+    const auto& r = g4Shared();
+    G4_RUN_OK(r);
+    G4_OUT(r, "G4_INT=a=-2147483648 b=2147483647 c=-2147483648");
+    // i2：`#(2147483647 + 1)` → 编译期 integer overflow（独立负向编译）
     {
         const char* src =
             "fun main(io: Io) {\n"
@@ -182,8 +178,8 @@ TEST(CodeGenFc4G4, IntLiteralBoundaryAndCompileTimeOverflow) {
             "}\n";
         auto dir = fc4MakeTempDir("fc4_3_i2");
         Fc4TempDirGuard guard(dir);
-        auto r = fc4CompileAndRun("main.aura", src, {}, dir);
-        EXPECT_FALSE(r.genOk);
-        EXPECT_TRUE(r.genOut.find("integer overflow") != std::string::npos);
+        auto r2 = fc4CompileAndRun("main.aura", src, {}, dir);
+        EXPECT_FALSE(r2.genOk);
+        EXPECT_TRUE(r2.genOut.find("integer overflow") != std::string::npos);
     }
 }

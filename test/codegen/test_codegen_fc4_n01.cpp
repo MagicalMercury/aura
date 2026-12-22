@@ -7,6 +7,8 @@
 //     → 断言 a=hello、b=world；
 //   · p8：1 万条消息 + 每 100 条 gc_force() 的收发循环 → 断言 n=10000、s=49995000。
 //
+// 性能：两个正向单文件用例合并为同一份 Aura 源（kN01SharedSrc）只编译/运行一次，
+// 各 TEST 仍独立断言自己的唯一输出标记（共享缓存 n01Shared()）。
 // 修复链（FC4-1a，2026-12-21）：
 //   A. runtime/builtin/channel.h：send_awaiter/recv_awaiter 的 ch 改持
 //      GcRootHandle<Channel<T>*>（Global）；
@@ -20,6 +22,7 @@
 #include "framework/test_framework.h"
 #include "framework/fc4_proc.h"
 
+#include <filesystem>
 #include <sstream>
 #include <string>
 
@@ -53,63 +56,74 @@ void n01Expect(bool cond, const Fc4CompileRun& r, const std::string& what,
               std::string("expected run output contains '") + needle + "'",        \
               __FILE__, __LINE__)
 
+const char* kN01SharedSrc =
+    "fun n01A(io: Io) {\n"
+    "    let ch: channel<string> = channel(2)\n"
+    "    sync {\n"
+    "        spawn (ch: channel<string>) {\n"
+    "            ch.send(\"hello\")\n"
+    "            gc_force()\n"
+    "            ch.send(\"world\")\n"
+    "            ch.close()\n"
+    "        }\n"
+    "        spawn (ch: channel<string>, io: Io) {\n"
+    "            io.println(\"N01_a=\" + ch.receive())\n"
+    "            io.println(\"N01_b=\" + ch.receive())\n"
+    "        }\n"
+    "    }\n"
+    "}\n"
+    "fun n01P8(io: Io) {\n"
+    "    let ch: channel<int> = channel(64)\n"
+    "    sync {\n"
+    "        spawn (ch: channel<int>) {\n"
+    "            for i in range(0, 10000) {\n"
+    "                ch.send(i)\n"
+    "                if i % 100 == 0 { gc_force() }\n"
+    "            }\n"
+    "            ch.close()\n"
+    "        }\n"
+    "        spawn (ch: channel<int>, io: Io) {\n"
+    "            let n = 0\n"
+    "            let s = 0\n"
+    "            for v in ch { n = n + 1; s = s + v }\n"
+    "            io.println(\"N01_n=\" + str(n) + \" s=\" + str(s))\n"
+    "        }\n"
+    "    }\n"
+    "}\n"
+    "fun main(io: Io) {\n"
+    "    n01A(io)\n"
+    "    n01P8(io)\n"
+    "}\n";
+
+const Fc4CompileRun& n01Shared() {
+    static const Fc4CompileRun shared = [] {
+        auto dir = fc4MakeTempDir("n01_shared");
+        Fc4CompileRun r = fc4CompileAndRun("main.aura", kN01SharedSrc, {}, dir);
+        std::error_code ec;
+        std::filesystem::remove_all(dir, ec);
+        return r;
+    }();
+    return shared;
+}
+
 } // namespace
 
 // ============================================================
 // x_g2_chan_string_gc：channel<string> 元素 GC 形态
 // ============================================================
 TEST(CodeGenFc4N01, Xg2ChannelStringGc) {
-    const char* src =
-        "fun main(io: Io) {\n"
-        "    let ch: channel<string> = channel(2)\n"
-        "    sync {\n"
-        "        spawn (ch: channel<string>) {\n"
-        "            ch.send(\"hello\")\n"
-        "            gc_force()\n"
-        "            ch.send(\"world\")\n"
-        "            ch.close()\n"
-        "        }\n"
-        "        spawn (ch: channel<string>, io: Io) {\n"
-        "            io.println(\"a=\" + ch.receive())\n"
-        "            io.println(\"b=\" + ch.receive())\n"
-        "        }\n"
-        "    }\n"
-        "}\n";
-    auto dir = fc4MakeTempDir("fc4_1a_xg2");
-    Fc4TempDirGuard guard(dir);
-    auto r = fc4CompileAndRun("main.aura", src, {}, dir);
+    const auto& r = n01Shared();
     N01_EXPECT_RUN_OK(r);
-    N01_EXPECT_OUT(r, "a=hello");
-    N01_EXPECT_OUT(r, "b=world");
+    N01_EXPECT_OUT(r, "N01_a=hello");
+    N01_EXPECT_OUT(r, "N01_b=world");
 }
 
 // ============================================================
 // p8：cap=64 通道 1 万条消息 + 每 100 条 gc_force()
 // ============================================================
 TEST(CodeGenFc4N01, P8ChannelManyMessagesWithGc) {
-    const char* src =
-        "fun main(io: Io) {\n"
-        "    let ch: channel<int> = channel(64)\n"
-        "    sync {\n"
-        "        spawn (ch: channel<int>) {\n"
-        "            for i in range(0, 10000) {\n"
-        "                ch.send(i)\n"
-        "                if i % 100 == 0 { gc_force() }\n"
-        "            }\n"
-        "            ch.close()\n"
-        "        }\n"
-        "        spawn (ch: channel<int>, io: Io) {\n"
-        "            let n = 0\n"
-        "            let s = 0\n"
-        "            for v in ch { n = n + 1; s = s + v }\n"
-        "            io.println(\"n=\" + str(n) + \" s=\" + str(s))\n"
-        "        }\n"
-        "    }\n"
-        "}\n";
-    auto dir = fc4MakeTempDir("fc4_1a_p8");
-    Fc4TempDirGuard guard(dir);
-    auto r = fc4CompileAndRun("main.aura", src, {}, dir);
+    const auto& r = n01Shared();
     N01_EXPECT_RUN_OK(r);
-    N01_EXPECT_OUT(r, "n=10000");
+    N01_EXPECT_OUT(r, "N01_n=10000");
     N01_EXPECT_OUT(r, "s=49995000");
 }

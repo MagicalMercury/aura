@@ -18,6 +18,14 @@
 #include <string>
 #include <vector>
 
+#ifdef _WIN32
+#include <process.h>
+#define b35_getpid _getpid
+#else
+#include <unistd.h>
+#define b35_getpid getpid
+#endif
+
 namespace {
 
 const std::string kRepo = AURA_PROJECT_ROOT;
@@ -28,11 +36,17 @@ std::string b35ToAuraPath(std::string p) {
 }
 
 std::string b35TempDir(const std::string& tag) {
-    auto dir = std::filesystem::temp_directory_path() / ("b35_" + tag);
+    (void)tag;
+    // 进程级固定工作目录（固定名覆盖复用，避免每 test 新建目录/文件名）。
+    static const std::string dirStr = [] {
+        auto d = std::filesystem::temp_directory_path() /
+                 ("aura_b35_work_" + std::to_string(b35_getpid()));
+        return b35ToAuraPath(d.string());
+    }();
     std::error_code ec;
-    std::filesystem::remove_all(dir, ec);
-    std::filesystem::create_directories(dir, ec);
-    return b35ToAuraPath(dir.string());
+    std::filesystem::remove_all(dirStr, ec);
+    std::filesystem::create_directories(dirStr, ec);
+    return dirStr;
 }
 
 void b35Write(const std::string& dir, const std::string& name, const std::string& content) {

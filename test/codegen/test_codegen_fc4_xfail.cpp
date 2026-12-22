@@ -49,6 +49,124 @@ const char* kShapeIfaceSq =
     "type Sq = { s: int }\n"
     "fun (self Sq impl Shape) area() -> int { return self.s * self.s }\n";
 
+// 10 个正向单文件用例合并为一份 Aura 源（一次编译/运行；各 TEST 断言自己的唯一标记）。
+const char* kXfSharedSrc =
+    "type V31 = { v: int }\n"
+    "fun (self V31 impl Comparable<V31>) cmp(o: V31) -> int { return self.v - o.v }\n"
+    "fun eq31<T>(a: T, b: T) -> bool where { T impl Comparable<T> } { return a == b }\n"
+    "type V06 = { x: int }\n"
+    "fun (self V06 impl Comparable<V06>) cmp(o: V06) -> int { return self.x - o.x }\n"
+    "fun cmp_based<T>(a: T, b: T) -> int where { T impl Comparable<T> } { return a.cmp(b) }\n"
+    "type A10 = { a: int }\n"
+    "type B10 = { b: string }\n"
+    "fun mk10() -> A10 | B10 { return B10 { b = \"hi\" } }\n"
+    "type A23 = { v: int }\n"
+    "type B23 = { s: string }\n"
+    "fun div(a: int, b: int) -> int { return a / b }\n"
+    "fun desc(x: int) -> string { return \"d\" + str(x) }\n"
+    "interface Shape { area() -> int }\n"
+    "type Sq = { s: int }\n"
+    "fun (self Sq impl Shape) area() -> int { return self.s * self.s }\n"
+    "fun xfN31(io: Io) {\n"
+    "    let p = V31 { v = 1 }\n"
+    "    let q = V31 { v = 1 }\n"
+    "    io.println(\"XF_N31=\" + str(eq31(p, q)))\n"
+    "}\n"
+    "fun xfN06(io: Io) {\n"
+    "    let p: V06 = { x = 3 }\n"
+    "    let q: V06 = { x = 9 }\n"
+    "    io.println(\"XF_N06=\" + str(cmp_based(p, q)))\n"
+    "}\n"
+    "fun xfN10(io: Io) {\n"
+    "    let r = mk10()\n"
+    "    io.println(\"XF_N10=ok\")\n"
+    "}\n"
+    "fun xfN23(io: Io) {\n"
+    "    let y: A23 | B23 = B23 { s = \"q\" }\n"
+    "    io.println(\"XF_N23=ok\")\n"
+    "}\n"
+    "fun xfN01(io: Io) {\n"
+    "    let ch: channel<int> = channel(1)\n"
+    "    sync {\n"
+    "        spawn (ch: channel<int>, io: Io) {\n"
+    "            let v = ch.receive()\n"
+    "            io.println(\"XF_N01=v=\" + str(v))\n"
+    "        }\n"
+    "        spawn (ch: channel<int>) {\n"
+    "            gc_force()\n"
+    "            ch.send(7)\n"
+    "            ch.close()\n"
+    "        }\n"
+    "    }\n"
+    "}\n"
+    "fun xfN03(io: Io) {\n"
+    "    let s = \"abcdef\"\n"
+    "    try { io.println(s.slice(3, 100)) }\n"
+    "    catch (e) { io.println(\"XF_N03_caught=\" + str(e.kind)) }\n"
+    "    io.println(\"XF_N03_alive\")\n"
+    "}\n"
+    "fun xfN15(io: Io) { io.println(\"XF_N15=\" + str(div(8, 2))) }\n"
+    "fun xfN30(io: Io) { io.println(\"XF_N30=\" + desc(1)) }\n"
+    "fun xfN08(io: Io) {\n"
+    "    let ch: channel<Shape> = channel(8)\n"
+    "    sync {\n"
+    "        spawn (ch: channel<Shape>) {\n"
+    "            for i in range(0, 8) {\n"
+    "                let q: Sq = { s = i }\n"
+    "                ch.send(q)\n"
+    "                gc_force()\n"
+    "            }\n"
+    "            ch.close()\n"
+    "        }\n"
+    "        spawn (ch: channel<Shape>, io: Io) {\n"
+    "            let acc = 0\n"
+    "            for sh in ch { acc = acc + sh.area() }\n"
+    "            io.println(\"XF_N08=sum=\" + str(acc))\n"
+    "        }\n"
+    "    }\n"
+    "}\n"
+    "fun xfN09(io: Io) {\n"
+    "    let ch: channel<int | string> = channel(8)\n"
+    "    sync {\n"
+    "        spawn (ch: channel<int | string>) {\n"
+    "            ch.send(1)\n"
+    "            ch.send(\"a\")\n"
+    "            ch.close()\n"
+    "        }\n"
+    "        spawn (ch: channel<int | string>, io: Io) {\n"
+    "            for v in ch {\n"
+    "                match v {\n"
+    "                    int n => { io.println(\"XF_N09_i=\" + str(n)) }\n"
+    "                    string s => { io.println(\"XF_N09_s=\" + s) }\n"
+    "                }\n"
+    "            }\n"
+    "        }\n"
+    "    }\n"
+    "}\n"
+    "fun main(io: Io) {\n"
+    "    xfN31(io)\n"
+    "    xfN06(io)\n"
+    "    xfN10(io)\n"
+    "    xfN23(io)\n"
+    "    xfN01(io)\n"
+    "    xfN03(io)\n"
+    "    xfN15(io)\n"
+    "    xfN30(io)\n"
+    "    xfN08(io)\n"
+    "    xfN09(io)\n"
+    "}\n";
+
+const Fc4CompileRun& xfShared() {
+    static const Fc4CompileRun shared = [] {
+        auto dir = fc4MakeTempDir("xf_shared");
+        Fc4CompileRun r = fc4CompileAndRun("main.aura", kXfSharedSrc, {}, dir);
+        std::error_code ec;
+        std::filesystem::remove_all(dir, ec);
+        return r;
+    }();
+    return shared;
+}
+
 } // namespace
 
 // ============================================================
@@ -56,20 +174,9 @@ const char* kShapeIfaceSq =
 //   修后：where Comparable<T> 下 == 走适配器/比较分派，输出 generic_eq=true。
 // ============================================================
 TEST(CodeGenFc4Xfail, Xfail_N31_GenericEqIdentity) {
-    const char* src =
-        "type V = { v: int }\n"
-        "fun (self V impl Comparable<V>) cmp(o: V) -> int { return self.v - o.v }\n"
-        "fun eq<T>(a: T, b: T) -> bool where { T impl Comparable<T> } { return a == b }\n"
-        "fun main(io: Io) {\n"
-        "    let p = V { v = 1 }\n"
-        "    let q = V { v = 1 }\n"
-        "    io.println(\"generic_eq=\" + str(eq(p, q)))\n"
-        "}\n";
-    auto dir = fc4MakeTempDir("n31");
-    Fc4TempDirGuard guard(dir);
-    auto r = fc4CompileAndRun("main.aura", src, {}, dir);
+    const auto& r = xfShared();
     FC4_EXPECT_RUN_OK(r);
-    FC4_EXPECT_OUT(r, "generic_eq=true");
+    FC4_EXPECT_OUT(r, "XF_N31=true");
 }
 
 // ============================================================
@@ -77,22 +184,9 @@ TEST(CodeGenFc4Xfail, Xfail_N31_GenericEqIdentity) {
 //   修后：编译链接成功并运行，输出 -6（p.x=3, q.x=9, cmp 返回 self.x - o.x）。
 // ============================================================
 TEST(CodeGenFc4Xfail, Xfail_N06_WhereGenericIfaceCmp) {
-    const char* src =
-        "type V = { x: int }\n"
-        "fun (self V impl Comparable<V>) cmp(o: V) -> int { return self.x - o.x }\n"
-        "fun cmp_based<T>(a: T, b: T) -> int where { T impl Comparable<T> } {\n"
-        "    return a.cmp(b)\n"
-        "}\n"
-        "fun main(io: Io) {\n"
-        "    let p: V = { x = 3 }\n"
-        "    let q: V = { x = 9 }\n"
-        "    io.println(str(cmp_based(p, q)))\n"
-        "}\n";
-    auto dir = fc4MakeTempDir("n06");
-    Fc4TempDirGuard guard(dir);
-    auto r = fc4CompileAndRun("main.aura", src, {}, dir);
+    const auto& r = xfShared();
     FC4_EXPECT_RUN_OK(r);
-    FC4_EXPECT_OUT(r, "-6");
+    FC4_EXPECT_OUT(r, "XF_N06=-6");
 }
 
 // ============================================================
@@ -102,16 +196,9 @@ TEST(CodeGenFc4Xfail, Xfail_N06_WhereGenericIfaceCmp) {
 //   按自身 record 身份匹配变体）后本探针通过 → 由 TEST_XFAIL 转正。
 // ============================================================
 TEST(CodeGenFc4Xfail, Xfail_N10_RecordUnionLiteral) {
-    const char* src =
-        "type A = { a: int }\n"
-        "type B = { b: string }\n"
-        "fun mk() -> A | B { return B { b = \"hi\" } }\n"
-        "fun main(io: Io) { io.println(\"ok\") }\n";
-    auto dir = fc4MakeTempDir("n10");
-    Fc4TempDirGuard guard(dir);
-    auto r = fc4CompileAndRun("main.aura", src, {}, dir);
+    const auto& r = xfShared();
     FC4_EXPECT_RUN_OK(r);
-    FC4_EXPECT_OUT(r, "ok");
+    FC4_EXPECT_OUT(r, "XF_N10=ok");
 }
 
 // ============================================================
@@ -120,18 +207,9 @@ TEST(CodeGenFc4Xfail, Xfail_N10_RecordUnionLiteral) {
 //   FC4-2（2026-12-22）：同 N-10 修复后本探针通过 → 由 TEST_XFAIL 转正。
 // ============================================================
 TEST(CodeGenFc4Xfail, Xfail_N23_UnionLetLiteral) {
-    const char* src =
-        "type A = { v: int }\n"
-        "type B = { s: string }\n"
-        "fun main(io: Io) {\n"
-        "    let y: A | B = B { s = \"q\" }\n"
-        "    io.println(\"ok\")\n"
-        "}\n";
-    auto dir = fc4MakeTempDir("n23");
-    Fc4TempDirGuard guard(dir);
-    auto r = fc4CompileAndRun("main.aura", src, {}, dir);
+    const auto& r = xfShared();
     FC4_EXPECT_RUN_OK(r);
-    FC4_EXPECT_OUT(r, "ok");
+    FC4_EXPECT_OUT(r, "XF_N23=ok");
 }
 
 // ============================================================
@@ -199,26 +277,9 @@ TEST(CodeGenFc4Xfail, Xfail_N34_XmodEnumQualified) {
 //   改持 GcRootHandle<Channel<T>*>（Global）后本探针已输出 v=7 → 由 TEST_XFAIL 转正。
 // ============================================================
 TEST(CodeGenFc4Xfail, Xfail_N01_ChannelAwaiterCrash) {
-    const char* src =
-        "fun main(io: Io) {\n"
-        "    let ch: channel<int> = channel(1)\n"
-        "    sync {\n"
-        "        spawn (ch: channel<int>, io: Io) {\n"
-        "            let v = ch.receive()\n"
-        "            io.println(\"v=\" + str(v))\n"
-        "        }\n"
-        "        spawn (ch: channel<int>) {\n"
-        "            gc_force()\n"
-        "            ch.send(7)\n"
-        "            ch.close()\n"
-        "        }\n"
-        "    }\n"
-        "}\n";
-    auto dir = fc4MakeTempDir("n01");
-    Fc4TempDirGuard guard(dir);
-    auto r = fc4CompileAndRun("main.aura", src, {}, dir);
+    const auto& r = xfShared();
     FC4_EXPECT_RUN_OK(r);
-    FC4_EXPECT_OUT(r, "v=7");
+    FC4_EXPECT_OUT(r, "XF_N01=v=7");
 }
 
 // ============================================================
@@ -227,18 +288,10 @@ TEST(CodeGenFc4Xfail, Xfail_N01_ChannelAwaiterCrash) {
 //   → caught=IndexError、alive。
 // ============================================================
 TEST(CodeGenFc4Xfail, Xfail_N03_StringSliceOobAbort) {
-    const char* src =
-        "fun main(io: Io) {\n"
-        "    let s = \"abcdef\"\n"
-        "    try { io.println(s.slice(3, 100)) } catch (e) { io.println(\"caught=\" + str(e.kind)) }\n"
-        "    io.println(\"alive\")\n"
-        "}\n";
-    auto dir = fc4MakeTempDir("n03");
-    Fc4TempDirGuard guard(dir);
-    auto r = fc4CompileAndRun("main.aura", src, {}, dir);
+    const auto& r = xfShared();
     FC4_EXPECT_RUN_OK(r);
-    FC4_EXPECT_OUT(r, "caught=IndexError");
-    FC4_EXPECT_OUT(r, "alive");
+    FC4_EXPECT_OUT(r, "XF_N03_caught=IndexError");
+    FC4_EXPECT_OUT(r, "XF_N03_alive");
 }
 
 // ============================================================
@@ -247,14 +300,9 @@ TEST(CodeGenFc4Xfail, Xfail_N03_StringSliceOobAbort) {
 // ============================================================
 // FC4-6（2026-12-22）：单文件用户声明统一进模块命名空间（N-15）后本探针通过 → 转正。
 TEST(CodeGenFc4Xfail, Xfail_N15_SingleFileLibcName) {
-    const char* src =
-        "fun div(a: int, b: int) -> int { return a / b }\n"
-        "fun main(io: Io) { io.println(str(div(8, 2))) }\n";
-    auto dir = fc4MakeTempDir("n15");
-    Fc4TempDirGuard guard(dir);
-    auto r = fc4CompileAndRun("main.aura", src, {}, dir);
+    const auto& r = xfShared();
     FC4_EXPECT_RUN_OK(r);
-    FC4_EXPECT_OUT(r, "4");
+    FC4_EXPECT_OUT(r, "XF_N15=4");
 }
 
 // ============================================================
@@ -263,16 +311,9 @@ TEST(CodeGenFc4Xfail, Xfail_N15_SingleFileLibcName) {
 // ============================================================
 // FC4-6（2026-12-22）：`__fnval_` 转发名显式命名空间限定（N-30）后本探针通过 → 转正。
 TEST(CodeGenFc4Xfail, Xfail_N30_DescInvokeName) {
-    const char* src =
-        "fun desc(x: int) -> string { return \"d\" + str(x) }\n"
-        "fun main(io: Io) {\n"
-        "    io.println(desc(1))\n"
-        "}\n";
-    auto dir = fc4MakeTempDir("n30");
-    Fc4TempDirGuard guard(dir);
-    auto r = fc4CompileAndRun("main.aura", src, {}, dir);
+    const auto& r = xfShared();
     FC4_EXPECT_RUN_OK(r);
-    FC4_EXPECT_OUT(r, "d1");
+    FC4_EXPECT_OUT(r, "XF_N30=d1");
 }
 
 // ============================================================
@@ -303,30 +344,9 @@ TEST_XFAIL(CodeGenFc4Xfail, Xfail_N28_NanSign) {
 // ============================================================
 // FC4-6（2026-12-22）：channel<接口视图> send record→view / 接收侧 ViewRoot 视图访问（N-08）后转正。
 TEST(CodeGenFc4Xfail, Xfail_N08_ChannelIfaceView) {
-    const std::string src = std::string(kShapeIfaceSq) +
-        "fun main(io: Io) {\n"
-        "    let ch: channel<Shape> = channel(8)\n"
-        "    sync {\n"
-        "        spawn (ch: channel<Shape>) {\n"
-        "            for i in range(0, 8) {\n"
-        "                let q: Sq = { s = i }\n"
-        "                ch.send(q)\n"
-        "                gc_force()\n"
-        "            }\n"
-        "            ch.close()\n"
-        "        }\n"
-        "        spawn (ch: channel<Shape>, io: Io) {\n"
-        "            let acc = 0\n"
-        "            for sh in ch { acc = acc + sh.area() }\n"
-        "            io.println(\"sum=\" + str(acc))\n"
-        "        }\n"
-        "    }\n"
-        "}\n";
-    auto dir = fc4MakeTempDir("n08");
-    Fc4TempDirGuard guard(dir);
-    auto r = fc4CompileAndRun("main.aura", src, {}, dir);
+    const auto& r = xfShared();
     FC4_EXPECT_RUN_OK(r);
-    FC4_EXPECT_OUT(r, "sum=140");
+    FC4_EXPECT_OUT(r, "XF_N08=sum=140");
 }
 
 // ============================================================
@@ -335,29 +355,8 @@ TEST(CodeGenFc4Xfail, Xfail_N08_ChannelIfaceView) {
 // ============================================================
 // FC4-6（2026-12-22）：channel<union> send 实参 union boxing + 元素类型还原（N-09）后转正。
 TEST(CodeGenFc4Xfail, Xfail_N09_ChannelUnion) {
-    const char* src =
-        "fun main(io: Io) {\n"
-        "    let ch: channel<int | string> = channel(8)\n"
-        "    sync {\n"
-        "        spawn (ch: channel<int | string>) {\n"
-        "            ch.send(1)\n"
-        "            ch.send(\"a\")\n"
-        "            ch.close()\n"
-        "        }\n"
-        "        spawn (ch: channel<int | string>, io: Io) {\n"
-        "            for v in ch {\n"
-        "                match v {\n"
-        "                    int n => { io.println(\"i\" + str(n)) }\n"
-        "                    string s => { io.println(\"s\" + s) }\n"
-        "                }\n"
-        "            }\n"
-        "        }\n"
-        "    }\n"
-        "}\n";
-    auto dir = fc4MakeTempDir("n09");
-    Fc4TempDirGuard guard(dir);
-    auto r = fc4CompileAndRun("main.aura", src, {}, dir);
+    const auto& r = xfShared();
     FC4_EXPECT_RUN_OK(r);
-    FC4_EXPECT_OUT(r, "i1");
-    FC4_EXPECT_OUT(r, "sa");
+    FC4_EXPECT_OUT(r, "XF_N09_i=1");
+    FC4_EXPECT_OUT(r, "XF_N09_s=a");
 }

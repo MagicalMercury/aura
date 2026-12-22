@@ -10,11 +10,14 @@
 //   · N-22：src/CodeGen/StmtLet.cpp —— let/const 初始化器为「函数类型值调用且返回函数
 //     类型」时按 CallableObj<...>* 带类型 FrameSlot 存储，后续 f(1) 走 invoke 接线。
 //
+// 性能：7 个正向单文件用例合并为同一份 Aura 源（kG2SharedSrc）只编译/运行一次，
+// 各 TEST 仍独立断言自己的唯一输出标记（共享结果缓存 g2Shared()）。
 // 全部子进程 + 超时（helper 见 test/framework/fc4_proc.h）：崩溃/挂死不会带走测试进程。
 // ============================================================
 #include "framework/test_framework.h"
 #include "framework/fc4_proc.h"
 
+#include <filesystem>
 #include <sstream>
 #include <string>
 
@@ -48,153 +51,159 @@ void g2Expect(bool cond, const Fc4CompileRun& r, const std::string& what,
              std::string("expected run output contains '") + needle + "'",        \
              __FILE__, __LINE__)
 
+const char* kG2SharedSrc =
+    "type A1 = { n: string }\n"
+    "fun idG2<T>(x: T) -> T { return x }\n"
+    "fun makeG2(inc: int) -> fun(int) -> int {\n"
+    "    return fun (y: int) -> int { return inc + y }\n"
+    "}\n"
+    "type A5 = { a: int }\n"
+    "type B5 = { b: string }\n"
+    "fun pickG2(flag: bool) -> A5 | B5 {\n"
+    "    if flag { return A5 { a = 5 } }\n"
+    "    return B5 { b = \"hi\" }\n"
+    "}\n"
+    "type A6 = { v: int }\n"
+    "type B6 = { s: string }\n"
+    "type A7 = { a: int }\n"
+    "type B7 = { b: string }\n"
+    "fun g2N20(io: Io) {\n"
+    "    let a = idG2(A1 { n = \"q\" })\n"
+    "    io.println(\"G2_N20=n=\" + a.n)\n"
+    "}\n"
+    "fun g2K1(io: Io) {\n"
+    "    let add = fun (x: int) -> fun(int) -> int {\n"
+    "        return fun (y: int) -> int { return x + y }\n"
+    "    }\n"
+    "    let f = add(5)\n"
+    "    io.println(\"G2_K1=r=\" + str(f(1)))\n"
+    "}\n"
+    "fun g2K1c(io: Io) {\n"
+    "    let add = fun (x: int) -> fun(int) -> int {\n"
+    "        return fun (y: int) -> int { return x + y }\n"
+    "    }\n"
+    "    const f = add(5)\n"
+    "    io.println(\"G2_K1C=r=\" + str(f(1)))\n"
+    "}\n"
+    "fun g2Named(io: Io) {\n"
+    "    let f = makeG2(5)\n"
+    "    io.println(\"G2_NAMED=r=\" + str(f(1)))\n"
+    "}\n"
+    "fun g2Ret(io: Io) {\n"
+    "    match pickG2(true) {\n"
+    "        A5 x => { io.println(\"G2_RET_A=\" + str(x.a)) }\n"
+    "        B5 y => { io.println(\"G2_RET_B=\" + y.b) }\n"
+    "    }\n"
+    "    match pickG2(false) {\n"
+    "        A5 x => { io.println(\"G2_RET_A2=\" + str(x.a)) }\n"
+    "        B5 y => { io.println(\"G2_RET_B2=\" + y.b) }\n"
+    "    }\n"
+    "}\n"
+    "fun g2Let(io: Io) {\n"
+    "    let y: A6 | B6 = B6 { s = \"q\" }\n"
+    "    match y {\n"
+    "        A6 a => { io.println(\"G2_LET_A=\" + str(a.v)) }\n"
+    "        B6 b => { io.println(\"G2_LET_B=\" + b.s) }\n"
+    "    }\n"
+    "}\n"
+    "fun g2Anon(io: Io) {\n"
+    "    let p: A7 = { a = 1 }\n"
+    "    let u: A7 | B7 = { a = 2 }\n"
+    "    io.println(\"G2_ANON_P=\" + str(p.a))\n"
+    "    match u {\n"
+    "        A7 x => { io.println(\"G2_ANON_U=\" + str(x.a)) }\n"
+    "        B7 y => { io.println(\"G2_ANON_UB=\" + y.b) }\n"
+    "    }\n"
+    "}\n"
+    "fun main(io: Io) {\n"
+    "    g2N20(io)\n"
+    "    g2K1(io)\n"
+    "    g2K1c(io)\n"
+    "    g2Named(io)\n"
+    "    g2Ret(io)\n"
+    "    g2Let(io)\n"
+    "    g2Anon(io)\n"
+    "}\n";
+
+// 只编译/运行一次共享源；各 TEST 断言自己的标记，测试本身仍分离。
+const Fc4CompileRun& g2Shared() {
+    static const Fc4CompileRun shared = [] {
+        auto dir = fc4MakeTempDir("g2_shared");
+        Fc4CompileRun r = fc4CompileAndRun("main.aura", kG2SharedSrc, {}, dir);
+        std::error_code ec;
+        std::filesystem::remove_all(dir, ec);
+        return r;
+    }();
+    return shared;
+}
+
 } // namespace
 
 // ============================================================
 // N-20（G2）：显式类型 record 字面量作泛型函数实参 → 保留自身类型（非未绑定 T）
 // ============================================================
 TEST(CodeGenFc4G2, GenericArgRecordLiteralKeepsSelfType) {
-    const char* src =
-        "type A = { n: string }\n"
-        "fun id<T>(x: T) -> T { return x }\n"
-        "fun main(io: Io) {\n"
-        "    let a = id(A { n = \"q\" })\n"
-        "    io.println(\"n=\" + a.n)\n"
-        "}\n";
-    auto dir = fc4MakeTempDir("fc4_2_n20");
-    Fc4TempDirGuard guard(dir);
-    auto r = fc4CompileAndRun("main.aura", src, {}, dir);
+    const auto& r = g2Shared();
     G2_EXPECT_RUN_OK(r);
-    G2_EXPECT_OUT(r, "n=q");
+    G2_EXPECT_OUT(r, "G2_N20=n=q");
 }
 
 // ============================================================
 // N-22：闭包字面量返回闭包后，let f = add(5) → 带类型 CallableObj FrameSlot，f(1) 走 invoke
 // ============================================================
 TEST(CodeGenFc4G2, ClosureReturningClosureLet) {
-    const char* src =
-        "fun main(io: Io) {\n"
-        "    let add = fun (x: int) -> fun(int) -> int {\n"
-        "        return fun (y: int) -> int { return x + y }\n"
-        "    }\n"
-        "    let f = add(5)\n"
-        "    io.println(\"r=\" + str(f(1)))\n"
-        "}\n";
-    auto dir = fc4MakeTempDir("fc4_2_k1");
-    Fc4TempDirGuard guard(dir);
-    auto r = fc4CompileAndRun("main.aura", src, {}, dir);
+    const auto& r = g2Shared();
     G2_EXPECT_RUN_OK(r);
-    G2_EXPECT_OUT(r, "r=6");
+    G2_EXPECT_OUT(r, "G2_K1=r=6");
 }
 
 // ============================================================
 // N-22（const）：const f = add(5) 与 let 共用判定（同时验证调用点守卫 IIFE 不被当旧 lambda）
 // ============================================================
 TEST(CodeGenFc4G2, ClosureReturningClosureConst) {
-    const char* src =
-        "fun main(io: Io) {\n"
-        "    let add = fun (x: int) -> fun(int) -> int {\n"
-        "        return fun (y: int) -> int { return x + y }\n"
-        "    }\n"
-        "    const f = add(5)\n"
-        "    io.println(\"r=\" + str(f(1)))\n"
-        "}\n";
-    auto dir = fc4MakeTempDir("fc4_2_k1c");
-    Fc4TempDirGuard guard(dir);
-    auto r = fc4CompileAndRun("main.aura", src, {}, dir);
+    const auto& r = g2Shared();
     G2_EXPECT_RUN_OK(r);
-    G2_EXPECT_OUT(r, "r=6");
+    G2_EXPECT_OUT(r, "G2_K1C=r=6");
 }
 
 // ============================================================
 // N-22 对照：命名函数工厂返回闭包（既有语义保持，r=6）
 // ============================================================
 TEST(CodeGenFc4G2, NamedClosureFactoryControl) {
-    const char* src =
-        "fun make(inc: int) -> fun(int) -> int {\n"
-        "    return fun (y: int) -> int { return inc + y }\n"
-        "}\n"
-        "fun main(io: Io) {\n"
-        "    let f = make(5)\n"
-        "    io.println(\"r=\" + str(f(1)))\n"
-        "}\n";
-    auto dir = fc4MakeTempDir("fc4_2_named");
-    Fc4TempDirGuard guard(dir);
-    auto r = fc4CompileAndRun("main.aura", src, {}, dir);
+    const auto& r = g2Shared();
     G2_EXPECT_RUN_OK(r);
-    G2_EXPECT_OUT(r, "r=6");
+    G2_EXPECT_OUT(r, "G2_NAMED=r=6");
 }
 
 // ============================================================
 // N-10（G2）：A | B 返回非首成员具名 B 字面量（按自身身份匹配变体，g3 形态）
 // ============================================================
 TEST(CodeGenFc4G2, RecordUnionReturnMatchesSelfVariant) {
-    const char* src =
-        "type A = { a: int }\n"
-        "type B = { b: string }\n"
-        "fun pick(flag: bool) -> A | B {\n"
-        "    if flag { return A { a = 5 } }\n"
-        "    return B { b = \"hi\" }\n"
-        "}\n"
-        "fun main(io: Io) {\n"
-        "    match pick(true) {\n"
-        "        A x => { io.println(\"A \" + str(x.a)) }\n"
-        "        B y => { io.println(\"B \" + y.b) }\n"
-        "    }\n"
-        "    match pick(false) {\n"
-        "        A x => { io.println(\"A \" + str(x.a)) }\n"
-        "        B y => { io.println(\"B \" + y.b) }\n"
-        "    }\n"
-        "}\n";
-    auto dir = fc4MakeTempDir("fc4_2_g3");
-    Fc4TempDirGuard guard(dir);
-    auto r = fc4CompileAndRun("main.aura", src, {}, dir);
+    const auto& r = g2Shared();
     G2_EXPECT_RUN_OK(r);
-    G2_EXPECT_OUT(r, "A 5");
-    G2_EXPECT_OUT(r, "B hi");
+    G2_EXPECT_OUT(r, "G2_RET_A=5");
+    G2_EXPECT_OUT(r, "G2_RET_B2=hi");
+    EXPECT_TRUE(r.runOut.find("G2_RET_A2=") == std::string::npos);
+    EXPECT_TRUE(r.runOut.find("G2_RET_B=") == std::string::npos);
 }
 
 // ============================================================
 // N-23（G2）：let 联合标注绑定非首成员具名 B 字面量（并 match 验证变体确为 B）
 // ============================================================
 TEST(CodeGenFc4G2, UnionLetNamedLiteralMatchesSelfVariant) {
-    const char* src =
-        "type A = { v: int }\n"
-        "type B = { s: string }\n"
-        "fun main(io: Io) {\n"
-        "    let y: A | B = B { s = \"q\" }\n"
-        "    match y {\n"
-        "        A a => { io.println(\"a=\" + str(a.v)) }\n"
-        "        B b => { io.println(\"b=\" + b.s) }\n"
-        "    }\n"
-        "}\n";
-    auto dir = fc4MakeTempDir("fc4_2_l1m");
-    Fc4TempDirGuard guard(dir);
-    auto r = fc4CompileAndRun("main.aura", src, {}, dir);
+    const auto& r = g2Shared();
     G2_EXPECT_RUN_OK(r);
-    G2_EXPECT_OUT(r, "b=q");
+    G2_EXPECT_OUT(r, "G2_LET_B=q");
+    EXPECT_TRUE(r.runOut.find("G2_LET_A=") == std::string::npos);
 }
 
 // ============================================================
 // 不变量回归：匿名 record 仍按期望类型推断（标注 A / 联合首成员 A）
 // ============================================================
 TEST(CodeGenFc4G2, AnonymousRecordStillUsesExpectedType) {
-    const char* src =
-        "type A = { a: int }\n"
-        "type B = { b: string }\n"
-        "fun main(io: Io) {\n"
-        "    let p: A = { a = 1 }\n"
-        "    let u: A | B = { a = 2 }\n"
-        "    io.println(\"p=\" + str(p.a))\n"
-        "    match u {\n"
-        "        A x => { io.println(\"u=\" + str(x.a)) }\n"
-        "        B y => { io.println(\"u=\" + y.b) }\n"
-        "    }\n"
-        "}\n";
-    auto dir = fc4MakeTempDir("fc4_2_anon");
-    Fc4TempDirGuard guard(dir);
-    auto r = fc4CompileAndRun("main.aura", src, {}, dir);
+    const auto& r = g2Shared();
     G2_EXPECT_RUN_OK(r);
-    G2_EXPECT_OUT(r, "p=1");
-    G2_EXPECT_OUT(r, "u=2");
+    G2_EXPECT_OUT(r, "G2_ANON_P=1");
+    G2_EXPECT_OUT(r, "G2_ANON_U=2");
+    EXPECT_TRUE(r.runOut.find("G2_ANON_UB=") == std::string::npos);
 }

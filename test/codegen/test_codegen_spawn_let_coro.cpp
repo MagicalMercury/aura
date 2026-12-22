@@ -54,12 +54,17 @@ bool regionContains(const std::string& s, const std::string& begin,
 }
 
 std::string makeTmpDir(const std::string& tag) {
-    auto dir = std::filesystem::temp_directory_path() /
-               ("bug93_" + tag + "_" + std::to_string(aura_getpid()));
+    (void)tag;
+    // 进程级固定工作目录（固定名覆盖复用，避免每 test 新建目录/文件名）。
+    static const std::string dirStr = [] {
+        auto d = std::filesystem::temp_directory_path() /
+                 ("aura_b93_work_" + std::to_string(aura_getpid()));
+        return d.string();
+    }();
     std::error_code ec;
-    std::filesystem::remove_all(dir, ec);
-    std::filesystem::create_directories(dir, ec);
-    return dir.string();
+    std::filesystem::remove_all(dirStr, ec);
+    std::filesystem::create_directories(dirStr, ec);
+    return dirStr;
 }
 
 class TempDirGuard {
@@ -129,8 +134,8 @@ InlineOut genMeta(const std::string& src, Aura::DiagnosticEngine& diag,
     return out;
 }
 
-// ---- 探针源码（= scripts/f18_p2_BatchD_cases/_p1 的等价内联）----
-const char* kSpawnLetForSrc =
+// ---- 探针源码（合并 4 个单文件正向场景；各场景打印唯一标记）----
+const char* kSpawnLetSharedSrc =
     "fun worker(io: Io, id: int) -> int {\n"
     "    io.println(\"  worker \" + str(id))\n"
     "    return id\n"
@@ -140,27 +145,74 @@ const char* kSpawnLetForSrc =
     "        for i in range(2) {\n"
     "            spawn (io: Io, i: int) {\n"
     "                let r = worker(io, i)\n"
-    "                io.println(\"  r=\" + str(r))\n"
+    "                io.println(\"SP1_R=\" + str(r))\n"
     "            }\n"
     "        }\n"
     "    }\n"
-    "    io.println(\"p1 ok\")\n"
-    "}\n";
-
-const char* kSpawnLetNoForSrc =
-    "fun worker(io: Io, id: int) -> int {\n"
-    "    io.println(\"  worker \" + str(id))\n"
-    "    return id\n"
-    "}\n"
-    "fun main(io: Io) throws {\n"
+    "    io.println(\"SP1_OK\")\n"
     "    sync {\n"
     "        spawn (io: Io) {\n"
     "            let r = worker(io, 9)\n"
-    "            io.println(\"  r=\" + str(r))\n"
+    "            io.println(\"SP2_R=\" + str(r))\n"
     "        }\n"
     "    }\n"
-    "    io.println(\"p4 ok\")\n"
+    "    io.println(\"SP2_OK\")\n"
+    "    sync {\n"
+    "        for i in range(2) {\n"
+    "            spawn (io: Io, i: int) {\n"
+    "                worker(io, i)\n"
+    "                io.println(\"SP4_D=\" + str(i))\n"
+    "            }\n"
+    "        }\n"
+    "    }\n"
+    "    io.println(\"SP4_OK\")\n"
+    "    sync {\n"
+    "        let r = worker(io, 7)\n"
+    "        io.println(\"SP5_R=\" + str(r))\n"
+    "    }\n"
+    "    io.println(\"SP5_OK\")\n"
     "}\n";
+
+struct SpawnLetShared {
+    Aura::CompileUnit unit;
+    bool ok = false;
+    int brc = -1;
+    int rrc = -1;
+    std::string out;
+};
+
+// 门控 OFF：compileSource 一次 + 真 g++/运行一次（4 个场景共享）。
+const SpawnLetShared& spawnLetOff() {
+    static const SpawnLetShared s = [] {
+        SpawnLetShared r;
+        Aura::DiagnosticEngine diag;
+        r.unit = compileSource(kSpawnLetSharedSrc, diag, "main");
+        r.ok = !diag.hasErrors() && !r.unit.impl.empty();
+        if (!r.ok) return r;
+        const std::string dir = makeTmpDir("off_shared");
+        TempDirGuard guard(dir);
+        r.out = buildAndRun(r.unit, dir, "main", r.brc, r.rrc);
+        return r;
+    }();
+    return s;
+}
+
+// 门控 ON（collector 注入路径）：genMeta 一次 + 真 g++/运行一次。
+const SpawnLetShared& spawnLetOn() {
+    static const SpawnLetShared s = [] {
+        SpawnLetShared r;
+        const std::string dir = makeTmpDir("on_shared");
+        TempDirGuard guard(dir);
+        Aura::DiagnosticEngine diag;
+        InlineOut in = genMeta(kSpawnLetSharedSrc, diag, dir + "/for_on.aura");
+        r.ok = !diag.hasErrors() && in.ok;
+        r.unit = std::move(in.unit);
+        if (!r.ok) return r;
+        r.out = buildAndRun(r.unit, dir, "main", r.brc, r.rrc);
+        return r;
+    }();
+    return s;
+}
 
 } // namespace
 
@@ -168,9 +220,9 @@ const char* kSpawnLetNoForSrc =
 // ① 反例 _p1（for + spawn + let 绑定协程调用）—— 门控 OFF
 // ============================================================
 TEST(CodeGenSpawnLetCoro, ForSpawnLetBindsAwaitInsideLambdaCollectorOff) {
-    Aura::DiagnosticEngine diag;
-    Aura::CompileUnit unit = compileSource(kSpawnLetForSrc, diag, "main");
-    ASSERT_FALSE(diag.hasErrors());
+    const auto& s = spawnLetOff();
+    ASSERT_TRUE(s.ok);
+    const Aura::CompileUnit& unit = s.unit;
     ASSERT_TRUE(!unit.impl.empty());
 
     // 缺陷签名行：块尾驱动被写到 lambda 外 ⇒ 必然出现 `co_await r;`
@@ -178,117 +230,64 @@ TEST(CodeGenSpawnLetCoro, ForSpawnLetBindsAwaitInsideLambdaCollectorOff) {
     // 正确形态：co_await 落在 spawn lambda 体之内
     EXPECT_TRUE(regionContains(unit.impl, "requireSync()->addTask(", "co_return;", "co_await"));
 
-    const std::string dir = makeTmpDir("for_off");
-    TempDirGuard guard(dir);
-    int brc = -1, rrc = -1;
-    const std::string out = buildAndRun(unit, dir, "main", brc, rrc);
-    EXPECT_EQ(brc, 0);                       // 🔴 坏 C++ 会被 g++ 拒绝 ⇒ 本断言即回归防线
-    EXPECT_EQ(rrc, 0);
-    EXPECT_TRUE(out.find("p1 ok") != std::string::npos);
-    EXPECT_EQ(countOccurrences(out, "  r="), 2);
+    EXPECT_EQ(s.brc, 0);                       // 🔴 坏 C++ 会被 g++ 拒绝 ⇒ 本断言即回归防线
+    EXPECT_EQ(s.rrc, 0);
+    EXPECT_TRUE(s.out.find("SP1_OK") != std::string::npos);
+    EXPECT_EQ(countOccurrences(s.out, "SP1_R="), 2);
 }
 
 // ============================================================
 // ② 反例 _p4（无 for）—— 门控 OFF
 // ============================================================
 TEST(CodeGenSpawnLetCoro, NoForSpawnLetBindsAwaitInsideLambdaCollectorOff) {
-    Aura::DiagnosticEngine diag;
-    Aura::CompileUnit unit = compileSource(kSpawnLetNoForSrc, diag, "main");
-    ASSERT_FALSE(diag.hasErrors());
+    const auto& s = spawnLetOff();
+    ASSERT_TRUE(s.ok);
+    const Aura::CompileUnit& unit = s.unit;
     ASSERT_TRUE(!unit.impl.empty());
     EXPECT_EQ(countOccurrences(unit.impl, "co_await r;"), 0);
     EXPECT_TRUE(regionContains(unit.impl, "requireSync()->addTask(", "co_return;", "co_await"));
-
-    const std::string dir = makeTmpDir("nofor_off");
-    TempDirGuard guard(dir);
-    int brc = -1, rrc = -1;
-    const std::string out = buildAndRun(unit, dir, "main", brc, rrc);
-    EXPECT_EQ(brc, 0);
-    EXPECT_EQ(rrc, 0);
-    EXPECT_TRUE(out.find("p4 ok") != std::string::npos);
-    EXPECT_TRUE(out.find("  r=9") != std::string::npos);
+    EXPECT_EQ(s.brc, 0);
+    EXPECT_EQ(s.rrc, 0);
+    EXPECT_TRUE(s.out.find("SP2_OK") != std::string::npos);
+    EXPECT_TRUE(s.out.find("SP2_R=9") != std::string::npos);
 }
 
 // ============================================================
 // ③ 反例 _p1 —— 门控 ON（R7 双路径）
 // ============================================================
 TEST(CodeGenSpawnLetCoro, ForSpawnLetBindsAwaitInsideLambdaCollectorOn) {
-    Aura::DiagnosticEngine diag;
-    const std::string dir = makeTmpDir("for_on");
-    TempDirGuard guard(dir);
-    InlineOut r = genMeta(kSpawnLetForSrc, diag, dir + "/for_on.aura");
-    ASSERT_FALSE(diag.hasErrors());
-    ASSERT_TRUE(r.ok);
+    const auto& s = spawnLetOn();
+    ASSERT_TRUE(s.ok);
+    const Aura::CompileUnit& unit = s.unit;
 
-    EXPECT_TRUE(countOccurrences(r.unit.impl, "aura_rt::FrameGuard _lsga_") >= 1);
-    EXPECT_EQ(countOccurrences(r.unit.impl, "co_await r;"), 0);
-    EXPECT_TRUE(regionContains(r.unit.impl, "requireSync()->addTask(", "co_return;", "co_await"));
-
-    int brc = -1, rrc = -1;
-    const std::string out = buildAndRun(r.unit, dir, "main", brc, rrc);
-    EXPECT_EQ(brc, 0);
-    EXPECT_EQ(rrc, 0);
-    EXPECT_TRUE(out.find("p1 ok") != std::string::npos);
+    EXPECT_TRUE(countOccurrences(unit.impl, "aura_rt::FrameGuard _lsga_") >= 1);
+    EXPECT_EQ(countOccurrences(unit.impl, "co_await r;"), 0);
+    EXPECT_TRUE(regionContains(unit.impl, "requireSync()->addTask(", "co_return;", "co_await"));
+    EXPECT_EQ(s.brc, 0);
+    EXPECT_EQ(s.rrc, 0);
+    EXPECT_TRUE(s.out.find("SP1_OK") != std::string::npos);
 }
 
 // ============================================================
 // ④ 对照组 _p2（体内裸调用不绑定）—— 必须仍真运行（未被修坏）
 // ============================================================
 TEST(CodeGenSpawnLetCoro, PlainCallInSpawnStillRuns) {
-    const char* kSrc =
-        "fun worker(io: Io, id: int) -> int {\n"
-        "    io.println(\"  worker \" + str(id))\n"
-        "    return id\n"
-        "}\n"
-        "fun main(io: Io) throws {\n"
-        "    sync {\n"
-        "        for i in range(2) {\n"
-        "            spawn (io: Io, i: int) {\n"
-        "                worker(io, i)\n"
-        "                io.println(\"  done \" + str(i))\n"
-        "            }\n"
-        "        }\n"
-        "    }\n"
-        "    io.println(\"p2 ok\")\n"
-        "}\n";
-    Aura::DiagnosticEngine diag;
-    Aura::CompileUnit unit = compileSource(kSrc, diag, "main");
-    ASSERT_FALSE(diag.hasErrors());
-    const std::string dir = makeTmpDir("p2_off");
-    TempDirGuard guard(dir);
-    int brc = -1, rrc = -1;
-    const std::string out = buildAndRun(unit, dir, "main", brc, rrc);
-    EXPECT_EQ(brc, 0);
-    EXPECT_EQ(rrc, 0);
-    EXPECT_TRUE(out.find("p2 ok") != std::string::npos);
-    EXPECT_EQ(countOccurrences(out, "  done "), 2);
+    const auto& s = spawnLetOff();
+    ASSERT_TRUE(s.ok);
+    EXPECT_EQ(s.brc, 0);
+    EXPECT_EQ(s.rrc, 0);
+    EXPECT_TRUE(s.out.find("SP4_OK") != std::string::npos);
+    EXPECT_EQ(countOccurrences(s.out, "SP4_D="), 2);
 }
 
 // ============================================================
 // ⑤ 对照组 _p3（sync 块级 let 绑定协程调用）—— 必须仍真运行
 // ============================================================
 TEST(CodeGenSpawnLetCoro, SyncBlockLetCoroStillRuns) {
-    const char* kSrc =
-        "fun worker(io: Io, id: int) -> int {\n"
-        "    io.println(\"  worker \" + str(id))\n"
-        "    return id\n"
-        "}\n"
-        "fun main(io: Io) throws {\n"
-        "    sync {\n"
-        "        let r = worker(io, 7)\n"
-        "        io.println(\"  r=\" + str(r))\n"
-        "    }\n"
-        "    io.println(\"p3 ok\")\n"
-        "}\n";
-    Aura::DiagnosticEngine diag;
-    Aura::CompileUnit unit = compileSource(kSrc, diag, "main");
-    ASSERT_FALSE(diag.hasErrors());
-    const std::string dir = makeTmpDir("p3_off");
-    TempDirGuard guard(dir);
-    int brc = -1, rrc = -1;
-    const std::string out = buildAndRun(unit, dir, "main", brc, rrc);
-    EXPECT_EQ(brc, 0);
-    EXPECT_EQ(rrc, 0);
-    EXPECT_TRUE(out.find("  r=7") != std::string::npos);
-    EXPECT_TRUE(out.find("p3 ok") != std::string::npos);
+    const auto& s = spawnLetOff();
+    ASSERT_TRUE(s.ok);
+    EXPECT_EQ(s.brc, 0);
+    EXPECT_EQ(s.rrc, 0);
+    EXPECT_TRUE(s.out.find("SP5_R=7") != std::string::npos);
+    EXPECT_TRUE(s.out.find("SP5_OK") != std::string::npos);
 }

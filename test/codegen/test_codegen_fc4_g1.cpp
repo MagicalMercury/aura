@@ -9,10 +9,17 @@
 //   · N-27：record impl Iterator 直接调 collect/map/filter（+ Iterator 视图对照）；
 //   · N-32：裸 T 绑定 Optional/union/none（o1/o2/o3/ok 等价）；
 //   · N-05：多方法接口 where 泛型调用（输出 4）。
+//
+// 性能：6 个正向单文件用例合并为同一份 Aura 源（kG1SharedSrc）只编译/运行一次，
+// 各 TEST 仍独立断言自己的唯一输出标记/生成码（共享缓存 g1Shared()）；
+// 2 个跨模块（extraFiles）用例保持独立编译。
 // ============================================================
 #include "framework/test_framework.h"
 #include "framework/fc4_proc.h"
 
+#include <filesystem>
+#include <fstream>
+#include <sstream>
 #include <string>
 
 using namespace aura_test;
@@ -53,6 +60,122 @@ void g1Expect(bool cond, const Fc4CompileRun& r, const std::string& what,
              std::string("expected generated code NOT contains '") + needle + "'",\
              __FILE__, __LINE__)
 
+std::string readTextFile(const std::filesystem::path& p) {
+    std::ifstream f(p, std::ios::binary);
+    std::ostringstream ss;
+    ss << f.rdbuf();
+    return ss.str();
+}
+
+const char* kG1SharedSrc =
+    // --- N-06 Comparable<T>（record 走 cmpImpl；int 走 compare_any）---
+    "type Vc = { x: int }\n"
+    "fun (self Vc impl Comparable<Vc>) cmp(o: Vc) -> int { return self.x - o.x }\n"
+    "fun cmp_based<T>(a: T, b: T) -> int where { T impl Comparable<T> } {\n"
+    "    return a.cmp(b)\n"
+    "}\n"
+    "fun g1S1(io: Io) {\n"
+    "    let p: Vc = { x = 3 }\n"
+    "    let q: Vc = { x = 9 }\n"
+    "    io.println(\"G1_V=\" + str(cmp_based(p, q)))\n"
+    "    io.println(\"G1_I=\" + str(cmp_based(3, 9)))\n"
+    "}\n"
+    // --- N-06 用户泛型接口 Cmp<int> ---
+    "interface Cmp<T> { cmp(o: T) -> int }\n"
+    "type Vu = { x: int }\n"
+    "fun (self Vu impl Cmp<int>) cmp(o: int) -> int { return self.x - o }\n"
+    "fun cv<T>(a: T, b: int) -> int where { T impl Cmp<int> } { return a.cmp(b) }\n"
+    "fun g1S2(io: Io) {\n"
+    "    let p = Vu { x = 7 }\n"
+    "    io.println(\"G1_CMP=\" + str(cv(p, 3)))\n"
+    "}\n"
+    // --- N-21 泛型 T impl Iterator<int> for-in ---
+    "type Nums = { i: int }\n"
+    "fun (self Nums impl Iterator<int>) next() -> Optional<int> {\n"
+    "    if self.i >= 3 { return none() }\n"
+    "    self.i = self.i + 1\n"
+    "    return some(self.i)\n"
+    "}\n"
+    "fun total<T>(it: T) -> int where { T impl Iterator<int> } {\n"
+    "    let s = 0\n"
+    "    for v in it { s = s + v }\n"
+    "    return s\n"
+    "}\n"
+    "fun g1S3(io: Io) {\n"
+    "    let n = Nums { i = 0 }\n"
+    "    io.println(\"G1_FORIN=total=\" + str(total(n)))\n"
+    "}\n"
+    // --- N-27 record impl Iterator 直接调 collect/map/filter ---
+    "type W = { i: int }\n"
+    "fun (self W impl Iterator<int>) next() -> Optional<int> {\n"
+    "    if self.i >= 3 { return none() }\n"
+    "    self.i = self.i + 1\n"
+    "    return some(self.i)\n"
+    "}\n"
+    "fun g1S4(io: Io) {\n"
+    "    let w = W { i = 0 }\n"
+    "    let xs = w.collect()\n"
+    "    let w2 = W { i = 0 }\n"
+    "    let ys = w2.map(fun(x: int) -> int { return x * 2 }).collect()\n"
+    "    let w3 = W { i = 0 }\n"
+    "    let zs = w3.filter(fun(x: int) -> bool { return x > 1 }).collect()\n"
+    "    io.println(\"G1_N27=len=\" + str(xs.len()) + \" m=\" + str(ys[0])\n"
+    "        + \" mlen=\" + str(ys.len()) + \" flen=\" + str(zs.len()))\n"
+    "}\n"
+    // --- N-32 裸 T 绑定 Optional / union / none() ---
+    "fun id<T>(x: T) -> T { return x }\n"
+    "fun orElse<T>(o: Optional<T>, d: T) -> T {\n"
+    "    if o.is_none() { return d }\n"
+    "    return o.unwrap()\n"
+    "}\n"
+    "fun g1S5(io: Io) {\n"
+    "    let o: Optional<int> = some(1)\n"
+    "    io.println(\"G1_N32_o1=\" + str(id(o).unwrap()))\n"
+    "    let u: int | string = 1\n"
+    "    io.println(\"G1_N32_o2=\" + str(id(u)))\n"
+    "    io.println(\"G1_N32_o3=\" + str(id(none()).is_none()))\n"
+    "    io.println(\"G1_N32_ok=\" + str(orElse(some(3), 9)))\n"
+    "}\n"
+    // --- N-05 多方法接口 where 泛型调用 ---
+    "interface Two {\n"
+    "    a() -> int\n"
+    "    b() -> int\n"
+    "}\n"
+    "type C = { v: int }\n"
+    "fun (self C impl Two) a() -> int { return self.v }\n"
+    "fun (self C impl Two) b() -> int { return self.v + 1 }\n"
+    "fun use_a<T>(x: T) -> int where { T impl Two } { return x.a() }\n"
+    "fun g1S6(io: Io) {\n"
+    "    let c: C = { v = 4 }\n"
+    "    io.println(\"G1_N05=\" + str(use_a(c)))\n"
+    "}\n"
+    "fun main(io: Io) {\n"
+    "    g1S1(io)\n"
+    "    g1S2(io)\n"
+    "    g1S3(io)\n"
+    "    g1S4(io)\n"
+    "    g1S5(io)\n"
+    "    g1S6(io)\n"
+    "}\n";
+
+struct G1Shared {
+    Fc4CompileRun r;
+    std::string cpp;
+};
+
+const G1Shared& g1Shared() {
+    static const G1Shared shared = [] {
+        G1Shared s;
+        auto dir = fc4MakeTempDir("g1_shared");
+        s.r = fc4CompileAndRun("main.aura", kG1SharedSrc, {}, dir);
+        s.cpp = readTextFile(dir / "gen" / "main.cpp");
+        std::error_code ec;
+        std::filesystem::remove_all(dir, ec);
+        return s;
+    }();
+    return shared;
+}
+
 } // namespace
 
 // ============================================================
@@ -60,52 +183,24 @@ void g1Expect(bool cond, const Fc4CompileRun& r, const std::string& what,
 // int 实例化走 compare_any；不得回退裸成员调用。
 // ============================================================
 TEST(CodeGenFc4G1, WhereGenericComparableCmpAdapter) {
-    const char* src =
-        "type V = { x: int }\n"
-        "fun (self V impl Comparable<V>) cmp(o: V) -> int { return self.x - o.x }\n"
-        "fun cmp_based<T>(a: T, b: T) -> int where { T impl Comparable<T> } {\n"
-        "    return a.cmp(b)\n"
-        "}\n"
-        "fun main(io: Io) {\n"
-        "    let p: V = { x = 3 }\n"
-        "    let q: V = { x = 9 }\n"
-        "    io.println(\"v=\" + str(cmp_based(p, q)))\n"
-        "    io.println(\"i=\" + str(cmp_based(3, 9)))\n"
-        "}\n";
-    auto dir = fc4MakeTempDir("fc45_n06");
-    Fc4TempDirGuard guard(dir);
-    auto r = fc4CompileAndRun("main.aura", src, {}, dir);
-    G1_RUN_OK(r);
-    G1_OUT(r, "v=-6");
-    G1_OUT(r, "i=-1");
-    std::string gen;
-    if (!fc4ReadFile(dir / "gen" / "main.cpp", gen))
-        aura_test::fail(__FILE__, __LINE__, "cannot read generated main.cpp");
-    G1_GEN_HAS(r, gen, "ComparableAdapterRef<");
-    G1_GEN_HAS(r, gen, "cmpImpl");
-    G1_GEN_NOT_HAS(r, gen, "->cmp(");
+    const auto& s = g1Shared();
+    G1_RUN_OK(s.r);
+    G1_OUT(s.r, "G1_V=-6");
+    G1_OUT(s.r, "G1_I=-1");
+    G1_GEN_HAS(s.r, s.cpp, "ComparableAdapterRef<");
+    G1_GEN_HAS(s.r, s.cpp, "cmpImpl");
+    G1_GEN_NOT_HAS(s.r, s.cpp, "->cmp(");
 }
 
 // ============================================================
 // N-06（用户泛型接口 Cmp<int>）：走 CmpAdapterRef<T>::cmpImpl
 // ============================================================
 TEST(CodeGenFc4G1, WhereUserGenericInterfaceAdapter) {
-    const char* src =
-        "interface Cmp<T> { cmp(o: T) -> int }\n"
-        "type V = { x: int }\n"
-        "fun (self V impl Cmp<int>) cmp(o: int) -> int { return self.x - o }\n"
-        "fun cv<T>(a: T, b: int) -> int where { T impl Cmp<int> } { return a.cmp(b) }\n"
-        "fun main(io: Io) { let p = V { x = 7 }; io.println(str(cv(p, 3))) }\n";
-    auto dir = fc4MakeTempDir("fc45_n06_user");
-    Fc4TempDirGuard guard(dir);
-    auto r = fc4CompileAndRun("main.aura", src, {}, dir);
-    G1_RUN_OK(r);
-    G1_OUT(r, "4");
-    std::string gen;
-    if (!fc4ReadFile(dir / "gen" / "main.cpp", gen))
-        aura_test::fail(__FILE__, __LINE__, "cannot read generated main.cpp");
-    G1_GEN_HAS(r, gen, "CmpAdapterRef<T>::cmpImpl");
-    G1_GEN_NOT_HAS(r, gen, "->cmp(");
+    const auto& s = g1Shared();
+    G1_RUN_OK(s.r);
+    G1_OUT(s.r, "G1_CMP=4");
+    G1_GEN_HAS(s.r, s.cpp, "CmpAdapterRef<T>::cmpImpl");
+    G1_GEN_NOT_HAS(s.r, s.cpp, "->cmp(");
 }
 
 // ============================================================
@@ -128,9 +223,7 @@ TEST(CodeGenFc4G1, WhereCrossModuleInterfaceAdapter) {
     auto r = fc4CompileAndRun("main.aura", mainSrc, {{"lib/named.aura", libSrc}}, dir);
     G1_RUN_OK(r);
     G1_OUT(r, "10");
-    std::string gen;
-    if (!fc4ReadFile(dir / "gen" / "main.aura.h", gen))
-        aura_test::fail(__FILE__, __LINE__, "cannot read generated main.aura.h");
+    std::string gen = readTextFile(dir / "gen" / "main.aura.h");
     G1_GEN_HAS(r, gen, "NamedAdapterRef<T>::labelImpl");
     G1_GEN_NOT_HAS(r, gen, "->label(");
 }
@@ -157,9 +250,7 @@ TEST(CodeGenFc4G1, WhereCrossModuleImportedImplAdapter) {
     auto r = fc4CompileAndRun("main.aura", mainSrc, {{"lib/named.aura", libSrc}}, dir);
     G1_RUN_OK(r);
     G1_OUT(r, "10");
-    std::string gen;
-    if (!fc4ReadFile(dir / "gen" / "main.aura.h", gen))
-        aura_test::fail(__FILE__, __LINE__, "cannot read generated main.aura.h");
+    std::string gen = readTextFile(dir / "gen" / "main.aura.h");
     G1_GEN_HAS(r, gen, "NamedAdapterRef<aura_mod_named::V*>");
     G1_GEN_HAS(r, gen, "aura_mod_named::VNamed::labelImpl");
 }
@@ -168,118 +259,41 @@ TEST(CodeGenFc4G1, WhereCrossModuleImportedImplAdapter) {
 // N-21：泛型 T impl Iterator<int> for-in
 // ============================================================
 TEST(CodeGenFc4G1, GenericForInWhereIterator) {
-    const char* src =
-        "type Nums = { i: int }\n"
-        "fun (self Nums impl Iterator<int>) next() -> Optional<int> {\n"
-        "    if self.i >= 3 { return none() }\n"
-        "    self.i = self.i + 1\n"
-        "    return some(self.i)\n"
-        "}\n"
-        "fun total<T>(it: T) -> int where { T impl Iterator<int> } {\n"
-        "    let s = 0\n"
-        "    for v in it { s = s + v }\n"
-        "    return s\n"
-        "}\n"
-        "fun main(io: Io) {\n"
-        "    let n = Nums { i = 0 }\n"
-        "    io.println(\"total=\" + str(total(n)))\n"
-        "}\n";
-    auto dir = fc4MakeTempDir("fc45_n21");
-    Fc4TempDirGuard guard(dir);
-    auto r = fc4CompileAndRun("main.aura", src, {}, dir);
-    G1_RUN_OK(r);
-    G1_OUT(r, "total=6");
-    std::string gen;
-    if (!fc4ReadFile(dir / "gen" / "main.cpp", gen))
-        aura_test::fail(__FILE__, __LINE__, "cannot read generated main.cpp");
-    G1_GEN_HAS(r, gen, "IteratorAdapterRef<__IT>::nextImpl");
+    const auto& s = g1Shared();
+    G1_RUN_OK(s.r);
+    G1_OUT(s.r, "G1_FORIN=total=6");
+    G1_GEN_HAS(s.r, s.cpp, "IteratorAdapterRef<__IT>::nextImpl");
 }
 
 // ============================================================
 // N-27：record impl Iterator 直接调用桥接方法 collect/map/filter
 // ============================================================
 TEST(CodeGenFc4G1, RecordIteratorBridgeCollectMapFilter) {
-    const char* src =
-        "type W = { i: int }\n"
-        "fun (self W impl Iterator<int>) next() -> Optional<int> {\n"
-        "    if self.i >= 3 { return none() }\n"
-        "    self.i = self.i + 1\n"
-        "    return some(self.i)\n"
-        "}\n"
-        "fun main(io: Io) {\n"
-        "    let w = W { i = 0 }\n"
-        "    let xs = w.collect()\n"
-        "    let w2 = W { i = 0 }\n"
-        "    let ys = w2.map(fun(x: int) -> int { return x * 2 }).collect()\n"
-        "    let w3 = W { i = 0 }\n"
-        "    let zs = w3.filter(fun(x: int) -> bool { return x > 1 }).collect()\n"
-        "    io.println(\"len=\" + str(xs.len()) + \" m=\" + str(ys[0])\n"
-        "        + \" mlen=\" + str(ys.len()) + \" flen=\" + str(zs.len()))\n"
-        "}\n";
-    auto dir = fc4MakeTempDir("fc45_n27");
-    Fc4TempDirGuard guard(dir);
-    auto r = fc4CompileAndRun("main.aura", src, {}, dir);
-    G1_RUN_OK(r);
-    G1_OUT(r, "len=3 m=2 mlen=3 flen=2");
-    std::string gen;
-    if (!fc4ReadFile(dir / "gen" / "main.cpp", gen))
-        aura_test::fail(__FILE__, __LINE__, "cannot read generated main.cpp");
-    G1_GEN_HAS(r, gen, "collect_all");
-    G1_GEN_HAS(r, gen, "WIterator");
+    const auto& s = g1Shared();
+    G1_RUN_OK(s.r);
+    G1_OUT(s.r, "G1_N27=len=3 m=2 mlen=3 flen=2");
+    G1_GEN_HAS(s.r, s.cpp, "collect_all");
+    G1_GEN_HAS(s.r, s.cpp, "WIterator");
 }
 
 // ============================================================
 // N-32：裸 T 绑定 Optional<int> / union / none()（o1/o2/o3/ok 等价）
 // ============================================================
 TEST(CodeGenFc4G1, BareGenericBindsOptionalUnionNone) {
-    const char* src =
-        "fun id<T>(x: T) -> T { return x }\n"
-        "fun orElse<T>(o: Optional<T>, d: T) -> T {\n"
-        "    if o.is_none() { return d }\n"
-        "    return o.unwrap()\n"
-        "}\n"
-        "fun main(io: Io) {\n"
-        "    let o: Optional<int> = some(1)\n"
-        "    io.println(\"o1=\" + str(id(o).unwrap()))\n"
-        "    let u: int | string = 1\n"
-        "    io.println(\"o2=\" + str(id(u)))\n"
-        "    io.println(\"o3=\" + str(id(none()).is_none()))\n"
-        "    io.println(\"ok=\" + str(orElse(some(3), 9)))\n"
-        "}\n";
-    auto dir = fc4MakeTempDir("fc45_n32");
-    Fc4TempDirGuard guard(dir);
-    auto r = fc4CompileAndRun("main.aura", src, {}, dir);
-    G1_RUN_OK(r);
-    G1_OUT(r, "o1=1");
-    G1_OUT(r, "o2=1");
-    G1_OUT(r, "o3=true");
-    G1_OUT(r, "ok=3");
+    const auto& s = g1Shared();
+    G1_RUN_OK(s.r);
+    G1_OUT(s.r, "G1_N32_o1=1");
+    G1_OUT(s.r, "G1_N32_o2=1");
+    G1_OUT(s.r, "G1_N32_o3=true");
+    G1_OUT(s.r, "G1_N32_ok=3");
 }
 
 // ============================================================
 // N-05：多方法接口 where 泛型调用（输出 4）
 // ============================================================
 TEST(CodeGenFc4G1, MultiMethodInterfaceWhereCall) {
-    const char* src =
-        "interface Two {\n"
-        "    a() -> int\n"
-        "    b() -> int\n"
-        "}\n"
-        "type C = { v: int }\n"
-        "fun (self C impl Two) a() -> int { return self.v }\n"
-        "fun (self C impl Two) b() -> int { return self.v + 1 }\n"
-        "fun use_a<T>(x: T) -> int where { T impl Two } { return x.a() }\n"
-        "fun main(io: Io) {\n"
-        "    let c: C = { v = 4 }\n"
-        "    io.println(str(use_a(c)))\n"
-        "}\n";
-    auto dir = fc4MakeTempDir("fc45_n05");
-    Fc4TempDirGuard guard(dir);
-    auto r = fc4CompileAndRun("main.aura", src, {}, dir);
-    G1_RUN_OK(r);
-    G1_OUT(r, "4");
-    std::string gen;
-    if (!fc4ReadFile(dir / "gen" / "main.cpp", gen))
-        aura_test::fail(__FILE__, __LINE__, "cannot read generated main.cpp");
-    G1_GEN_HAS(r, gen, "TwoAdapterRef<T>::aImpl");
+    const auto& s = g1Shared();
+    G1_RUN_OK(s.r);
+    G1_OUT(s.r, "G1_N05=4");
+    G1_GEN_HAS(s.r, s.cpp, "TwoAdapterRef<T>::aImpl");
 }

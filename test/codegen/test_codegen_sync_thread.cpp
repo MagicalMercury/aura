@@ -35,12 +35,17 @@ std::string toAuraPath(std::string p) {
 }
 
 std::string makeTmpDir(const std::string& tag) {
-    auto dir = std::filesystem::temp_directory_path() /
-               ("b103_" + tag + "_" + std::to_string(aura_getpid()));
+    (void)tag;
+    // 进程级固定工作目录（固定名覆盖复用，避免每 test 新建目录/文件名）。
+    static const std::string dirStr = [] {
+        auto d = std::filesystem::temp_directory_path() /
+                 ("aura_b103_work_" + std::to_string(aura_getpid()));
+        return toAuraPath(d.string());
+    }();
     std::error_code ec;
-    std::filesystem::remove_all(dir, ec);
-    std::filesystem::create_directories(dir, ec);
-    return toAuraPath(dir.string());
+    std::filesystem::remove_all(dirStr, ec);
+    std::filesystem::create_directories(dirStr, ec);
+    return dirStr;
 }
 
 class TempDirGuard {

@@ -369,12 +369,17 @@ MultiMetaResult compileMultiModuleWithMeta(const std::string& entryPath,
 // ⚠️ 目录名带 pid（并发 runner 不互撞）；路径**绝对**（O34）。
 // ============================================================
 std::string makeMetaTempDir(const std::string& tag) {
-    auto dir = std::filesystem::temp_directory_path() /
-               ("f18p3_" + tag + "_" + std::to_string(::getpid()));
+    (void)tag;
+    // 进程级固定工作目录（固定名覆盖复用，避免每 test 新建目录/文件名）。
+    static const std::string dirStr = [] {
+        auto d = std::filesystem::temp_directory_path() /
+                 ("aura_f18p3_work_" + std::to_string(::getpid()));
+        return d.string();
+    }();
     std::error_code ec;
-    std::filesystem::remove_all(dir, ec);
-    std::filesystem::create_directories(dir, ec);
-    return dir.string();
+    std::filesystem::remove_all(dirStr, ec);
+    std::filesystem::create_directories(dirStr, ec);
+    return dirStr;
 }
 
 class TempDirGuard {

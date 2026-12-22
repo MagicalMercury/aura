@@ -41,12 +41,17 @@ std::string toAuraPath(std::string p) {
 }
 
 std::string makeTmpDir(const std::string& tag) {
-    auto dir = std::filesystem::temp_directory_path() /
-               ("b102_" + tag + "_" + std::to_string(aura_getpid()));
+    (void)tag;
+    // 进程级固定工作目录（固定名覆盖复用，避免每 test 新建目录/文件名）。
+    static const std::string dirStr = [] {
+        auto d = std::filesystem::temp_directory_path() /
+                 ("aura_b102_work_" + std::to_string(aura_getpid()));
+        return toAuraPath(d.string());
+    }();
     std::error_code ec;
-    std::filesystem::remove_all(dir, ec);
-    std::filesystem::create_directories(dir, ec);
-    return toAuraPath(dir.string());
+    std::filesystem::remove_all(dirStr, ec);
+    std::filesystem::create_directories(dirStr, ec);
+    return dirStr;
 }
 
 class TempDirGuard {
@@ -92,8 +97,8 @@ std::string compileCppAndRun(const std::string& dir, const std::string& stem,
 }
 
 // 造一个「完整路径长度 ≥ minLen」的真实文件，返回其绝对路径（Windows '/' 规范）
-std::string makeLongPathFile(const std::string& dir, size_t minLen) {
-    std::string name = "payload_bug102_long_path_padding_file.dat";
+std::string makeLongPathFile(const std::string& dir, size_t minLen,
+                             std::string name = "payload_bug102_long_path_padding_file.dat") {
     std::string full = dir + "/" + name;
     while (full.size() < minLen) { name += "x"; full = dir + "/" + name; }
     std::ofstream f(full, std::ios::binary | std::ios::trunc);
@@ -121,6 +126,45 @@ std::string writeFileSrc(const std::string& pathLiteral) {
         "    let s = io.read_file(p)!\n"
         "    io.println(s)\n"
         "}\n";
+}
+
+// 共享真运行源：同时执行 ③ read_file(long path) 与 ④ write_file(long path) 两条真跑路径，
+// 一份 Aura 源经真 aurac 生成 + 一次 g++ 链接 + 一次运行，各 TEST 断言自己的唯一标记。
+struct PathRunShared {
+    int auraRc = -1;
+    int brc = -1;
+    int rrc = -1;
+    std::string out;
+};
+std::string combinedRunSrc(const std::string& readPath, const std::string& writePath) {
+    return
+        "import path\n"
+        "fun main(io: Io) throws {\n"
+        "    let p1 = path.new(\"" + readPath + "\")\n"
+        "    let s1 = io.read_file(p1)!\n"
+        "    io.println(\"P3=\" + s1)\n"
+        "    let p2 = path.new(\"" + writePath + "\")\n"
+        "    io.write_file(p2, \"bug102-w\")!\n"
+        "    let s2 = io.read_file(p2)!\n"
+        "    io.println(\"P4=\" + s2)\n"
+        "}\n";
+}
+const PathRunShared& sharedPathRun() {
+    static const PathRunShared shared = [] {
+        PathRunShared out;
+        const std::string dir = makeTmpDir("b102_shared");
+        TempDirGuard guard(dir);
+        const std::string readTarget = makeLongPathFile(dir, 48, "read_payload_bug102.dat");
+        const std::string writeTarget = makeLongPathFile(dir, 48, "write_payload_bug102.dat");
+        // 让 read 目标保持 payload 内容，write 目标稍后被覆盖写入（先建长路径）
+        const std::string aura = dir + "/main.aura";
+        Aura::writeFile(aura, combinedRunSrc(readTarget, writeTarget));
+        out.auraRc = auracCompile(aura, dir + "/main.cpp");
+        if (out.auraRc != 0) return out;
+        out.out = compileCppAndRun(dir, "main", out.brc, out.rrc);
+        return out;
+    }();
+    return shared;
 }
 
 // 门控 ON（collector 注入路径）单文件生成（形态与 test_codegen_spawn_call.cpp 的 genMeta 对齐）
@@ -205,39 +249,22 @@ TEST(CodeGenPathArgLifetime, MaterializationHoistedCollectorOn) {
 //    —— A 或 B 任一修复后均应绿
 // ============================================================
 TEST(CodeGenPathArgLifetime, ReadFileLongPathRunsToCompletion) {
-    const std::string dir = makeTmpDir("b102_run");
-    TempDirGuard guard(dir);
-    const std::string target = makeLongPathFile(dir, 48);
-    ASSERT_TRUE(target.size() >= 48u);
-
-    const std::string aura = dir + "/main.aura";
-    Aura::writeFile(aura, readFileSrc(target));
-    EXPECT_EQ(auracCompile(aura, dir + "/main.cpp"), 0);
-
-    int brc = -1, rrc = -1;
-    const std::string out = compileCppAndRun(dir, "main", brc, rrc);
-    EXPECT_EQ(brc, 0);
-    EXPECT_EQ(rrc, 0);
-    EXPECT_TRUE(out.find("bug102-payload") != std::string::npos);
+    const auto& s = sharedPathRun();
+    EXPECT_EQ(s.auraRc, 0);
+    EXPECT_EQ(s.brc, 0);
+    EXPECT_EQ(s.rrc, 0);
+    EXPECT_TRUE(s.out.find("P3=bug102-payload") != std::string::npos);
 }
 
 // ============================================================
 // ④ 同族 API：write_file 长路径真跑（B 的「同族按值化」护栏）
 // ============================================================
 TEST(CodeGenPathArgLifetime, WriteFileLongPathRunsToCompletion) {
-    const std::string dir = makeTmpDir("b102_wrun");
-    TempDirGuard guard(dir);
-    const std::string target = makeLongPathFile(dir, 48);
-
-    const std::string aura = dir + "/main.aura";
-    Aura::writeFile(aura, writeFileSrc(target));
-    EXPECT_EQ(auracCompile(aura, dir + "/main.cpp"), 0);
-
-    int brc = -1, rrc = -1;
-    const std::string out = compileCppAndRun(dir, "main", brc, rrc);
-    EXPECT_EQ(brc, 0);
-    EXPECT_EQ(rrc, 0);
-    EXPECT_TRUE(out.find("bug102-w") != std::string::npos);
+    const auto& s = sharedPathRun();
+    EXPECT_EQ(s.auraRc, 0);
+    EXPECT_EQ(s.brc, 0);
+    EXPECT_EQ(s.rrc, 0);
+    EXPECT_TRUE(s.out.find("P4=bug102-w") != std::string::npos);
 }
 
 // ============================================================
