@@ -411,3 +411,26 @@
   - N-29 → 按 READMEs；READMEs 未明确限制，因此支持泛型模式（FC4-6 实现，不再只是诊断提示）。
   - legacy 96 复核：批 F5（commit `aa4b89c`）已加 `throw` 在 spawn 体中的三条出路 help 与 READMEs/11 文档；2026-12-22 实测探针 `t08_throw_in_spawn.aura` 报 `'throw' used in non-throwing function` 并带三条出路 help，文档亦写明 `spawn (params) throws` 非法。**live skill 库没有记录该结论**（仅备份/计划/`scripts/b26_batchF_brief.md` 有记录）⇒ 本条已在 plan 记录，后续可补 skill；legacy 96 无需再修。
 - 本批下一批：FC4-6（N-08/N-09/N-13/N-14/N-15/N-30 + N-29 支持；N-12 不做），档 B 重设 A/B baseline。
+
+---
+
+## 14. 补记（2026-12-22）：FC4-6（N-08/N-09/N-13/N-14/N-15/N-30 + N-29 泛型模式）
+
+- 提交 `830a5ea`；结果记录 `scripts/fc4_6_result.md`。转正 N-08/N-09/N-15/N-30 四个 xfail（6→2，剩余 N-28/N-18 归 FC4-7a）；新增 `CodeGenFc4G6`（10 TEST，全部子进程 compile+run）、`SemaFc4G6`（8 TEST）。
+- **N-15**：`src/main.cpp:205,240,392` 单文件 mode 也设 `nsName = "aura_mod_" + sanitizeId(stem)`，用户声明入该命名空间，`main` 全局入口调 `<ns>::aura_main`；测试直接调 `CodeGenerator` 且 `nsName=""` 的旧路径不变。
+- **N-30**：`ExprClosureArgs.cpp` 转发拼接空 `fnNs` 用 `::` 全局限定，本地具名函数/构造器分支补 `sp.fnNs = C.mod.nsName_`（`fillFnRefSpec`/`genErasedInitValue`）。
+- **N-08/N-09**：`channelElemCppName`（`CgTypeSystem.h`/`TypeMap.cpp`）；send 实参接口视图 record→view IIFE、union 复用 `genParamBoxing`；`StmtControl.cpp` for-in 接口视图元素生成 `ViewRoot` + 表登记清理；`SemTypeUtils.cpp` 补 `UnionSemType`/`EnumSemType` 的 `semTypeToCppName`，`elemTypeOf` 对 channel/sync.Channel 还原 union。
+- **N-13**：`semTypeToCppName` 补 EnumSemType 分支（`Optional<Color>.unwrap()` 不再得 `auto`）。
+- **N-14**：`DeclChecker.cpp:884-898` 泛型 enum 绑定提前报 README 专属文案并 return（不级联 `undefined type 'T'`）。
+- **N-29**：AST `TypePattern::typeExpr`；Parser 新增共享 `parseTypeArgList`（`Parser.h`/`TypeParser.cpp`）；Sema `StmtFlow.cpp` 校验泛型模式并按 `matched` 类型绑定；CodeGen `StmtMatch.cpp` 用 `mapType(typeExpr)` 按完整 C++ 拼写匹配变体。READMEs/09 补「泛型类型模式」说明。未支持带模块前缀的泛型模式。
+- **验证（Lead 独立复验）**：探针 15=`4`、30n1=`d1`/30n2=`i1`、08c1=`sum=140`/08c6=`25`、09c5=`i1`+`sa`、13i5=`Red`+`none=true`、29m1=`inner:false`、14 专属文案 1 条；全量（perf 改动前）**2455/2453/0/2/0，EXIT=0**；used 6/6；`example/test.aura` 源 md5 不变。A/B（档 B）：新基线 `scripts/_tmp/fc4_b6_ab/`，与旧基线 `fc4_b1b_ab` 比对 **same=6 diff=17**（全部单文件示例；仅 namespace/main 入口/meta thunk/`__fnval_` 转发限定差异，无运行时逻辑漂移；旧基线保留）。
+
+---
+
+## 15. 补记（2026-12-22）：测试编译加速（去 `-g` + `aura_rt.h` PCH）+ 每用例计时
+
+- 起因：业主反馈全量 `aura_tests` 约 4 分钟仍未结束。计时分析显示 ≥1s 的 106 个 compile+run 用例占 235.8s/244.1s，其余用例合计 <8s。
+- **去 `-g`**：`test/framework/fc4_proc.h` 与 6 个 codegen 测试文件的 g++ 命令移除 `-g`（统一 `-std=gnu++20 -fcoroutines -O0 -w`）；`test_codegen_meta.cpp` 补 `-O0`；全测试源码不再有 `g++ ... -fcoroutines -g`。
+- **PCH**：`test/CMakeLists.txt` 新增 `aura_test_pch` 构建目标，把 `runtime/aura_rt.h` 预编译为 `<build>/test_pch/aura_rt.h.gch`（`DEPENDS` runtime 全部头，flag 与测试命令一致），并注入 `AURA_TEST_PCH_DIR`；新增 `test/framework/aura_pch.h::auraTestPchInclude()`，所有 g++ 命令在 `-I runtime` 之前加该 `-I`。`g++ -H` 验证命中 `! .../aura_rt.h.gch`。
+- **计时**：`test/framework/test_main.cpp` 每用例输出 `(N ms)`，suite/总计输出真实 ms，末尾输出 `[  SLOWEST ]` 最慢 5 个用例名+耗时（普通模式与 gtest 模式均覆盖）。
+- **实测**：PCH 构建约 3.3s（131MB）；单 TU `-fsyntax-only` 0.983s→0.332s、完整编译+链接 1.417s→0.805s；全量 **2455/2453/0/2/0，EXIT=0**，总耗时 **244.1s**（wall 245.3s），对照改动前 290.1s 约 −15.8%。新输出 Top 5：`CodeGenB35.GenericCtorAliasAndPlainUnannotatedRun` 7472ms、`CodeGenCrossModule.AliasedDualSameNameInterfaceAdaptersRun` 4885ms、`CodeGenCrossModule.NonAliasedAndAliasedSameNameInterfaceWhereTraitsRun` 4867ms、`CodeGenCrossModule.NonAliasedAndAliasedSameNameInterfaceAdaptersRun` 4855ms、`CodeGenCrossModule.CallableTargetNonAliasedBuiltinAndCtorRefsRun` 4827ms；其余见 `scripts/fc4_test_perf_result.md`。进一步提速需减少 compile+run 用例数或并行测试类别，本轮未做。
