@@ -338,3 +338,25 @@
 | 9 | FC4-6 确认 N-30 对多文件产物影响 | §2.6/§3.2 FC4-6：单文件（N-15 命名空间）与多文件（N-30 `__fnval_` 转发名）都列逐文件差异；档 B 重设 baseline |
 | 10 | FC4-0 定 md5 三档策略 | §3.1-4 三档：A 零漂移 / B 重设 baseline（FC4-6）/ C 逐条解释（意外漂移停手回报、不改 baseline），并标进各批验收列 |
 | 11 | FC4-7 拆文档批与裁定批 | §3.2 拆 FC4-7a（N-18/N-28/legacy 94/95 文档核对）与 FC4-7b（N-26/16/36/24/17 待裁定后再排）；§2.8 同步 |
+
+---
+
+## 9. 补记（2026-12-22）：FC4-1a guard 审查 → FC4-1c / FC4-1d 收口
+
+### 9.1 guard 证明/证伪（`scripts/fc4_guard_proof.md`）
+- 业主质疑 `Channel::try_flush` 的 `GcCompactSuspendGuard` 是否会让大量压缩请求被推迟、碎片率飙升。源码审计 + 插桩实验结论：**证伪「无害」**——guard 只推迟 compact（mark-sweep 照常），但持有跨度包含被嵌套 resume 的用户协程：真实负载 p8 99/100、str64 39/40、str0 40/40 次 major 被推迟，最长 span 0.030ms/3.071ms/2.523ms（释放后碎片回落到 4–5%）；对抗 R2-heavy 单 span **343.892ms / 120,443 次分配 / 6.567MB / 20 次 major 全推迟 / 峰值 1679 小页+10 中页（7.18MiB，存活 183KB）/ 碎片 99%**。去掉 guard 后 p8/str64/str0/R3-close 全部 0xC0000005 ⇒ guard 当时是必需的。
+- 发现两处 GC 缺口：A. safepoint 消费 `compactPending_` 后走 `needFullGc` 单 kind 并发 GC（Mixed/Minor/SweepLarge）会丢掉其他范围的 pending（R2-heavy 释放后首次分配仍 pages=1679）；B. `parallel_mark.cpp` 的 Mixed/SweepLarge 收尾不检查 guard。另有「释放后无分配则 pending 永不消费」的边界。
+- 业主硬规矩（已写入 `runtime/gc/gc.h` 的 `GcCompactSuspendGuard` 文档注释与 `channel.h` 注释）：用暂停 compact 的 guard 前必须证明「有害程度较轻」或「最坏/极坏情况不常见」，否则禁用、应改用根化裸指针。
+
+### 9.2 FC4-1c（`030a295`，`scripts/fc4_1c_result.md`）
+- `safepoint.cpp`：`hadDeferredCompact` 消费后若走 `needFullGc`：guard==0 强制本轮 Major（`startConcurrentGc(forceMajorForPendingCompact)` / 非并发 P3 同口径），`sweepPhaseAll` 覆盖小/中/大页压缩范围；guard>0 重置 pending；`needCompactOnly` 补中/大页竞态分支。
+- `parallel_mark.cpp`：finalizeMarking Mixed / SweepLarge 两处加 `compactSuspendedCount_` 门禁（guard>0 置 pending 跳过，guard==0 逐语句同原实现）。
+- 新测试 `test/rt/test_fc4_gc_compact_pending.cpp`（红转绿）；R2-heavy `stats_after_sync` 1679→12 页。
+
+### 9.3 FC4-1d（`34f5b4a`，`scripts/fc4_1d_result.md`）——移除 try_flush guard + 撞/修三窗口
+- `try_flush`：删除 `GcCompactSuspendGuard`；入口 ThreadLocal `GcRootHandle<Channel<T>*> self(this)`，成员访问全走 `self.get()->`，每次 `resumeWithRestoreScoped` 后重读，不跨 resume 持引用。
+- `acquire_slot` 扩容分支：`gc_tryAlloc` 后根化 this（**HEAD 上既有的悬垂窗口**，旧 guard 不覆盖此处）。
+- `send_awaiter::value` / `recv_awaiter::result`：按 GC 指针 / 接口视图 `.self` / Any `.v.p` 三形态局部根化（复用 `task.h` 的 `detail::isCoroutineParam*`，与 CodeGen `spawnParamRoots` 同源）；纯值零开销。
+- 撞风险结果（`scripts/_tmp/fc4_1d_probes/` 分阶段 S0/S0b/S1/S2/S3 白盒探针）：S0（HEAD）value/acquire_slot 窗口即崩 0xC0000005；去 guard 后 try_flush/result 崩；S1 根 try_flush 后 result 仍崩；S2 根 acquire_slot 后 value 仍崩；S3 全绿。
+- 新增 9 个 rt 测试（`Fc4ChannelRoot`）+ 1 个 e2e（`CodeGenFc4ChannelRoot.R2HeavyCompactsInsideTryFlushWindow`）。验证：aura_tests **2402/2390/0/12/0**；4 个 N-01 探针、str64/str0；R2-heavy `stats_after_sync pages=44`（无 guard 时窗口内多次 compact，额外 force 后 12）；R3 close/pingpong 正常；used 6/6；example 23 产物与 `fc4_b1b_ab` 23/23 全同；性能粗测稳态持平。
+- 遗留：channel 元素 T 为「值类型内含 GC 指针」的形态（如元组/含 GC 字段的值类型）不在 `task.h` 三形态判据内（与 spawnParamRoots 同边界，本批未覆盖）。
