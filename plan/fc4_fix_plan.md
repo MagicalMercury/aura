@@ -89,6 +89,8 @@
 
 **N-22（闭包返回闭包）**：不是同一传播点（返回位对 FuncSemType 值的 lowering）。放 FC4-2 尾段：`genFunExpr`/`genReturnStmt` 对「闭包体 return 闭包字面量」按返回 FuncSemType 生成 `CallableObj` 包装（可复用 bug-219 的 `fillFnRefSpec`/`genFnRefCallableObjValue`/`genCallableObjValueWrap`）；若范围超预期，Sema 先给干净诊断并提示命名工厂，另立 issue。
 
+**执行结果（FC4-2，2026-12-22，Lead 已独立复验）**：`src/Sema/CanonicalPropagation.cpp` 新增 record 身份判据（`canonicalName`/`resolvedName`）：具名 RecordExpr 在 Generic 未绑定 T / 已解析泛型 / Union（按自身身份匹配变体）/ Optional 元素 / RecordSemType 目标位均不再被覆盖 inferredType，仅在身份一致时下钻字段；匿名 record 保持原逻辑；`UnionBoxing`/`ExprGen` 无需兜底。N-22 实际根因落在 `src/CodeGen/StmtLet.cpp`：`isCallableObjReturningCall` 扩展识别「函数类型值调用且结果为具体 FuncSemType」（Identifier 的 CallableObj 值 / 成员或下标形态 / record 函数字段调用），let/const 存成带类型 `CallableObj<...>*` FrameSlot，后续 `f(1)` 走 `.get()->invoke`；`genConstStmt` 的 `initIsOldLambda` 排除调用点守卫 IIFE 前缀。探针：10（h1 `ok`、g3 `A 5`/`B hi`、let_literal `ok`）、20（`n=q`）、22（`r=6`）、23（l1/l2 `ok`）；新增 7 TEST（`CodeGenFc4G2`），N-10/N-23 xfail 转正（14→12）；全量 **2391/2379/0/12/0**；used 6/6；md5 档 A 与 `scripts/_tmp/fc4_b1b_ab/` 23/23 全同。详见 `scripts/fc4_baseline.md` §10。
+
 ### 2.2 G4（N-07/N-11/N-19/**N-31**/N-24）——Sema 比较矩阵 + 字面量范围（FC4-3）
 
 **证据**：
