@@ -182,13 +182,23 @@ inline Fc4ProcResult runProcess(const std::string& cmdLine, int timeoutMs,
 #endif
 
 // ---- 临时目录（temp_directory_path 下带 pid 的目录）与 RAII 清理 ----
-inline std::filesystem::path fc4MakeTempDir(const std::string& tag) {
+// FC4 测试统一复用同一个进程级工作目录（固定名，不再为每个 test 新建带 tag 的目录）：
+// 每次 fc4MakeTempDir() 清空并重建该目录；源文件名固定为 main.aura，生成物/可执行文件
+// 路径固定，覆盖复用，避免 scripts/_tmp 里留下几十个 aura_fc4_<tag>_<pid> 目录。
+inline std::filesystem::path fc4SharedWorkDir() {
     std::error_code ec;
     auto base = std::filesystem::temp_directory_path(ec);
     if (ec || base.empty())
         base = std::filesystem::path(AURA_PROJECT_ROOT) / "scripts" / "_tmp";
-    const std::filesystem::path dir =
-        base / ("aura_fc4_" + tag + "_" + std::to_string(FC4_GETPID()));
+    static const std::filesystem::path dir =
+        base / ("aura_fc4_work_" + std::to_string(FC4_GETPID()));
+    return dir;
+}
+
+inline std::filesystem::path fc4MakeTempDir(const std::string& tag) {
+    (void)tag;   // 复用同一目录；tag 仅保留调用兼容性
+    const std::filesystem::path dir = fc4SharedWorkDir();
+    std::error_code ec;
     std::filesystem::remove_all(dir, ec);
     std::filesystem::create_directories(dir, ec);
     return dir;
@@ -236,6 +246,10 @@ inline Fc4CompileRun fc4CompileAndRun(
     const std::filesystem::path srcDir = workDir / "src";
     const std::filesystem::path genDir = workDir / "gen";
     const std::filesystem::path exe = workDir / "prog.exe";
+    // 复用目录：先清掉上一次测试残留的源/生成物，避免旧 .cpp/.h 被本次编译捡到。
+    std::filesystem::remove_all(srcDir, ec);
+    std::filesystem::remove_all(genDir, ec);
+    std::filesystem::remove(exe, ec);
     std::filesystem::create_directories(srcDir, ec);
     std::filesystem::create_directories(genDir, ec);
     {

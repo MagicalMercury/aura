@@ -13,6 +13,10 @@
 //   · N-29：match 泛型类型模式（Optional<Optional<int>> 的 `Optional<int> inner`、
 //           none 分支、some(none()) 载荷）；泛型实参不匹配拒绝；缺 None 穷尽报错；
 //           union 中的泛型模式按完整类型匹配。
+//
+// 性能：8 个正向单文件用例合并为同一份 Aura 源（kG6SharedSrc）只编译/运行一次，
+// 各 TEST 仍独立断言自己的输出标记/生成码（共享编译结果缓存 g6Shared()）；
+// 两个负向（GEN 失败）用例仍各自独立编译，但它们不调用 g++ 所以很快。
 // 子进程 + 超时（helper 见 test/framework/fc4_proc.h）。
 // ============================================================
 #include "framework/test_framework.h"
@@ -60,10 +64,128 @@ std::string readTextFile(const std::filesystem::path& p) {
     return ss.str();
 }
 
-const char* kShapeIfaceSq =
+// 8 个正向单文件用例合并的 Aura 源：一个文件编译/运行一次，输出带唯一标记。
+const char* kG6SharedSrc =
     "interface Shape { area() -> int }\n"
     "type Sq = { s: int }\n"
-    "fun (self Sq impl Shape) area() -> int { return self.s * self.s }\n";
+    "fun (self Sq impl Shape) area() -> int { return self.s * self.s }\n"
+    "\n"
+    "enum type Color = { Red, Green }\n"
+    "\n"
+    "fun div(a: int, b: int) -> int { return a / b }\n"
+    "fun desc(x: int) -> int { return x + 100 }\n"
+    "fun invoke(x: int) -> int { return x + 200 }\n"
+    "\n"
+    "fun n29(v: Optional<Optional<int>>) -> string {\n"
+    "    match v {\n"
+    "        Optional<int> inner => { return \"inner:\" + str(inner.is_none()) }\n"
+    "        None => { return \"outer_none\" }\n"
+    "    }\n"
+    "}\n"
+    "\n"
+    "fun n29u(v: int | Optional<int>) -> string {\n"
+    "    match v {\n"
+    "        int n => { return \"i\" + str(n) }\n"
+    "        Optional<int> o => { return \"o\" + str(o.is_none()) }\n"
+    "    }\n"
+    "}\n"
+    "\n"
+    "fun n08_nogc(io: Io) {\n"
+    "    let ch: channel<Shape> = channel(2)\n"
+    "    let q: Sq = { s = 5 }\n"
+    "    let v: Shape = q\n"
+    "    ch.send(v)\n"
+    "    ch.close()\n"
+    "    for sh in ch { io.println(\"T08NG=\" + str(sh.area())) }\n"
+    "}\n"
+    "\n"
+    "fun n08_gc(io: Io) {\n"
+    "    let ch: channel<Shape> = channel(8)\n"
+    "    sync {\n"
+    "        spawn (ch: channel<Shape>) {\n"
+    "            for i in range(0, 8) {\n"
+    "                let q: Sq = { s = i }\n"
+    "                ch.send(q)\n"
+    "                gc_force()\n"
+    "            }\n"
+    "            ch.close()\n"
+    "        }\n"
+    "        spawn (ch: channel<Shape>, io: Io) {\n"
+    "            let acc = 0\n"
+    "            for sh in ch { acc = acc + sh.area() }\n"
+    "            io.println(\"T08GC=\" + str(acc))\n"
+    "        }\n"
+    "    }\n"
+    "}\n"
+    "\n"
+    "fun n09(io: Io) {\n"
+    "    let ch: channel<int | string> = channel(8)\n"
+    "    sync {\n"
+    "        spawn (ch: channel<int | string>) {\n"
+    "            ch.send(7)\n"
+    "            ch.send(\"x\")\n"
+    "            ch.send(9)\n"
+    "            ch.close()\n"
+    "        }\n"
+    "        spawn (ch: channel<int | string>, io: Io) {\n"
+    "            for v in ch {\n"
+    "                match v {\n"
+    "                    int n => { io.println(\"T09i\" + str(n)) }\n"
+    "                    string s => { io.println(\"T09s\" + s) }\n"
+    "                }\n"
+    "            }\n"
+    "        }\n"
+    "    }\n"
+    "}\n"
+    "\n"
+    "fun n13(io: Io) {\n"
+    "    let a: Optional<Color> = some(Color.Red)\n"
+    "    io.println(\"T13a=\" + str(a.unwrap()))\n"
+    "    let b: Optional<Color> = none()\n"
+    "    io.println(\"T13b=\" + str(b.is_none()))\n"
+    "}\n"
+    "\n"
+    "fun main(io: Io) {\n"
+    "    io.println(\"T15=\" + str(div(8, 2)))\n"
+    "    io.println(\"T30a=\" + str(desc(1)))\n"
+    "    io.println(\"T30b=\" + str(invoke(2)))\n"
+    "    let f: fun(int) -> int = desc\n"
+    "    io.println(\"T30c=\" + str(f(3)))\n"
+    "    let g: fun(int) -> int = invoke\n"
+    "    io.println(\"T30d=\" + str(g(4)))\n"
+    "    let h = desc\n"
+    "    io.println(\"T30e=\" + str(h(5)))\n"
+    "    n08_nogc(io)\n"
+    "    n08_gc(io)\n"
+    "    n09(io)\n"
+    "    n13(io)\n"
+    "    io.println(\"T29a=\" + n29(some(some(3))))\n"
+    "    let n: Optional<int> = none()\n"
+    "    io.println(\"T29b=\" + n29(some(n)))\n"
+    "    io.println(\"T29c=\" + n29(none()))\n"
+    "    io.println(\"T29u1=\" + n29u(7))\n"
+    "    let o: Optional<int> = none()\n"
+    "    io.println(\"T29u2=\" + n29u(o))\n"
+    "}\n";
+
+struct G6Shared {
+    Fc4CompileRun r;
+    std::string cpp;
+};
+
+// 只编译/运行一次共享源；各 TEST 断言自己的标记，测试本身仍分离。
+const G6Shared& g6Shared() {
+    static const G6Shared shared = [] {
+        G6Shared s;
+        auto dir = fc4MakeTempDir("g6_shared");
+        s.r = fc4CompileAndRun("main.aura", kG6SharedSrc, {}, dir);
+        s.cpp = readTextFile(dir / "gen" / "main.cpp");
+        std::error_code ec;
+        std::filesystem::remove_all(dir, ec);
+        return s;
+    }();
+    return shared;
+}
 
 } // namespace
 
@@ -71,184 +193,78 @@ const char* kShapeIfaceSq =
 // N-15：单文件 `fun div` 与 libc ::div 不再冲突，用户声明进模块命名空间
 // ============================================================
 TEST(CodeGenFc4G6, SingleFileLibcNameDiv) {
-    const char* src =
-        "fun div(a: int, b: int) -> int { return a / b }\n"
-        "fun main(io: Io) { io.println(str(div(8, 2))) }\n";
-    auto dir = fc4MakeTempDir("fc4_g6_n15");
-    Fc4TempDirGuard guard(dir);
-    auto r = fc4CompileAndRun("main.aura", src, {}, dir);
-    G6_EXPECT_RUN_OK(r);
-    G6_EXPECT_OUT(r, "4");
-
-    const std::string cpp = readTextFile(dir / "gen" / "main.cpp");
-    // 单文件用户声明统一进模块命名空间（aura_mod_<stem>），main 入口在命名空间外调用
-    EXPECT_CONTAINS(cpp, "namespace aura_mod_main {");
-    EXPECT_CONTAINS(cpp, "aura_mod_main::aura_main");
+    const auto& s = g6Shared();
+    G6_EXPECT_RUN_OK(s.r);
+    G6_EXPECT_OUT(s.r, "T15=4");
+    EXPECT_CONTAINS(s.cpp, "namespace aura_mod_main {");
+    EXPECT_CONTAINS(s.cpp, "aura_mod_main::aura_main");
 }
 
 // ============================================================
 // N-30：用户 desc/invoke 直接调用 + 作为函数值（__fnval_ 显式限定）
 // ============================================================
 TEST(CodeGenFc4G6, UserDescInvokeAsValuesQualified) {
-    const char* src =
-        "fun desc(x: int) -> int { return x + 100 }\n"
-        "fun invoke(x: int) -> int { return x + 200 }\n"
-        "fun main(io: Io) {\n"
-        "    io.println(str(desc(1)))\n"
-        "    io.println(str(invoke(2)))\n"
-        "    let f: fun(int) -> int = desc\n"
-        "    io.println(str(f(3)))\n"
-        "    let g: fun(int) -> int = invoke\n"
-        "    io.println(str(g(4)))\n"
-        "    let h = desc\n"
-        "    io.println(str(h(5)))\n"
-        "}\n";
-    auto dir = fc4MakeTempDir("fc4_g6_n30");
-    Fc4TempDirGuard guard(dir);
-    auto r = fc4CompileAndRun("main.aura", src, {}, dir);
-    G6_EXPECT_RUN_OK(r);
-    G6_EXPECT_OUT(r, "101");
-    G6_EXPECT_OUT(r, "202");
-    G6_EXPECT_OUT(r, "103");
-    G6_EXPECT_OUT(r, "204");
-    G6_EXPECT_OUT(r, "105");
-
-    const std::string cpp = readTextFile(dir / "gen" / "main.cpp");
-    // __fnval_ 内转发名显式带模块命名空间（不得为裸名 desc/invoke）
-    EXPECT_CONTAINS(cpp, "aura_mod_main::desc(a0)");
-    EXPECT_CONTAINS(cpp, "aura_mod_main::invoke(a0)");
-    EXPECT_NOT_CONTAINS(cpp, "return desc(a0);");
-    EXPECT_NOT_CONTAINS(cpp, "return invoke(a0);");
+    const auto& s = g6Shared();
+    G6_EXPECT_RUN_OK(s.r);
+    G6_EXPECT_OUT(s.r, "T30a=101");
+    G6_EXPECT_OUT(s.r, "T30b=202");
+    G6_EXPECT_OUT(s.r, "T30c=103");
+    G6_EXPECT_OUT(s.r, "T30d=204");
+    G6_EXPECT_OUT(s.r, "T30e=105");
+    EXPECT_CONTAINS(s.cpp, "aura_mod_main::desc(a0)");
+    EXPECT_CONTAINS(s.cpp, "aura_mod_main::invoke(a0)");
+    EXPECT_NOT_CONTAINS(s.cpp, "return desc(a0);");
+    EXPECT_NOT_CONTAINS(s.cpp, "return invoke(a0);");
 }
 
 // ============================================================
 // N-08：channel<接口视图> 无 GC 路径（发送视图变量 → 接收侧 . 访问）
 // ============================================================
 TEST(CodeGenFc4G6, ChannelIfaceViewNoGc) {
-    const std::string src = std::string(kShapeIfaceSq) +
-        "fun main(io: Io) {\n"
-        "    let ch: channel<Shape> = channel(2)\n"
-        "    let q: Sq = { s = 5 }\n"
-        "    let v: Shape = q\n"
-        "    ch.send(v)\n"
-        "    ch.close()\n"
-        "    for sh in ch { io.println(str(sh.area())) }\n"
-        "}\n";
-    auto dir = fc4MakeTempDir("fc4_g6_n08_nogc");
-    Fc4TempDirGuard guard(dir);
-    auto r = fc4CompileAndRun("main.aura", src, {}, dir);
-    G6_EXPECT_RUN_OK(r);
-    G6_EXPECT_OUT(r, "25");
+    const auto& s = g6Shared();
+    G6_EXPECT_RUN_OK(s.r);
+    G6_EXPECT_OUT(s.r, "T08NG=25");
 }
 
 // ============================================================
 // N-08：channel<接口视图> 有 GC 压力（send record→view + 接收侧 ViewRoot）
 // ============================================================
 TEST(CodeGenFc4G6, ChannelIfaceViewWithGc) {
-    const std::string src = std::string(kShapeIfaceSq) +
-        "fun main(io: Io) {\n"
-        "    let ch: channel<Shape> = channel(8)\n"
-        "    sync {\n"
-        "        spawn (ch: channel<Shape>) {\n"
-        "            for i in range(0, 8) {\n"
-        "                let q: Sq = { s = i }\n"
-        "                ch.send(q)\n"
-        "                gc_force()\n"
-        "            }\n"
-        "            ch.close()\n"
-        "        }\n"
-        "        spawn (ch: channel<Shape>, io: Io) {\n"
-        "            let acc = 0\n"
-        "            for sh in ch { acc = acc + sh.area() }\n"
-        "            io.println(\"sum=\" + str(acc))\n"
-        "        }\n"
-        "    }\n"
-        "}\n";
-    auto dir = fc4MakeTempDir("fc4_g6_n08_gc");
-    Fc4TempDirGuard guard(dir);
-    auto r = fc4CompileAndRun("main.aura", src, {}, dir);
-    G6_EXPECT_RUN_OK(r);
-    G6_EXPECT_OUT(r, "sum=140");
+    const auto& s = g6Shared();
+    G6_EXPECT_RUN_OK(s.r);
+    G6_EXPECT_OUT(s.r, "T08GC=140");
 }
 
 // ============================================================
 // N-09：channel<union> 多种变体 send + match 接收
 // ============================================================
 TEST(CodeGenFc4G6, ChannelUnionMultipleVariants) {
-    const char* src =
-        "fun main(io: Io) {\n"
-        "    let ch: channel<int | string> = channel(8)\n"
-        "    sync {\n"
-        "        spawn (ch: channel<int | string>) {\n"
-        "            ch.send(7)\n"
-        "            ch.send(\"x\")\n"
-        "            ch.send(9)\n"
-        "            ch.close()\n"
-        "        }\n"
-        "        spawn (ch: channel<int | string>, io: Io) {\n"
-        "            for v in ch {\n"
-        "                match v {\n"
-        "                    int n => { io.println(\"i\" + str(n)) }\n"
-        "                    string s => { io.println(\"s\" + s) }\n"
-        "                }\n"
-        "            }\n"
-        "        }\n"
-        "    }\n"
-        "}\n";
-    auto dir = fc4MakeTempDir("fc4_g6_n09");
-    Fc4TempDirGuard guard(dir);
-    auto r = fc4CompileAndRun("main.aura", src, {}, dir);
-    G6_EXPECT_RUN_OK(r);
-    G6_EXPECT_OUT(r, "i7");
-    G6_EXPECT_OUT(r, "sx");
-    G6_EXPECT_OUT(r, "i9");
+    const auto& s = g6Shared();
+    G6_EXPECT_RUN_OK(s.r);
+    G6_EXPECT_OUT(s.r, "T09i7");
+    G6_EXPECT_OUT(s.r, "T09sx");
+    G6_EXPECT_OUT(s.r, "T09i9");
 }
 
 // ============================================================
 // N-13：str(Optional<enum>.unwrap()) → 裸变体名；none 分支不回归
 // ============================================================
 TEST(CodeGenFc4G6, StrOptionalEnumUnwrap) {
-    const char* src =
-        "enum type Color = { Red, Green }\n"
-        "fun main(io: Io) {\n"
-        "    let a: Optional<Color> = some(Color.Red)\n"
-        "    io.println(str(a.unwrap()))\n"
-        "    let b: Optional<Color> = none()\n"
-        "    io.println(\"none=\" + str(b.is_none()))\n"
-        "}\n";
-    auto dir = fc4MakeTempDir("fc4_g6_n13");
-    Fc4TempDirGuard guard(dir);
-    auto r = fc4CompileAndRun("main.aura", src, {}, dir);
-    G6_EXPECT_RUN_OK(r);
-    G6_EXPECT_OUT(r, "Red");
-    G6_EXPECT_OUT(r, "none=true");
+    const auto& s = g6Shared();
+    G6_EXPECT_RUN_OK(s.r);
+    G6_EXPECT_OUT(s.r, "T13a=Red");
+    G6_EXPECT_OUT(s.r, "T13b=true");
 }
 
 // ============================================================
 // N-29：match 泛型类型模式（Optional<Optional<int>> 的 Optional<int> inner）
-//   some(some(3)) → inner:false；some(none()) → inner:true；none() → outer_none
 // ============================================================
 TEST(CodeGenFc4G6, MatchGenericOptionalPattern) {
-    const char* src =
-        "fun f(v: Optional<Optional<int>>) -> string {\n"
-        "    match v {\n"
-        "        Optional<int> inner => { return \"inner:\" + str(inner.is_none()) }\n"
-        "        None => { return \"outer_none\" }\n"
-        "    }\n"
-        "}\n"
-        "fun main(io: Io) {\n"
-        "    io.println(f(some(some(3))))\n"
-        "    let n: Optional<int> = none()\n"
-        "    io.println(f(some(n)))\n"
-        "    io.println(f(none()))\n"
-        "}\n";
-    auto dir = fc4MakeTempDir("fc4_g6_n29");
-    Fc4TempDirGuard guard(dir);
-    auto r = fc4CompileAndRun("main.aura", src, {}, dir);
-    G6_EXPECT_RUN_OK(r);
-    G6_EXPECT_OUT(r, "inner:false");
-    G6_EXPECT_OUT(r, "inner:true");
-    G6_EXPECT_OUT(r, "outer_none");
+    const auto& s = g6Shared();
+    G6_EXPECT_RUN_OK(s.r);
+    G6_EXPECT_OUT(s.r, "T29a=inner:false");
+    G6_EXPECT_OUT(s.r, "T29b=inner:true");
+    G6_EXPECT_OUT(s.r, "T29c=outer_none");
 }
 
 // ============================================================
@@ -292,22 +308,8 @@ TEST(CodeGenFc4G6, MatchGenericOptionalMissingNoneRejected) {
 // N-29：union 中的泛型类型模式（int | Optional<int>）按完整类型匹配
 // ============================================================
 TEST(CodeGenFc4G6, MatchGenericPatternInUnion) {
-    const char* src =
-        "fun f(v: int | Optional<int>) -> string {\n"
-        "    match v {\n"
-        "        int n => { return \"i\" + str(n) }\n"
-        "        Optional<int> o => { return \"o\" + str(o.is_none()) }\n"
-        "    }\n"
-        "}\n"
-        "fun main(io: Io) {\n"
-        "    io.println(f(7))\n"
-        "    let o: Optional<int> = none()\n"
-        "    io.println(f(o))\n"
-        "}\n";
-    auto dir = fc4MakeTempDir("fc4_g6_n29_union");
-    Fc4TempDirGuard guard(dir);
-    auto r = fc4CompileAndRun("main.aura", src, {}, dir);
-    G6_EXPECT_RUN_OK(r);
-    G6_EXPECT_OUT(r, "i7");
-    G6_EXPECT_OUT(r, "otrue");
+    const auto& s = g6Shared();
+    G6_EXPECT_RUN_OK(s.r);
+    G6_EXPECT_OUT(s.r, "T29u1=i7");
+    G6_EXPECT_OUT(s.r, "T29u2=otrue");
 }
