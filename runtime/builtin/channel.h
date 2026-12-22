@@ -183,6 +183,12 @@ struct Channel : GcObject {
         //   try_flush 执行期间禁 compact（对齐 array.tcc/string.cpp 同款做法：标记-清除
         //   照常，仅延迟搬移；compactPending_ 由 alloc 入口在 guard 析构后的安全窗口补执行）。
         //   只改 compact 时机，不改配对/唤醒顺序与语义。
+        // ⚠️ 业主硬规矩（2026-12-22）：使用暂停 compact 的 guard 前必须证明「有害程度
+        //   较轻」或「最坏/极坏情况不常见」（见 runtime/gc/gc.h 的 GcCompactSuspendGuard
+        //   文档注释）。本处 guard 已被量化证明存在有界风险：try_flush 会嵌套 resume 用户
+        //   协程，guard 持有跨度由用户代码决定（对抗场景最长 343ms、碎片 99%、并触发
+        //   pending 丢失缺口），详见 scripts/fc4_guard_proof.md。本处仅为临时安全网，
+        //   计划在 FC4-1d 改为根化 this 后移除。
         [[maybe_unused]] GcCompactSuspendGuard compactGuard;
         // ⚠️ feature-18 P4b-2（B5 / change.md §3.3.1b）：本函数**不跑在调度边界上** ——
         //   它被 `send_awaiter::await_ready`（同步路径，当前协程**从未挂起**）、
