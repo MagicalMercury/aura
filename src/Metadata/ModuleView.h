@@ -24,6 +24,10 @@ public:
         std::string_view name,
         CrossModuleContext::Space space = CrossModuleContext::Space::Any) const;
     std::optional<SymbolKey> resolveTypeName(std::string_view typeName) const;
+    // G3（FC4-4）：类型拼写 → 唯一身份（SymbolKey）。唯一入口 meta::resolveTypeIdentity
+    //   （CrossModuleContext::resolveTypeName + 内置类型/接口统一键）；alias.Name / alias::Name /
+    //   ns::Name / 裸名由 SymbolKey 归一。CodeGen 侧的身份解析一律经此（不另造 map/表）。
+    std::optional<SymbolKey> resolveTypeIdentity(std::string_view spelling) const;
     bool visible(const SymbolKey& key, bool comptime = false) const;
     bool visibleMethod(const std::string& ownerPath, const SymbolKey& recv,
                        const std::string& method) const;

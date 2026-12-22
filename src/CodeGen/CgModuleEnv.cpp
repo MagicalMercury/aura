@@ -268,6 +268,11 @@ std::optional<SymbolKey> CgModuleEnv::resolveIfaceKey(const std::string& ifaceSp
     return std::nullopt;
 }
 
+std::optional<SymbolKey> CgModuleEnv::resolveTypeIdentity(const std::string& spelling) const {
+    if (!view_) return std::nullopt;
+    return view_->resolveTypeIdentity(spelling);
+}
+
 bool CgModuleEnv::resolveAdapterKeys(const std::string& recSpelling,
                                      const std::string& ifaceSpelling,
                                      std::optional<SymbolKey>& recKey,

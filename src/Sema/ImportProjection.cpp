@@ -16,6 +16,7 @@
 
 #include "../Metadata/CrossModuleContext.h"
 #include "../Metadata/ModuleSummary.h"
+#include "../Metadata/TypeIdentity.h"
 #include "../Metadata/TypeProjector.h"
 
 #include <cstddef>
@@ -87,7 +88,11 @@ std::optional<meta::SymbolKey> SemAnalyzer::resolveTypeKey(std::string_view spel
         }
     }
     if (xmod_) {
-        if (auto k = xmod_->resolveTypeName(modulePath_, base)) return k;
+        // G3（FC4-4）：用户类型解析统一走 CrossModuleContext 入口（含内置接口/内置类型统一键）；
+        //   分析期本模块 summary 尚未发布，本地类型已在上方本地表命中。
+        if (auto k = meta::resolveTypeIdentity(*xmod_, modulePath_, base)) return k;
+    } else if (auto b = meta::builtinTypeIdentity(base)) {
+        return b;
     }
     return std::nullopt;
 }

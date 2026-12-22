@@ -11,6 +11,31 @@
 
 namespace Aura {
 
+namespace {
+
+// G3（FC4-4，N-35）：解析后的返回 SemType 是「具体 UnionSemType」——
+//   · AST 不是直接 UnionType（直接 `A | B` / `T | None` 由 mapReturnTypeCpp/mapType 既有
+//     路径产出正确形态，且保有未绑定泛型 T 的映射）；
+//   · 所有变体都不是未绑定的 GenericSemType（mapSemType 不会产出 `auto` 模板实参）。
+// 用于：funSignature 声明/定义两侧统一以 mapSemType(解析后的 SemType) 渲染返回类型
+//   （别名 `U = A | B` / 跨模块 `lib.U`），并让 genFunDecl 把定义落 .cpp（不进头文件）。
+bool isConcreteResolvedUnion(const TypeExpr* retType) {
+    if (!retType || !retType->inferredType) return false;
+    if (dynamic_cast<const UnionType*>(retType)) return false;
+    auto* u = dynamic_cast<const UnionSemType*>(retType->inferredType);
+    if (!u) return false;
+    for (auto& v : u->variants) {
+        if (!v) continue;
+        if (auto* g = dynamic_cast<const GenericSemType*>(v.get());
+            g && g->resolvedName.empty() && !BuiltinRegistry::get().findType(g->name)) {
+            return false;   // 未绑定泛型（如泛型别名 Maybe<T> 的 T）→ 不接管，保持既有路径
+        }
+    }
+    return true;
+}
+
+} // namespace
+
 // ============================================================
 // 函数声明 + 实现（plan §4.6, §4.8）
 // ============================================================
@@ -201,6 +226,11 @@ void CgDeclEmitter::genFunDecl(std::ostream& h, std::ostream& cpp,
             needsHeader = !retGen.empty();
         } else if (auto* nt = dynamic_cast<const NamedType*>(decl.returnType.get())) {
             needsHeader = C.types.typeAliasTemplateParams_.contains(nt->name);
+            // G3（FC4-4，N-35）：返回具体 union（含联合类型别名 U = A | B / 跨模块 lib.U）
+            //   已有确定的 C++ 返回类型（mapSemType）⇒ 定义落 .cpp，头文件只做声明；
+            //   不得因别名表误判而把定义也写进头文件（否则 multiple definition）。
+            if (needsHeader && isConcreteResolvedUnion(decl.returnType.get()))
+                needsHeader = false;
         }
     }
     std::ostream& out = needsHeader
@@ -408,8 +438,15 @@ std::string CgDeclEmitter::funSignature(const FunDecl& decl,
     // bug-173：返回类型走 A1 返回位特化的唯一入口（`-> Any` 且可推断 ⇒ inner 的 C++ 类型）
     std::string retType = C.typeSys->mapReturnTypeCpp(decl.returnType.get());
 
+    // G3（FC4-4，N-35）：返回具体 union（类型别名 `U = A | B` / 跨模块 `lib.U`）——
+    //   声明/定义两侧统一用 mapSemType(解析后的 SemType) 渲染（record 变体经 recordClassName
+    //   补模块命名空间），不得退化为 auto（此前 U 被误登记为模板别名 ⇒ auto + 体入头）。
+    const bool unionReturn = isConcreteResolvedUnion(decl.returnType.get());
+    if (unionReturn)
+        retType = C.typeSys->mapSemType(*decl.returnType->inferredType);
+
     // plan12: 泛型闭包返回 → auto
-    bool isGenClosureRet = tparams.empty() && decl.returnType;
+    bool isGenClosureRet = tparams.empty() && decl.returnType && !unionReturn;
     if (isGenClosureRet) {
         std::set<std::string> check;
         C.typeSys->collectTParams(*decl.returnType, check);

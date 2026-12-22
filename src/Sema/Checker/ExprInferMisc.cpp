@@ -1,5 +1,6 @@
 #include "Sema/SemAnalyzer.h"
 #include "../BuiltinRegistry.h"
+#include "Metadata/TypeIdentity.h"
 
 namespace Aura {
 
@@ -625,16 +626,14 @@ std::unique_ptr<SemType> SemAnalyzer::inferFunExpr(const FunExpr& e,
 // match 穷尽性检查
 // ============================================================
 
-// `Color.Red`（ConstantPattern{MemberAccessExpr}）→ 变体名；不匹配当前 enum ⇒ ""
+// `lib.Color.Red` / `Color.Red` / `Red`（ConstantPattern{MemberAccessExpr}）→ 变体名；
+//   G3（FC4-4，N-34）：统一走 meta::enumVariantNameOfAccess（与 CodeGen StmtMatch 常量分支
+//   同一 helper）——enum 身份按 SymbolKey（经 resolveTypeKey → 本地表 / CrossModuleContext）
+//   比对，alias.Name / ns::Name / 裸名由 SymbolKey 归一，不再只认 `Color.Red` 的 Identifier 形态。
 std::string SemAnalyzer::enumVariantNameOfAccess(const ASTNode* e, const EnumSemType& en) const {
-    if (!e) return "";
-    auto* ma = dynamic_cast<const MemberAccessExpr*>(e);
-    if (!ma) return "";
-    auto* id = dynamic_cast<const Identifier*>(ma->object.get());
-    if (!id) return "";
-    if (id->name != en.name && id->name != en.canonicalName) return "";
-    for (auto& v : en.variants) if (v.name == ma->member) return v.name;
-    return "";
+    return meta::enumVariantNameOfAccess(en, e, [this](const std::string& sp) {
+        return resolveTypeKey(sp);
+    });
 }
 
 // 名是否是当前 enum 的变体（判据唯一真源 = enumHasVariant，SemType.h）
@@ -664,12 +663,26 @@ bool SemAnalyzer::isMatchExhaustive(const SemType& matchedType,
         for (auto& variant : u->variants) {
             if (!variant) continue;
             bool covered = false;
+            // G3（FC4-4，N-33）：变体身份 = SymbolKey（Sema 侧 resolveTypeKey 与 CodeGen
+            //   CgModuleEnv::resolveTypeIdentity 同源落 CrossModuleContext）；跨模块 lib.U
+            //   的 A/B 与模式拼写（裸名 / alias.Name / alias::Name）按身份比对。
+            const auto variantKey = meta::typeIdentityOfSemType(
+                *variant, [this](const std::string& sp) { return resolveTypeKey(sp); });
             for (auto& c : cases) {
                 if (auto* tp = dynamic_cast<const TypePattern*>(c.pattern.get())) {
-                    auto resolved = resolveNamedType(tp->typeName);
-                    if (resolved && resolved->equals(*variant)) {
+                    const auto patKey = resolveTypeKey(tp->typeName);
+                    if (variantKey && patKey && *variantKey == *patKey) {
                         covered = true;
                         break;
+                    }
+                    // 任一侧无法解析为符号身份（匿名 record / 未绑定泛型等）⇒ 保留既有
+                    //   SemType 等价兜底（不参与跨模块身份判定）。
+                    if (!variantKey || !patKey) {
+                        auto resolved = resolveNamedType(tp->typeName);
+                        if (resolved && resolved->equals(*variant)) {
+                            covered = true;
+                            break;
+                        }
                     }
                 }
                 if (auto* cp = dynamic_cast<const ConstantPattern*>(c.pattern.get())) {

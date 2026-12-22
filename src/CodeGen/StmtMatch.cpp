@@ -5,6 +5,7 @@
 #include "CgExprEmitter.h"
 #include "../Sema/BuiltinRegistry.h"
 #include "../Sema/SemType.h"
+#include "../Metadata/TypeIdentity.h"
 #include <sstream>
 
 namespace Aura {
@@ -28,19 +29,19 @@ void CgStmtEmitter::genMatchStmt(std::ostream& cpp, const MatchStmt& stmt,
     bool elemIsHeap = false;                 // Optional 元素是否为堆类型（步骤 5 用）
     std::vector<std::string> gcTmpVars;      // 本分支临时注册的 GC 根变量名（步骤 4/5 注册、步骤 6 清理）
     std::vector<std::string> variantCppTypes;  // 各变体 C++ 类型（索引对应；ValueVariant 与 Variant 路径共用）
+    // G3（FC4-4，N-33）：各变体唯一身份（与 variantCppTypes 平行；SymbolKey 由统一入口解析）
+    std::vector<std::optional<meta::SymbolKey>> variantIdentities;
     // enum scrutinee（§4.4-⑧⑪）：**A-1 撤销后形态 1/2 表示统一**（壳 struct + `_Tag` + `_tag`）
     //   ⇒ 变体模式一律生成 **tag 比较**：`_match_val._tag == <Enum>::_Tag::<Variant>`；
     //   类型模式（`Color c`）生成恒真兜底 + 绑定（与下方普通类型分支同款）。
     //   注意 enum 是**值类型**（isHeap=false）⇒ 不走 isVariantPtr / isOptional 两分支，
     //   `_match_val` 由 `auto&& _match_val = <expr>;` 绑定（值/引用，不是指针）。
     bool isEnum = false;
-    std::string enumRawName;                 // 枚举【原始名】（Aura 侧）——**只用于模式判据**（R-4）
     std::string enumCppName;                 // safeName(枚举【原始名】)，**只用于 C++ 产出侧**（R-4）
     const EnumSemType* enumSemType = nullptr;  // bug-107：变体表（裸名定向解析的唯一真源输入）
     if (auto* en = dynamic_cast<const EnumSemType*>(mt)) {
         isEnum = true;
         enumSemType = en;                    // bug-107：留指针供下方 resolveBareEnumPattern
-        enumRawName = en->name;              // R-4：判据用**原始名**（Aura 侧）
         // 🔴 批 6（B2）：导入 enum 的 C++ 壳名必须带**模块别名前缀**（`a::Color`）——
         //   与 `mapSemType` 的 enum 分支同源判据（`declModule` 非空 = 跨模块导入副本；
         //   F-1 让模块限定名只落 `declModule`、不进 `canonicalName`）。漏掉 ⇒ 产物写裸
@@ -62,6 +63,11 @@ void CgStmtEmitter::genMatchStmt(std::ostream& cpp, const MatchStmt& stmt,
         for (auto& v : u->variants) {
             if (v && C.exprs->isUnionHeapVariant(v.get(), &c.tParams)) isVariantPtr = true;
             variantCppTypes.push_back(v ? C.typeSys->mapSemType(*v) : "void");
+            variantIdentities.push_back(v
+                ? meta::typeIdentityOfSemType(*v, [&](const std::string& sp) {
+                      return C.env->resolveTypeIdentity(sp);
+                  })
+                : std::nullopt);
         }
     } else if (auto* os = dynamic_cast<const OptionalSemType*>(mt)) {
         isOptional = true;
@@ -182,13 +188,15 @@ void CgStmtEmitter::genMatchStmt(std::ostream& cpp, const MatchStmt& stmt,
         //    ②与形态 1/2 的 `_Tag` 表示逐字一致；③与类型模式分支同源，避免两套 enum 判定写法。
         //    注：`litExpr` 仍会算出（`genExpr` 有副作用面），但 enum 分支不使用它。
         if (isEnum) {
+            // G3（FC4-4，N-34）：枚举变体访问归一（`lib.Color.Red` / `Color.Red` / `Red`）统一走
+            //   meta::enumVariantNameOfAccess（与 Sema enumVariantNameOfAccess/穷尽性同一 helper）：
+            //   访问链前缀的 enum 身份按 SymbolKey 与当前 matched enum 比对（CgModuleEnv::
+            //   resolveTypeIdentity 同源落 CrossModuleContext），变体名从变体表取。
+            //   C++ 侧仍生成 tag 比较（`_match_val._tag == lib::Color::_Tag::Red`），不依赖 litExpr。
             std::string vn;
-            if (auto* ma = dynamic_cast<const MemberAccessExpr*>(lit)) {
-                if (auto* id = dynamic_cast<const Identifier*>(ma->object.get())) {
-                    // 🔴 R-4：`object` 的名字来自 Parser ⇒ **原始名 vs 原始名**（`enumRawName`）；
-                    //   C++ 名（`enumCppName`）只出现在下面的产出串里。
-                    if (id->name == enumRawName) vn = ma->member;    // `Color.Red`
-                }
+            if (enumSemType) {
+                vn = meta::enumVariantNameOfAccess(*enumSemType, lit,
+                    [&](const std::string& sp) { return C.env->resolveTypeIdentity(sp); });
             }
             if (vn.empty()) return "_match_val == " + litExpr;        // 兜底（Sema 已拦「不可定向」形态）
             return "_match_val._tag == " + enumCppName + "::_Tag::" + meta::AuraNames::safeName(vn);
@@ -196,6 +204,33 @@ void CgStmtEmitter::genMatchStmt(std::ostream& cpp, const MatchStmt& stmt,
         if (dynamic_cast<const StringLiteral*>(lit))
             return "aura_rt::string_eq(_match_val, " + litExpr + ")";
         return "_match_val == " + litExpr;
+    };
+
+    // G3（FC4-4，N-33）：TypePattern 类型拼写 → union 变体下标。
+    //   主判据 = SymbolKey：模式拼写（alias.Name / alias::Name / ns::Name / 裸名）经统一入口
+    //   CgModuleEnv::resolveTypeIdentity 解析，与各变体 SemType 的身份（meta::typeIdentityOfSemType）
+    //   按 SymbolKey 判等；跨模块 lib.U 的 A/B 模式由此命中。
+    //   仅当任一侧无法解析为符号身份（匿名 record / 未绑定泛型等非符号类型）时才用既有
+    //   C++ 拼写回退（mapNamedType 仅作 C++ 拼写输出，不参与跨模块身份判定）。
+    auto findVariantIndexForTypePattern = [&](const std::string& typeName,
+                                             const std::string& cppType) -> int {
+        const auto pKey = C.env->resolveTypeIdentity(typeName);
+        if (pKey) {
+            bool anyUnresolved = false;
+            for (size_t k = 0; k < variantIdentities.size(); ++k) {
+                const auto& vk = variantIdentities[k];
+                if (!vk) { anyUnresolved = true; continue; }
+                if (*vk == *pKey) return static_cast<int>(k);
+            }
+            if (!anyUnresolved) return -1;
+        }
+        for (size_t k = 0; k < variantCppTypes.size(); ++k) {
+            if (variantCppTypes[k] == cppType ||
+                (!cppType.empty() && variantCppTypes[k].rfind(cppType + "<", 0) == 0)) {
+                return static_cast<int>(k);
+            }
+        }
+        return -1;
     };
 
     for (size_t i = 0; i < stmt.cases.size(); ++i) {
@@ -210,15 +245,10 @@ void CgStmtEmitter::genMatchStmt(std::ostream& cpp, const MatchStmt& stmt,
             std::string cond;
             std::string binding;
             if (isVariantPtr) {
-                // 定位变体索引（TypePattern 类型 == 某变体 C++ 类型）
-                // 前缀匹配：类型模式写裸名（如 Iterator），mapNamedType 返回
-                // aura_rt::Iterator，需匹配实例化变体 aura_rt::Iterator<T>
-                int idx = -1;
-                for (size_t k = 0; k < variantCppTypes.size(); ++k)
-                    if (variantCppTypes[k] == cppType ||
-                        (!cppType.empty() && variantCppTypes[k].rfind(cppType + "<", 0) == 0)) {
-                        idx = static_cast<int>(k); break;
-                    }
+                // G3（FC4-4，N-33）：定位变体索引——主判据 SymbolKey（跨模块 lib.U 的 A/B 模式
+                //   经 resolveTypeIdentity 命中）；无法解析身份的形态（如 Iterator<T> 前缀形态 /
+                //   未绑定泛型）才回退 C++ 拼写。
+                const int idx = findVariantIndexForTypePattern(tp->typeName, cppType);
                 if (idx >= 0) {
                     // 命中后 cppType 用变体真实 C++ 类型名：
                     // 视图判定（isIfaceViewTypeName）与 ViewRoot 模板参数依赖完整类型名
@@ -298,14 +328,9 @@ void CgStmtEmitter::genMatchStmt(std::ostream& cpp, const MatchStmt& stmt,
                     }
                 }
             } else if (mt && dynamic_cast<const UnionSemType*>(mt)) {
-                // 全值联合（ValueVariant，feature-05）：按 cppType 定位变体下标，
-                // is<idx>() / get<idx>()（与上方 isVariantPtr 分支同构，含裸名前缀匹配）
-                int idx = -1;
-                for (size_t k = 0; k < variantCppTypes.size(); ++k)
-                    if (variantCppTypes[k] == cppType ||
-                        (!cppType.empty() && variantCppTypes[k].rfind(cppType + "<", 0) == 0)) {
-                        idx = static_cast<int>(k); break;
-                    }
+                // 全值联合（ValueVariant，feature-05）：与 isVariantPtr 同源的身份定位
+                //   （SymbolKey 主判据 + 无法解析身份时的 C++ 拼写回退）
+                const int idx = findVariantIndexForTypePattern(tp->typeName, cppType);
                 if (idx >= 0) {
                     cond = "_match_val.is<" + std::to_string(idx) + ">()";
                     if (!tp->varName.empty())

@@ -73,6 +73,12 @@ public:
                                                                   const std::string& method) const;
     std::vector<std::pair<size_t, std::string>> funcIfaceParams(const std::string& callee) const;
 
+    // G3（FC4-4）：类型拼写 → 唯一身份（SymbolKey）。唯一入口 meta::resolveTypeIdentity
+    //   （ModuleView::resolveTypeIdentity → CrossModuleContext::resolveTypeName + 内置统一键）；
+    //   alias.Name / alias::Name / nsName::Name / 裸名均由 SymbolKey 归一。StmtMatch 的 union
+    //   变体/枚举变体身份与其它 CodeGen 消费点一律经此（mapNamedType 只留作 C++ 拼写输出）。
+    std::optional<meta::SymbolKey> resolveTypeIdentity(const std::string& spelling) const;
+
     // A2/A5：适配器身份查询（record/iface 源码拼写 → SymbolKey → adapterOwner）。
     //   `resolved` = rec/iface 均解析到身份键；`hasOwner` = 恰有一个 impl 声明模块；
     //   `ownedHere` = 该模块是本模块；`cppName` = `ModuleView::adapterCppName` 全名

@@ -117,6 +117,7 @@
 - N-34：`lib.Color.Red` 模式被 `StmtFlow.cpp:395-413 / enumVariantNameOfAccess` 与 `StmtMatch.cpp:180-194`（只认 `id->name == enumRawName` 的 `Color.Red`）当普通 MemberAccess 链 ⇒ 穷尽性误报/生成 `lib->Color->Red`；裸 `Red` 正常。
 - N-35：`pub fun mkA() -> A | B` 返回类型拼写退化为 `auto`（头 `auto mkA();`）且定义落头文件无 `inline` ⇒ multiple definition。对照：返回 `A`/`Optional<int>`/`int|string` 正常。
 - legacy 92（跨模块 `str(对象 impl Stringer)`）：`str` 内置检查识别 impl 的接口身份时未走跨模块身份（报 `'str' expects ... implementing 'Stringer'`）——**归本批**（与 N-06 跨模块形态同根），不进 FC4-7。
+  - **2026-12-22 FC4-4 复核更正**：探针 `scripts/fc4_repro/92_legacy_xmod_stringer/a.aura:4` 原文为 `pub fun (self P) to_string()`，**漏写 `impl Stringer`**；按 READMEs/07 §7.4 用户 record 必须显式 impl，`str(p)` 报错是预期行为（同源码单文件也报同错）。补 `impl Stringer` 后跨模块 `str(p)` 在 HEAD 即可编译运行输出 `P(9)`（非别名/别名 import 各形态均通过），既有 `CodeGenCrossModule.ImportedStringerImplVisible` 已覆盖。**结论：legacy 92 是探针缺陷/误报，不是产品缺陷**；FC4-4 不做产品改动，只补显式 impl 正/负回归测试。
 
 **推荐修法（单源、对齐既有跨模块元数据设计）**：
 1. **唯一身份表示用 `CrossModuleContext`/`SymbolKey`**（`src/Metadata/SymbolKey.h`：`SymbolKey{modulePath, name}`；`alias.name`/`alias::name`/`ns::name` 只是「拼写」，只能由 `SymbolSpeller`/`CrossModuleContext::cppName` 产出，判等查表一律用 `SymbolKey`）。**不得在 StmtMatch 加字符串比对补丁，也不得新造平行 map**。
@@ -372,3 +373,15 @@
 - **Part B（值类型内含 GC 指针）**：`runtime/task.h` 增 `isCoroutineParamGcValue<U>`（非指针/视图/Any 且 `GcPtrLayout<U>::count>0`），形参根对 `offsets()[0..count)` 逐槽登记；`channel.h` 的 `send_awaiter::value`/`recv_awaiter::result` 同判据多偏移局部根；`ChannelBuf<T>::desc`、`ArrayChunk<T>::desc`、`Optional<T>::desc` 的 count>0 分支从 `offsets()[0]` 扩成 count 条偏移（`makeValueGcInlineFields`/`makeValueGcOffsets`）；`types.h` 增 `GcPtrLayout<Error>`（6 偏移）。核对：`TupleN<...>*`/record 是 GcObject 堆指针，走既有 GC 指针分支；Aura 元组字面量不支持，但多返回值 `(int,string)` 可作 `channel<(int,string)>` 元素（已加 e2e `tuple_n=2`）。
 - **验证**：全量 `aura_tests` **2416 tests / 2407 passed / 0 failed / 9 xfailed / 0 xpassed，EXIT=0**；探针 07/11(m2,o1)/19(i1,i2)/31(g1,g2,ok) 全部按语义（拒/过）；used 6/6；`example/test.aura` 源 md5 不变；example 23 产物与 `scripts/_tmp/fc4_b1b_ab/` 23/23 全同；三套构建最新。
 - 遗留：N-24 待 §4⑤ 裁定；`Error` 值容器的动态 compact 用例未做（静态偏移断言已加）；N-11 的 GenericSemType{Optional} 与裸 none() 识别是判据对齐，未改语义；list/Any/函数值等复合类型比较仍保持既有放行（不在本矩阵范围）。
+
+---
+
+## 11. 补记（2026-12-22）：FC4-4（G3 跨模块类型身份收尾：N-33/N-34/N-35 + legacy 92）
+
+- 提交见本批 commit；结果记录 `scripts/fc4_4_result.md`。转正 N-33/N-34 两个 xfail（xfailed 9→7），新增 `CodeGenFc4G3`（8 个 TEST：跨模块 union match 绑定/无 `_` 穷尽、限定枚举变体穷尽/bare 对照、N-35 头声明文本、legacy 92 正/负例、本地 union 别名返回）。
+- **N-33**：新增 `src/Metadata/TypeIdentity.h`（唯一身份 = `SymbolKey`；`resolveTypeIdentity` 先内置接口、再 `CrossModuleContext::resolveTypeName(fromPath, 拼写)`、再内置类型；不保存表、不造平行 map）；`SemAnalyzer::resolveTypeKey` 本地表命中后复用该入口，`ModuleView::resolveTypeIdentity`/`CgModuleEnv::resolveTypeIdentity` 为 CodeGen 入口；`StmtMatch` 各变体身份与 `TypePattern` 拼写按 `SymbolKey` 比对（不可解析时保留既有 C++ 拼写回退），`isVariantPtr` 与全值 `ValueVariant` 共用；Sema `isMatchExhaustive` union 分支按 `SymbolKey` 比对（不可解析时回退 SemType equals）。未补 `ModuleSummary`（现有 `TypeFact::type` 已含 `UnionSemType`/`EnumSemType`）。
+- **N-34**：`meta::enumVariantNameOfAccess` 展平 `MemberAccess` 链，用 enum `SymbolKey` + 变体名归一 `lib.Color.Red`/`Color.Red`/`Red`；Sema `enumVariantNameOfAccess`/穷尽性与 CodeGen `StmtMatch` 常量分支共用；CodeGen 仍产出 tag 比较。
+- **N-35（根因两处）**：① `CgPipeline.cpp` 把 `env.initFromSummary` 提前到 `typeAliasTemplateParams_` 预填充之前——原先预填充时 `view_` 未绑定，`type U = A | B` 的 A/B 被误判为模板参数登记进 `typeAliasTemplateParams_["U"]`，导致返回 U 的函数降 `auto` 且定义入头；② `DeclFun.cpp` 增 `isConcreteResolvedUnion`，声明/定义两侧统一 `mapSemType(*inferredType)` 并禁止降 auto，`needsHeader` 强制定义落 `.cpp`。生成头声明为 `aura_rt::Variant<A*, B*>* mkA();`（命名空间 `aura_mod_u` 内；无 `inline`，定义在 `.cpp`）；未改 `TypeMap`。
+- **legacy 92**：按 §2.3 复核更正的结论处理（探针 `a.aura` 缺 `impl Stringer`，非产品缺陷）；不改产品/探针，补显式 impl 跨模块 `str(p)` 正例（输出 `P(9)`）与无 impl 仍报错负例。
+- **验证（Lead 独立复验）**：全量 `aura_tests` **2424 tests / 2417 passed / 0 failed / 7 xfailed / 0 xpassed，EXIT=0**；探针 33 `r=A7`、33 same_file `A1`、34 `main`/`main_exhaustive`/`ok_bare` 均 `n=green`、35 `ok`（头声明如上）、92 原样按预期报错（补 impl 字面量/显式构造等形态输出 `P(9)`）；`used` 6/6；`example/test.aura` 源 md5 `5f1760a5a360f4139d176434775abddd` 不变；example 23 产物与 `scripts/_tmp/fc4_b1b_ab/` 23/23 全同；三套构建最新。
+- 遗留/偏差：N-35 头声明 `A*`/`B*` 未带 `aura_mod_u::` 前缀（在本模块命名空间内合法；强前缀会动 `mapSemType/recordClassName` 本地 record 产物面，未做）；N-33 跨模块裸名 `A a` 的 Sema 绑定变量类型仍为 ErrorSemType（Sema 放行、CodeGen 按命中变体生成；未扩大范围修）；身份不可解析时保留既有回退；`lib.A a` 前缀类型模式 Parser 不支持（非本批范围）；未做 FC4-5 泛型派发。

@@ -138,7 +138,7 @@ TEST(CodeGenFc4Xfail, Xfail_N23_UnionLetLiteral) {
 // N-33（G3）：跨模块 union match 的 TypePattern 用本地名表匹配不上 lib.U 变体
 //   （'a'/'b' was not declared）→ 修后多文件编译运行输出 r=A7（mkA 的 A{v=7} 命中 A a）。
 // ============================================================
-TEST_XFAIL(CodeGenFc4Xfail, Xfail_N33_XmodUnionMatch) {
+TEST(CodeGenFc4Xfail, Xfail_N33_XmodUnionMatch) {
     const char* mainSrc =
         "// @expect: ok\n"
         "import \"lib/u.aura\" as lib\n"
@@ -168,7 +168,7 @@ TEST_XFAIL(CodeGenFc4Xfail, Xfail_N33_XmodUnionMatch) {
 // N-34（G3）：跨模块限定 enum 变体模式 lib.Color.Red 被当普通成员链（expected primary-expression
 //   before '->'）；修后多文件编译运行输出 n=green（lib.pick() 返回 Color.Green）。
 // ============================================================
-TEST_XFAIL(CodeGenFc4Xfail, Xfail_N34_XmodEnumQualified) {
+TEST(CodeGenFc4Xfail, Xfail_N34_XmodEnumQualified) {
     const char* mainSrc =
         "// @expect: ok\n"
         "import \"lib/e.aura\" as lib\n"

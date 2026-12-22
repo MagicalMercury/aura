@@ -1,5 +1,6 @@
 #include "ModuleView.h"
 #include "AuraNames.h"
+#include "TypeIdentity.h"
 #include "../Sema/BuiltinRegistry.h"
 
 #include <cctype>
@@ -54,6 +55,10 @@ ModuleView::resolve(std::string_view name, CrossModuleContext::Space space) cons
 
 std::optional<SymbolKey> ModuleView::resolveTypeName(std::string_view typeName) const {
     return ctx_->resolveTypeName(selfPath_, typeName);
+}
+
+std::optional<SymbolKey> ModuleView::resolveTypeIdentity(std::string_view spelling) const {
+    return ::Aura::meta::resolveTypeIdentity(*ctx_, selfPath_, spelling);
 }
 
 bool ModuleView::visible(const SymbolKey& key, bool comptime) const {

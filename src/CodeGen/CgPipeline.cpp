@@ -310,6 +310,19 @@ CompileUnit CodeGenerator::Impl::generate(const Program& program, const Generate
                 C.typeSys->registerTypeName(t->name, false);
         }
     }
+    // ============================================================
+    // feature-24 批 4：旧表 1–19 的**唯一派生点**（change.md §5.1.1）
+    // ------------------------------------------------------------
+    // 位置：第一遍类型名/接口名/枚举已注册、C.types.allIfaces_ 已装填（row 14/19 判据用）、
+    //   第三遍 A/B 与 C.types.pendingMethods_ 收集之前。清空并重建全部旧表；生成期状态不动。
+    // G3（FC4-4，N-35）：提前到 typeAliasTemplateParams_ 预填充**之前**——预填充里的
+    //   collectTParams 依赖 `C.env->isKnownTypeName`（view_ 已绑定）识别「引用了已知类型」；
+    //   若 view_ 未就绪，联合别名 `type U = A | B` 的成员 A/B 会被误当模板泛型参数 ⇒
+    //   `typeAliasTemplateParams_["U"]` 误登记 ⇒ 返回 U 的函数退化成 `auto` + 体入头
+    //   （multiple definition）。同一个派生点，仅提前绑定视角。
+    // ============================================================
+    env.initFromSummary(moduleView, C);
+
     // Phase 3-⑤b：C.types.pendingMethods_ 收集前预填充 C.types.typeAliasTemplateParams_（与
     // genTypeDecl 相同的模板参数扫描）——否则 struct 内嵌方法声明的 isFuncAliasRet
     // 判定（返回泛型函数类型别名 → auto，M1）在收集时因 C.types.typeAliasTemplateParams_
@@ -333,14 +346,8 @@ CompileUnit CodeGenerator::Impl::generate(const Program& program, const Generate
         if (!tp.empty())
             C.types.typeAliasTemplateParams_[t->name] = tp;
     }
-    // ============================================================
-    // feature-24 批 4：旧表 1–19 的**唯一派生点**（change.md §5.1.1）
-    // ------------------------------------------------------------
-    // 位置：第一遍类型名/接口名/枚举已注册、C.types.allIfaces_ 已装填（row 14/19 判据用）、
-    //   C.types.typeAliasTemplateParams_ 已预填充之后；C.types.pendingMethods_ 收集（读 coroutineFunctions_）
-    //   与第三遍 A/B 之前。清空并重建全部旧表；生成期状态不动。
-    // ============================================================
-    env.initFromSummary(moduleView, C);
+    // （feature-24 批 4 唯一派生点 env.initFromSummary 已在上方 typeAliasTemplateParams_
+    //   预填充之前调用，见 G3/FC4-4 注释；此处不再重复调用。）
 
     // feature-24 批 5：旧 ioSync/decideCoro 固定点整块删除 —— 协程判定由 Sema 侧
     //   CoroAnalysis（按每函数 `sig.ioSync` 事实）写进 summary；CodeGen 只读
