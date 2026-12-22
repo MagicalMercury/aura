@@ -281,6 +281,16 @@ public:
     [[nodiscard]] std::string genMethodCall(const MethodCallExpr& e, bool isCoroutine,
                                             FunctionGenContext& c);
 
+    // FC4-5（G1/N-06）：where-bound 泛型方法调用的统一派发入口（消费 see also
+    // CgDeclEmitter::ifaceMethodHasAdapterImpl / adapterRefTraitName 与
+    // C.env->ifaceIdentityKey）。返回空串 = 不命中（走既有成员调用/降级路径）。
+    //   · 内置 Comparable 的 cmp(x)：与 FC4-3 ExprBinary 泛型 T 比较同源（算术/string →
+    //     compare_any；record 指针 → ComparableAdapterRef<T>::cmpImpl；未发射 trait → compare_any）；
+    //   · 其它接口方法（用户泛型接口 Cmp<int> / 跨模块 w.Named / Stringer 等）：
+    //     `<Trait><T>::methodImpl(obj, args...)`。
+    [[nodiscard]] std::string genWhereBoundCall(const MethodCallExpr& e, bool isCoroutine,
+                                                FunctionGenContext& c);
+
     // P4：联合接收者动态分派——生成运行时类型判定（单变体检查直调 / 多变体 switch），
     // 激活变体不支持该调用时抛 TypeError（make_type_error）
     [[nodiscard]] std::string genUnionDispatch(const MethodCallExpr& e,

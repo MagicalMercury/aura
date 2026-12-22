@@ -162,12 +162,25 @@ bool SemAnalyzer::implHas(const std::string& typeName, const std::string& iface,
         if (!ifaceKey) return builtinImpl(typeName, iface);  // 接口名解析失败 → 旧 fallback
         auto it = recordImplIfaces_.find(*recKey);
         if (it != recordImplIfaces_.end()) {
+            // FC4-5（N-05）：按 distinct impl 声明/目标去重，不再按方法条数计数。
+            //   记录侧 `recordImplIfaces_` 每个 impl 方法一条（`fun (self C impl Two) a()`
+            //   与 `b()` 各一条），多方法接口 `where { T impl Two }` 会误判 matchCount>1。
+            //   同一次 impl 目标 = 同接收者 + 同接口拼写 + 同实参个数；导入投影 implDecl
+            //   为空（全部方法共享一条）⇒ 同一接口只计一个目标。
             const ImplRef* match = nullptr;
-            int matchCount = 0;
+            std::set<std::string> implTargets;
             for (const ImplRef& r : it->second) {
                 if (!(r.iface == *ifaceKey)) continue;
-                match = &r; ++matchCount;
+                std::string targetKey;
+                if (r.implDecl) {
+                    targetKey = r.implDecl->receiverType + "\x1f" + r.implDecl->implInterface
+                        + "\x1f" + std::to_string(r.implDecl->implTypeArgs.size());
+                } else {
+                    targetKey = "<imported>";
+                }
+                if (implTargets.insert(targetKey).second) match = &r;
             }
+            const int matchCount = static_cast<int>(implTargets.size());
             if (matchCount == 0) return builtinImpl(typeName, iface);       // 内置 fallback（D9）
             if (!implArgs || implArgs->empty() || matchCount > 1) {
                 // 调用方没给实参（或给不出）：同名接口**唯一**实现才命中，多份不猜（P1-2 定案）

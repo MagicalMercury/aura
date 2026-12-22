@@ -950,6 +950,17 @@ void CgDeclEmitter::genIfaceAdapterFromSemType(
 
     std::string baseType = C.typeSys->mapSemType(iface);        // `aura_mod_x::Shape`（泛型带实参）
     if (baseType.empty()) baseType = iface.name;
+    // FC4-5（N-06 跨模块泛型接口）：summary 合成的 InterfaceSemType 不带 typeArgs ⇒
+    //   mapSemType 只给 `w::Named`；按 implTypeArgsOf 实例化视图类型 `w::Named<int32_t>`
+    //   （与 AST 版 genIfaceAdapter 的 baseType += '<' + ifaceArgs + '>' 同形）。
+    if (!ifaceArgs.empty() && baseType.find('<') == std::string::npos) {
+        baseType += '<';
+        for (size_t i = 0; i < ifaceArgs.size(); ++i) {
+            if (i > 0) baseType += ", ";
+            baseType += ifaceArgs[i];
+        }
+        baseType += '>';
+    }
 
     // ② 签名映射：mapSemType 之后再按 tmap 做**裸词**替换（导出表里的签名是声明时形态，
     //    泛型接口的方法参数可能仍含裸 `T`）。
@@ -958,7 +969,14 @@ void CgDeclEmitter::genIfaceAdapterFromSemType(
     //    这里需要的是「整词替换」，用 `\b` 词边界正则即可，且只在适配器生成时跑几次。
     auto mapSigType = [&](const SemType* t) -> std::string {
         if (!t) return "void";
+        // FC4-5（N-06 跨模块泛型接口）：接口形参 T 的 SemType 是未物化 GenericSemType，
+        //   mapSemType 直接落 "auto"（正则替换无从命中）⇒ 先临时挂入既有物化映射
+        //   C.syms.defaultArgMaterializedTypes_（mapSemType 递归容器同样消费），映射后还原。
+        std::map<std::string, std::string> savedMat = C.syms.defaultArgMaterializedTypes_;
+        for (const auto& [g, cpp] : tmap)
+            if (!g.empty()) C.syms.defaultArgMaterializedTypes_[g] = cpp;
         std::string r = C.typeSys->mapSemType(*t);
+        C.syms.defaultArgMaterializedTypes_ = std::move(savedMat);
         if (r.empty()) return "auto";
         for (const auto& [g, cpp] : tmap) {
             if (g.empty()) continue;

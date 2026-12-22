@@ -76,7 +76,7 @@ TEST(CodeGenFc4Xfail, Xfail_N31_GenericEqIdentity) {
 // N-06（G1）：where 泛型接口方法调用 a.cmp(b) 未走适配器（链接错 undefined V::cmp(V*)）
 //   修后：编译链接成功并运行，输出 -6（p.x=3, q.x=9, cmp 返回 self.x - o.x）。
 // ============================================================
-TEST_XFAIL(CodeGenFc4Xfail, Xfail_N06_WhereGenericIfaceCmp) {
+TEST(CodeGenFc4Xfail, Xfail_N06_WhereGenericIfaceCmp) {
     const char* src =
         "type V = { x: int }\n"
         "fun (self V impl Comparable<V>) cmp(o: V) -> int { return self.x - o.x }\n"

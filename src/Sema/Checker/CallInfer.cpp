@@ -144,6 +144,14 @@ std::unique_ptr<SemType> SemAnalyzer::inferCall(const CallExpr& e,
                         return g->resolvedName.empty();
                     // 批 F（F6）：enum（形态 1/2）⇒ CodeGen 内建裸变体名分支
                     if (dynamic_cast<const EnumSemType*>(t)) return true;
+                    // FC4-5（N-32）：联合类型（`str(id(u))`，u: int | string）——全部变体为
+                    //   标量/string 时走 CodeGen 的 Variant/ValueVariant 运行期分派串化。
+                    if (auto* u = dynamic_cast<const UnionSemType*>(t)) {
+                        if (u->variants.empty()) return false;
+                        for (const auto& v : u->variants)
+                            if (!v || !dynamic_cast<const PrimSemType*>(v.get())) return false;
+                        return true;
+                    }
                     if (auto* r = dynamic_cast<const RecordSemType*>(t))
                         return !r->canonicalName.empty()
                             && hasIface(r->canonicalName, "Stringer");
@@ -1198,6 +1206,27 @@ std::unique_ptr<SemType> SemAnalyzer::inferMethodCall(const MethodCallExpr& e,
                 }
             }
         }
+        // FC4-5（N-27）：record 显式 impl 内置 Iterator → 桥接方法（collect/map/filter）
+        //   视为可用（它们在接口上是默认/C++ 桥接方法，不在 record 自身方法表）。
+        //   元素类型取 Iterator impl 实参（`impl Iterator<int>` → int）；CodeGen 侧先把
+        //   record 转成 Iterator 视图再调用 runtime 桥接入口（与 for-in record impl 同源）。
+        if (hasIface(rec->canonicalName, "Iterator")
+            && (e.method == "collect" || e.method == "map" || e.method == "filter")) {
+            std::unique_ptr<SemType> elem = ErrorSemType::make();
+            if (const auto* refs = implsOf(rec->canonicalName)) {
+                auto iterKey = resolveTypeKey("Iterator");
+                for (const ImplRef& r : *refs) {
+                    if (!(iterKey && r.iface == *iterKey) || !r.implDecl) continue;
+                    if (!r.implDecl->implTypeArgs.empty() && r.implDecl->implTypeArgs[0])
+                        elem = resolveType(*r.implDecl->implTypeArgs[0]);
+                    break;
+                }
+            }
+            checkThrowsContext(e, e.method, false);
+            for (auto& arg : e.args) if (arg) (void)inferExpr(*arg);
+            if (auto bridge = inferIteratorBridgeMethod(e, std::move(elem)))
+                return bridge;
+        }
         // 未匹配到方法 → 先回退查字段（bug-01/bug-13 统一修复点，顺序必须「先字段后 E013」）：
         //   1) 字段命中且为 FuncSemType → 按闭包调用处理（bug-13：b.f(10) 方法形态）
         //   2) 字段命中但非闭包 → 报 field not callable（审查验证项 3，v1 仅 FuncSemType 直命中）
@@ -1249,12 +1278,8 @@ std::unique_ptr<SemType> SemAnalyzer::inferMethodCall(const MethodCallExpr& e,
     if (isIteratorType(objType.get())) {
         auto elem = elemTypeOf(objType.get());   // 元素类型（Error = 未知，兜底 int32_t）
         for (auto& arg : e.args) if (arg) (void)inferExpr(*arg);
-        if (e.method == "collect") {
-            auto lt = std::make_unique<ListSemType>();
-            lt->elementType = elem ? elem->clone() : ErrorSemType::make();
-            typeStore_.push_back(std::move(lt));
-            return typeStore_.back()->clone();
-        }
+        if (auto bridge = inferIteratorBridgeMethod(e, elem ? elem->clone() : nullptr))
+            return bridge;
         if (e.method == "next") {
             // Iterator 视图直接调用 next()：返回 Optional<elem>。next() 是 Iterator
             // 接口核心纯虚方法（interfaces.aurai L27），for-in 的 CodeGen 即直连
@@ -1267,45 +1292,6 @@ std::unique_ptr<SemType> SemAnalyzer::inferMethodCall(const MethodCallExpr& e,
                 return ErrorSemType::make();
             }
             typeStore_.push_back(OptionalSemType::make(elem->clone()));
-            return typeStore_.back()->clone();
-        }
-        if (e.method == "map" && !e.args.empty() && e.args[0] && e.args[0]->inferredType) {
-            // map 结果元素类型 = 闭包/函数实参的返回类型：
-            //   - 闭包：FuncSemType.returnType
-            //   - 顶层函数名：Symbol.type 即返回类型（既有约定，inferIdentifier 返回它）
-            // 已知 → Iterator<retTy>；不可知 → 报干净错误（A5，不再静默退 int32_t）
-            const SemType* retTy = nullptr;
-            if (auto* ft = dynamic_cast<const FuncSemType*>(e.args[0]->inferredType)) {
-                if (ft->returnType) retTy = ft->returnType.get();
-            } else if (auto* id = dynamic_cast<const Identifier*>(e.args[0].get())) {
-                auto* sym = symtab_.lookup(id->name);
-                if (sym && (sym->kind == SymKind::Function || sym->kind == SymKind::Method)
-                    && sym->type)
-                    retTy = sym->type.get();
-            }
-            if (retTy && !dynamic_cast<const ErrorSemType*>(retTy)) {
-                auto g = std::make_unique<GenericSemType>();
-                g->name = "Iterator";
-                g->resolvedName = "aura_rt::Iterator<"
-                                  + semTypeToCppName(*retTy) + ">";
-                typeStore_.push_back(std::move(g));
-                return typeStore_.back()->clone();
-            }
-            // A5：闭包/函数返回类型不可知 → 报干净错误而非静默退化为 Iterator<int32_t>，
-            // 防未来回归（未知元素不伪装成 int）
-            error(e, "cannot infer element type of map result; annotate the closure return type (e.g. fun(x: int) -> int)");
-            return ErrorSemType::make();
-        }
-        if (e.method == "filter") {
-            if (dynamic_cast<const ErrorSemType*>(elem.get())) {
-                // A5：元素类型不可知（裸 Iterator 无类型实参）→ 报错引导显式标注（参照 receive 风格）
-                error(e, "cannot infer element type of filter input; add explicit type annotation (e.g. filter on Iterator<int>)");
-                return ErrorSemType::make();
-            }
-            auto g = std::make_unique<GenericSemType>();
-            g->name = "Iterator";
-            g->resolvedName = "aura_rt::Iterator<" + semTypeToCppName(*elem) + ">";
-            typeStore_.push_back(std::move(g));
             return typeStore_.back()->clone();
         }
         // v1：record receiver 直接调 map/filter/collect → 报错（适配器为栈对象，悬垂）
@@ -1515,50 +1501,9 @@ std::unique_ptr<SemType> SemAnalyzer::inferMethodCall(const MethodCallExpr& e,
         if (g->resolvedName.empty() && !g->name.empty()
             && !BuiltinRegistry::get().findType(g->name)
             && currentDeclWhere_) {
-            std::vector<std::unique_ptr<SemType>> ifaceKeepAlive;
-            const InterfaceSemType::MethodSig* hitMethod = nullptr;
-            const Bound* hitBound = nullptr;
-            auto probe = [&](auto&& self, const Bound& b) -> bool {
-                if (b.kind == Bound::Kind::Impl && !b.name.empty()) {
-                    auto ifaceT = resolveNamedType(b.name);
-                    auto* iface = dynamic_cast<const InterfaceSemType*>(ifaceT.get());
-                    if (iface) {
-                        for (const auto& m : iface->methods) {
-                            if (m.name != e.method) continue;
-                            ifaceKeepAlive.push_back(std::move(ifaceT));
-                            hitMethod = &m;
-                            hitBound = &b;
-                            return true;
-                        }
-                    }
-                }
-                if (b.kind == Bound::Kind::Pack) {
-                    for (const auto& sub : b.pack)
-                        if (self(self, sub)) return true;
-                }
-                return false;
-            };
-            for (const auto& item : currentDeclWhere_->items) {
-                if (item.target != g->name || !item.hasBound) continue;
-                if (probe(probe, item.bound)) break;
-            }
-            if (hitMethod) {
-                // 接口形参：符号表里的 typeParams + bound 的 implArgs（如 Cmp<int>）。
-                //   implArgs 缺位/解析失败 ⇒ 该实参留 nullptr（不代入、不误报）。
-                std::vector<std::string> ifaceTypeParams;
-                if (const Symbol* ifaceSym = symtab_.lookupGlobal(hitBound->name))
-                    ifaceTypeParams = ifaceSym->typeParams;
-                std::vector<std::unique_ptr<SemType>> ifaceArgs;
-                for (const auto& ta : hitBound->implArgs) {
-                    if (!ta) { ifaceArgs.push_back(nullptr); continue; }
-                    ifaceArgs.push_back(resolveType(*ta));
-                }
-                auto substituteIfaceArgs = [&](std::unique_ptr<SemType> t) {
-                    for (size_t k = 0; k < ifaceTypeParams.size() && k < ifaceArgs.size(); ++k)
-                        if (ifaceArgs[k])
-                            t = substitute(*t, ifaceTypeParams[k], *ifaceArgs[k]);
-                    return t;
-                };
+            WhereBoundMethod hit = findWhereBoundMethod(g->name, e.method);
+            if (hit.found && hit.method) {
+                const InterfaceSemType::MethodSig* hitMethod = hit.method;
                 checkThrowsContext(e, e.method, hitMethod->throws);
                 for (size_t ai = 0; ai < e.args.size(); ++ai) {
                     if (!e.args[ai]) continue;
@@ -1567,7 +1512,7 @@ std::unique_ptr<SemType> SemAnalyzer::inferMethodCall(const MethodCallExpr& e,
                     std::unique_ptr<SemType> substituted;
                     const SemType* formal = formalRaw;
                     if (formalRaw) {
-                        substituted = substituteIfaceArgs(formalRaw->clone());
+                        substituted = substWhereMethodType(hit.typeParamNames, hit.typeArgs, *formalRaw);
                         formal = substituted.get();
                         // 形参类型无法解析（Error / 未绑定泛型）⇒ 该位跳过期望与校验，不误报
                         if (dynamic_cast<const ErrorSemType*>(formal)
@@ -1594,7 +1539,8 @@ std::unique_ptr<SemType> SemAnalyzer::inferMethodCall(const MethodCallExpr& e,
                     }
                 }
                 if (!hitMethod->returnType) return NoneSemType::make();
-                auto retType = substituteIfaceArgs(hitMethod->returnType->clone());
+                auto retType = substWhereMethodType(hit.typeParamNames, hit.typeArgs,
+                                                     *hitMethod->returnType);
                 attachWhere(retType, hitMethod->where);   // 接口方法返回闭包带出约束
                 return retType;
             }
@@ -1603,6 +1549,114 @@ std::unique_ptr<SemType> SemAnalyzer::inferMethodCall(const MethodCallExpr& e,
 
     // 不在表中 → 放行，由 C++ 编译器验证方法存在性
     return ErrorSemType::make();
+}
+
+// ============================================================
+// FC4-5（G1）：where 能力查询（统一层）——inferMethodCall / checkForStmt 共用。
+// ============================================================
+std::vector<SemAnalyzer::WhereBoundIface>
+SemAnalyzer::whereImplBounds(const std::string& typeParam) {
+    std::vector<WhereBoundIface> out;
+    if (!currentDeclWhere_ || typeParam.empty()) return out;
+    std::function<void(const Bound&)> walk = [&](const Bound& b) {
+        if (b.kind == Bound::Kind::Impl) {
+            WhereBoundIface w;
+            w.bound = &b;
+            w.ifaceType = resolveNamedType(b.name);
+            w.iface = dynamic_cast<const InterfaceSemType*>(w.ifaceType.get());
+            w.typeParamNames = ifaceTypeParamsOfName(b.name);
+            for (const auto& ta : b.implArgs)
+                w.typeArgs.push_back(ta ? resolveType(*ta) : nullptr);
+            out.push_back(std::move(w));
+            return;
+        }
+        if (b.kind == Bound::Kind::Pack)
+            for (const auto& sub : b.pack) walk(sub);
+    };
+    for (const auto& item : currentDeclWhere_->items) {
+        if (item.target != typeParam || !item.hasBound) continue;
+        walk(item.bound);
+    }
+    return out;
+}
+
+SemAnalyzer::WhereBoundMethod
+SemAnalyzer::findWhereBoundMethod(const std::string& typeParam, const std::string& method) {
+    WhereBoundMethod out;
+    for (auto& wb : whereImplBounds(typeParam)) {
+        if (!wb.iface) continue;
+        for (const auto& m : wb.iface->methods) {
+            if (m.name != method) continue;
+            out.found = true;
+            out.bound = wb.bound;
+            out.ifaceType = std::move(wb.ifaceType);   // 保活：method 指针指向其内部
+            out.method = &m;
+            out.typeParamNames = std::move(wb.typeParamNames);
+            out.typeArgs = std::move(wb.typeArgs);
+            return out;
+        }
+    }
+    return out;
+}
+
+std::unique_ptr<SemType> SemAnalyzer::substWhereMethodType(
+        const std::vector<std::string>& typeParamNames,
+        const std::vector<std::unique_ptr<SemType>>& typeArgs,
+        const SemType& type) {
+    auto t = type.clone();
+    for (size_t k = 0; k < typeParamNames.size() && k < typeArgs.size(); ++k)
+        if (typeArgs[k]) t = substitute(*t, typeParamNames[k], *typeArgs[k]);
+    return t;
+}
+
+std::unique_ptr<SemType> SemAnalyzer::inferIteratorBridgeMethod(
+        const MethodCallExpr& e, std::unique_ptr<SemType> elem) {
+    if (e.method == "collect") {
+        auto lt = std::make_unique<ListSemType>();
+        lt->elementType = elem ? elem->clone() : ErrorSemType::make();
+        typeStore_.push_back(std::move(lt));
+        return typeStore_.back()->clone();
+    }
+    if (e.method == "map" && !e.args.empty() && e.args[0] && e.args[0]->inferredType) {
+        // map 结果元素类型 = 闭包/函数实参的返回类型：
+        //   - 闭包：FuncSemType.returnType
+        //   - 顶层函数名：Symbol.type 即返回类型（既有约定，inferIdentifier 返回它）
+        // 已知 → Iterator<retTy>；不可知 → 报干净错误（A5，不再静默退 int32_t）
+        const SemType* retTy = nullptr;
+        if (auto* ft = dynamic_cast<const FuncSemType*>(e.args[0]->inferredType)) {
+            if (ft->returnType) retTy = ft->returnType.get();
+        } else if (auto* id = dynamic_cast<const Identifier*>(e.args[0].get())) {
+            auto* sym = symtab_.lookup(id->name);
+            if (sym && (sym->kind == SymKind::Function || sym->kind == SymKind::Method)
+                && sym->type)
+                retTy = sym->type.get();
+        }
+        if (retTy && !dynamic_cast<const ErrorSemType*>(retTy)) {
+            auto g = std::make_unique<GenericSemType>();
+            g->name = "Iterator";
+            g->resolvedName = "aura_rt::Iterator<"
+                              + semTypeToCppName(*retTy) + ">";
+            typeStore_.push_back(std::move(g));
+            return typeStore_.back()->clone();
+        }
+        // A5：闭包/函数返回类型不可知 → 报干净错误而非静默退化为 Iterator<int32_t>，
+        // 防未来回归（未知元素不伪装成 int）
+        error(e, "cannot infer element type of map result; annotate the closure return type (e.g. fun(x: int) -> int)");
+        return ErrorSemType::make();
+    }
+    if (e.method == "filter") {
+        if (!elem || dynamic_cast<const ErrorSemType*>(elem.get())) {
+            // A5：元素类型不可知（裸 Iterator 无类型实参）→ 报错引导显式标注（参照 receive 风格）
+            error(e, "cannot infer element type of filter input; add explicit type annotation (e.g. filter on Iterator<int>)");
+            return ErrorSemType::make();
+        }
+        auto g = std::make_unique<GenericSemType>();
+        g->name = "Iterator";
+        g->resolvedName = "aura_rt::Iterator<" + semTypeToCppName(*elem) + ">";
+        typeStore_.push_back(std::move(g));
+        return typeStore_.back()->clone();
+    }
+    return nullptr;
 }
 
 // P4：在单个变体类型上推断方法调用返回类型（联合动态分派用）

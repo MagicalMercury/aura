@@ -127,6 +127,7 @@ let s = some(v)                     // 显式构造 Optional<T>
 
 - initializer 本身已是 `Optional` 值（变量引用 / 函数或方法调用返回 `Optional<T>`，如 `ch.receive()`）→ 直接引用，不重复装箱。
 - 分支体内分配内存触发 GC/compact 时，`match` 分支绑定值由 `GcRootHandle` 保护，始终安全（见 §9）。
+- **字符串化**：当联合的所有变体都是标量/`string`（`int`/`float`/`bool`/`string`）时，`str(u)` 按当前激活变体分派并返回该值的文本（如 `let u: int | string = 1; str(u) == "1"`）；含 `None`/record/enum/Optional 等其他变体的联合仍不支持 `str`。
 
 **纯值联合作为函数返回值时可一等化**（2026-12-12 起，此前该限制存在过）：
 

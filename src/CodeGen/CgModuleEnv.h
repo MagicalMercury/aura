@@ -114,6 +114,10 @@ public:
     //   适配器实例化用：`impl Comparable<Pt>` → {"Pt*"}；非泛型/未命中返回空）。
     std::vector<std::string> implTypeArgsOf(const std::string& recSpelling,
                                             const std::string& ifaceSpelling) const;
+    // FC4-5（N-06）：接口的适配器方法名（非默认/非 CppBridge 方法）——导入接口按 summary
+    //   MethodFact 判定，内置接口回退 auraiInterfaces AST。供 importer TU 为依赖模块
+    //   持有的 impl 发射 AdapterRef trait 特化（转发的 `methodImpl` 面）。
+    std::vector<std::string> adapterImplMethodsOf(const std::string& ifaceSpelling) const;
     // 导入模块导出的类型/函数/构造器/接口查询（等价旧 `exports->types/funcs/ctors` 口径）
     const meta::TypeFact* exportedTypeFromPath(const std::string& path,
                                                const std::string& local) const;

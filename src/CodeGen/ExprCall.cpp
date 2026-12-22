@@ -435,6 +435,29 @@ std::string CgExprEmitter::genCallExpr(const CallExpr& e, bool isCoroutine,
                     return expr;
                 }
             }
+            // FC4-5（N-32）：`str(union)`——全 Prim 变体的联合（int|string 等）：
+            //   生成按 Variant/ValueVariant 的 index() 运行期分派到 string_of(变体值)
+            //   （Sema 已按同一判据放行）。实参经 genGcRootedArgs 根化（{0}）。
+            if (auto* u = dynamic_cast<const UnionSemType*>(e.args[0]->inferredType)) {
+                bool allPrim = !u->variants.empty();
+                for (const auto& v : u->variants)
+                    if (!v || !dynamic_cast<const PrimSemType*>(v.get())) { allPrim = false; break; }
+                if (allPrim) {
+                    const std::string uniCpp = C.typeSys->mapSemType(*u);
+                    const bool isPtr = !uniCpp.empty() && uniCpp.back() == '*';
+                    const std::string acc = isPtr ? "_u->" : "_u.";
+                    std::string expr = "[](const auto& _u) -> aura_rt::GcString* { switch ("
+                        + acc + "index()) { ";
+                    for (size_t vi = 0; vi < u->variants.size(); ++vi) {
+                        expr += "case " + std::to_string(vi) + ": return aura_rt::string_of("
+                            + acc + "template get<" + std::to_string(vi) + ">()); ";
+                    }
+                    expr += "default: return aura_rt::intern_string(\"\"); } }";
+                    std::vector<std::pair<std::string, const SemType*>> stArgs;
+                    stArgs.emplace_back(argExprs[0], e.args[0]->inferredType);
+                    return genGcRootedArgs(stArgs, expr + "({0})", isCoroutine, c);
+                }
+            }
             if (auto* rt = dynamic_cast<const RecordSemType*>(e.args[0]->inferredType)) {
                 std::string recName = rt->canonicalName;
                 // feature-24 批 5（A5）：record 实现 Stringer 的判据 + 适配器名统一走

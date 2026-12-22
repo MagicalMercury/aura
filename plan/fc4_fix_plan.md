@@ -385,3 +385,17 @@
 - **legacy 92**：按 §2.3 复核更正的结论处理（探针 `a.aura` 缺 `impl Stringer`，非产品缺陷）；不改产品/探针，补显式 impl 跨模块 `str(p)` 正例（输出 `P(9)`）与无 impl 仍报错负例。
 - **验证（Lead 独立复验）**：全量 `aura_tests` **2424 tests / 2417 passed / 0 failed / 7 xfailed / 0 xpassed，EXIT=0**；探针 33 `r=A7`、33 same_file `A1`、34 `main`/`main_exhaustive`/`ok_bare` 均 `n=green`、35 `ok`（头声明如上）、92 原样按预期报错（补 impl 字面量/显式构造等形态输出 `P(9)`）；`used` 6/6；`example/test.aura` 源 md5 `5f1760a5a360f4139d176434775abddd` 不变；example 23 产物与 `scripts/_tmp/fc4_b1b_ab/` 23/23 全同；三套构建最新。
 - 遗留/偏差：N-35 头声明 `A*`/`B*` 未带 `aura_mod_u::` 前缀（在本模块命名空间内合法；强前缀会动 `mapSemType/recordClassName` 本地 record 产物面，未做）；N-33 跨模块裸名 `A a` 的 Sema 绑定变量类型仍为 ErrorSemType（Sema 放行、CodeGen 按命中变体生成；未扩大范围修）；身份不可解析时保留既有回退；`lib.A a` 前缀类型模式 Parser 不支持（非本批范围）；未做 FC4-5 泛型派发。
+
+---
+
+## 12. 补记（2026-12-22）：FC4-5（G1 泛型能力派发层：N-06/N-21/N-27/N-32 + N-05）
+
+- 提交见本批 commit；结果记录 `scripts/fc4_5_result.md`。转正 `Xfail_N06_WhereGenericIfaceCmp`（xfailed 7→6），新增 `SemaFc4G1`（5 个 TEST）与 `CodeGenFc4G1`（8 个 TEST）。
+- **Sema 统一 where 能力查询**：`whereImplBounds(T)`（当前声明 where 的 Impl/Pack 展开 → `resolveNamedType` + `ifaceTypeParamsOfName` + `implArgs` resolve）、`findWhereBoundMethod(T, method)`、`substWhereMethodType`、`inferIteratorBridgeMethod`（`SemAnalyzer.h:193-228`，`CallInfer.cpp:1555-1660`）；消费于 `inferMethodCall`、`checkForStmt`、record Iterator 桥接。FC4-3 的 `ExprInfer` 比较约束保持原 `fc4WhereHasComparable/currentDeclWhere_` 判据未迁（避免漂移）。
+- **N-06**：CodeGen 公共派发 `CgExprEmitter::genWhereBoundCall`（`ExprMethodCall.cpp:1369-1440`，`genMethodCall` 入口统一调用，删除原内联 A2 分支）；接口身份按 `ifaceIdentityKey`/SymbolKey，方法适配器走 `ifaceMethodHasAdapterImpl`/`adapterRefTraitName`；Comparable 的 `cmp` 与 FC4-3 `ExprBinary` 同款分派（算术/string → `compare_any`、指针 → `ComparableAdapterRef<__T>::cmpImpl`），其它接口 → `<Trait><T>::methodImpl`。跨模块补齐：`adapterImplMethodsOf` + `CgPipeline.cpp:544-580` 为 importer TU 发射 AdapterRef trait 特化，`DeclGen.cpp:953-961/972-985` 修导入泛型接口 view 实参与裸 T 签名映射。
+- **N-21**：Sema `checkForStmt` 裸泛型 `T` 须有 where `Iterator` 界（按接口身份 + `implArgs[0]` 元素类型），未约束拒绝；CodeGen 构造统一 `aura_rt::Iterator<elem>` 视图（record* 用 `IteratorAdapterRef<T>::nextImpl` + ViewRoot）。
+- **N-27**：Sema record 且 `hasIface(rec,"Iterator")` 时 `collect/map/filter` 走 `inferIteratorBridgeMethod`；CodeGen 先 `genRecordToViewIIFE(obj, rec, "aura_rt::Iterator<elem>")` 再走 runtime 桥接；`next()` 不走此分支。
+- **N-32**：`GenericSubstitution.cpp` 对裸泛型形参跳过 `isAssignable` 容器窄拦截（绑定由 `collectGenericMapping` 负责），`fc4PlaceholderError` 将 `none()` 的 `Optional<error>` 占位为 `Optional<int>`（并回写实参 inferredType）；`str(全 Prim 变体 union)` 作为探针 o2 必需的最小能力扩展（Sema 白名单 + CodeGen 按 Variant/ValueVariant `index()` 分派 `string_of`），READMEs/03-types.md 已补一行说明。
+- **N-05**：`MetaMountChecker.cpp` 的 `implHas` 按 distinct impl 目标（receiver + implInterface + implTypeArgs.size()；导入投影 `<imported>`）去重，不再按方法条数计 `matchCount`。
+- **验证（Lead 独立复验）**：全量 `aura_tests` **2437 tests / 2431 passed / 0 failed / 6 xfailed / 0 xpassed，EXIT=0**；探针 05 `4`、06 `-6`（生成码有 `ComparableAdapterRef`/`cmpImpl`，无裸 `->cmp(`）、21 `total=6`、27 `len=3`、32 o1 `1`/o2 `1`/o3 `true`/ok `3`；`used` 6/6；`example/test.aura` 源 md5 `5f1760a5a360f4139d176434775abddd` 不变；example 23 产物与 `scripts/_tmp/fc4_b1b_ab/` 23/23 全同；三套构建最新。
+- 遗留/偏差：`str(union)` 仅支持全 Prim 变体（最小扩展，已完成文档对齐）；N-21 未发射 IteratorAdapterRef 的极端形态退化为直通（record* 由 g++ 报错）；N-27 导入 record 的 `implDecl` 为空时元素退 Error；N-32 `none()` 占位选 int；跨模块 trait 发射未额外判自由泛型方法；FC4-3 比较约束未迁公共 helper。

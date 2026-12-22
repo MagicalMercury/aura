@@ -190,6 +190,41 @@ private:
     [[nodiscard]] std::unique_ptr<SemType> inferMethodCallOnVariant(
         const SemType& variantType, const MethodCallExpr& e);
 
+    // ============ FC4-5（G1）：where 能力查询（统一层） ============
+    // 从 `currentDeclWhere_` 解析类型形参 typeParam 的显式 impl 界（Pack 递归展开），
+    // 产出「接口视图 + 接口泛型实参」视图。接口解析复用 resolveNamedType（其内部经
+    // SymbolKey / 导入投影身份归一），实参逐个 resolveType。消费方：
+    //   · inferMethodCall（接口方法/桥接方法）；
+    //   · checkForStmt（Iterator 约束 → 可迭代 + 元素类型）；
+    //   · ExprInfer 比较约束（FC4-3 已有独立判据，保留不重构以守零漂移）。
+    struct WhereBoundIface {
+        const Bound* bound = nullptr;
+        std::unique_ptr<SemType> ifaceType;        // 保活（resolveNamedType 产物）
+        const InterfaceSemType* iface = nullptr;    // 非空 = 成功解析为接口视图
+        std::vector<std::string> typeParamNames;    // 接口泛型形参表
+        std::vector<std::unique_ptr<SemType>> typeArgs;  // implArgs 解析结果（缺位=nullptr）
+    };
+    [[nodiscard]] std::vector<WhereBoundIface> whereImplBounds(const std::string& typeParam);
+    struct WhereBoundMethod {
+        bool found = false;
+        const Bound* bound = nullptr;
+        std::unique_ptr<SemType> ifaceType;        // 保活 method 指针所在接口对象
+        const InterfaceSemType::MethodSig* method = nullptr;
+        std::vector<std::string> typeParamNames;
+        std::vector<std::unique_ptr<SemType>> typeArgs;
+    };
+    [[nodiscard]] WhereBoundMethod findWhereBoundMethod(const std::string& typeParam,
+                                                        const std::string& method);
+    [[nodiscard]] std::unique_ptr<SemType> substWhereMethodType(
+        const std::vector<std::string>& typeParamNames,
+        const std::vector<std::unique_ptr<SemType>>& typeArgs,
+        const SemType& type);
+    // FC4-5（N-27）：Iterator 桥接方法（collect/map/filter）返回类型推断；共享给
+    // 「Iterator 视图接收者」与「record impl Iterator 接收者」（CodeGen 先转视图再调）。
+    // 返回 nullptr = method 非桥接方法（调用方继续既有路径）。调用方先 inferExpr 实参。
+    [[nodiscard]] std::unique_ptr<SemType> inferIteratorBridgeMethod(
+        const MethodCallExpr& e, std::unique_ptr<SemType> elem);
+
     // 从迭代器/列表/泛型通道类型推导元素类型（for / sync for 迭代变量类型）
     [[nodiscard]] std::unique_ptr<SemType> elemTypeOf(const SemType* iterType) const;
 

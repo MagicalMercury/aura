@@ -329,16 +329,31 @@ void SemAnalyzer::checkForStmt(const ForStmt& stmt) {
     //      impl Iterator 的 record（`07-methods-interfaces.md` / `appendix-b-cheatsheet.md`）
     //      ⇒ 判据 = 对齐 CodeGen 能生成的形态，Optional 两形态都不放行。
     bool iterable = false;
+    std::unique_ptr<SemType> iterElemOverride;   // FC4-5（N-21）：where Iterator<int> 元素类型
     if (!iterType) {
         iterable = true;                                     // 防御：推断失败不叠加
     } else if (dynamic_cast<const ErrorSemType*>(iterType.get())) {
         iterable = true;                                     // 已有诊断不叠加
     } else if (auto* g = dynamic_cast<const GenericSemType*>(iterType.get())) {
-        iterable = g->resolvedName.empty()                   // 未绑定泛型形参
-                || g->name == "Iterator"
-                || g->resolvedName.find("Iterator") != std::string::npos
-                || g->name == "channel"
-                || g->name == "sync.Channel";
+        if (g->resolvedName.empty()) {
+            // FC4-5（N-21）：裸泛型形参 T 仅当 where 约束含 `Iterator<...>` 时可迭代；
+            // 元素类型取该约束的接口实参（`Iterator<int>` → int）。未约束 T 拒绝。
+            auto iterKey = resolveTypeKey("Iterator");
+            for (auto& wb : whereImplBounds(g->name)) {
+                if (!wb.bound) continue;
+                auto key = resolveTypeKey(wb.bound->name);
+                if (!(key && iterKey && *key == *iterKey)) continue;
+                iterable = true;
+                if (!wb.typeArgs.empty() && wb.typeArgs[0])
+                    iterElemOverride = wb.typeArgs[0]->clone();
+                break;
+            }
+        } else {
+            iterable = g->name == "Iterator"
+                    || g->resolvedName.find("Iterator") != std::string::npos
+                    || g->name == "channel"
+                    || g->name == "sync.Channel";
+        }
     } else if (auto* is = dynamic_cast<const InterfaceSemType*>(iterType.get())) {
         iterable = is->name == "Iterator";
     } else if (auto* r = dynamic_cast<const RecordSemType*>(iterType.get())) {
@@ -357,8 +372,9 @@ void SemAnalyzer::checkForStmt(const ForStmt& stmt) {
     Symbol sym;
     sym.kind = SymKind::Variable;
     sym.name = stmt.itemName;
-    // 从列表/迭代器/泛型通道类型推导元素类型（elemTypeOf 统一处理）
-    sym.type = elemTypeOf(iterType.get());
+    // 从列表/迭代器/泛型通道类型推导元素类型（elemTypeOf 统一处理）；
+    // FC4-5（N-21）：裸泛型 T 的 where Iterator<...> 元素实参优先。
+    sym.type = iterElemOverride ? std::move(iterElemOverride) : elemTypeOf(iterType.get());
     symtab_.define(std::move(sym));
     if (stmt.body) checkBlock(*stmt.body);
     symtab_.exitScope();

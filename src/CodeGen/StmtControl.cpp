@@ -6,6 +6,7 @@
 #include "CgExprEmitter.h"
 #include "../Sema/BuiltinRegistry.h"
 #include "../Sema/SemType.h"
+#include <functional>
 #include <sstream>
 
 namespace Aura {
@@ -501,12 +502,47 @@ void CgStmtEmitter::genForStmt(std::ostream& cpp, const ForStmt& stmt,
     // 覆盖：内置迭代器表达式（range/map/filter/from 返回值）、Iterator 接口变量/参数、
     //       record 显式 impl Iterator<T>（其 for-in 语义，record 直接可迭代）
     bool iterIsIterator = false;
+    bool iterIsBareGenericIterator = false;   // FC4-5（N-21）：裸泛型 T + where Iterator<elem>
+    std::string bareIterElem = "int32_t";
     if (stmt.iterable->inferredType) {
         auto* ty = stmt.iterable->inferredType;
-        if (auto* g = dynamic_cast<const GenericSemType*>(ty))
-            iterIsIterator = g->name == "Iterator"
-                          || g->resolvedName.find("Iterator") != std::string::npos;
-        else if (auto* is = dynamic_cast<const InterfaceSemType*>(ty))
+        if (auto* g = dynamic_cast<const GenericSemType*>(ty)) {
+            if (g->resolvedName.empty()) {
+                // FC4-5（N-21）：裸泛型形参 T 仅当当前声明 where 含 Iterator<...> 约束
+                // （接口身份按 C.env->ifaceIdentityKey，与 Sema checkForStmt 同判据）时
+                // 走迭代协议；元素 C++ 类型取约束实参（Iterator<int> → int32_t）。
+                std::function<bool(const Bound&)> walk = [&](const Bound& b) -> bool {
+                    if (b.kind == Bound::Kind::Impl) {
+                        if (C.env->ifaceIdentityKey(b.name)
+                            == C.env->ifaceIdentityKey("Iterator")) {
+                            if (!b.implArgs.empty() && b.implArgs[0]) {
+                                const std::string e = C.typeSys->mapType(*b.implArgs[0]);
+                                if (!e.empty()) bareIterElem = e;
+                            }
+                            return true;
+                        }
+                        return false;
+                    }
+                    if (b.kind == Bound::Kind::Pack)
+                        for (const auto& sub : b.pack)
+                            if (walk(sub)) return true;
+                    return false;
+                };
+                if (C.fn.currentDeclWhere_) {
+                    for (const auto& item : C.fn.currentDeclWhere_->items) {
+                        if (item.target != g->name || !item.hasBound) continue;
+                        if (walk(item.bound)) {
+                            iterIsBareGenericIterator = true;
+                            iterIsIterator = true;
+                            break;
+                        }
+                    }
+                }
+            } else {
+                iterIsIterator = g->name == "Iterator"
+                              || g->resolvedName.find("Iterator") != std::string::npos;
+            }
+        } else if (auto* is = dynamic_cast<const InterfaceSemType*>(ty))
             iterIsIterator = is->name == "Iterator";
         else if (auto* r = dynamic_cast<const RecordSemType*>(ty)) {
             // record 显式 impl Iterator<T> → 用接口元素类型生成 next() 循环
@@ -548,6 +584,34 @@ void CgStmtEmitter::genForStmt(std::ostream& cpp, const ForStmt& stmt,
                       + ">(&" + adName + "::desc(), _ar);");
             C.writeLine(cpp, "    return " + adName + "::view(_ad);");
             C.writeLine(cpp, "  }();");
+        } else if (iterIsBareGenericIterator) {
+            // FC4-5（N-21）：裸泛型 T + where Iterator<elem>——按实例化类型构造统一
+            // `aura_rt::Iterator<elem>` 值视图：
+            //   · T = record*（polymorphic）→ 借用 IteratorAdapterRef<T>::nextImpl 作为
+            //     nextFn，self = record 指针本身（record 继承 GcObject，起始即 GcObject*），
+            //     随后 ViewRoot 负责 compact 重定位（与 for-in record impl 同机制）；
+            //   · T 已是 Iterator 视图值（非指针）→ 直接透传。
+            // 语法一致，后续 while/ViewRoot/next()/is_none()/unwrap() 路径共享。
+            const bool iteratorTraitEmitted =
+                C.types.adapterRefIfaceEmitted_.contains(C.env->ifaceIdentityKey("Iterator"));
+            C.writeLine(cpp, "auto _it_src = " + itExpr + ";");
+            if (iteratorTraitEmitted) {
+                C.writeLine(cpp, "auto _it_raw = [&]() -> aura_rt::Iterator<" + bareIterElem + "> {");
+                C.writeLine(cpp, "    using __IT = std::remove_cvref_t<decltype(_it_src)>;");
+                C.writeLine(cpp, "    if constexpr (std::is_pointer_v<__IT>) {");
+                C.writeLine(cpp, "      return { +[](aura_rt::GcObject* __self) -> aura_rt::Optional<"
+                                  + bareIterElem + ">* {");
+                C.writeLine(cpp, "        return IteratorAdapterRef<__IT>::nextImpl(static_cast<__IT>(__self));");
+                C.writeLine(cpp, "      }, static_cast<aura_rt::GcObject*>(_it_src) };");
+                C.writeLine(cpp, "    } else {");
+                C.writeLine(cpp, "      return _it_src;");
+                C.writeLine(cpp, "    }");
+                C.writeLine(cpp, "  }();");
+            } else {
+                // 本 TU 未发射 IteratorAdapterRef（无 record impl 可供延迟解析）：
+                // 仅视图值形态可直通；record* 实例化仍会由 g++ 报错（保持可诊断）。
+                C.writeLine(cpp, "auto _it_raw = _it_src;");
+            }
         } else {
             // 内置迭代器：表达式即值视图（make_range/make_map/make_filter/视图变量）
             C.writeLine(cpp, "auto _it_raw = " + itExpr + ";");

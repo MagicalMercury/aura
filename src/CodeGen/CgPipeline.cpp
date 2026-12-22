@@ -541,6 +541,44 @@ CompileUnit CodeGenerator::Impl::generate(const Program& program, const Generate
         }
     }
 
+    // FC4-5（N-06）：跨模块 impl 的 AdapterRef trait 特化——where 界接口在本 TU 需要
+    //   trait（adapterRefNeededIfaces_），但 impl 适配器生成在依赖模块（ownedHere=false）
+    //   ⇒ 本 TU 只发 trait 特化（primary + 特化），转发到依赖模块 header 里的适配器
+    //   `methodImpl`（例：main `where { T impl w.Named<int> }` + lib 的 record impl）。
+    for (const auto& [ifaceKey, ifaceBareName] : C.types.adapterRefNeededIfaces_) {
+        (void)ifaceBareName;
+        for (const auto& ie : implEntries) {
+            const std::string& recKey = ie.recordKey;
+            // 导入接口拼写可能来自依赖模块自身视角（裸名）；按 recordKey 的别名前缀补全。
+            std::string ifaceSpelling = ie.ifaceSpelling;
+            std::string ident = C.env->ifaceIdentityKey(ifaceSpelling);
+            if (ident != ifaceKey) {
+                const auto pos = recKey.rfind("::");
+                if (pos != std::string::npos) {
+                    const std::string alt = recKey.substr(0, pos) + "." + ie.ifaceSpelling;
+                    if (C.env->ifaceIdentityKey(alt) == ifaceKey) {
+                        ifaceSpelling = alt;
+                        ident = ifaceKey;
+                    }
+                }
+            }
+            if (ident != ifaceKey) continue;
+            const auto aref = C.env->adapterRef(recKey, ifaceSpelling, "", false);
+            if (!aref.hasOwner || aref.ownedHere || aref.cppName.empty()) continue;
+            // record C++ 全名（import 命名空间前缀）；别名前缀经 recordNsOf 翻成真实 nsName。
+            std::string bareRec = recKey;
+            if (const auto pos = bareRec.rfind("::"); pos != std::string::npos)
+                bareRec = bareRec.substr(pos + 2);
+            const std::string recNs = C.env->recordNsOf(recKey);
+            const std::string recCpp = recNs.empty()
+                ? C.env->recordClassName(meta::AuraNames::safeName(bareRec))
+                : (recNs + "::" + meta::AuraNames::safeName(bareRec));
+            const std::vector<std::string> methods = C.env->adapterImplMethodsOf(ifaceSpelling);
+            if (methods.empty()) continue;
+            C.decls->emitIfaceAdapterRefTrait(header, ifaceSpelling, recCpp, aref.cppName, methods);
+        }
+    }
+
     // 第三遍 B：再生成所有定义
     if (C.diag.errorCount() <= 10) {
         for (auto& d : program.decls) {

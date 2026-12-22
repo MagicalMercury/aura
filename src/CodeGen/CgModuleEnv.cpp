@@ -369,6 +369,32 @@ std::vector<std::string> CgModuleEnv::implTypeArgsOf(const std::string& recSpell
 //   逻辑与批 5 逐字同口径（输出零漂移），区别仅：本地状态经 friend 读 cg_ 现场值。
 // ============================================================
 
+std::vector<std::string> CgModuleEnv::adapterImplMethodsOf(const std::string& ifaceSpelling) const {
+    std::vector<std::string> out;
+    const auto ifaceKey = resolveIfaceKey(ifaceSpelling);
+    if (!ifaceKey) return out;
+    if (ifaceKey->modulePath == "builtin:interfaces") {
+        for (const auto& ai : BuiltinRegistry::get().auraiInterfaces()) {
+            const auto* i = ai.get();
+            if (!i || i->name != ifaceKey->name) continue;
+            for (const auto& m : i->methods) {
+                if (m.defaultBody || m.bodyKind == InterfaceMethodSig::BodyKind::CppBridge)
+                    continue;
+                out.push_back(m.name);
+            }
+        }
+        return out;
+    }
+    const ModuleSummary* dm = xmod_ ? xmod_->summary(ifaceKey->modulePath) : nullptr;
+    if (!dm) return out;
+    for (const MethodFact* mf : dm->methodsOf(*ifaceKey)) {
+        if (!mf) continue;
+        if (mf->hasDefaultBody || mf->hasCppImpl) continue;
+        out.push_back(mf->sig.name);
+    }
+    return out;
+}
+
 std::string CgModuleEnv::bareSymbolNs(const std::string& name) const {
     if (name.empty() || !C_) return {};
     // ① 本模块优先（声明级符号名；与旧实现同序）

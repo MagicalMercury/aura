@@ -57,6 +57,29 @@ static bool needsExpectedType(const ASTNode& arg) {
     }
     return false;
 }
+
+// FC4-5（N-32）：裸泛型形参绑定 `none()`（Optional<error>）时的最小占位类型。
+//   把类型里的 ErrorSemType 递归替换为 int（C++ 侧 make_none<int32_t> 一致），
+//   其余容器结构保持。只用于调用点实参绑定，不改变 let/赋值处的清 error 诊断。
+static std::unique_ptr<SemType> fc4PlaceholderError(const SemType& t) {
+    if (dynamic_cast<const ErrorSemType*>(&t)) return intType();
+    if (auto* o = dynamic_cast<const OptionalSemType*>(&t)) {
+        if (!o->elementType) return t.clone();
+        return OptionalSemType::make(fc4PlaceholderError(*o->elementType));
+    }
+    if (auto* l = dynamic_cast<const ListSemType*>(&t)) {
+        auto n = std::make_unique<ListSemType>();
+        if (l->elementType) n->elementType = fc4PlaceholderError(*l->elementType);
+        return n;
+    }
+    if (auto* u = dynamic_cast<const UnionSemType*>(&t)) {
+        auto n = std::make_unique<UnionSemType>();
+        for (const auto& v : u->variants)
+            n->variants.push_back(v ? fc4PlaceholderError(*v) : ErrorSemType::make());
+        return n;
+    }
+    return t.clone();
+}
 } // namespace
 
 std::unique_ptr<SemType> SemAnalyzer::substitute(
@@ -224,7 +247,25 @@ void SemAnalyzer::checkCallArgs(
             } else {
                 argTy = inferExpr(*args[i]);
             }
-            if (formalTypes[i] && !isAssignable(*formalTypes[i], *argTy)) {
+            // FC4-5（N-32）：调用点泛型实参绑定——裸泛型形参 `T` 可绑定任意具体 SemType
+            //   （含 `Optional<X>` / union / `none()`）。`isAssignable` 对未绑定 T 的容器源
+            //   窄拦截（#42/#53）是**模板体内赋值**语义（`T` 已固定），不适用于调用点
+            //   形参绑定（此处 T 是被调声明的泛型形参，由下方 collectGenericMapping 绑定）。
+            const bool bareTypeParamFormal = [&] {
+                if (auto* gf = dynamic_cast<const GenericSemType*>(formalTypes[i]))
+                    return gf->resolvedName.empty();
+                return false;
+            }();
+            if (bareTypeParamFormal && argTy && containsErrorElement(argTy.get())) {
+                // N-32：`id(none())` 的实参推断是 `Optional<error>`（元素真未知）——
+                //   对裸泛型形参做最小占位（error→int），同步回写实参节点 inferredType，
+                //   使返回 `T` 的后续 `.is_none()` 与 CodeGen 占位一致（不泄漏 error_type）。
+                argTy = fc4PlaceholderError(*argTy);
+                typeStore_.push_back(argTy->clone());
+                args[i]->inferredType = typeStore_.back().get();
+            }
+            if (formalTypes[i] && !bareTypeParamFormal
+                && !isAssignable(*formalTypes[i], *argTy)) {
                 error(*args[i], "argument type mismatch: expected '" +
                       formalTypes[i]->toString() + "', got '" + argTy->toString() + "'");
             }

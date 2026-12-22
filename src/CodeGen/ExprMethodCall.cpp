@@ -142,8 +142,13 @@ std::string CgExprEmitter::genMethodCall(const MethodCallExpr& e, bool isCorouti
     //     （DeclFun.cpp 的 C.types.valueTypeVarNames_），本标志只补「object 不是裸 Identifier」的缺口。
     if (enumReceiverOf(e)) enumValueReceiver = true;
 
-    // feature-21 Phase 7（Q1-C′）：泛型 T 上的 cmp/to_string ⇒ runtime if constexpr 分派
+    // FC4-5（N-06）：where-bound 泛型方法调用的统一入口（公共 helper）。
+    //   命中：内置 Comparable 的 `cmp`（承接 FC4-3 泛型比较分派）/ 用户泛型接口 / 跨模块接口；
+    //   未命中时保留 feature-21 Phase 7（Q1-C′）的泛型 cmp/to_string 降级（compare_any /
+    //   to_string_any），既有标量泛型产物不变。
     if (e.object && isUnboundGenericInScope(e.object->inferredType, c)) {
+        if (std::string whereCall = genWhereBoundCall(e, isCoroutine, c); !whereCall.empty())
+            return whereCall;
         if (e.method == "cmp" && e.args.size() == 1) {
             std::vector<std::pair<std::string, const SemType*>> gcArgs;
             gcArgs.emplace_back(genExpr(*e.object, isCoroutine, c), e.object->inferredType);
@@ -230,6 +235,8 @@ std::string CgExprEmitter::genMethodCall(const MethodCallExpr& e, bool isCorouti
     // 模板参数全部由 C++ 参数推导（src: Iterator<T>*, f: lambda → invoke_result_t）
     // ============================================================
     bool objIsIterator = false;
+    bool objIsRecordIteratorBridge = false;   // FC4-5（N-27）：record impl Iterator 直调桥接方法
+    std::string recordIteratorElem;
     // 先按 Sema 推断类型判定（覆盖 let 变量/表达式/参数：GenericSemType Iterator 或
     // InterfaceSemType Iterator）；Identifier 的 inferredType 在 Sema 推断时已填充
     if (e.object->inferredType) {
@@ -237,10 +244,30 @@ std::string CgExprEmitter::genMethodCall(const MethodCallExpr& e, bool isCorouti
             objIsIterator = g->name == "Iterator";
         else if (auto* is = dynamic_cast<const InterfaceSemType*>(e.object->inferredType))
             objIsIterator = is->name == "Iterator";
+        else if (auto* r = dynamic_cast<const RecordSemType*>(e.object->inferredType)) {
+            // FC4-5（N-27）：record 显式 impl Iterator<T> 直接调用桥接方法（collect/map/filter）
+            //   → 先 record→Iterator 视图转换（genRecordToViewIIFE，与 for-in record impl 同源），
+            //   再走下方 runtime 桥接入口。record 自身方法（next 等）不走此分支。
+            if (C.env->implEntryExists(r->canonicalName, "Iterator")
+                && (e.method == "collect" || e.method == "map" || e.method == "filter")) {
+                objIsIterator = true;
+                objIsRecordIteratorBridge = true;
+                if (const auto args = C.env->implTypeArgsOf(r->canonicalName, "Iterator");
+                    !args.empty() && !args[0].empty())
+                    recordIteratorElem = args[0];
+                else
+                    recordIteratorElem = "int32_t";
+            }
+        }
     }
     // Iterator.from(...) 静态调用（Identifier "Iterator"，无 inferredType）
     if (auto* id = dynamic_cast<const Identifier*>(e.object.get()))
         if (id->name == "Iterator") objIsIterator = true;
+    if (objIsRecordIteratorBridge) {
+        auto* r = static_cast<const RecordSemType*>(e.object->inferredType);
+        obj = C.typeSys->genRecordToViewIIFE(obj, r->canonicalName,
+                                             "aura_rt::Iterator<" + recordIteratorElem + ">");
+    }
     if (objIsIterator) {
         // 实参（闭包）表达式
         std::vector<std::string> iArgs;
@@ -1194,62 +1221,11 @@ std::string CgExprEmitter::genMethodCall(const MethodCallExpr& e, bool isCorouti
             }
         }
     }
-    // ============================================================
-    // A2（bug 5.1，2026-12-14）：**泛型 `where { T impl I }` 体内**的接口方法调用
-    // ------------------------------------------------------------
-    // 缺陷形态：`fun biggest<T>(a: T, b: T) where { T impl Shape } { a.area() }` ——
-    //   `a` 的 `inferredType` 是 `GenericSemType{T}`（不是 `RecordSemType`）⇒ 上面
-    //   bug-171 的判据 recvKey 为空 ⇒ 退化为成员调用 `_a0_0->area()`；而单轨后
-    //   `struct Circ` 里只有悬空声明 ⇒ 链接失败（`undefined reference to Circ::area()`）。
-    // 方案：`T` 在 C++ 实例化点就是 `Circ*`，适配器名可延迟解析 ⇒ 生成
-    //   `<I>AdapterRef<T>::methodImpl(recv, args...)`（trait 在适配器生成处发射，
-    //   见 `DeclGen.cpp` 的 `emitIfaceAdapterRefTrait`）。
-    // 四条件（缺一不可；第二条与 `genFunDecl` / `genMethodDecl` 的模板参数表同源 = `c.tParams`）：
-    //   ① 接收者推断类型是 `GenericSemType`（未解析的泛型形参形态）；
-    //   ② 该名 ∈ 当前函数/方法的类型形参表；
-    //   ③ 当前声明 `where` 里有 `"<该名> impl <I>"`；
-    //   ④ `<I>` 中确有方法 `e.method`，且该接口**在本 TU 生成过 trait**（回退门槛）。
-    // ============================================================
-    std::string implAdapterRef;   // 形如 `ShapeAdapterRef<T>`；空 = 不命中（走既有路径）
-    if (implAdapterFull.empty() && !isNs && !isNsCtor && e.object
-        && e.object->inferredType && C.fn.currentDeclWhere_) {
-        if (auto* g = dynamic_cast<const GenericSemType*>(e.object->inferredType)) {
-            const bool isTypeParam = std::ranges::find(c.tParams, g->name) != c.tParams.end();
-            if (isTypeParam && g->resolvedName.empty()) {
-                // `where` 的 Impl 界：支持 `T impl I` 与 Pack（`T impl (I & J)`）两种形态。
-                std::string boundTrait;   // 完整 trait 名（`ShapeAdapterRef` / 冲突时带 `__<mod>` 段）
-                std::function<bool(const Bound&)> findImpl = [&](const Bound& b) -> bool {
-                    if (b.kind == Bound::Kind::Impl) {
-                        // bug-220（2026-12-20）：where bound 按**接口身份**查 emitted（同裸名
-                        // 不同模块接口互不混淆）；ifaceMethodHasAdapterImpl 传 bound 的完整
-                        // 拼写（让 bug-215 ① 的模块段匹配生效）；trait 名走单一来源 helper
-                        // `adapterRefTraitName`（无冲突 = 旧 `ShapeAdapterRef`，零漂移）。
-                        const std::string identKey = C.env->ifaceIdentityKey(b.name);
-                        if (C.types.adapterRefIfaceEmitted_.contains(identKey)
-                            && C.decls->ifaceMethodHasAdapterImpl(b.name, e.method)) {
-                            boundTrait = C.decls->adapterRefTraitName(b.name);
-                            return true;
-                        }
-                        return false;
-                    }
-                    if (b.kind == Bound::Kind::Pack)
-                        for (const auto& sub : b.pack)
-                            if (findImpl(sub)) return true;
-                    return false;
-                };
-                for (const auto& item : C.fn.currentDeclWhere_->items) {
-                    if (item.target != g->name || !item.hasBound) continue;
-                    if (findImpl(item.bound)) break;
-                }
-                if (!boundTrait.empty())
-                    implAdapterRef = boundTrait + "<" + g->name + ">";
-            }
-        }
-    }
-    // 两条替换面共用（`{0}` = 接收者槽）：
-    //   · implAdapterFull（具体 record）  → `<Rec><I>Adapter::methodImpl`
-    //   · implAdapterRef（泛型 where 体）→ `<I>AdapterRef<T>::methodImpl`
-    const std::string implAdapter = !implAdapterFull.empty() ? implAdapterFull : implAdapterRef;
+    // FC4-5（G1/N-06）：原 A2「泛型 where 体内接口方法调用」内联分支已提取为公共
+    //   helper `genWhereBoundCall`（ExprMethodCall.cpp 文件末；在 genMethodCall 入口处
+    //   统一命中，覆盖 Comparable / 用户泛型接口 / 跨模块接口）。此处仅剩具体 record 的
+    //   impl 直调适配器（implAdapterFull）。
+    const std::string implAdapter = implAdapterFull;
     auto buildRawCall = [&]() {
         std::ostringstream raw;
         if (isNsCtor) {
@@ -1374,6 +1350,93 @@ std::string CgExprEmitter::genMethodCall(const MethodCallExpr& e, bool isCorouti
     std::string callResult = genGcRootedArgs(gcArgs, gcCall.str(), isCoroutine, c);
 
     return callResult;
+}
+
+// ============================================================
+// FC4-5（G1/N-06）：where-bound 泛型方法调用的统一派发入口。
+//   接收者 = 当前模板作用域内未绑定泛型形参 T；按 `currentDeclWhere_` 中 `T impl I`
+//   （含 Pack 递归）查接口身份（C.env->ifaceIdentityKey）、本 TU 已发射的 adapterRef
+//   trait（C.types.adapterRefIfaceEmitted_）、接口方法适配器（ifaceMethodHasAdapterImpl）
+//   与 trait 名（adapterRefTraitName）。
+//   · 内置 Comparable 的 `cmp(x)`：与 FC4-3 ExprBinary 泛型 T 六种比较同源——
+//     本 TU 发射过 ComparableAdapterRef trait 时按实例化类型分派（算术/string →
+//     compare_any；指针 record → ComparableAdapterRef<T>::cmpImpl；其余 → compare_any），
+//     未发射 trait → 纯 compare_any；
+//   · 其它接口方法（用户泛型接口 Cmp<int> / 跨模块 w.Named / Stringer 等）：
+//     `<Trait><T>::methodImpl(obj, args...)`（既有单轨适配器直调形态）。
+//   返回空串 = 不命中，调用方继续既有路径。
+// ============================================================
+std::string CgExprEmitter::genWhereBoundCall(const MethodCallExpr& e, bool isCoroutine,
+                                             FunctionGenContext& c) {
+    if (!e.object || !e.object->inferredType || !C.fn.currentDeclWhere_) return {};
+    auto* g = dynamic_cast<const GenericSemType*>(e.object->inferredType);
+    if (!g || !g->resolvedName.empty()) return {};
+    if (std::ranges::find(c.tParams, g->name) == c.tParams.end()) return {};
+
+    // 找首个「接口身份已发射 trait 且接口确有该方法的适配器」的 where Impl 界。
+    const Bound* hitBound = nullptr;
+    std::string boundSpelling;
+    std::function<bool(const Bound&)> findImpl = [&](const Bound& b) -> bool {
+        if (b.kind == Bound::Kind::Impl) {
+            const std::string identKey = C.env->ifaceIdentityKey(b.name);
+            if (C.types.adapterRefIfaceEmitted_.contains(identKey)
+                && C.decls->ifaceMethodHasAdapterImpl(b.name, e.method)) {
+                hitBound = &b;
+                boundSpelling = b.name;
+                return true;
+            }
+            return false;
+        }
+        if (b.kind == Bound::Kind::Pack)
+            for (const auto& sub : b.pack)
+                if (findImpl(sub)) return true;
+        return false;
+    };
+    for (const auto& item : C.fn.currentDeclWhere_->items) {
+        if (item.target != g->name || !item.hasBound) continue;
+        if (findImpl(item.bound)) break;
+    }
+    if (!hitBound) return {};
+
+    const bool isComparable = C.env->ifaceIdentityKey(boundSpelling)
+                           == C.env->ifaceIdentityKey("Comparable");
+    if (isComparable && e.method == "cmp" && e.args.size() == 1 && e.args[0]) {
+        // 承接 FC4-3（ExprBinary.cpp:179-190）：hasComparableTrait 判据 + 同一 lambda 形态。
+        const bool hasComparableTrait =
+            C.types.adapterRefIfaceEmitted_.contains(C.env->ifaceIdentityKey("Comparable"));
+        std::vector<std::pair<std::string, const SemType*>> gcArgs;
+        gcArgs.emplace_back(genExpr(*e.object, isCoroutine, c), e.object->inferredType);
+        gcArgs.emplace_back(genExpr(*e.args[0], isCoroutine, c), e.args[0]->inferredType);
+        if (!hasComparableTrait)
+            return genGcRootedArgs(gcArgs, "aura_rt::compare_any({0}, {1})", isCoroutine, c);
+        const std::string expr =
+            "([]<class __T>(const __T& __a, const __T& __b) {"
+            " if constexpr (std::is_arithmetic_v<__T>"
+            " || std::is_convertible_v<__T, aura_rt::GcString*>)"
+            " return aura_rt::compare_any(__a, __b);"
+            " else if constexpr (std::is_pointer_v<__T>)"
+            " return ComparableAdapterRef<__T>::cmpImpl(__a, __b);"
+            " else return aura_rt::compare_any(__a, __b);"
+            "})({0}, {1})";
+        return genGcRootedArgs(gcArgs, expr, isCoroutine, c);
+    }
+
+    // 其它 where-bound 接口方法：`<Trait><T>::methodImpl(obj, args...)`。
+    const std::string trait = C.decls->adapterRefTraitName(boundSpelling);
+    const std::string adapterType = trait + "<" + g->name + ">";
+    std::vector<std::pair<std::string, const SemType*>> gcArgs;
+    gcArgs.emplace_back(genExpr(*e.object, isCoroutine, c), e.object->inferredType);
+    for (const auto& arg : e.args) {
+        if (arg)
+            gcArgs.emplace_back(genExpr(*arg, isCoroutine, c), arg->inferredType);
+        else
+            gcArgs.emplace_back("???", nullptr);
+    }
+    std::string call = adapterType + "::" + meta::AuraNames::safeName(e.method) + "Impl({0}";
+    for (size_t i = 1; i < gcArgs.size(); ++i)
+        call += ", {" + std::to_string(i) + "}";
+    call += ")";
+    return genGcRootedArgs(gcArgs, call, isCoroutine, c);
 }
 
 } // namespace Aura
