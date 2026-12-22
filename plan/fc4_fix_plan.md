@@ -360,3 +360,15 @@
 - 撞风险结果（`scripts/_tmp/fc4_1d_probes/` 分阶段 S0/S0b/S1/S2/S3 白盒探针）：S0（HEAD）value/acquire_slot 窗口即崩 0xC0000005；去 guard 后 try_flush/result 崩；S1 根 try_flush 后 result 仍崩；S2 根 acquire_slot 后 value 仍崩；S3 全绿。
 - 新增 9 个 rt 测试（`Fc4ChannelRoot`）+ 1 个 e2e（`CodeGenFc4ChannelRoot.R2HeavyCompactsInsideTryFlushWindow`）。验证：aura_tests **2402/2390/0/12/0**；4 个 N-01 探针、str64/str0；R2-heavy `stats_after_sync pages=44`（无 guard 时窗口内多次 compact，额外 force 后 12）；R3 close/pingpong 正常；used 6/6；example 23 产物与 `fc4_b1b_ab` 23/23 全同；性能粗测稳态持平。
 - 遗留：channel 元素 T 为「值类型内含 GC 指针」的形态（如元组/含 GC 字段的值类型）不在 `task.h` 三形态判据内（与 spawnParamRoots 同边界，本批未覆盖）。
+
+---
+
+## 10. 补记（2026-12-22）：FC4-3（G4 比较矩阵 + N-31/N-19 + 值类型 GC 指针根覆盖）
+
+- 提交 `2878ab2`；结果记录 `scripts/fc4_3_result.md`。转正 N-07/N-19/N-31 三个 xfail（xfailed 12→9），新增 `SemaFc4G4`（4）、`CodeGenFc4G4`（5）、`Fc4GcValueRoot`（5）。
+- **Sema 集中比较矩阵**（`src/Sema/Checker/ExprInfer.cpp`）：int/float 任意互比六种允许；bool 仅 bool 且仅 `==`/`!=`；string 仅 string 且仅 `==`/`!=`（有序比较拒绝，CodeGen 无错误指针比较）；Optional 仅与 `none()` 或同类型 Optional（`==`/`!=` 身份）；union 仅同类型 union（`==`/`!=`，保留逐变体 Comparable 检查）；与具体值/不同 Optional/union 混比拒绝并提示 `is_none()/unwrap()/match`；未绑定泛型 T 要求 `where { T impl Comparable<T> }`（复用 `currentDeclWhere_`），否则报错；interface 视图仅同类型 ==/!=；record 既有规则保留；record/非 record 混比拒绝。Lead 额外调整 bool/string 分支顺序，使 `bool vs int` 报「bool values compare only with bool」（不再误导为 numeric 文案）。
+- **CodeGen 泛型比较**（`ExprBinary.cpp`）：两侧同名未绑定的 T 六种比较——本 TU 发射过 ComparableAdapterRef trait 时在实例化点分派（算术/string → `compare_any`，指针 record → `ComparableAdapterRef<__T>::cmpImpl`，其余 → `compare_any`）；未发射 trait 的纯标量泛型直接 `compare_any(...) <op> 0`。实测 `compare_any<V*>` 会链接失败 `undefined reference to V::cmp(V*)`（record 只有适配器 cmpImpl），故不能直接用 compare_any 的指针分支。
+- **N-19**：`inferIntLiteral` int32 范围检查（含 hex/bin 同值范围），`inferUnaryExpr` 特判 `-2147483648` 放行；`Evaluator` int 算术按 int32 溢出检查（`#(2147483647+1)` → `integer overflow`；除零/`INT32_MIN/-1` 处理）。
+- **Part B（值类型内含 GC 指针）**：`runtime/task.h` 增 `isCoroutineParamGcValue<U>`（非指针/视图/Any 且 `GcPtrLayout<U>::count>0`），形参根对 `offsets()[0..count)` 逐槽登记；`channel.h` 的 `send_awaiter::value`/`recv_awaiter::result` 同判据多偏移局部根；`ChannelBuf<T>::desc`、`ArrayChunk<T>::desc`、`Optional<T>::desc` 的 count>0 分支从 `offsets()[0]` 扩成 count 条偏移（`makeValueGcInlineFields`/`makeValueGcOffsets`）；`types.h` 增 `GcPtrLayout<Error>`（6 偏移）。核对：`TupleN<...>*`/record 是 GcObject 堆指针，走既有 GC 指针分支；Aura 元组字面量不支持，但多返回值 `(int,string)` 可作 `channel<(int,string)>` 元素（已加 e2e `tuple_n=2`）。
+- **验证**：全量 `aura_tests` **2416 tests / 2407 passed / 0 failed / 9 xfailed / 0 xpassed，EXIT=0**；探针 07/11(m2,o1)/19(i1,i2)/31(g1,g2,ok) 全部按语义（拒/过）；used 6/6；`example/test.aura` 源 md5 不变；example 23 产物与 `scripts/_tmp/fc4_b1b_ab/` 23/23 全同；三套构建最新。
+- 遗留：N-24 待 §4⑤ 裁定；`Error` 值容器的动态 compact 用例未做（静态偏移断言已加）；N-11 的 GenericSemType{Optional} 与裸 none() 识别是判据对齐，未改语义；list/Any/函数值等复合类型比较仍保持既有放行（不在本矩阵范围）。
