@@ -136,11 +136,8 @@ std::unique_ptr<TypeExpr> Parser::parsePrimaryType() {
         }
 
         // 泛型实例化参数: Name<T> 或 Name<A, B>
-        if (match(TokType::Less)) {
-            do {
-                n->typeArgs.push_back(parseType());
-            } while (match(TokType::Comma));
-            consume(TokType::Greater, "expected '>' after type arguments");
+        if (check(TokType::Less)) {
+            n->typeArgs = parseTypeArgList();
         }
 
         if (match(TokType::Arrow)) {
@@ -269,12 +266,23 @@ std::unique_ptr<Pattern> Parser::parseSinglePattern() {
         return pat;
     }
 
-    // 类型模式: TypeName [variableName]
+    // 类型模式: TypeName [<Type, ...>] [variableName]
     // ⚠️ 裸名 variant（Red）与类型模式（int n / User）语法同形 ⇒ 保持 TypePattern，
     //    由 Sema 按 scrutinee 类型的 variant 表定向解析（裁定 C；Sema 侧见 §4.4-⑧）
+    // N-29（FC4-6）：泛型实参 `Optional<int> p` —— 复用 parseTypeArgList（与类型标注
+    //   同一套泛型解析）；带实参时额外保存完整类型 AST（typeExpr）供 Sema/CodeGen 识别，
+    //   typeName 仍是基名（裸变体/enum 解析判据不变）。
     if (check(TokType::Identifier)) {
         auto pat = std::make_unique<TypePattern>();
-        pat->typeName = advance().lexeme;
+        auto tok = advance();
+        pat->typeName = tok.lexeme;
+        if (check(TokType::Less)) {
+            auto nt = std::make_unique<NamedType>();
+            setNodePos(nt.get(), tok);
+            nt->name = pat->typeName;
+            nt->typeArgs = parseTypeArgList();
+            pat->typeExpr = std::move(nt);
+        }
         if (check(TokType::Identifier)) {
             pat->varName = advance().lexeme;
         }
@@ -283,6 +291,20 @@ std::unique_ptr<Pattern> Parser::parseSinglePattern() {
 
     error("expected pattern");
     return std::make_unique<WildcardPattern>();
+}
+
+// N-29（FC4-6）：`<Type, ...>` 泛型实参列表（当前 token = '<'）。唯一实现：类型标注
+//   （parsePrimaryType 的 Name<A,B> 实例化）与 match 泛型类型模式共用。
+std::vector<std::unique_ptr<TypeExpr>> Parser::parseTypeArgList() {
+    std::vector<std::unique_ptr<TypeExpr>> args;
+    consume(TokType::Less, "expected '<' before type arguments");
+    if (!check(TokType::Greater)) {
+        do {
+            args.push_back(parseType());
+        } while (match(TokType::Comma));
+    }
+    consume(TokType::Greater, "expected '>' after type arguments");
+    return args;
 }
 
 // ============================================================

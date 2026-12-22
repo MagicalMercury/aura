@@ -197,6 +197,12 @@ int compileSingleFile(const CliOptions& opts, Aura::DiagnosticEngine& diag) {
     diag.setSourceView(source);
     diag.reset();
     std::string moduleName = Aura::stemOf(opts.inputPath);
+    // N-15（FC4-6）：单文件模式也使用「用户声明命名空间」——与多文件无 module 声明路径
+    //   逐字同口径（`ModuleManager::pathToNs` = `aura_mod_` + sanitizeId(stem)）。
+    //   用户函数/类型全部落在该命名空间内，不再暴露于全局作用域 ⇒ 与 libc 符号
+    //   （`::div` / `::abs` 等）不再冲突；`main` 入口仍由 genMainEntry 在全局生成
+    //   （调用 `<ns>::aura_main`）。多文件模式 `gopts.nsName = mod->nsName` 同理。
+    const std::string singleNsName = "aura_mod_" + Aura::ModuleManager::sanitizeId(moduleName);
 
     // 词法 + 语法
     Aura::Lexer lexer(source);
@@ -231,7 +237,7 @@ int compileSingleFile(const CliOptions& opts, Aura::DiagnosticEngine& diag) {
         Aura::meta::ModuleEntry e;
         e.id.path = opts.inputPath;
         e.id.moduleName = moduleName;
-        e.id.nsName = "";
+        e.id.nsName = singleNsName;   // N-15（FC4-6）：与生成码命名空间同源
         e.id.order = 0;
         for (auto& d : program->decls) {
             auto* imp = dynamic_cast<Aura::ImportDecl*>(d.get());
@@ -383,7 +389,7 @@ int compileSingleFile(const CliOptions& opts, Aura::DiagnosticEngine& diag) {
         Aura::GenerateOptions gopts;
         gopts.moduleName = moduleName;
         gopts.imports = cgImports;
-        gopts.nsName = "";
+        gopts.nsName = singleNsName;   // N-15（FC4-6）：单文件用户声明统一进模块命名空间
         gopts.config = cfg;
         gopts.sourcePath = opts.inputPath;
         gopts.metaCollector = Aura::MetadataSink::collect(metaCollector);

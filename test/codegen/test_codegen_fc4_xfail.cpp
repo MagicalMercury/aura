@@ -245,7 +245,8 @@ TEST(CodeGenFc4Xfail, Xfail_N03_StringSliceOobAbort) {
 // N-15（G6）：单文件模式用户函数 div 与 libc ::div 冲突（ambiguating new declaration）
 //   修后：GEN=0 编译成功并运行输出 4（div(8, 2)）。
 // ============================================================
-TEST_XFAIL(CodeGenFc4Xfail, Xfail_N15_SingleFileLibcName) {
+// FC4-6（2026-12-22）：单文件用户声明统一进模块命名空间（N-15）后本探针通过 → 转正。
+TEST(CodeGenFc4Xfail, Xfail_N15_SingleFileLibcName) {
     const char* src =
         "fun div(a: int, b: int) -> int { return a / b }\n"
         "fun main(io: Io) { io.println(str(div(8, 2))) }\n";
@@ -260,7 +261,8 @@ TEST_XFAIL(CodeGenFc4Xfail, Xfail_N15_SingleFileLibcName) {
 // N-30（G6）：用户函数 desc 与 CallableObj 成员 desc()/invoke 同名（no matching function）
 //   修后：GEN=0 编译成功并运行输出 d1（desc(1)）。
 // ============================================================
-TEST_XFAIL(CodeGenFc4Xfail, Xfail_N30_DescInvokeName) {
+// FC4-6（2026-12-22）：`__fnval_` 转发名显式命名空间限定（N-30）后本探针通过 → 转正。
+TEST(CodeGenFc4Xfail, Xfail_N30_DescInvokeName) {
     const char* src =
         "fun desc(x: int) -> string { return \"d\" + str(x) }\n"
         "fun main(io: Io) {\n"
@@ -299,7 +301,8 @@ TEST_XFAIL(CodeGenFc4Xfail, Xfail_N28_NanSign) {
 // N-08（未归类）：channel<接口视图> 发送 record 实参 / 接收侧视图值访问坏 C++
 //   修后：GEN=0 编译成功运行输出 sum=140（sum_{i=0..7} i*i = 140）。
 // ============================================================
-TEST_XFAIL(CodeGenFc4Xfail, Xfail_N08_ChannelIfaceView) {
+// FC4-6（2026-12-22）：channel<接口视图> send record→view / 接收侧 ViewRoot 视图访问（N-08）后转正。
+TEST(CodeGenFc4Xfail, Xfail_N08_ChannelIfaceView) {
     const std::string src = std::string(kShapeIfaceSq) +
         "fun main(io: Io) {\n"
         "    let ch: channel<Shape> = channel(8)\n"
@@ -330,7 +333,8 @@ TEST_XFAIL(CodeGenFc4Xfail, Xfail_N08_ChannelIfaceView) {
 // N-09（未归类）：channel<union> 的 send 实参未装箱成 Variant（invalid conversion）
 //   修后：GEN=0 编译成功运行输出 i1 与 sa。
 // ============================================================
-TEST_XFAIL(CodeGenFc4Xfail, Xfail_N09_ChannelUnion) {
+// FC4-6（2026-12-22）：channel<union> send 实参 union boxing + 元素类型还原（N-09）后转正。
+TEST(CodeGenFc4Xfail, Xfail_N09_ChannelUnion) {
     const char* src =
         "fun main(io: Io) {\n"
         "    let ch: channel<int | string> = channel(8)\n"

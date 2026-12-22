@@ -118,6 +118,12 @@ public:
     [[nodiscard]] std::string optionalElemCppName(const SemType* optType,
                                                   FunctionGenContext& c);
 
+    // N-08/N-09（FC4-6）：从 channel<T> / sync.Channel<T> 的语义类型提取元素 C++ 名
+    //   （resolvedName `aura_rt::Channel<X>` / `aura_rt::ThreadChannel<X>` 的 `X`，经
+    //   finalizeCppElem 递归补齐堆 record 的 '*'）。非 channel / 无 resolvedName → 空。
+    //   与 optionalElemCppName 同款：类型本身的 C++ 名带尾 '*'（容器指针），只取内层元素名。
+    [[nodiscard]] std::string channelElemCppName(const SemType* chanType);
+
 
     // #2：Optional 元素 C++ 名递归补齐堆 record 的 '*'（声明侧/初始化器/消费侧共用）。
     // 从 resolvedName 提取的元素 C++ 名可能缺失内嵌堆 record 的 '*'（Sema 的

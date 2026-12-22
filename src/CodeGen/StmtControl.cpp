@@ -675,6 +675,49 @@ void CgStmtEmitter::genForStmt(std::ostream& cpp, const ForStmt& stmt,
                       + ".add((aura_rt::GcObject**)&_ch_raw);");
             chName = "_ch_raw";
         }
+        // N-08（FC4-6）：`channel<接口视图>` 的 for-in 元素 —— 接收值是该视图的值类型
+        //   （Channel<View>::receive()/unwrap() 返回值视图，含 self GC 指针）。旧产物
+        //   `auto sh = ...;` 后循环变量无 inferredType、未登记值类型/ViewRoot ⇒ 方法调用
+        //   落 `->` 兜底 + self 跨 GC 不更新（探针 08_c1/c6 坏 C++）。修法与列表遍历的
+        //   接口视图元素分支（下方 elemIsIfaceView）同构：`sh_raw` + `ViewRoot<View> sh`，
+        //   块作用域登记 valueTypeVarNames_/forElemValueVars_/viewRootVarNames_/viewRootTypes_。
+        const bool savedValueSem = C.types.valueTypeVarNames_.contains(var);
+        const bool savedForElem = C.types.forElemValueVars_.contains(var);
+        const bool savedViewRoot = C.syms.viewRootVarNames_.contains(var);
+        std::string savedViewRootType;
+        if (savedViewRoot) savedViewRootType = C.syms.viewRootTypes_[var];
+        bool chanElemIsIfaceView = false;
+        std::string chanElemViewCpp;
+        {
+            const std::string elemCpp = C.typeSys->channelElemCppName(stmt.iterable->inferredType);
+            if (!elemCpp.empty() && C.typeSys->isIfaceViewTypeName(elemCpp)) {
+                chanElemIsIfaceView = true;
+                chanElemViewCpp = elemCpp;
+            }
+        }
+        if (chanElemIsIfaceView) {
+            C.types.valueTypeVarNames_.insert(var);    // 视图是值类型 ⇒ `.` 访问
+            C.types.forElemValueVars_.insert(var);     // 视图接收者不包 GcRootHandle（假根）
+            C.syms.viewRootVarNames_.insert(var);      // genIdentifier → var.get()
+            C.syms.viewRootTypes_[var] = chanElemViewCpp;
+        }
+        auto cleanupChanElem = [&]() {
+            if (!savedValueSem) C.types.valueTypeVarNames_.erase(var);
+            if (!savedForElem) C.types.forElemValueVars_.erase(var);
+            if (chanElemIsIfaceView) {
+                if (savedViewRoot) C.syms.viewRootTypes_[var] = savedViewRootType;
+                else { C.syms.viewRootVarNames_.erase(var); C.syms.viewRootTypes_.erase(var); }
+            }
+        };
+        auto emitRecvDecl = [&](const std::string& rhs) {
+            if (chanElemIsIfaceView) {
+                C.writeLine(cpp, "auto " + var + "_raw = " + rhs + ";");
+                C.writeLine(cpp, "aura_rt::ViewRoot<" + chanElemViewCpp + "> " + var
+                                 + "(" + var + "_raw);");
+            } else {
+                C.writeLine(cpp, "auto " + var + " = " + rhs + ";");
+            }
+        };
         // sync thread 内：阻塞 while + receive（不调用 is_done()，避免冗余锁）
         // sync.ThreadChannel.receive() 返回 Optional<T>，关闭且空时返回 None
         if (c.inSyncThreadBlock) {
@@ -688,18 +731,20 @@ void CgStmtEmitter::genForStmt(std::ostream& cpp, const ForStmt& stmt,
                       "cannot iterate coroutine channel in sync thread block; "
                       "use sync.Channel<T> instead");
                 if (!isIdent) { C.out.indentLevel_--; cpp << C.indentStr() << "}\n"; }
+                cleanupChanElem();
                 return;
             }
             cpp << C.indentStr() << "while (true) {\n";
             C.out.indentLevel_++;
             C.writeLine(cpp, "auto _opt = " + chName + "->receive();");
             C.writeLine(cpp, "if (_opt->is_none()) break;");
-            C.writeLine(cpp, "auto " + var + " = _opt->unwrap();");
+            emitRecvDecl("_opt->unwrap()");
             if (stmt.body) genBlock(cpp, *stmt.body, isCoroutine, c, /*opensScope=*/true);
             C.writeLine(cpp, "aura_rt::gc_safepoint();");  // L2 safepoint
             C.out.indentLevel_--;
             cpp << C.indentStr() << "}\n";
             if (!isIdent) { C.out.indentLevel_--; cpp << C.indentStr() << "}\n"; }
+            cleanupChanElem();
             return;
         }
         // 协程路径：区分 coroutine channel（co_await receive）与 sync.ThreadChannel（阻塞 receive）
@@ -713,24 +758,26 @@ void CgStmtEmitter::genForStmt(std::ostream& cpp, const ForStmt& stmt,
             C.out.indentLevel_++;
             C.writeLine(cpp, "auto _opt = " + chName + "->receive();");
             C.writeLine(cpp, "if (_opt->is_none()) break;");
-            C.writeLine(cpp, "auto " + var + " = _opt->unwrap();");
+            emitRecvDecl("_opt->unwrap()");
             if (stmt.body) genBlock(cpp, *stmt.body, isCoroutine, c, /*opensScope=*/true);
             C.writeLine(cpp, "aura_rt::gc_safepoint();");  // L2 safepoint
             C.out.indentLevel_--;
             cpp << C.indentStr() << "}\n";
             if (!isIdent) { C.out.indentLevel_--; cpp << C.indentStr() << "}\n"; }
+            cleanupChanElem();
             return;
         }
         // 协程 channel<T>（原有）：co_await receive
         cpp << C.indentStr() << "while (true) {\n";
         C.out.indentLevel_++;
         C.writeLine(cpp, "if (" + chName + "->is_done()) break;");
-        C.writeLine(cpp, "auto " + var + " = co_await " + chName + "->receive();");
+        emitRecvDecl("co_await " + chName + "->receive()");
         if (stmt.body) genBlock(cpp, *stmt.body, isCoroutine, c, /*opensScope=*/true);
         C.writeLine(cpp, "aura_rt::gc_safepoint();");  // L2 safepoint
         C.out.indentLevel_--;
         cpp << C.indentStr() << "}\n";
         if (!isIdent) { C.out.indentLevel_--; cpp << C.indentStr() << "}\n"; }
+        cleanupChanElem();
         return;
     }
 

@@ -258,6 +258,9 @@ private:
     std::unique_ptr<TypeExpr> parseType();
     std::unique_ptr<TypeExpr> parseUnionType();
     std::unique_ptr<TypeExpr> parsePrimaryType();
+    // N-29（FC4-6）：`<Type, ...>` 泛型实参列表（当前 token = '<'；消费到 '>' 后）。
+    //   parsePrimaryType 的泛型实例化与 parseSinglePattern 的泛型类型模式共用此唯一实现。
+    std::vector<std::unique_ptr<TypeExpr>> parseTypeArgList();
 
     // --- 解析模式 ---
     std::unique_ptr<Pattern> parsePattern();

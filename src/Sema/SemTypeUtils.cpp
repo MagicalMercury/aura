@@ -374,6 +374,67 @@ std::string SemAnalyzer::semTypeToCppName(const SemType& t) const {
         std::string elem = o->elementType ? semTypeToCppName(*o->elementType) : "int32_t";
         return "aura_rt::Optional<" + elem + ">*";
     }
+    // N-13（FC4-6）：enum 作为泛型实参（`Optional<Color>`）时，resolvedName 的模板实参
+    //   曾落到末尾 `return "auto"` ⇒ `str(a.unwrap())` 还原出 GenericSemType{"auto"}
+    //   ⇒ 诊断 `got 'auto'`。C++ 壳名与 CodeGen enumShellName 同口径：
+    //   本模块 = canonicalName；跨模块 = declModule（别名或目标 nsName）:: canonicalName。
+    if (auto* e = dynamic_cast<const EnumSemType*>(&t))
+        return e->declModule.empty() ? e->canonicalName
+                                     : (e->declModule + "::" + e->canonicalName);
+    // N-09（FC4-6）：union 作为泛型实参（`channel<int | string>`）时同样曾落到 `auto`
+    //   ⇒ 容器元素类型无法还原、for-in 元素丢失 union 身份。形态与 CodeGen
+    //   mapSemType(UnionSemType) 对齐：T|None 可折叠 → Optional；含堆变体 → Variant*；
+    //   全值 → ValueVariant。
+    if (auto* u = dynamic_cast<const UnionSemType*>(&t)) {
+        if (u->variants.size() == 2) {
+            const SemType* noneV = nullptr;
+            const SemType* otherV = nullptr;
+            for (auto& v : u->variants) {
+                if (!v) continue;
+                if (dynamic_cast<const NoneSemType*>(v.get())) noneV = v.get();
+                else otherV = v.get();
+            }
+            bool otherFold = otherV
+                && !dynamic_cast<const GenericSemType*>(otherV)
+                && !dynamic_cast<const InterfaceSemType*>(otherV)
+                && (dynamic_cast<const ListSemType*>(otherV)
+                    || dynamic_cast<const OptionalSemType*>(otherV)
+                    || dynamic_cast<const RecordSemType*>(otherV)
+                    || dynamic_cast<const FuncSemType*>(otherV)
+                    || (dynamic_cast<const PrimSemType*>(otherV)
+                        && static_cast<const PrimSemType*>(otherV)->kind == PrimSemType::String));
+            if (noneV && otherFold)
+                return "aura_rt::Optional<" + semTypeToCppName(*otherV) + ">*";
+        }
+        auto variantCpp = [&](const SemType& v) -> std::string {
+            return semTypeToCppName(v);
+        };
+        bool hasHeap = false;
+        for (auto& v : u->variants) {
+            if (!v) continue;
+            // 判据对齐 CodeGen isUnionHeapVariant（isHeapSemType || isIfaceView）：
+            //   标量 int/float/bool 与 None / Error / enum 壳是非堆值；其余（string、
+            //   record、list、Optional、Fun、Any、接口视图、内置 Iterator 值视图、
+            //   物化泛型、未绑定泛型 T）全部进 aura_rt::Variant<T...>*。
+            if (auto* p = dynamic_cast<const PrimSemType*>(v.get())) {
+                if (p->kind == PrimSemType::String) { hasHeap = true; break; }
+                continue;
+            }
+            if (dynamic_cast<const NoneSemType*>(v.get())
+                || dynamic_cast<const ErrorSemType*>(v.get())
+                || dynamic_cast<const EnumSemType*>(v.get()))
+                continue;
+            hasHeap = true;
+            break;
+        }
+        std::string result = hasHeap ? "aura_rt::Variant<" : "aura_rt::ValueVariant<";
+        for (size_t i = 0; i < u->variants.size(); ++i) {
+            if (i > 0) result += ", ";
+            result += u->variants[i] ? variantCpp(*u->variants[i]) : "void";
+        }
+        result += hasHeap ? ">*" : ">";
+        return result;
+    }
     if (auto* it = dynamic_cast<const IterSemType*>(&t)) {
         std::string elem = it->elementType ? semTypeToCppName(*it->elementType) : "int32_t";
         return "aura_rt::Iterator<" + elem + ">";
@@ -409,8 +470,17 @@ std::unique_ptr<SemType> SemAnalyzer::elemTypeOf(const SemType* iterType) const 
         if (!gs->resolvedName.empty()) {
             auto lt = gs->resolvedName.find('<');
             auto rt = gs->resolvedName.rfind('>');
-            if (lt != std::string::npos && rt != std::string::npos && rt > lt)
-                return semTypeFromCppName(gs->resolvedName.substr(lt + 1, rt - lt - 1));
+            if (lt != std::string::npos && rt != std::string::npos && rt > lt) {
+                const std::string inner = gs->resolvedName.substr(lt + 1, rt - lt - 1);
+                // N-09（FC4-6）：channel<union> 的元素 C++ 名是 `aura_rt::Variant<...>*` ——
+                //   还原为 UnionSemType（for-in 元素 / receive() 结果保持 union 身份，match
+                //   走 Variant 分派）。仅收窄到 channel 元素面：不改变其它类型位对 C++ 名
+                //   的既有还原（`Optional<Iterator|None>` 等既有形态零回归）。
+                if (gs->name == "channel" || gs->name == "sync.Channel") {
+                    if (auto u = variantUnionFromCppName(inner)) return u;
+                }
+                return semTypeFromCppName(inner);
+            }
         }
     }
     return ErrorSemType::make();
@@ -428,6 +498,26 @@ SemAnalyzer::extractTypeArgsFromCanonicalName(const std::string& canonicalName) 
     for (auto& arg : splitTopLevelArgs(canonicalName.substr(lt + 1, rt - lt - 1)))
         result.push_back(semTypeFromCppName(arg));
     return result;
+}
+
+// N-09（FC4-6）：`aura_rt::Variant<...>*` / `aura_rt::ValueVariant<...>` → UnionSemType
+//   （按顶层逗号拆变体逐个经 semTypeFromCppName 还原）。非 Variant C++ 名返回 nullptr。
+//   仅用于 channel<union> 的元素还原（elemTypeOf），不改变 semTypeFromCppName 既有面。
+std::unique_ptr<SemType> SemAnalyzer::variantUnionFromCppName(const std::string& cppName) const {
+    if (cppName.empty()) return nullptr;
+    if (cppName.rfind("aura_rt::Variant<", 0) != 0
+        && cppName.rfind("aura_rt::ValueVariant<", 0) != 0)
+        return nullptr;
+    if (cppName.back() != '*' && cppName.back() != '>') return nullptr;
+    std::string core = cppName;
+    if (core.back() == '*') core.pop_back();
+    const auto lt = core.find('<');
+    const auto rt = core.rfind('>');
+    if (lt == std::string::npos || rt == std::string::npos || rt <= lt) return nullptr;
+    auto u = std::make_unique<UnionSemType>();
+    for (auto& a : splitTopLevelArgs(core.substr(lt + 1, rt - lt - 1)))
+        u->variants.push_back(semTypeFromCppName(a));
+    return u;
 }
 
 std::unique_ptr<SemType> SemAnalyzer::resolveNamedType(const std::string& name) const {

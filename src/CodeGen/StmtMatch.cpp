@@ -241,14 +241,25 @@ void CgStmtEmitter::genMatchStmt(std::ostream& cpp, const MatchStmt& stmt,
         std::string viewTmpVar;
 
         if (auto* tp = dynamic_cast<const TypePattern*>(pattern.get())) {
-            std::string cppType = C.typeSys->mapNamedType(tp->typeName);
+            // N-29（FC4-6）：泛型类型模式（`Optional<int> p`）按完整类型 AST 取得带实参的
+            //   C++ 类型名；非泛型保持基名映射。identity 键剥离实参（stripTypeArgsAndPtr），
+            //   泛型模式不能只按身份判（否则 Box<string> 会错配 Box<int> 变体）⇒ 命中判据
+            //   走完整 C++ 拼写精确比较。
+            std::string cppType = tp->typeExpr ? C.typeSys->mapType(*tp->typeExpr)
+                                               : C.typeSys->mapNamedType(tp->typeName);
             std::string cond;
             std::string binding;
             if (isVariantPtr) {
                 // G3（FC4-4，N-33）：定位变体索引——主判据 SymbolKey（跨模块 lib.U 的 A/B 模式
                 //   经 resolveTypeIdentity 命中）；无法解析身份的形态（如 Iterator<T> 前缀形态 /
                 //   未绑定泛型）才回退 C++ 拼写。
-                const int idx = findVariantIndexForTypePattern(tp->typeName, cppType);
+                int idx = -1;
+                if (tp->typeExpr) {
+                    for (size_t k = 0; k < variantCppTypes.size(); ++k)
+                        if (variantCppTypes[k] == cppType) { idx = static_cast<int>(k); break; }
+                } else {
+                    idx = findVariantIndexForTypePattern(tp->typeName, cppType);
+                }
                 if (idx >= 0) {
                     // 命中后 cppType 用变体真实 C++ 类型名：
                     // 视图判定（isIfaceViewTypeName）与 ViewRoot 模板参数依赖完整类型名
@@ -329,8 +340,14 @@ void CgStmtEmitter::genMatchStmt(std::ostream& cpp, const MatchStmt& stmt,
                 }
             } else if (mt && dynamic_cast<const UnionSemType*>(mt)) {
                 // 全值联合（ValueVariant，feature-05）：与 isVariantPtr 同源的身份定位
-                //   （SymbolKey 主判据 + 无法解析身份时的 C++ 拼写回退）
-                const int idx = findVariantIndexForTypePattern(tp->typeName, cppType);
+                //   （SymbolKey 主判据 + 无法解析身份时的 C++ 拼写回退；N-29 泛型模式按完整拼写）
+                int idx = -1;
+                if (tp->typeExpr) {
+                    for (size_t k = 0; k < variantCppTypes.size(); ++k)
+                        if (variantCppTypes[k] == cppType) { idx = static_cast<int>(k); break; }
+                } else {
+                    idx = findVariantIndexForTypePattern(tp->typeName, cppType);
+                }
                 if (idx >= 0) {
                     cond = "_match_val.is<" + std::to_string(idx) + ">()";
                     if (!tp->varName.empty())

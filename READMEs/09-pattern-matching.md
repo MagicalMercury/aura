@@ -43,6 +43,8 @@ fun main(io: Io) throws {
 > `T` 为堆类型（`string` / `[T]` / record 等）时 `T | None` 折叠为 `Optional<T>`；全值类型（`int` / `float` / `bool`）不折叠，走 `Variant<T, NoneType>`（见 [§3.2](03-types.md#32-复合类型)）。显式构造请用 `some(v)` / `none()`。
 >
 > **Optional 同样参与穷尽检查**：`match` 的被匹配值为 `Optional<T>`（`T | None` 折叠或显式 `Optional<T>`）时，`some` 与 `none` 两个分支都必须被覆盖——`None =>`（或 `|` 分组内的 `None`）覆盖 none，类型模式（如 `int v` / `Point p`）或 `_` 覆盖 some；缺任一即报 `E014_MatchNotExhaustive`（`match is not exhaustive: not all variants are covered`）。
+>
+> **泛型类型模式**：类型模式可以带泛型实参，如 `Optional<int> inner => ...`。被匹配值为 `Optional<T>` 时，模式类型按 some 载荷类型匹配（`Optional<Optional<int>>` 可用 `Optional<int> inner` 匹配载荷并绑定 `inner`）；泛型实参不匹配会报错。`None =>` 仍覆盖 none 分支。
 
 ## 匹配枚举类型（feature-20）
 

@@ -227,6 +227,8 @@ private:
 
     // 从迭代器/列表/泛型通道类型推导元素类型（for / sync for 迭代变量类型）
     [[nodiscard]] std::unique_ptr<SemType> elemTypeOf(const SemType* iterType) const;
+    // N-09（FC4-6）：Variant C++ 名 → UnionSemType（channel<union> 元素还原；非 Variant 返回 nullptr）
+    [[nodiscard]] std::unique_ptr<SemType> variantUnionFromCppName(const std::string& cppName) const;
 
     // 从 record 物化 canonicalName（如 "Runner<int32_t>" / "Pair<int32_t, aura_rt::GcString*>"）
     // 提取 <...> 内类型实参并解析为 SemType（仿 elemTypeOf，供 inferMethodCall record

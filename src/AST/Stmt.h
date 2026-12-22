@@ -39,10 +39,15 @@ struct Pattern {
 struct TypePattern final : Pattern {
     std::string typeName;
     std::string varName;
+    // N-29（FC4-6）：泛型类型模式的类型 AST（如 `Optional<int>` / `Optional<Optional<int>>`）。
+    //   仅当类型带 `<...>` 泛型实参时非空；typeName 仍存基名（裸变体/旧逻辑的消费面不变）。
+    //   解析复用 TypeParser 的 parseTypeArgList/parseType（不另造泛型解析器）。
+    std::unique_ptr<TypeExpr> typeExpr;
     void print(std::ostream& os, int indent) const override;
     [[nodiscard]] std::unique_ptr<Pattern> clone() const override {
         auto n = std::make_unique<TypePattern>();
         n->typeName = typeName; n->varName = varName;
+        if (typeExpr) n->typeExpr.reset(dynamic_cast<TypeExpr*>(typeExpr->clone().release()));
         return n;
     }
 };

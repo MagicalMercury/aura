@@ -880,6 +880,25 @@ std::string CgExprEmitter::genMethodCall(const MethodCallExpr& e, bool isCorouti
                         viewArgTypes[i] = makeIfaceViewMarker(viewCpp);
                     }
                 }
+            } else if (const std::string elemCpp =
+                           C.typeSys->channelElemCppName(e.object->inferredType);
+                       !elemCpp.empty()) {
+                // N-08（FC4-6）：`channel<接口视图>` 的 send 实参 —— 与 `[T]` 元素/接口形参
+                //   同一 genRecordToViewIIFE 单元：record 实参先转接口视图再传给
+                //   `Channel<View>::send(View)`；视图实参（InterfaceSemType）透传不二次包装。
+                if (C.typeSys->isIfaceViewTypeName(elemCpp)) {
+                    if (auto* rt = dynamic_cast<const RecordSemType*>(e.args[i]->inferredType);
+                        rt && !rt->canonicalName.empty()) {
+                        marg = C.typeSys->genRecordToViewIIFE(marg, rt->canonicalName, elemCpp);
+                        viewArgTypes[i] = makeIfaceViewMarker(elemCpp);
+                    }
+                } else {
+                    // N-09（FC4-6）：`channel<union>` 的 send 实参 —— 元素 C++ 类型即
+                    //   `aura_rt::Variant<...>*`，复用 genParamBoxing 的既有 union boxing
+                    //   （与 union 形参位同源；已 Union 值由 genUnionBoxingImpl 直通）。
+                    const std::string boxed = genParamBoxing(elemCpp, *e.args[i], isCoroutine, c);
+                    if (!boxed.empty()) marg = boxed;
+                }
             }
         }
         // feature-06（阶段 B）：方法 FunctionType 形参回调（C.syms.methodCallbackParams_ 消费）——

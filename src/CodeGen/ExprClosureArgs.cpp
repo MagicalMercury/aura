@@ -357,7 +357,10 @@ std::string CgExprEmitter::genErasedWrap(const ErasedWrapSpec& spec) {
             //   （`C.types.registeredTypes_`），`fnNs` 恒空 ⇒ 加前缀是纯扩展、零回归。
             //   （注：别名 ctor 值目前在 Sema 侧还不可达 —— 符号被抢占，见 bug-152；
             //    本处改动是让 CodeGen 面在 Sema 修好后无需二次改动。）
-            const std::string nsFwd = spec.fnNs.empty() ? "" : spec.fnNs + "::";
+            // N-30（FC4-6）：转发名必须显式限定——`__fnval_N::__invoke` 是本类静态成员，
+            //   裸名 `desc`/`invoke` 会命中继承自 CallableObj 的同名成员（desc()/invoke 槽）。
+            //   fnNs 空（仅直调 CodeGen 的测试，用户符号在全局）⇒ 用全局限定 `::name`。
+            const std::string nsFwd = spec.fnNs.empty() ? "::" : spec.fnNs + "::";
             std::string fwd = spec.kind == 2
                 ? nsFwd + meta::AuraNames::safeName(spec.fnCppName) + "_ctor"
                 : nsFwd + namedFnCppName(spec.fnCppName);
@@ -563,7 +566,9 @@ std::string CgExprEmitter::genCallableObjValueWrap(const ErasedWrapSpec& spec,
     } else {
         // bug-149：kind2 同样带 `fnNs::`（别名 import 的构造器值 = `lib::Box_ctor`），
         //   与上方 genErasedWrap 的同一处拼接保持**逐字同构**（两处都必须改）。
-        const std::string nsFwd = spec.fnNs.empty() ? "" : spec.fnNs + "::";
+        // N-30（FC4-6）：空 fnNs（直调 CodeGen 测试的全局符号）用 `::` 全局限定，
+        //   避免裸名 desc/invoke 命中 CallableObj 成员。
+        const std::string nsFwd = spec.fnNs.empty() ? "::" : spec.fnNs + "::";
         const std::string fwd = spec.kind == 2 ? nsFwd + meta::AuraNames::safeName(spec.fnCppName) + "_ctor"
                                          : nsFwd + namedFnCppName(spec.fnCppName);
         oss << C.indentStr() << "static " << retCpp << " __invoke(" << base << "* __self";
@@ -798,8 +803,21 @@ std::string CgExprEmitter::genErasedInvoke(
 bool CgExprEmitter::fillFnRefSpec(const ASTNode& init, ErasedWrapSpec& sp,
                                   FunctionGenContext& c) {
     if (auto* id = dynamic_cast<const Identifier*>(&init)) {
-        if (C.mod.declaredFunNames_.contains(id->name)) { sp.kind = 1; sp.fnCppName = id->name; return true; }
-        if (C.types.registeredTypes_.contains(id->name)) { sp.kind = 2; sp.fnCppName = id->name; return true; }
+        if (C.mod.declaredFunNames_.contains(id->name)) {
+            // N-30（FC4-6）：本模块具名函数转发同样显式带命名空间（单文件 N-15 后恒非空；
+            //   空 nsName 的直调 CodeGen 测试由拼接端用 `::` 全局限定，共同避免
+            //   `__fnval_N::__invoke` 内裸名 `desc`/`invoke` 命中 CallableObj 成员）。
+            sp.kind = 1;
+            sp.fnNs = C.mod.nsName_;
+            sp.fnCppName = id->name;
+            return true;
+        }
+        if (C.types.registeredTypes_.contains(id->name)) {
+            sp.kind = 2;
+            sp.fnNs = C.mod.nsName_;
+            sp.fnCppName = id->name;
+            return true;
+        }
         if (std::string ctorNs = C.env->bareCtorNs(id->name); !ctorNs.empty()) {
             // ---- bug-155：**非别名 import 的构造器作为值**必须走 kind2（`_ctor` 工厂）----
             //   必须排在 `importedSymbolNs` **之前**：构造器的名字同时出现在
@@ -1077,13 +1095,14 @@ std::string CgExprEmitter::genErasedInitValue(const ASTNode& init,
         // 具名函数名 / record 构造器名 / 方法值 → 派生 CallableObj 包装后直包（kind0）
         if (auto* id = dynamic_cast<const Identifier*>(&init)) {
             if (C.mod.declaredFunNames_.contains(id->name)) {
-                sp.kind = 1; sp.fnCppName = id->name;
+                // N-30（FC4-6）：本地具名函数转发显式带模块命名空间（与 fillFnRefSpec 同口径）
+                sp.kind = 1; sp.fnNs = C.mod.nsName_; sp.fnCppName = id->name;
                 sp.expr = genCallableObjValueWrap(sp, &c);
                 sp.kind = 0;
                 return genErasedWrap(sp);
             }
             if (C.types.registeredTypes_.contains(id->name)) {
-                sp.kind = 2; sp.fnCppName = id->name;
+                sp.kind = 2; sp.fnNs = C.mod.nsName_; sp.fnCppName = id->name;
                 sp.expr = genCallableObjValueWrap(sp, &c);
                 sp.kind = 0;
                 return genErasedWrap(sp);

@@ -881,12 +881,24 @@ void SemAnalyzer::declareEnumDecl(const TypeDecl& t) {
     }
     std::unique_ptr<SemType> binding;
     if (et->bindingTypes.size() == 1) {
+        // N-14（FC4-6）：形态 3（泛型绑定 `<T>`）提前报 README §3.2 承诺的专属文案。
+        //   此前直接 resolveType ⇒ 先级联一条 `undefined type 'T'`，再加本专属文案
+        //   （探针 e2 两条错误）。判据：绑定 AST 是裸 NamedType 且名字未解析为任何
+        //   已知类型（用不报诊断的 resolveNamedType 探测——内建/已声明的具体类型会命中，
+        //   泛型形参名不会）⇒ 不调用 resolveType、不再级联 undefined type。
+        if (auto* bt = dynamic_cast<const NamedType*>(et->bindingTypes[0].get());
+            bt && bt->namespacePrefix.empty() && bt->typeArgs.empty()) {
+            auto probe = resolveNamedType(bt->name);
+            if (dynamic_cast<const ErrorSemType*>(probe.get())) {
+                error(*bt,
+                      "generic enum type binding (spectrum 3) is not supported in v1; "
+                      "bind a concrete type instead (e.g. enum type Code<string>)");
+                return;
+            }
+        }
         binding = resolveType(*et->bindingTypes[0]);
         if (dynamic_cast<const ErrorSemType*>(binding.get())) {
-            // `<T>`：resolveType 已报 undefined type 'T'；此处补一条可操作的说明
-            error(*et->bindingTypes[0],
-                  "generic enum type binding (spectrum 3) is not supported in v1; "
-                  "bind a concrete type instead (e.g. enum type Code<string>)");
+            // 非裸名绑定形态的解析失败（嵌套错误类型等）：已有 resolveType 诊断，不再叠加
             return;
         }
     }

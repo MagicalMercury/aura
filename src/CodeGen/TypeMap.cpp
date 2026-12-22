@@ -523,6 +523,19 @@ std::string CgTypeSystem::optionalElemCppName(const SemType* optType,
     return "";
 }
 
+std::string CgTypeSystem::channelElemCppName(const SemType* chanType) {
+    // N-08/N-09（FC4-6）：channel<T> 语义类型为 GenericSemType{name="channel"|"sync.Channel",
+    //   resolvedName="aura_rt::Channel<X>"|"aura_rt::ThreadChannel<X>"}（materializeCanonicalName
+    //   物化，元素 C++ 名与 mapType 声明侧同源）。返回 `<...>` 内元素 C++ 名（堆 record 补 '*'）。
+    auto* g = chanType ? dynamic_cast<const GenericSemType*>(chanType) : nullptr;
+    if (!g || (g->name != "channel" && g->name != "sync.Channel")) return "";
+    if (g->resolvedName.empty()) return "";
+    const auto lt = g->resolvedName.find('<');
+    const auto rt = g->resolvedName.rfind('>');
+    if (lt == std::string::npos || rt == std::string::npos || rt <= lt) return "";
+    return finalizeCppElem(g->resolvedName.substr(lt + 1, rt - lt - 1));
+}
+
 std::string CgTypeSystem::finalizeCppElem(const std::string& elem) {
     // #2：Optional 元素 C++ 名递归补齐堆 record 的 '*'。
     // 从 resolvedName 提取的元素名可能缺失内嵌堆 record 的 '*'（Sema 的

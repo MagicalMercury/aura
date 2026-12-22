@@ -464,6 +464,56 @@ void SemAnalyzer::checkMatchStmt(const MatchStmt& stmt) {
     for (size_t ci = 0; ci < stmt.cases.size(); ++ci) {
         auto& c = stmt.cases[ci];
 
+        // N-29（FC4-6）：泛型类型模式（`Optional<int> p`）——解析模式类型并按 matched
+        //   类型校验：Optional 须与元素类型一致（含泛型实参）、Union 须命中某变体、其余
+        //   须与 matched 类型一致；不匹配的泛型实参拒绝（不静默错配）。解析结果同时作为
+        //   分支变量的声明类型（下文 SymKind::Variable 绑定）。
+        std::unique_ptr<SemType> genericPatType;
+        if (auto* tp = dynamic_cast<const TypePattern*>(c.pattern.get());
+            tp && tp->typeExpr) {
+            genericPatType = resolveType(*tp->typeExpr);
+            const SemType* expected = nullptr;
+            std::unique_ptr<SemType> expectedOwned;
+            if (auto* os = dynamic_cast<const OptionalSemType*>(matchedType.get())) {
+                expected = os->elementType.get();
+            } else if (auto* gs = dynamic_cast<const GenericSemType*>(matchedType.get());
+                       gs && gs->name == "Optional") {
+                expectedOwned = elemTypeOf(matchedType.get());
+                if (!dynamic_cast<const ErrorSemType*>(expectedOwned.get()))
+                    expected = expectedOwned.get();
+            }
+            const std::string got = genericPatType ? genericPatType->toString() : std::string("?");
+            if (expected) {
+                if (!genericPatType
+                    || semTypeToCppName(*genericPatType) != semTypeToCppName(*expected)) {
+                    error(*tp->typeExpr,
+                          "match pattern type '" + got
+                          + "' does not match the Optional element type '"
+                          + expected->toString() + "'");
+                }
+            } else if (auto* u = dynamic_cast<const UnionSemType*>(matchedType.get())) {
+                bool ok = false;
+                if (genericPatType) {
+                    const std::string want = semTypeToCppName(*genericPatType);
+                    for (auto& v : u->variants)
+                        if (v && semTypeToCppName(*v) == want) { ok = true; break; }
+                }
+                if (!ok) {
+                    error(*tp->typeExpr,
+                          "match pattern type '" + got
+                          + "' does not match any variant of the matched union type");
+                }
+            } else if (matchedType) {
+                if (!genericPatType
+                    || semTypeToCppName(*genericPatType) != semTypeToCppName(*matchedType)) {
+                    error(*tp->typeExpr,
+                          "match pattern type '" + got
+                          + "' does not match the matched type '"
+                          + matchedType->toString() + "'");
+                }
+            }
+        }
+
         // 收集当前 case 的所有常量字面量（单常量或 `|` 分组）
         std::vector<const ASTNode*> lits;
         if (auto* cp = dynamic_cast<const ConstantPattern*>(c.pattern.get())) {
@@ -497,7 +547,10 @@ void SemAnalyzer::checkMatchStmt(const MatchStmt& stmt) {
                 Symbol sym;
                 sym.kind = SymKind::Variable;
                 sym.name = tp->varName;
-                sym.type = resolveNamedType(tp->typeName);
+                // N-29（FC4-6）：泛型模式绑定变量类型 = 模式类型（如 Optional<int>）；
+                //   非泛型保持既有 resolveNamedType(裸基名)。
+                sym.type = genericPatType ? std::move(genericPatType)
+                                          : resolveNamedType(tp->typeName);
                 symtab_.define(std::move(sym));
             }
         }

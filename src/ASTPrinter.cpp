@@ -294,8 +294,10 @@ void PipeExpr::print(std::ostream& os, int indent) const {
 void TypePattern::print(std::ostream& os, int indent) const {
     printIndent(os, indent);
     os << "TypePattern: " << typeName;
+    if (typeExpr) os << "<...>";   // N-29（FC4-6）：泛型类型模式（完整类型 AST 见子树）
     if (!varName.empty()) os << " " << varName;
     os << '\n';
+    if (typeExpr) typeExpr->print(os, indent + 1);
 }
 
 void ConstantPattern::print(std::ostream& os, int indent) const {
