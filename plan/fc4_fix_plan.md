@@ -189,10 +189,10 @@
 |---|---|---|---|
 | N-08 `channel<接口视图>` | send 实参/接收侧视图值 `->` 问题（`channel.h` 模板 T=视图值） | send 实参 record→view；接收侧按视图值 `.` 访问（与 `[Shape]`/`let v: Shape` 同源） | 无裁定 |
 | N-09 `channel<union>` | `send(1)`/`send("a")` 未装箱成 `Variant<...>*` | `send` 实参按 T=Union 走 `genUnionBoxing`（与 `[int\|string]` 元素同源） | 无裁定 |
-| N-12 协程化 impl 方法 | impl 方法体含 `io.*` → 成员 `task<T>` vs 适配器 `T` 签名不一致 | **待裁定（§4 ①，阻塞本项）**：支持协程化 impl 方法（范围大，且 CT_ROUND3 裁定④已把 5.4 挂起等 feature-22）vs 拒绝并给清晰诊断 | 裁定前不开工 |
+| N-12 协程化 impl 方法 | impl 方法体含 `io.*` → 成员 `task<T>` vs 适配器 `T` 签名不一致 | **已裁定（§4 ①，2026-12-22）：等 feature-19，FC4 不做** | 裁定前不开工 |
 | N-13 `str(Optional<enum>.unwrap())` | 诊断 `got 'auto'` | 修 `str` 内置检查的 SemType 还原（unwrap 后 enum 类型），或诊断输出真实类型名 | 无裁定 |
 | N-14 泛型 enum | 报 `undefined type 'T'`，文档承诺专属文案 | 在 `resolveType`/声明检查提前报专属文案（对齐 README §3.2） | 无裁定 |
-| N-29 match 泛型模式 | Parser TypePattern 不支持 `Optional<int> p =>` | **待裁定（§4 ⑦，阻塞本项）**：扩展 TypePattern 解析 `<...>` vs 诊断提示写裸 `Optional p` | 裁定前不开工 |
+| N-29 match 泛型模式 | Parser TypePattern 不支持 `Optional<int> p =>` | **已裁定（§4 ⑦，2026-12-22）：按 READMEs；READMEs 无限制则支持泛型模式（扩展 TypePattern 解析 `<...>`）** | FC4-6 开工 |
 
 ### 2.8 G7（FC4-7a 无需裁定 / FC4-7b 待裁定）+ legacy 93–96 交叉引用
 
@@ -281,15 +281,15 @@
 
 | # | 项（阻塞批） | 选项与代价 | 本鲸鱼娘推荐 | 裁定记录 |
 |---|---|---|---|---|
-| ① | **N-12 协程化 impl 方法**（阻塞 FC4-6 的 N-12） | (a) 支持：成员适配器/视图调用点对 `task<T>` 等待（改 signing/调用点，范围大；与 CT_ROUND3 裁定④「5.4 挂起等 feature-22」冲突） (b) 拒绝：Sema 对「impl 方法体含挂起点」报清晰诊断，能力另立 feature（小、低风险） | **(b) 先拒绝+诊断**，等 feature-22/19 一起做能力 | 待裁定 |
-| ② | **N-26 协程 `channel.receive()` 关闭返回 0 / 文档写 Optional<int>**（阻塞 FC4-7b） | (a) 改返回 `Optional<T>`：与 sync.Channel 对齐，但改内置签名/所有调用点/文档/产物（影响面大，另立 feature） (b) 文档改当前语义：`T` + 关闭且空返回 0，明确说明（小） | **(b) 文档改当前语义 + 明确关闭行为**；改 Optional 另立 feature | 待裁定 |
-| ③ | **N-16 `int(float)`/`float(int)`**（阻塞 FC4-7b） | (a) 补 `int(float)`/`float(int)`（定截断/floor 语义，小实现） (b) README 明确不支持、给替代写法 | **(a) 补实现**（截断语义，对齐 C++ 静态转换/Python `int()`），需定语义 | 待裁定 |
-| ④ | **N-36 类型前向引用**（阻塞 FC4-7b） | (a) 两遍类型收集（先登记类型名再解析字段；Sema 声明阶段中改动） (b) README 写明必须按定义顺序（小） | **(a) 两遍收集**若成本可控；否则 (b) | 待裁定 |
-| ⑤ | **N-24 `path.join` variadic**（阻塞 FC4-3 的 N-24 与 FC4-7b） | (a) 实现 variadic（改 `builtins/path.aurai`/runtime/文档） (b) README 改两参 + arity 诊断（小） | **(b) 先文档 + arity 诊断**；variadic 另立 feature | 待裁定 |
-| ⑥ | **N-17 `str(接口视图)`**（阻塞 FC4-7b） | (a) 支持按 impl 的 `to_string` 分发（能力，中） (b) README 写明限制与替代写法 | **(b) 文档写明**；能力另立 | 待裁定 |
-| ⑦ | **N-29 match 泛型模式**（阻塞 FC4-6 的 N-29） | (a) TypePattern 解析 `<...>`（与 N-33 的 TypePattern 身份解析同源，中） (b) 诊断提示「写裸 `Optional p`」（小） | **(b) 先诊断提示**；扩展解析另立 | 待裁定 |
+| ① | **N-12 协程化 impl 方法**（阻塞 FC4-6 的 N-12） | (a) 支持：成员适配器/视图调用点对 `task<T>` 等待（改 signing/调用点，范围大；与 CT_ROUND3 裁定④「5.4 挂起等 feature-22」冲突） (b) 拒绝：Sema 对「impl 方法体含挂起点」报清晰诊断，能力另立 feature（小、低风险） | **(b) 先拒绝+诊断**，等 feature-22/19 一起做能力 | **业主裁定（2026-12-22）：等 feature-19；FC4 不做 N-12** |
+| ② | **N-26 协程 `channel.receive()` 关闭返回 0 / 文档写 Optional<int>**（阻塞 FC4-7b） | (a) 改返回 `Optional<T>`：与 sync.Channel 对齐，但改内置签名/所有调用点/文档/产物（影响面大，另立 feature） (b) 文档改当前语义：`T` + 关闭且空返回 0，明确说明（小） | **(b) 文档改当前语义 + 明确关闭行为**；改 Optional 另立 feature | **业主裁定（2026-12-22）：(a) 改返回 `Optional<T>`；在 FC4 全部结束后另立 feature/批做** |
+| ③ | **N-16 `int(float)`/`float(int)`**（阻塞 FC4-7b） | (a) 补 `int(float)`/`float(int)`（定截断/floor 语义，小实现） (b) README 明确不支持、给替代写法 | **(a) 补实现**（截断语义，对齐 C++ 静态转换/Python `int()`），需定语义 | **业主裁定（2026-12-22）：(a) 补实现，向零截断（3.7→3、-3.7→-3）；float(int)→double** |
+| ④ | **N-36 类型前向引用**（阻塞 FC4-7b） | (a) 两遍类型收集（先登记类型名再解析字段；Sema 声明阶段中改动） (b) README 写明必须按定义顺序（小） | **(a) 两遍收集**若成本可控；否则 (b) | **业主裁定（2026-12-22）：先评估「元数据表」能否单源解决（业主倾向元数据表贯穿全流程）；不行则 (a) 两遍类型收集** |
+| ⑤ | **N-24 `path.join` variadic**（阻塞 FC4-3 的 N-24 与 FC4-7b） | (a) 实现 variadic（改 `builtins/path.aurai`/runtime/文档） (b) README 改两参 + arity 诊断（小） | **(b) 先文档 + arity 诊断**；variadic 另立 feature | **业主裁定（2026-12-22）：立 bug `issues/bugs/bug-225-...`；variadic 能力之后另立 feature，本批不实现** |
+| ⑥ | **N-17 `str(接口视图)`**（阻塞 FC4-7b） | (a) 支持按 impl 的 `to_string` 分发（能力，中） (b) README 写明限制与替代写法 | **(b) 文档写明**；能力另立 | **业主裁定（2026-12-22）：立 bug `issues/bugs/bug-226-...`（researching），等待设计** |
+| ⑦ | **N-29 match 泛型模式**（阻塞 FC4-6 的 N-29） | (a) TypePattern 解析 `<...>`（与 N-33 的 TypePattern 身份解析同源，中） (b) 诊断提示「写裸 `Optional p`」（小） | **(b) 先诊断提示**；扩展解析另立 | **业主裁定（2026-12-22）：先看 READMEs 按 READMEs 写；READMEs 无明确限制则支持 ⇒ 本批（FC4-6）实现泛型模式支持** |
 | ⑧ | **N-02 负步长语义**（阻塞 FC4-1b 的 N-02 三参形态） | (a) 按 `RangeIter` 支持负步长倒序（`range(10,0,-2)` → 10,8,6,4,2；统一走 `make_range`，推荐） (b) Sema 拒绝 `step<=0`（简单） | **(a) 支持倒序**（与 `ExprCall` 的 `make_range` 单源） | **业主裁定（2026-12-21）：(a) 支持倒序** |
-| ⑨ | **legacy 96 spawn throws**（与 CT_ROUND3 裁定⑤同项） | (a) 加 `spawn … throws` 语法位（会绕过 throws 检查——CT_ROUND3 §7.2 反方） (b) 诊断文案列三条出路 + 补文档 | 沿用 CT_ROUND3 建议 **(b)**，等业主重新裁定 | 待裁定（CT_ROUND3 ⑤） |
+| ⑨ | **legacy 96 spawn throws**（与 CT_ROUND3 裁定⑤同项） | (a) 加 `spawn … throws` 语法位（会绕过 throws 检查——CT_ROUND3 §7.2 反方） (b) 诊断文案列三条出路 + 补文档 | 沿用 CT_ROUND3 建议 **(b)**，等业主重新裁定 | **已解决（批 F5，`aa4b89c`）：help+文档已落地；2026-12-22 复核探针报错含三条出路；详见 §13** |
 
 ## 5. 风险与注意事项
 
@@ -399,3 +399,15 @@
 - **N-05**：`MetaMountChecker.cpp` 的 `implHas` 按 distinct impl 目标（receiver + implInterface + implTypeArgs.size()；导入投影 `<imported>`）去重，不再按方法条数计 `matchCount`。
 - **验证（Lead 独立复验）**：全量 `aura_tests` **2437 tests / 2431 passed / 0 failed / 6 xfailed / 0 xpassed，EXIT=0**；探针 05 `4`、06 `-6`（生成码有 `ComparableAdapterRef`/`cmpImpl`，无裸 `->cmp(`）、21 `total=6`、27 `len=3`、32 o1 `1`/o2 `1`/o3 `true`/ok `3`；`used` 6/6；`example/test.aura` 源 md5 `5f1760a5a360f4139d176434775abddd` 不变；example 23 产物与 `scripts/_tmp/fc4_b1b_ab/` 23/23 全同；三套构建最新。
 - 遗留/偏差：`str(union)` 仅支持全 Prim 变体（最小扩展，已完成文档对齐）；N-21 未发射 IteratorAdapterRef 的极端形态退化为直通（record* 由 g++ 报错）；N-27 导入 record 的 `implDecl` 为空时元素退 Error；N-32 `none()` 占位选 int；跨模块 trait 发射未额外判自由泛型方法；FC4-3 比较约束未迁公共 helper。
+
+---
+
+## 13. 业主裁定与复核补记（2026-12-22）
+
+- 业主对 §4 的裁定已回填表中；摘要：
+  - N-12 → 等 feature-19，FC4 不做；N-26 → 改返回 `Optional<T>`，FC4 全部结束后另立 feature；N-16 → 补 `int(float)`/`float(int)`，向零截断、`float(int)→double`。
+  - N-36 → 先评估「元数据表」能否单源解决（业主倾向元数据表贯穿全流程），不行再做 (a) 两遍类型收集。
+  - N-24 → 登记 `issues/bugs/bug-225-path-join-variadic-arity-diagnostic.md`（pending_fix；variadic 能力另立 feature）；N-17 → 登记 `issues/bugs/bug-226-str-interface-view-rejected.md`（researching，等待设计）。
+  - N-29 → 按 READMEs；READMEs 未明确限制，因此支持泛型模式（FC4-6 实现，不再只是诊断提示）。
+  - legacy 96 复核：批 F5（commit `aa4b89c`）已加 `throw` 在 spawn 体中的三条出路 help 与 READMEs/11 文档；2026-12-22 实测探针 `t08_throw_in_spawn.aura` 报 `'throw' used in non-throwing function` 并带三条出路 help，文档亦写明 `spawn (params) throws` 非法。**live skill 库没有记录该结论**（仅备份/计划/`scripts/b26_batchF_brief.md` 有记录）⇒ 本条已在 plan 记录，后续可补 skill；legacy 96 无需再修。
+- 本批下一批：FC4-6（N-08/N-09/N-13/N-14/N-15/N-30 + N-29 支持；N-12 不做），档 B 重设 A/B baseline。
