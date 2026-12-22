@@ -77,6 +77,40 @@ static bool isSomeDescendArg(const ASTNode* arg) {
     }
     return false;
 }
+
+// ============================================================
+// FC4-2（G2）：record 类型身份与「具名 RecordExpr 真实类型由自身决定」判据
+//
+// 与 bug-219（MemberAccessExpr 函数形态引用）同族不变量：表达式真实类型由自身决定，
+// 期望类型只做兼容检查 / 写符号表，**不覆盖节点 inferredType**。
+//   · 具名 RecordExpr（typeName 非空）：inferNamedRecordExpr 已把 inferredType 定为
+//     自身声明的 RecordSemType（canonicalName 已写）并下钻嵌套字段；后续期望类型
+//     （未绑定泛型 T / 已解析泛型 / Union 变体 / Optional 元素 / RecordSemType）不得
+//     把它覆盖成另一类型（否则 genRecordExpr.getCanonical() 取错类型或丢类型名）。
+//   · 匿名 record（typeName 空）：保持既有「需要期望类型」逻辑（期望标注 + 字段下钻）。
+//
+// recordTypeIdentity：用户 record（含已物化泛型 `Box<int32_t>`）以
+//   RecordSemType::canonicalName 为身份；自引用/已解析泛型（sealSelfRefs 写入的
+//   GenericSemType::resolvedName，即完整 canonical 名，TypeResolution.cpp:213-233）
+//   同串可比。无身份返回空串。
+// ============================================================
+static std::string recordTypeIdentity(const SemType* t) {
+    if (!t) return {};
+    if (auto* rs = dynamic_cast<const RecordSemType*>(t)) return rs->canonicalName;
+    if (auto* gs = dynamic_cast<const GenericSemType*>(t)) return gs->resolvedName;
+    return {};
+}
+
+static bool isNamedRecordExpr(const ASTNode& expr) {
+    auto* rec = dynamic_cast<const RecordExpr*>(&expr);
+    return rec && !rec->typeName.empty();
+}
+
+static std::string namedRecordExprIdentity(const ASTNode& expr) {
+    auto* rec = dynamic_cast<const RecordExpr*>(&expr);
+    if (!rec || rec->typeName.empty() || !rec->inferredType) return {};
+    return recordTypeIdentity(rec->inferredType);
+}
 } // namespace
 
 void SemAnalyzer::propagateCanonicalName(const ASTNode& expr, const SemType* type) {
@@ -106,6 +140,14 @@ void SemAnalyzer::propagateCanonicalName(const ASTNode& expr, const SemType* typ
         // 已解析的自引用（如 Tree<int32_t>）：用模板体逐字段传播到嵌套 RecordExpr
         if (!gs->resolvedName.empty()) {
             if (auto* recExpr = dynamic_cast<const RecordExpr*>(&expr)) {
+                // FC4-2（G2/N-20）：具名 record 字面量的类型由自身决定 —— 只有自身
+                //   record 身份 == 目标 resolvedName 时才按目标字段下钻；绝不覆盖
+                //   inferredType；身份不一致直接返回不改写（交给 Sema 报类型错）。
+                const bool namedRec = !recExpr->typeName.empty();
+                if (namedRec) {
+                    const std::string selfId = namedRecordExprIdentity(expr);
+                    if (selfId.empty() || selfId != gs->resolvedName) return;
+                }
                 auto* sym = symtab_.lookup(gs->name);
                 if (sym && sym->kind == SymKind::TypeAlias && sym->type) {
                     auto resolved = sym->type->clone();
@@ -113,7 +155,8 @@ void SemAnalyzer::propagateCanonicalName(const ASTNode& expr, const SemType* typ
                     sealSelfRefs(resolved, gs->name, gs->resolvedName);
                     if (auto* rs = dynamic_cast<RecordSemType*>(resolved.get())) {
                         rs->canonicalName = gs->resolvedName;
-                        const_cast<RecordExpr*>(recExpr)->inferredType = rs;
+                        if (!namedRec)   // 匿名：沿用期望类型标注；具名保留自身推断类型
+                            const_cast<RecordExpr*>(recExpr)->inferredType = rs;
                         for (auto& f : recExpr->fields) {
                             for (auto& ft : rs->fields) {
                                 if (f.name == ft.name && f.value && ft.type) {
@@ -126,6 +169,7 @@ void SemAnalyzer::propagateCanonicalName(const ASTNode& expr, const SemType* typ
                         return;
                     }
                 }
+                if (namedRec) return;   // 无法按键解析出 record 字段：不改写节点
             }
             // #1：显式 Optional<X> 注解的 some(record) 实参下钻（与 OptionalSemType
             // 分支对齐）：否则 some({...}) 的 record 字面量实参 canonicalName
@@ -180,7 +224,8 @@ void SemAnalyzer::propagateCanonicalName(const ASTNode& expr, const SemType* typ
             // 直通裸 X*（防二次装箱判定依赖该真实类型）。
             if (!dynamic_cast<const Identifier*>(&expr)
                 && !dynamic_cast<const IndexExpr*>(&expr)
-                && !dynamic_cast<const MemberAccessExpr*>(&expr))
+                && !dynamic_cast<const MemberAccessExpr*>(&expr)
+                && !isNamedRecordExpr(expr))
                 const_cast<ASTNode&>(expr).inferredType = type;
             return;
         }
@@ -189,7 +234,10 @@ void SemAnalyzer::propagateCanonicalName(const ASTNode& expr, const SemType* typ
             propagateCanonicalName(expr, sym->type.get());
             return;
         }
-        const_cast<ASTNode&>(expr).inferredType = type;
+        // FC4-2（G2/N-20）：具名 RecordExpr 保留自身 inferredType（不被未绑定泛型形参 T
+        //   覆盖）；匿名 record 保持原有期望标注。
+        if (!isNamedRecordExpr(expr))
+            const_cast<ASTNode&>(expr).inferredType = type;
         return;
     }
 
@@ -215,6 +263,13 @@ void SemAnalyzer::propagateCanonicalName(const ASTNode& expr, const SemType* typ
                 }
             }
         }
+        // FC4-2（G2/N-10、N-23）：具名 RecordExpr 不再取「第一个 shape 匹配变体」——
+        //   按自身 record 身份（canonicalName / resolvedName 判等）在变体中找匹配；
+        //   匹配后仅按该变体下钻字段（RecordExpr / GenericSemType 分支均不改写节点
+        //   inferredType）；找不到匹配也不改写，交给 Sema 报类型不匹配。
+        //   匿名 record（typeName 空）保持原「首 shape 匹配」逻辑。
+        const bool namedRec = isNamedRecordExpr(expr);
+        const std::string selfId = namedRec ? namedRecordExprIdentity(expr) : std::string();
         for (auto& v : us->variants) {
             if (!v) continue;
             bool shapeMatch =
@@ -223,7 +278,14 @@ void SemAnalyzer::propagateCanonicalName(const ASTNode& expr, const SemType* typ
                   dynamic_cast<const GenericSemType*>(v.get())))
                 || (dynamic_cast<const ListExpr*>(&expr) &&
                     dynamic_cast<const ListSemType*>(v.get()));
-            if (shapeMatch) { propagateCanonicalName(expr, v.get()); return; }
+            if (shapeMatch) {
+                if (namedRec && dynamic_cast<const RecordExpr*>(&expr)) {
+                    const std::string vid = recordTypeIdentity(v.get());
+                    if (selfId.empty() || vid.empty() || selfId != vid) continue;
+                }
+                propagateCanonicalName(expr, v.get());
+                return;
+            }
         }
         return;
     }
@@ -234,7 +296,15 @@ void SemAnalyzer::propagateCanonicalName(const ASTNode& expr, const SemType* typ
     // Identifier 保持原样（类型来自符号表），其余表达式保持 OptionalSemType 标注
     if (auto* os = dynamic_cast<const OptionalSemType*>(type)) {
         if (os->elementType) {
-            if (dynamic_cast<const RecordExpr*>(&expr)) {
+            if (auto* recExpr = dynamic_cast<const RecordExpr*>(&expr)) {
+                // FC4-2（G2，Optional 同类加固）：具名 record 仅自身身份与 elementType
+                //   identity 一致时下钻字段；不改写节点 inferredType；不一致直接返回
+                //   （Sema 提交点报类型错）。匿名 record 保持原逻辑。
+                if (!recExpr->typeName.empty()) {
+                    const std::string selfId = namedRecordExprIdentity(expr);
+                    const std::string elemId = recordTypeIdentity(os->elementType.get());
+                    if (selfId.empty() || elemId.empty() || selfId != elemId) return;
+                }
                 propagateCanonicalName(expr, os->elementType.get());
                 return;
             }
@@ -281,6 +351,26 @@ void SemAnalyzer::propagateCanonicalName(const ASTNode& expr, const SemType* typ
     // RecordExpr 匹配 RecordSemType ↔ 标注 + 传播到字段
     if (auto* recExpr = dynamic_cast<const RecordExpr*>(&expr)) {
         if (auto* rs = dynamic_cast<const RecordSemType*>(type)) {
+            if (!recExpr->typeName.empty()) {
+                // FC4-2（G2）：具名 record 字面量的真实类型由自身决定，绝不改写 inferredType；
+                //   仅当自身身份 == 目标 record 身份时按目标字段下钻嵌套字段（Sema 另行
+                //   在提交点做类型兼容检查，不一致不改写节点）。
+                const std::string selfId = namedRecordExprIdentity(expr);
+                if (selfId.empty() || rs->canonicalName.empty()
+                    || selfId != rs->canonicalName)
+                    return;
+                for (auto& f : recExpr->fields) {
+                    for (auto& ft : rs->fields) {
+                        if (f.name == ft.name && f.value) {
+                            if (ft.type)
+                                propagateCanonicalName(*f.value, ft.type.get());
+                            break;
+                        }
+                    }
+                }
+                return;
+            }
+            // 匿名 record：保持既有「期望类型标注 + 字段下钻」逻辑。
             if (!rs->canonicalName.empty()) {
                 // 保活后再写入 inferredType：type 可能来自调用方局部对象
                 // （如 elemTypeOf 的返回值，仅临时持有），裸存会悬垂

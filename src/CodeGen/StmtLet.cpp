@@ -57,13 +57,55 @@ bool CgStmtEmitter::isCallableObjReturningCall(const ASTNode& init) const {
     static const std::string kObjPfx = "aura_rt::CallableObj<";
     if (auto* ce = dynamic_cast<const CallExpr*>(&init)) {
         auto* cid = dynamic_cast<const Identifier*>(ce->callee.get());
-        if (!cid) return false;
+        if (!cid) {
+            // FC4-2（N-22）：callee 为成员 / 下标形式的函数值调用（如 record 函数字段值
+            //   调用或 `arr[0](...)` 走 CallExpr 而非 MethodCallExpr）：两类 callee 的
+            //   C++ 值都是 CallableObj（ExprCall 的 isFunValueCall / calleeIsElementAccess
+            //   已走 invoke 接线）⇒ 当 callee 与调用结果均为**具体函数类型**时，返回值就是
+            //   `CallableObj<...>*`。含未绑定泛型的 GcU 形态由 semTypeIsConcrete 排除。
+            auto* calleeTy = ce->callee ? dynamic_cast<const FuncSemType*>(ce->callee->inferredType) : nullptr;
+            auto* resTy = dynamic_cast<const FuncSemType*>(init.inferredType);
+            return calleeTy && resTy
+                && CgExprEmitter::semTypeIsConcrete(calleeTy)
+                && CgExprEmitter::semTypeIsConcrete(resTy);
+        }
         if (auto rtIt = C.syms.declaredFunRetTypes_.find(cid->name);
             rtIt != C.syms.declaredFunRetTypes_.end()
             && rtIt->second.rfind(kObjPfx, 0) == 0)
             return true;
         // feature-24 批 5（B6）：F 家族事实来自 summary（ModuleView；本地/导入统一）。
-        return C.env->isAliasRetTransparent(cid->name);
+        if (C.env->isAliasRetTransparent(cid->name)) return true;
+        // FC4-2（N-22）：callee 是函数类型的**值**（闭包变量 / 函数值形参 / for-in 元素）
+        //   且调用结果是具体函数类型 ⇒ C++ 值即 `CallableObj<...>*`（ExprCall 对函数值 callee
+        //   生成 `_cb->invoke(_cb, args)`，返回 ReturnType 的 CallableObj 映射）——让
+        //   `let f = add(5)` 按 decl.inferredType（FuncSemType）映射为带类型 FrameSlot，
+        //   后续 `f(1)` 自然走 invoke。
+        //   保留既有 auto 判据：具名函数 / 内置 / 协程闭包名、以及 GcU 泛型闭包变量
+        //   （compose()/retry() 等 auto 工厂产物，operator() 为模板、返回 auto）不命中。
+        const std::string cname = cid->name;
+        const std::string sname = meta::AuraNames::safeName(cname);
+        const bool namedFn = C.mod.declaredFunNames_.contains(cname)
+            || BuiltinRegistry::get().hasFunctionName(cname)
+            || C.syms.coroClosureNames_.contains(cname);
+        if (!namedFn
+            && !C.syms.uClosureVars_.contains(sname)
+            && !C.syms.gcULetVarNames_.contains(sname)
+            && !C.syms.gcULetDecltypeVars_.contains(sname)) {
+            bool isCallableObjValue = C.syms.callableObjVars_.contains(sname);
+            if (!isCallableObjValue) {
+                if (auto it = C.syms.gcRootTypes_.find(sname);
+                    it != C.syms.gcRootTypes_.end()
+                    && it->second.rfind(kObjPfx, 0) == 0)
+                    isCallableObjValue = true;
+            }
+            // callee 是已知 CallableObj 值（函数值变量 / 形参 / 元素）⇒ ExprCall 已走
+            //   invoke 接线；只需结果类型为具体函数类型即可判定返回值为 `CallableObj<...>*`。
+            //   （Identifier 的 inferredType 在 Sema 侧可能是空/符号类型，不能当判据。）
+            auto* resTy = dynamic_cast<const FuncSemType*>(init.inferredType);
+            if (isCallableObjValue && resTy && CgExprEmitter::semTypeIsConcrete(resTy))
+                return true;
+        }
+        return false;
     }
     if (auto* mc = dynamic_cast<const MethodCallExpr*>(&init)) {
         auto* ro = mc->object && mc->object->inferredType
@@ -75,7 +117,21 @@ bool CgStmtEmitter::isCallableObjReturningCall(const ASTNode& init) const {
             const std::string defKey = recvKey.substr(0, recvKey.find('<'));
             it = C.syms.declaredMethodRetTypes_.find(defKey + "." + mc->method);
         }
-        if (it == C.syms.declaredMethodRetTypes_.end()) return false;
+        if (it == C.syms.declaredMethodRetTypes_.end()) {
+            // FC4-2（N-22）：具名方法未登记时，检查 record **函数字段**调用（ExprMethodCall 的
+            //   closureFieldCall：`obj->f->invoke(obj->f, args)`）——字段声明类型为具体
+            //   FuncSemType 且调用结果为具体函数类型 ⇒ C++ 值即 `CallableObj<...>*`。
+            auto* resTy = dynamic_cast<const FuncSemType*>(init.inferredType);
+            if (resTy && CgExprEmitter::semTypeIsConcrete(resTy)) {
+                for (const auto& [fname, ftype] : ro->fields) {
+                    if (fname == mc->method && ftype
+                        && dynamic_cast<const FuncSemType*>(ftype.get())
+                        && CgExprEmitter::semTypeIsConcrete(ftype.get()))
+                        return true;
+                }
+            }
+            return false;
+        }
         return it->second.rfind(kObjPfx, 0) == 0;
     }
     return false;
@@ -1075,7 +1131,13 @@ void CgStmtEmitter::genConstStmt(std::ostream& cpp, const ConstDecl& decl, Funct
         auto* fst = dynamic_cast<const FuncSemType*>(decl.inferredType);
         static const std::string kClosurePfx = "[&]() -> aura_rt::CallableObj<";
         const bool initIsNewClosure = init.rfind(kClosurePfx, 0) == 0;
-        const bool initIsOldLambda = init[0] == '[' && !initIsNewClosure;
+        // FC4-2（N-22）：函数值调用（`let/const f = add(5)`）的调用点守卫 IIFE 也以 `[&]`
+        //   开头（`[&](auto&&... _as) -> auto { auto* _cb… }(...)`，ExprCall 的 callee guard），
+        //   不是内层刻意保留的旧路径递归 lambda（`[&fact](...)`）；不得按 initIsOldLambda
+        //   排除，否则 const 形态落回 `const auto f`、后续 f(1) 裸调用坏 C++。
+        const bool initIsInvokeGuardIIFE =
+            init.rfind("[&](auto&&... _as) -> auto { auto* _cb", 0) == 0;
+        const bool initIsOldLambda = init[0] == '[' && !initIsNewClosure && !initIsInvokeGuardIIFE;
         // bug-128（B3）：与 genLetStmt 共用同一入口（具名函数 / 方法调用返回 CallableObj）。
         const bool initIsCallableObjFnCall =
             decl.initializer && isCallableObjReturningCall(*decl.initializer);

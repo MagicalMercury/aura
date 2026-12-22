@@ -98,8 +98,10 @@ TEST_XFAIL(CodeGenFc4Xfail, Xfail_N06_WhereGenericIfaceCmp) {
 // ============================================================
 // N-10（G2）：具名 B 字面量返回 A | B 被期望类型改写成 A（'struct A' has no member 'b'）
 //   修后：GEN=0 编译成功并运行输出 ok（B 字面量按 B 生成）。
+//   FC4-2（2026-12-22）：CanonicalPropagation 具名 RecordExpr 不被期望类型覆盖（Union
+//   按自身 record 身份匹配变体）后本探针通过 → 由 TEST_XFAIL 转正。
 // ============================================================
-TEST_XFAIL(CodeGenFc4Xfail, Xfail_N10_RecordUnionLiteral) {
+TEST(CodeGenFc4Xfail, Xfail_N10_RecordUnionLiteral) {
     const char* src =
         "type A = { a: int }\n"
         "type B = { b: string }\n"
@@ -115,8 +117,9 @@ TEST_XFAIL(CodeGenFc4Xfail, Xfail_N10_RecordUnionLiteral) {
 // ============================================================
 // N-23（G2）：let 联合绑定 B 字面量被改写成 A（'struct A' has no member 's'）
 //   修后：GEN=0 编译成功并运行输出 ok。
+//   FC4-2（2026-12-22）：同 N-10 修复后本探针通过 → 由 TEST_XFAIL 转正。
 // ============================================================
-TEST_XFAIL(CodeGenFc4Xfail, Xfail_N23_UnionLetLiteral) {
+TEST(CodeGenFc4Xfail, Xfail_N23_UnionLetLiteral) {
     const char* src =
         "type A = { v: int }\n"
         "type B = { s: string }\n"
