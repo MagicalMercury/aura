@@ -61,12 +61,13 @@ struct Optional : GcObject {
             };
             return d;
         } else if constexpr (GcPtrLayout<T>::count > 0) {
-            // 非 Any 的值类型内含 GC 指针（保留语义：value_ 起始 + 子偏移）
-            static const size_t offsets[] = {
-                offsetof(Optional<T>, value_) + GcPtrLayout<T>::offsets()[0]
-            };
+            // FC4-3 Part B：非 Any 的值类型内含多个 GC 指针 —— 按 count 生成
+            //   value_ 起始 + 每个子偏移 的容器偏移表（同源 makeValueGcOffsets）。
+            static const auto offsets = makeValueGcOffsets<GcPtrLayout<T>::count>(
+                offsetof(Optional<T>, value_), GcPtrLayout<T>::offsets());
             static const TypeDescriptor d = {
-                sizeof(Optional<T>), 1, offsets, 0, nullptr, 0, nullptr, nullptr
+                sizeof(Optional<T>), static_cast<uint32_t>(offsets.size()), offsets.data(),
+                0, nullptr, 0, nullptr, nullptr
             };
             return d;
         } else {

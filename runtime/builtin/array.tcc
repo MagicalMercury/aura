@@ -940,18 +940,16 @@ const TypeDescriptor& ArrayChunk<T>::desc() {
     } else if constexpr (GcPtrLayout<T>::count > 0) {
 #pragma GCC diagnostic push
 #pragma GCC diagnostic ignored "-Winvalid-offsetof"
-        // 非 Any 的值类型内含 GC 指针（保留语义，供将来的 Variant 等）——
-        // 元素内第 0 个子偏移是 GC 指针（GcPtrLayout<T>::offsets()[0]）。
-        // 与 is_iface_view 分支同模式：isPtrArray=false + elemGCOffset=子偏移。
-        static const InlineArrayField inlineFields[] = {
-            { sizeof(ArrayChunk), offsetof(ArrayChunk, used), false,
-              static_cast<uint32_t>(sizeof(T)),
-              static_cast<int32_t>(GcPtrLayout<T>::offsets()[0]) }
-        };
+        // FC4-3 Part B：值类型内含多个 GC 指针 —— 按 count 生成 count 条 InlineArrayField
+        //   （与 ChannelBuf<T>::desc 同源：makeValueGcInlineFields）。非 Any 分支。
+        static const auto inlineFields = makeValueGcInlineFields<ArrayChunk, GcPtrLayout<T>::count>(
+            static_cast<uint32_t>(offsetof(ArrayChunk, used)),
+            static_cast<uint32_t>(sizeof(T)),
+            GcPtrLayout<T>::offsets());
         static const TypeDescriptor d = {
             sizeof(ArrayChunk) + AURA_ARRAY_CHUNK_CAP * sizeof(T),
             2, ptrOffsets, 0, nullptr,
-            1, inlineFields
+            static_cast<uint32_t>(inlineFields.size()), inlineFields.data()
         };
 #pragma GCC diagnostic pop
         return d;

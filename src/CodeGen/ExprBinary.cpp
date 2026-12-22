@@ -151,6 +151,46 @@ std::string CgExprEmitter::genBinaryExpr(const BinaryExpr& e, bool isCoroutine,
         }
     }
 
+    // FC4-3（N-31，G4）：未绑定泛型参数 T 的六种比较走 Comparable 语义。
+    //   Sema 已要求两侧同为带 Comparable 约束的当前类型参数（无约束在 Sema 报错）；
+    //   这里与 `a.cmp(b) < 0`（genMethodCall 的 compare_any 降级）同源：发
+    //   `aura_rt::compare_any(left, right) <op> 0`（runtime/builtin/interfaces.h:181）：
+    //   string→string_view 字典序、算术→</>、指针（record）→a->cmp(b)、值（enum）→a.cmp(b)。
+    //   旧的裸 `(a == b)` 在 T=record* 时是指针身份比较（N-31 g1 静默错值）。
+    if (e.op == "<" || e.op == "<=" || e.op == ">" || e.op == ">="
+        || e.op == "==" || e.op == "!=") {
+        auto* lg = dynamic_cast<const GenericSemType*>(e.left->inferredType);
+        auto* rg = dynamic_cast<const GenericSemType*>(e.right->inferredType);
+        if (lg && rg && lg->name == rg->name
+            && isUnboundGenericInScope(lg, c) && isUnboundGenericInScope(rg, c)) {
+            static const std::map<std::string, std::string> kOpToCmp = {
+                {"<",  "< 0"},  {"<=", "<= 0"}, {">",  "> 0"},
+                {">=", ">= 0"}, {"==", "== 0"}, {"!=", "!= 0"},
+            };
+            const std::string cmpOp = kOpToCmp.at(e.op);
+            // 注意：compare_any 的指针分支（interfaces.h:188）调 `a->cmp(b)`，但 Aura 对
+            //   `impl Comparable` 的 record 目前只生成适配器 `VComparable::cmpImpl`（struct V
+            //   内的 cmp 只有声明、无定义）⇒ 直接用 compare_any 会链接失败
+            //   `undefined reference to V::cmp(V*)`（31_g1 实测）。本 TU 若发射过
+            //   ComparableAdapterRef trait（`adapterRefIfaceEmitted_` 判据同 genMethodCall:1228），
+            //   则在模板实例化点按类型分派：算术/string → compare_any；指针（record）→
+            //   ComparableAdapterRef<T>::cmpImpl；其余（值 enum 等）→ compare_any。未发射
+            //   trait（仅标量实例化的既有泛型）时保持纯 compare_any，产物不引入未声明名字。
+            const bool hasComparableTrait =
+                C.types.adapterRefIfaceEmitted_.contains(C.env->ifaceIdentityKey("Comparable"));
+            if (!hasComparableTrait)
+                return "aura_rt::compare_any(" + left + ", " + right + ") " + cmpOp;
+            return "([]<class __T>(const __T& __a, const __T& __b) {"
+                   " if constexpr (std::is_arithmetic_v<__T>"
+                   " || std::is_convertible_v<__T, aura_rt::GcString*>)"
+                   " return aura_rt::compare_any(__a, __b) " + cmpOp + ";"
+                   " else if constexpr (std::is_pointer_v<__T>)"
+                   " return ComparableAdapterRef<__T>::cmpImpl(__a, __b) " + cmpOp + ";"
+                   " else return aura_rt::compare_any(__a, __b) " + cmpOp + ";"
+                   "})(" + left + ", " + right + ")";
+        }
+    }
+
     // 字符串拼接：检测左操作数是否为 GcString*/make_string
     // 使用 aura_rt::concat 代替 string_concat，利用 C++ 重载决议自动处理
     // string + int / int + string / float + string 等组合

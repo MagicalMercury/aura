@@ -26,6 +26,7 @@
 
 #include <algorithm>
 #include <filesystem>
+#include <limits>
 
 namespace Aura::ct {
 
@@ -197,7 +198,15 @@ std::shared_ptr<TypeInfo> Evaluator::typeOf(const Value& v) {
 
 Task<Value> Evaluator::evalExpr(const ASTNode& expr, Env& env) {
     step(expr);
-    if (auto* e = dynamic_cast<const IntLiteral*>(&expr))    co_return Value::makeInt(e->value);
+    if (auto* e = dynamic_cast<const IntLiteral*>(&expr)) {
+        // FC4-3（N-19）：编译期整数与运行期一致 = int32。整数字面量单独求值时做范围检查；
+        //   `-2147483648` 由 evalUnary 负号处特判（先于 operand 求值）放行。
+        constexpr int64_t kMin = static_cast<int64_t>(std::numeric_limits<int32_t>::min());
+        constexpr int64_t kMax = static_cast<int64_t>(std::numeric_limits<int32_t>::max());
+        if (e->value < kMin || e->value > kMax)
+            fail(expr, "integer literal out of range for 'int' (integer overflow)");
+        co_return Value::makeInt(e->value);
+    }
     if (auto* e = dynamic_cast<const FloatLiteral*>(&expr))  co_return Value::makeFloat(e->value);
     if (auto* e = dynamic_cast<const BoolLiteral*>(&expr))   co_return Value::makeBool(e->value);
     if (auto* e = dynamic_cast<const StringLiteral*>(&expr)) co_return Value::makeString(e->value);
@@ -759,9 +768,22 @@ Task<Value> Evaluator::evalAssign(const AssignExpr& e, Env& env) {
 }
 
 Task<Value> Evaluator::evalUnary(const UnaryExpr& e, Env& env) {
+    constexpr int64_t kMin = static_cast<int64_t>(std::numeric_limits<int32_t>::min());
+    constexpr int64_t kMax = static_cast<int64_t>(std::numeric_limits<int32_t>::max());
+    // FC4-3（N-19）：`-2147483648` = INT32_MIN 合法；operand 字面量 2147483648 单独求值
+    //   会超 int32，但一元负号后恰在范围内 ⇒ 在求值 operand 前特判放行。
+    if (e.op == "-") {
+        if (auto* lit = dynamic_cast<const IntLiteral*>(e.operand.get());
+            lit && lit->value == kMax + 1) {
+            co_return Value::makeInt(kMin);
+        }
+    }
     const Value v = co_await evalExpr(*e.operand, env);
     if (e.op == "-") {
-        if (v.kind == Value::Kind::Int) co_return Value::makeInt(-v.i);
+        if (v.kind == Value::Kind::Int) {
+            if (v.i == kMin) fail(e, "integer overflow");
+            co_return Value::makeInt(-v.i);
+        }
         if (v.kind == Value::Kind::Float) co_return Value::makeFloat(-v.f);
         fail(e, "unary '-' expects a number");
     }
@@ -797,12 +819,30 @@ Task<Value> Evaluator::evalBinary(const BinaryExpr& e, Env& env) {
     }
 
     if (l.kind == Value::Kind::Int && r.kind == Value::Kind::Int) {
-        int64_t a = l.i, b = r.i, out = 0;
-        if (e.op == "+") { if (__builtin_add_overflow(a, b, &out)) fail(e, "integer overflow"); co_return Value::makeInt(out); }
-        if (e.op == "-") { if (__builtin_sub_overflow(a, b, &out)) fail(e, "integer overflow"); co_return Value::makeInt(out); }
-        if (e.op == "*") { if (__builtin_mul_overflow(a, b, &out)) fail(e, "integer overflow"); co_return Value::makeInt(out); }
-        if (e.op == "/") { if (b == 0) fail(e, "division by zero"); if (a == INT64_MIN && b == -1) fail(e, "integer overflow"); co_return Value::makeInt(a / b); }
-        if (e.op == "%") { if (b == 0) fail(e, "division by zero"); if (a == INT64_MIN && b == -1) fail(e, "integer overflow"); co_return Value::makeInt(a % b); }
+        // FC4-3（N-19）：编译期整数运算按 int32 语义做溢出检查（对齐 READMEs/17 承诺
+        //   `integer overflow`；原实现只在 int64 溢出时报错 → `#(2147483647 + 1)` 静默
+        //   得到 2147483648 并在运行期回绕成 -2147483648）。
+        const int64_t a = l.i, b = r.i;
+        constexpr int64_t kMin = static_cast<int64_t>(std::numeric_limits<int32_t>::min());
+        constexpr int64_t kMax = static_cast<int64_t>(std::numeric_limits<int32_t>::max());
+        auto ok = [&](int64_t v) {
+            if (v < kMin || v > kMax) fail(e, "integer overflow");
+            return v;
+        };
+        int64_t out = 0;
+        if (e.op == "+") { if (__builtin_add_overflow(a, b, &out)) fail(e, "integer overflow"); co_return Value::makeInt(ok(out)); }
+        if (e.op == "-") { if (__builtin_sub_overflow(a, b, &out)) fail(e, "integer overflow"); co_return Value::makeInt(ok(out)); }
+        if (e.op == "*") { if (__builtin_mul_overflow(a, b, &out)) fail(e, "integer overflow"); co_return Value::makeInt(ok(out)); }
+        if (e.op == "/") {
+            if (b == 0) fail(e, "division by zero");
+            if (a == kMin && b == -1) fail(e, "integer overflow");
+            co_return Value::makeInt(ok(a / b));
+        }
+        if (e.op == "%") {
+            if (b == 0) fail(e, "division by zero");
+            if (a == kMin && b == -1) fail(e, "integer overflow");
+            co_return Value::makeInt(ok(a % b));
+        }
         if (e.op == "<")  co_return Value::makeBool(a < b);
         if (e.op == "<=") co_return Value::makeBool(a <= b);
         if (e.op == ">")  co_return Value::makeBool(a > b);

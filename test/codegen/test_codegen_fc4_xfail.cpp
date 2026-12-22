@@ -55,7 +55,7 @@ const char* kShapeIfaceSq =
 // N-31（G1）：泛型 T 的 == 落裸指针比较（generic_eq=false）
 //   修后：where Comparable<T> 下 == 走适配器/比较分派，输出 generic_eq=true。
 // ============================================================
-TEST_XFAIL(CodeGenFc4Xfail, Xfail_N31_GenericEqIdentity) {
+TEST(CodeGenFc4Xfail, Xfail_N31_GenericEqIdentity) {
     const char* src =
         "type V = { v: int }\n"
         "fun (self V impl Comparable<V>) cmp(o: V) -> int { return self.v - o.v }\n"

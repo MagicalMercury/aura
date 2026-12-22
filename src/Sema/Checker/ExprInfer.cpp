@@ -2,12 +2,55 @@
 #include "Sema/BuiltinRegistry.h"
 
 #include <algorithm>
+#include <cstdint>
 #include <cstdio>
+#include <limits>
 #include <map>
 #include <set>
 #include <string>
 
 namespace Aura {
+
+namespace {
+
+// FC4-3（G4 比较矩阵）：`where` 约束查询 —— 某泛型形参是否带 Comparable 界。
+//   复用 currentDeclWhere_（checkFunBody/checkMethodBody 已设置；与 CallInfer.cpp:1514-1544
+//   的 where-bound 方法分派同一数据源），不新造平行表。支持 Impl（裸 Comparable /
+//   导入限定 lib.Comparable）与 Pack 递归。
+bool fc4BoundHasComparable(const Bound& b) {
+    if (b.kind == Bound::Kind::Impl) {
+        std::string name = b.name;
+        const auto pos = name.find_last_of(".:");
+        if (pos != std::string::npos) name = name.substr(pos + 1);
+        return name == "Comparable";
+    }
+    if (b.kind == Bound::Kind::Pack) {
+        for (const auto& sub : b.pack)
+            if (fc4BoundHasComparable(sub)) return true;
+    }
+    return false;
+}
+
+bool fc4WhereHasComparable(const WhereClause* where, const std::string& typeParam) {
+    if (!where || typeParam.empty()) return false;
+    for (const auto& item : where->items) {
+        if (item.target != typeParam || !item.hasBound) continue;
+        if (fc4BoundHasComparable(item.bound)) return true;
+    }
+    return false;
+}
+
+// FC4-3：`none()` 调用在 Sema 里被推断为 `Optional<error>`（GenericSemType 载体）而非
+//   NoneSemType；比较矩阵用 AST 形态识别裸 none()（0 参、callee=Identifier("none")），
+//   与 CodeGen 的 CgStmtEmitter::isNoneCallExpr 同判据。
+bool fc4IsNoneCall(const ASTNode* node) {
+    auto* call = dynamic_cast<const CallExpr*>(node);
+    if (!call || !call->args.empty()) return false;
+    auto* id = dynamic_cast<const Identifier*>(call->callee.get());
+    return id && id->name == "none";
+}
+
+} // namespace
 
 // ============================================================
 // bug-136 根治（③ 诊断层）：内置具体类型字段「漏置位」的 debug 体检
@@ -135,7 +178,17 @@ std::unique_ptr<SemType> SemAnalyzer::inferExpr(const ASTNode& expr,
     return result;
 }
 
-std::unique_ptr<SemType> SemAnalyzer::inferIntLiteral(const IntLiteral&) {
+std::unique_ptr<SemType> SemAnalyzer::inferIntLiteral(const IntLiteral& e) {
+    // FC4-3（N-19）：`int` 产物为 int32_t；整数字面量必须落在 [INT32_MIN, INT32_MAX]。
+    //   `-2147483648` 的语法是 UnaryExpr('-', IntLiteral 2147483648) —— 由 inferUnaryExpr
+    //   在负号处特判放行（不让 operand 先在这里报错）；其余（含 0x80000000 等 hex/bin）
+    //   一律按值范围拒绝。
+    constexpr int64_t kMin = static_cast<int64_t>(std::numeric_limits<int32_t>::min());
+    constexpr int64_t kMax = static_cast<int64_t>(std::numeric_limits<int32_t>::max());
+    if (e.value < kMin || e.value > kMax) {
+        error(e, "integer literal " + std::to_string(e.value)
+              + " out of range for 'int' (expected -2147483648..2147483647; integer overflow)");
+    }
     return intType();
 }
 
@@ -706,12 +759,176 @@ std::unique_ptr<SemType> SemAnalyzer::inferBinaryExpr(const BinaryExpr& e) {
             }
         }
     }
-    // 比较：返回 bool
-    if (op == "<" || op == "<=" || op == ">" || op == ">=") {
-        return boolType();
-    }
-    // 相等：返回 bool
-    if (op == "==" || op == "!=") {
+    // ============================================================
+    // FC4-3（G4 比较矩阵，N-07/N-11/N-31）：所有比较运算符的统一判定。
+    //   到此处的操作数已排除「任一侧 enum」（上方 enum 分支已返回）与「两侧同类 record」
+    //   （上方 C5b 分支已返回）；union 的逐变体 Comparable 校验已在上面完成。
+    //   规则矩阵：
+    //     · int/float 数值互比：允许六种；
+    //     · bool 仅与 bool，且只 == / !=（有序比较拒绝）；
+    //     · string 仅与 string，且只 == / !=（==/!= 由 CodeGen 走 string_eq；有序比较拒绝，
+    //       避免退化成裸 C++ 指针比较错值）；
+    //     · Optional 仅与 none() 或同类型 Optional（==/!= 身份比较）；与具体值/不同
+    //       Optional/有序比较拒绝（提示 is_none()/unwrap()/match）；
+    //     · union 仅与同类型 union（==/!=）；与具体值/不同 union/有序比较拒绝（提示 match）；
+    //     · 未绑定泛型 T：两侧同为当前声明作用域的类型参数 T 时，要求 where 约束含
+    //       Comparable（否则诊断提示补 where { T impl Comparable<T> }）；泛型与具体值/
+    //       不同泛型混比拒绝；
+    //     · 接口视图：仅同类型 ==/!=（有序/跨类型拒绝）；
+    //     · record 与非 record 混比拒绝（同类型 record 已在 C5b 检查 Comparable）。
+    // ============================================================
+    if (op == "<" || op == "<=" || op == ">" || op == ">=" || op == "==" || op == "!=") {
+        const bool isEq = (op == "==" || op == "!=");
+        auto primKindOf = [](const SemType* t) -> int {
+            auto* p = dynamic_cast<const PrimSemType*>(t);
+            return p ? static_cast<int>(p->kind) : -1;
+        };
+        const int lk = primKindOf(lt.get());
+        const int rk = primKindOf(rt.get());
+        auto isNumKind = [](int k) { return k == PrimSemType::Int || k == PrimSemType::Float; };
+
+        // ① Optional / None（先于标量门禁：Optional/union 与具体值比较要给出 is_none()/match 提示）
+        //   注：`Optional<int>` 在当前 Sema 里可能有两种载体——结构化 OptionalSemType 或
+        //   GenericSemType{name="Optional", resolvedName="aura_rt::Optional<int32_t>"}
+        //   （probe 11_o1 实测为后者）⇒ 两者都按 Optional 处理。
+        auto isOptionalLike = [](const SemType* t) -> bool {
+            if (dynamic_cast<const OptionalSemType*>(t)) return true;
+            auto* g = dynamic_cast<const GenericSemType*>(t);
+            if (!g) return false;
+            return g->name == "Optional" || g->resolvedName.find("Optional<") != std::string::npos;
+        };
+        auto sameOptionalType = [](const SemType* a, const SemType* b) -> bool {
+            auto* ao = dynamic_cast<const OptionalSemType*>(a);
+            auto* bo = dynamic_cast<const OptionalSemType*>(b);
+            if (ao && bo) return ao->equals(*b);
+            // GenericSemType 载体：resolvedName（C++ 拼写）一致即同类型；两者都裸 Optional 也视为同类
+            if (auto* ag = dynamic_cast<const GenericSemType*>(a))
+                if (auto* bg = dynamic_cast<const GenericSemType*>(b)) {
+                    if (!ag->resolvedName.empty() || !bg->resolvedName.empty())
+                        return ag->resolvedName == bg->resolvedName;
+                    return ag->name == bg->name;
+                }
+            return a->toString() == b->toString();
+        };
+        const bool lOptLike = isOptionalLike(lt.get());
+        const bool rOptLike = isOptionalLike(rt.get());
+        // none() 的推断类型是 Optional<error>（Generic 载体）⇒ 必须用 AST 形态识别为 None，
+        // 否则会与具体 Optional 落到「不同类型 Optional」误报（GenericBodyNoneCmpMakeNoneT 实测）。
+        const bool lNone = dynamic_cast<const NoneSemType*>(lt.get()) != nullptr || fc4IsNoneCall(e.left.get());
+        const bool rNone = dynamic_cast<const NoneSemType*>(rt.get()) != nullptr || fc4IsNoneCall(e.right.get());
+        if (lOptLike || rOptLike || lNone || rNone) {
+            if ((lOptLike && rNone) || (rOptLike && lNone) || (lNone && rNone)) {
+                if (!isEq)
+                    error(e, "cannot order Optional/None values with '" + op
+                          + "'; use '==' / '!=' with none()");
+                return boolType();
+            }
+            if (lOptLike && rOptLike) {
+                if (!sameOptionalType(lt.get(), rt.get())) {
+                    error(e, "cannot compare " + lt->toString() + " with " + rt->toString()
+                          + " (type mismatch): different Optional types");
+                } else if (!isEq) {
+                    error(e, "cannot order Optional values with '" + op
+                          + "'; Optional supports only '==' and '!=' (use is_none()/unwrap()/match)");
+                }
+                return boolType();
+            }
+            error(e, "cannot compare " + lt->toString() + " with " + rt->toString()
+                  + " (type mismatch): Optional compares only with none() or the same Optional type"
+                  + " (use is_none()/unwrap()/match)");
+            return boolType();
+        }
+        // ② union
+        auto* lUn = dynamic_cast<const UnionSemType*>(lt.get());
+        auto* rUn = dynamic_cast<const UnionSemType*>(rt.get());
+        if (lUn || rUn) {
+            if (lUn && rUn && lUn->equals(*rt)) {
+                if (!isEq)
+                    error(e, "cannot order union values with '" + op
+                          + "'; union supports only '==' and '!=' (use match)");
+                return boolType();
+            }
+            error(e, "cannot compare " + lt->toString() + " with " + rt->toString()
+                  + " (type mismatch): union compares only with the same union type (use match)");
+            return boolType();
+        }
+        // ③ bool：仅 bool-bool，且仅 == / !=（先于数值分支：bool 与 int/float 混比时
+        //   报「bool 只能与 bool 比」，而不是误导性的 numeric 文案）
+        if (lk == PrimSemType::Bool || rk == PrimSemType::Bool) {
+            if (lk != PrimSemType::Bool || rk != PrimSemType::Bool) {
+                error(e, "cannot compare " + lt->toString() + " with " + rt->toString()
+                      + " (type mismatch): bool values compare only with bool");
+            } else if (!isEq) {
+                error(e, "cannot compare bool values with '" + op
+                      + "'; bool supports only '==' and '!='");
+            }
+            return boolType();
+        }
+        // ④ string：仅 string-string，且仅 == / !=（CodeGen 走 string_eq）
+        if (lk == PrimSemType::String || rk == PrimSemType::String) {
+            if (lk != PrimSemType::String || rk != PrimSemType::String) {
+                error(e, "cannot compare " + lt->toString() + " with " + rt->toString()
+                      + " (type mismatch): string values compare only with string");
+            } else if (!isEq) {
+                error(e, "cannot compare string values with '" + op
+                      + "'; string supports only '==' and '!='");
+            }
+            return boolType();
+        }
+        // ⑤ 数值标量（int/float 任意互比；bool/string 已在上面拦截 ⇒ 此处混比只有
+        //   「数值 vs 非数值复合类型」，报 numeric 文案）
+        if (isNumKind(lk) || isNumKind(rk)) {
+            if (isNumKind(lk) && isNumKind(rk)) return boolType();
+            error(e, "cannot compare " + lt->toString() + " with " + rt->toString()
+                  + " (type mismatch): numeric values compare only with int/float");
+            return boolType();
+        }
+        // ⑥ 未绑定泛型参数 T（当前声明 where 界查询复用 currentDeclWhere_）
+        auto* lGen = dynamic_cast<const GenericSemType*>(lt.get());
+        auto* rGen = dynamic_cast<const GenericSemType*>(rt.get());
+        auto isUnboundGenericParam = [](const GenericSemType* g) {
+            if (!g || !g->resolvedName.empty() || g->name.empty()) return false;
+            if (g->isBuiltinConcrete) return false;
+            if (BuiltinRegistry::get().findType(g->name)) return false;
+            return true;
+        };
+        if (isUnboundGenericParam(lGen) || isUnboundGenericParam(rGen)) {
+            if (isUnboundGenericParam(lGen) && isUnboundGenericParam(rGen)
+                && lGen->name == rGen->name) {
+                if (!fc4WhereHasComparable(currentDeclWhere_, lGen->name)) {
+                    error(e, "type parameter '" + lGen->name + "' does not implement Comparable; "
+                          "cannot use operator '" + op + "' on generic values"
+                          " (add 'where { " + lGen->name + " impl Comparable<" + lGen->name + "> }')");
+                }
+                return boolType();
+            }
+            error(e, "cannot compare " + lt->toString() + " with " + rt->toString()
+                  + " (type mismatch): generic parameter comparison requires the same constrained"
+                  + " type parameter on both sides");
+            return boolType();
+        }
+        // ⑦ 接口视图
+        auto* lIface = dynamic_cast<const InterfaceSemType*>(lt.get());
+        auto* rIface = dynamic_cast<const InterfaceSemType*>(rt.get());
+        if (lIface || rIface) {
+            if (lIface && rIface && lIface->equals(*rt)) {
+                if (!isEq)
+                    error(e, "cannot compare interface values with '" + op
+                          + "'; interface views support only '==' and '!='");
+                return boolType();
+            }
+            error(e, "cannot compare " + lt->toString() + " with " + rt->toString()
+                  + " (type mismatch): interface views compare only with the same interface type");
+            return boolType();
+        }
+        // ⑧ record 与非 record 混比（同类型 record 已在 C5b 处理）
+        if (dynamic_cast<const RecordSemType*>(lt.get())
+            || dynamic_cast<const RecordSemType*>(rt.get())) {
+            error(e, "cannot compare " + lt->toString() + " with " + rt->toString()
+                  + " (type mismatch)");
+            return boolType();
+        }
+        // 其余复合类型（list / Any / 函数值等）：保持既有放行（不在本批矩阵范围内）
         return boolType();
     }
     // 逻辑 and / or：两边必须为 bool
@@ -731,6 +948,18 @@ std::unique_ptr<SemType> SemAnalyzer::inferUnaryExpr(const UnaryExpr& e) {
     if (!e.operand) {
         error(e, "expected expression after '" + e.op + "'");
         return ErrorSemType::make();
+    }
+    // FC4-3（N-19）：`-2147483648`（INT32_MIN）合法——operand 字面量 2147483648 单独看
+    //   超 INT32_MAX，但一元负号后恰为 INT32_MIN。在 inferExpr(operand) 之前特判放行，
+    //   并给 operand 补齐 inferredType（CodeGen 仍生成 (-2147483648)）。
+    if (e.op == "-") {
+        if (auto* lit = dynamic_cast<const IntLiteral*>(e.operand.get());
+            lit && lit->value == static_cast<int64_t>(std::numeric_limits<int32_t>::max()) + 1) {
+            auto t = intType();
+            typeStore_.push_back(t->clone());
+            const_cast<ASTNode&>(*e.operand).inferredType = typeStore_.back().get();
+            return intType();
+        }
     }
     auto ot = inferExpr(*e.operand);
     if (e.op == "-") return ot->clone();

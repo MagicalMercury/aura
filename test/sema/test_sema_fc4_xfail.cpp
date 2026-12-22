@@ -17,7 +17,7 @@ using namespace aura_test;
 // N-07（G4）：bool 与 int 的比较被静默放行（算术运算会被拒）
 //   修后：Sema 拒绝 bool 与 int 跨类型比较（含链式/反向），诊断含 type mismatch / cannot compare 类判据。
 // ============================================================
-TEST_XFAIL(SemaFc4Xfail, Xfail_N07_BoolIntCompareRejected) {
+TEST(SemaFc4Xfail, Xfail_N07_BoolIntCompareRejected) {
     Aura::DiagnosticEngine diag;
     analyzeSource(
         "fun main(io: Io) {\n"
@@ -36,7 +36,7 @@ TEST_XFAIL(SemaFc4Xfail, Xfail_N07_BoolIntCompareRejected) {
 // N-19（G4）：超 int32 整数字面量被静默截断（当前运行输出 a=-2147483648 b=0 c=-1）
 //   修后：Sema 拒绝超 int32 字面量（诊断含 overflow / out of range）。
 // ============================================================
-TEST_XFAIL(SemaFc4Xfail, Xfail_N19_IntLiteralOverflowRejected) {
+TEST(SemaFc4Xfail, Xfail_N19_IntLiteralOverflowRejected) {
     Aura::DiagnosticEngine diag;
     analyzeSource(
         "fun main(io: Io) {\n"

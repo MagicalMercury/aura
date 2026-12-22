@@ -95,12 +95,15 @@ const TypeDescriptor& ChannelBuf<T>::desc() {
     } else if constexpr (GcPtrLayout<T>::count > 0) {
 #pragma GCC diagnostic push
 #pragma GCC diagnostic ignored "-Winvalid-offsetof"
-        static const InlineArrayField iaf[] = {
-            { sizeof(ChannelBuf), offsetof(ChannelBuf, len), false,
-              static_cast<uint32_t>(sizeof(T)),
-              static_cast<int32_t>(GcPtrLayout<T>::offsets()[0]) }
-        };
-        static const TypeDescriptor d = { sizeof(ChannelBuf), 0, nullptr, 0, nullptr, 1, iaf };
+        // FC4-3 Part B：值类型内含多个 GC 指针（GcPtrLayout<T>::count>1）——按 count 生成
+        //   count 条 InlineArrayField（同一 base/length/stride，不同 elemGCOffset）；
+        //   mark_sweep/parallel_mark/compact 的 inlineArrayField 循环逐条独立扫描/重写。
+        static const auto iaf = makeValueGcInlineFields<ChannelBuf, GcPtrLayout<T>::count>(
+            static_cast<uint32_t>(offsetof(ChannelBuf, len)),
+            static_cast<uint32_t>(sizeof(T)),
+            GcPtrLayout<T>::offsets());
+        static const TypeDescriptor d = { sizeof(ChannelBuf), 0, nullptr, 0, nullptr,
+            static_cast<uint32_t>(iaf.size()), iaf.data() };
         return d;
 #pragma GCC diagnostic pop
     } else {
@@ -314,6 +317,18 @@ struct Channel : GcObject {
                 const size_t slot = ch.get()->acquire_slot();
                 ch.get()->sendPool_->data()[slot] = std::move(value);  // value.v.p 已被原地更新
                 return finish(slot);
+            } else if constexpr (detail::isCoroutineParamGcValue<T>()) {
+                // FC4-3 Part B：值类型内含多个 GC 指针（GcPtrLayout<T>::count>0，非指针/
+                //   视图/Any）：acquire_slot 扩容的 gc_tryAlloc 期间按每个偏移槽做局部根
+                //   （RootFrame 全局链，compact 原地更新 value 各字段）；随后写入 GC 可见槽位。
+                RootFrame valueRoots;
+                char* valueBase = reinterpret_cast<char*>(&value);
+                for (size_t i = 0; i < GcPtrLayout<T>::count; ++i)
+                    valueRoots.add(reinterpret_cast<GcObject**>(
+                        valueBase + GcPtrLayout<T>::offsets()[i]));
+                const size_t slot = ch.get()->acquire_slot();
+                ch.get()->sendPool_->data()[slot] = std::move(value);
+                return finish(slot);
             } else {
                 const size_t slot = ch.get()->acquire_slot();
                 ch.get()->sendPool_->data()[slot] = std::move(value);
@@ -369,6 +384,15 @@ struct Channel : GcObject {
                     ch.get()->try_flush();
                 } else if constexpr (detail::isCoroutineParamAny<T>::value) {
                     GcRootHandle<GcObject*> resultRoot(result.v.p);
+                    ch.get()->try_flush();
+                } else if constexpr (detail::isCoroutineParamGcValue<T>()) {
+                    // FC4-3 Part B：值类型内含多个 GC 指针 —— try_flush 嵌套 resume 期间
+                    //   对 result 的每个偏移槽做局部根（compact 原地更新各字段）。
+                    RootFrame resultRoots;
+                    char* resultBase = reinterpret_cast<char*>(&result);
+                    for (size_t i = 0; i < GcPtrLayout<T>::count; ++i)
+                        resultRoots.add(reinterpret_cast<GcObject**>(
+                            resultBase + GcPtrLayout<T>::offsets()[i]));
                     ch.get()->try_flush();
                 } else {
                     ch.get()->try_flush();

@@ -25,6 +25,7 @@
 
 #include "builtin/error.h"     // feature-18 §3.4：Error 值化 + kThrowSiteNoStack（intern_string/make_string）
 #include "gc.h"                // feature-18 G-1：GcRootHandle（Ref 模式根包；gc.h 末尾含 handles.h）
+#include "gc/ptr_layout.h"     // FC4-3 Part B：值类型内含 GC 指针（GcPtrLayout<T>::count>0）形参根
 #include "coro_snapshot.h"     // feature-18 P4b-1 B0/B4：创建点快照 + ~task_promise_base 清理钩子
 
 namespace aura_rt {
@@ -102,17 +103,29 @@ struct isCoroutineParamAny<U, std::void_t<
     std::enable_if_t<std::is_convertible_v<decltype(std::declval<U&>().v.p), GcObject*>>
 >> : std::true_type {};
 
+// FC4-3 Part B：值类型内含 GC 指针（GcPtrLayout<U>::count>0，且不是前面三形态：
+//   指针 / 接口视图 / Any）—— 按 offsets() 的多偏移逐个登记（Error/未来值类型等）。
+//   前序三形态（GC 指针/视图/Any）不进入本分支，避免重复登记或误扫 Any 的 union。
+template <typename U>
+inline constexpr bool isCoroutineParamGcValue() {
+    if constexpr (std::is_pointer_v<U>) return false;
+    else if constexpr (isCoroutineParamIfaceView<U>::value) return false;
+    else if constexpr (isCoroutineParamAny<U>::value) return false;
+    else return (GcPtrLayout<U>::count > 0);
+}
+
 // A 是否「可根化」的协程形参类型（按 remove_cvref 后的形态判定）。
 template <typename A>
 inline constexpr bool coroutineParamRootable() {
     using U = std::remove_cvref_t<A>;
     return isCoroutineParamGcPtr<U>() || isCoroutineParamIfaceView<U>::value ||
-           isCoroutineParamAny<U>::value;
+           isCoroutineParamAny<U>::value || isCoroutineParamGcValue<U>();
 }
 
-// 登记单个形参的 GC 槽地址（与 spawnParamRoots 同序：GC 指针 → 视图 → Any）。
+// 登记单个形参的 GC 槽地址（与 spawnParamRoots 同序：GC 指针 → 视图 → Any → 值类型多偏移）。
 //   · GC 指针：形参副本自身即槽（const 形参用 const_cast 取可写地址——compact 需回写）；
-//   · 视图：`&arg.self`；· Any：`&arg.v.p`（非可根化分支被 if constexpr 丢弃，不实例化）。
+//   · 视图：`&arg.self`；· Any：`&arg.v.p`（非可根化分支被 if constexpr 丢弃，不实例化）；
+//   · 值类型多偏移：`&arg` 起每个 GcPtrLayout<U>::offsets()[i] 槽（compact 原地更新各字段）。
 template <typename A>
 inline void rootCoroutineParam(RootFrame& rf, A& arg) {
     using U = std::remove_cvref_t<A>;
@@ -125,6 +138,11 @@ inline void rootCoroutineParam(RootFrame& rf, A& arg) {
     } else if constexpr (isCoroutineParamAny<U>::value) {
         U& u = const_cast<U&>(arg);
         rf.add(reinterpret_cast<GcObject**>(std::addressof(u.v.p)));
+    } else if constexpr (isCoroutineParamGcValue<U>()) {
+        U& u = const_cast<U&>(arg);
+        char* base = reinterpret_cast<char*>(std::addressof(u));
+        for (size_t i = 0; i < GcPtrLayout<U>::count; ++i)
+            rf.add(reinterpret_cast<GcObject**>(base + GcPtrLayout<U>::offsets()[i]));
     }
 }
 

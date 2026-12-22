@@ -7,13 +7,15 @@
 // 自动生成对应的 struct 和 TypeDescriptor 实例。
 // ============================================================
 
+#include <array>
 #include <atomic>
 #include <cstddef>
 #include <cstdint>
-#include <cstdio>            // std::FILE / stderr（feature-18 P5：formatError 的 out 参数）
+#include <cstdio>            // std::FILE / stderr（feature-18 P5）：formatError 的 out 参数
 #include <type_traits>       // is_pointer_v / void_t / enable_if_t / is_convertible_v
 #include <utility>           // declval（GcViewSlot 视图槽 traits）
 
+#include "gc/ptr_layout.h"      // FC4-3 Part B：GcPtrLayout<Error> 特化 / 通用值类型多 GC 偏移
 #include "logical_stack.h"      // kThrowSiteUnknown / kThrowSiteNoStack（无重量依赖，安全）
 
 namespace aura_rt {
@@ -112,6 +114,32 @@ struct InlineArrayField {
     int32_t  elemAnyKindOffset = -1;
     int32_t  elemAnyPtrOffset  = -1;
 };                          // 28B（原 20B + 两个 Any 布局字段）
+
+// FC4-3 Part B：值类型内含多个 GC 指针（GcPtrLayout<T>::count>1）时构造
+//   InlineArrayField 表——每个 GC 子偏移一条（同一 base/length/stride，仅 elemGCOffset 不同）。
+//   GC 扫描/compact 对每条独立处理（mark_sweep/parallel_mark/compact 的 inlineArrayField
+//   循环天然支持多条）。供 ArrayChunk<T> / ChannelBuf<T> 的 desc 同源复用。
+template <typename Chunk, size_t N>
+constexpr std::array<InlineArrayField, N> makeValueGcInlineFields(
+    uint32_t lengthOffset, uint32_t elemStride, const size_t* gcOffsets) {
+    std::array<InlineArrayField, N> out{};
+    for (size_t i = 0; i < N; ++i) {
+        out[i].offset = sizeof(Chunk);
+        out[i].lengthOffset = lengthOffset;
+        out[i].isPtrArray = false;
+        out[i].elemStride = elemStride;
+        out[i].elemGCOffset = static_cast<int32_t>(gcOffsets[i]);
+    }
+    return out;
+}
+
+// 值类型内含多个 GC 指针的「容器内偏移」表（Optional<T> 用：value_ 起始 + 每个子偏移）。
+template <size_t N>
+constexpr std::array<size_t, N> makeValueGcOffsets(size_t baseOffset, const size_t* gcOffsets) {
+    std::array<size_t, N> out{};
+    for (size_t i = 0; i < N; ++i) out[i] = baseOffset + gcOffsets[i];
+    return out;
+}
 
 struct TypeDescriptor {
     uint32_t        size{};               // 对象总大小（字节），含内联数据（对象 ≤4GB）
@@ -322,6 +350,22 @@ static_assert(offsetof(Error, stack) == 56, "Error.stack must stay at offset 56"
 // bug-189：path 加在**末尾** ⇒ 上面四条既有断言零改动；本条锁住「追加而非插入」这个
 //   决定（若有人把 path 挪到 message 之后，这里立刻红，而不是等 4 条断言一起红）。
 static_assert(offsetof(Error, path)  == 64, "Error.path must stay at offset 64 (append-only)");
+#pragma GCC diagnostic pop
+
+// FC4-3 Part B：Error 含 6 个 GC 指针字段（kind/message/extra/file/stack/path）的
+//   GcPtrLayout 特化（此前 Error 无布局 trait ⇒ 作为值类型形参/容器元素时不被通用根
+//   或 desc 多偏移扫描覆盖）。必须放在 Error 完整定义之后；特化在实例化点可见即可。
+#pragma GCC diagnostic push
+#pragma GCC diagnostic ignored "-Winvalid-offsetof"
+template <>
+struct GcPtrLayout<Error> {
+    static constexpr size_t kOff[6] = {
+        offsetof(Error, kind), offsetof(Error, message), offsetof(Error, extra),
+        offsetof(Error, file), offsetof(Error, stack), offsetof(Error, path)
+    };
+    static constexpr size_t count = 6;
+    static constexpr const size_t* offsets() { return kOff; }
+};
 #pragma GCC diagnostic pop
 
 // ============================================================
