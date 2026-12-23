@@ -67,8 +67,9 @@ const char* kN01SharedSrc =
     "            ch.close()\n"
     "        }\n"
     "        spawn (ch: channel<string>, io: Io) {\n"
-    "            io.println(\"N01_a=\" + ch.receive())\n"
-    "            io.println(\"N01_b=\" + ch.receive())\n"
+    "            io.println(\"N01_a=\" + ch.receive().unwrap())\n"
+    "            io.println(\"N01_b=\" + ch.receive().unwrap())\n"
+    "            io.println(\"N01_none=\" + str(ch.receive().is_none()))\n"
     "        }\n"
     "    }\n"
     "}\n"
@@ -116,6 +117,7 @@ TEST(CodeGenFc4N01, Xg2ChannelStringGc) {
     N01_EXPECT_RUN_OK(r);
     N01_EXPECT_OUT(r, "N01_a=hello");
     N01_EXPECT_OUT(r, "N01_b=world");
+    N01_EXPECT_OUT(r, "N01_none=true");
 }
 
 // ============================================================

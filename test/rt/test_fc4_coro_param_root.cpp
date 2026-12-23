@@ -88,7 +88,8 @@ task<void> coroTakeChannel(Io& io, Channel<int>* ch, int32_t n) {
     (void)s.await_ready();
     auto r = ch->receive();
     (void)r.await_ready();
-    g_chRecv = r.await_resume();
+    Optional<int>* o = r.await_resume();
+    g_chRecv = (o != nullptr && !o->is_none()) ? o->unwrap() : -1;
     co_return;
 }
 

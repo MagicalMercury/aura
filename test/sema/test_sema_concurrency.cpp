@@ -315,7 +315,7 @@ TEST(SemaConcurrency, ChannelUsage) {
 TEST(SemaConcurrency, ChannelReceive) {
     Aura::DiagnosticEngine diag;
     analyzeSource(
-        "fun main(io: Io) { let ch: channel<int> = channel(10); let v = ch.receive() }",
+        "fun main(io: Io) { let ch: channel<int> = channel(10); let v: Optional<int> = ch.receive() }",
         diag);
     EXPECT_FALSE(diag.hasErrors());
 }

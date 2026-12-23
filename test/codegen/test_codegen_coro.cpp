@@ -131,7 +131,7 @@ TEST(CodeGen, MethodChannelReceiveMakesCoro) {
         "type Point = { x: int }"
         " fun (self Point) Point(x: int) { self.x = x }"
         " fun (self Point) recv(io: Io, ch: channel<int>) {"
-        "   let v = ch.receive()"
+        "   let v = ch.receive().unwrap()"
         "   io.println(str(v)) }"
         " fun main(io: Io) {"
         "   let p = Point(1)"

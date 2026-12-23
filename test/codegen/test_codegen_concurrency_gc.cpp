@@ -284,8 +284,9 @@ TEST(CodeGen, NonGenericRecordMethodDefaultArgsStillFilled) {
 
 TEST(CodeGen, SpawnClosureForInCoroChannelCoAwaitReceive) {
     // bug-11/22 对照角：协程 channel<T> 直接在 spawn 闭包内 for-in（channelVarNames_ 命中，
-    // 非 inSyncThreadBlock_）→ 走协程 receive 路径（is_done + co_await receive）。
-    // 与 SyncChannel...ForInBlockingReceive（sync 阻塞路径 is_none）互补：不得误落阻塞路径。
+    // 非 inSyncThreadBlock_）→ 走协程 receive 路径（N-26：co_await receive 得 Optional，
+    // _opt->is_none() 终止 + _opt->unwrap() 取元素）。
+    // 与 SyncChannel...ForInBlockingReceive（sync 阻塞路径）互补：不得误落阻塞路径。
     Aura::DiagnosticEngine diag;
     auto unit = compileSource(
         "fun main(io: Io) {"
@@ -304,11 +305,13 @@ TEST(CodeGen, SpawnClosureForInCoroChannelCoAwaitReceive) {
         " io.println(\"done\") }",
         diag);
     EXPECT_FALSE(diag.hasErrors());
-    // spawn 闭包内 for-in 协程 channel：协程 receive 路径（co_await ch->receive + is_done 终止）
+    // spawn 闭包内 for-in 协程 channel（N-26）：co_await receive 得 Optional，
+    // `_opt->is_none()` 终止 + `_opt->unwrap()` 解包；旧 is_done 终止形态必须消失
     EXPECT_CONTAINS(unit.impl, "co_await ch->receive");
-    EXPECT_CONTAINS(unit.impl, "ch->is_done()) break");
-    // 不得误落 sync 阻塞路径（is_none 终止）
-    EXPECT_NOT_CONTAINS(unit.impl, "is_none()) break");
+    EXPECT_CONTAINS(unit.impl, "if (_opt->is_none()) break;");
+    EXPECT_CONTAINS(unit.impl, "auto v = _opt->unwrap();");
+    EXPECT_NOT_CONTAINS(unit.impl, "ch->is_done()) break");
+    EXPECT_NOT_CONTAINS(unit.impl, "is_done()) break");
 }
 
 TEST(CodeGen, RecordFieldForInPreEvalGcRoot) {
@@ -1038,7 +1041,7 @@ TEST(CodeGen, Batch11CoroOuterHoistBeforeLetReturn) {
         "type Transform = fun(int) -> int"
         " type Box = { value: int }"
         " fun (self Box) apply(cb: Transform, ch: channel<int>) -> int {"
-        "   return cb(ch.receive()) }"
+        "   return cb(ch.receive().unwrap()) }"
         " fun main(io: Io) {"
         "   let b: Box = { value = 42 }"
         "   let cb: Transform = fun(x: int) -> int { return x + 1 }"
@@ -1063,11 +1066,14 @@ TEST(CodeGen, Batch11CoroOuterHoistBeforeLetReturn) {
     // lambda 体内、先于实际使用行（return ...apply(...)）；cb 为函数类型形参 →
     // CallableObj invoke 接线（feature-06）
     // feature-07 Step 3：调用点编号随 G6 守卫（Box::apply 内 cb(...) 的 `_cb0`
-    // 物化）新增而位移：_h5_* -> _h4_*。断言「非堆实参前缀声明先于实际使用行」。
-    size_t pB = unit.impl.find("auto _a4_1 = (cb);");
+    // 物化）新增而位移：_h5_* -> _h4_*。
+    // N-26（2026-12-23）：`ch.receive().unwrap()` 新增 genGcRootedArgs 提升点（co_await
+    // receive 临时量 _a1_0）⇒ 调用点编号再位移 _a4_* -> _a5_*。断言「非堆实参前缀声明
+    // 先于实际使用行」不弱化。
+    size_t pB = unit.impl.find("auto _a5_1 = (cb);");
     // feature-15 S7-B4（G2 点 #2）：IIFE 内堆实参的根改走帧槽 ⇒ 消费点用裸名
     //   （原来 `_h4_0.get()->apply(_h4_1.get(), _h4_2.get())`）。
-    size_t pL = unit.impl.find("return _a4_0->apply(_a4_1, _a4_2);");
+    size_t pL = unit.impl.find("return _a5_0->apply(_a5_1, _a5_2);");
     EXPECT_TRUE(pB != std::string::npos && pL != std::string::npos && pB < pL);
     // Box::apply 体内回调 cb(...) 走 G6 加固形态（callee 单次物化 `_cb0`）
     EXPECT_CONTAINS(unit.impl, "auto* _cb0 = (cb);");
@@ -1085,7 +1091,7 @@ TEST(CodeGen, Batch11CoroOuterExprStmtNoBadCpp) {
         "type Transform = fun(int) -> int"
         " type Box = { value: int }"
         " fun (self Box) apply(cb: Transform, ch: channel<int>) -> int {"
-        "   return cb(ch.receive()) }"
+        "   return cb(ch.receive().unwrap()) }"
         " fun main(io: Io) {"
         "   let b: Box = { value = 42 }"
         "   let cb: Transform = fun(x: int) -> int { return x + 1 }"
@@ -1175,7 +1181,7 @@ TEST(CodeGen, Batch59CoroOuterFlushBeforeIfWhile) {
         "type Transform = fun(int) -> int"
         " type Box = { value: int }"
         " fun (self Box) apply(cb: Transform, ch: channel<int>) -> int {"
-        "   return cb(ch.receive()) }"
+        "   return cb(ch.receive().unwrap()) }"
         " fun main(io: Io) {"
         "   let b: Box = { value = 42 }"
         "   let cb: Transform = fun(x: int) -> int { return x + 1 }"
@@ -1221,7 +1227,7 @@ TEST(CodeGen, Batch59CoroOuterFlushElseIfChain) {
         "type Transform = fun(int) -> int"
         " type Box = { value: int }"
         " fun (self Box) apply(cb: Transform, ch: channel<int>) -> int {"
-        "   return cb(ch.receive()) }"
+        "   return cb(ch.receive().unwrap()) }"
         " fun main(io: Io) {"
         "   let b: Box = { value = 42 }"
         "   let cb: Transform = fun(x: int) -> int { return x + 1 }"

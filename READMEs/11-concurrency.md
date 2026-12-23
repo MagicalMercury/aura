@@ -116,9 +116,14 @@ sync {
 |------|------|------|
 | 创建 | `let ch: channel<T> = channel(cap)` | 有缓冲通道 |
 | 发送 | `ch.send(value)` | 缓冲区满时挂起 |
-| 接收 | `ch.receive()` | 缓冲区空时挂起 |
-| 迭代 | `for val in ch { ... }` | 通道关闭且缓冲为空时退出 |
+| 接收 | `ch.receive()` | 返回 `Optional<T>`：缓冲区空时挂起；关闭且空时返回 `None`（关闭但缓冲非空继续返回 `some`） |
+| 迭代 | `for val in ch { ... }` | 逐个产出元素 `T`；通道关闭且缓冲为空时退出 |
 | 关闭 | `ch.close()` | 标记不再发送，允许接收方完成 |
+
+> `ch.receive()` 返回 `Optional<T>`（与 §11.7 的 `sync.Channel<T>` 对齐）：未关闭且缓冲空时挂起；
+> 未关闭且有数据立即返回 `some(value)`；已关闭但缓冲非空继续返回 `some(value)`（排空）；
+> 已关闭且缓冲为空立即返回 `none()`（不挂起）。用 `is_none()` / `unwrap()` 或 `match` 消费
+> （见 [§3.2](03-types.md)）；`for val in ch` 自动消费 `Optional` 并在 `none` 时结束循环。
 
 > **元素类型必须显式标注**：`channel<T>` / `sync.Channel<T>` 的元素类型无法从构造表达式
 > `channel(cap)` 推断，编译器不会猜测（v1 不做从 `send()` 反推）。
@@ -697,7 +702,7 @@ io.println("config.len=" + config.len())         // 2（仅首次执行）
 | 适用场景 | `sync { }` 协程块 | `sync thread { }` 真线程块 |
 | 底层实现 | C++20 协程 `co_await` 挂起 | `std::mutex` + `std::condition_variable` + `std::deque` |
 | 阻塞语义 | 挂起当前协程，让出执行权 | OS 线程阻塞，等待数据/容量 |
-| `receive` 返回 | `T`（关闭后返回默认值） | `Optional<T>`（关闭且空时返回 `None`） |
+| `receive` 返回 | `Optional<T>`（关闭且空时返回 `None`；关闭但缓冲非空继续返回 `some`） | `Optional<T>`（关闭且空时返回 `None`） |
 | 跨线程安全 | ❌ 协程单线程内使用 | ✅ 多核并行安全 |
 
 ### 11.7.1 基本使用

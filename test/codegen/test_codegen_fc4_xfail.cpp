@@ -89,7 +89,7 @@ const char* kXfSharedSrc =
     "    let ch: channel<int> = channel(1)\n"
     "    sync {\n"
     "        spawn (ch: channel<int>, io: Io) {\n"
-    "            let v = ch.receive()\n"
+    "            let v = ch.receive().unwrap()\n"
     "            io.println(\"XF_N01=v=\" + str(v))\n"
     "        }\n"
     "        spawn (ch: channel<int>) {\n"

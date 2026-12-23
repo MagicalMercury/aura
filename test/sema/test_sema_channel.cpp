@@ -81,6 +81,53 @@ TEST(SemaChannel, UnannotatedConstructErrors) {
 }
 
 // ============================================================
+// N-26（2026-12-23）：协程 channel.receive() 返回 Optional<T>
+// ============================================================
+TEST(SemaChannel, CoroChannelReceiveOptionalType) {
+    {
+        // 标注为 Optional<int> 通过；is_none/unwrap 消费面可用
+        Aura::DiagnosticEngine diag;
+        analyzeSource(
+            "fun main(io: Io) {"
+            " let ch: channel<int> = channel(10);"
+            " let v: Optional<int> = ch.receive();"
+            " if v.is_none() { } else { let x = v.unwrap() } }",
+            diag);
+        EXPECT_FALSE(diag.hasErrors());
+    }
+    {
+        // receive 结果直接当 int 赋值 → 类型不匹配错误
+        Aura::DiagnosticEngine diag;
+        analyzeSource(
+            "fun main(io: Io) {"
+            " let ch: channel<int> = channel(10);"
+            " let v: int = ch.receive() }",
+            diag);
+        EXPECT_TRUE(diag.hasErrors());
+    }
+    {
+        // 显式 unwrap 后可当 int 参与算术（链式 unwrap 类型正确）
+        Aura::DiagnosticEngine diag;
+        analyzeSource(
+            "fun main(io: Io) {"
+            " let ch: channel<int> = channel(10);"
+            " let x: int = ch.receive().unwrap() + 1 }",
+            diag);
+        EXPECT_FALSE(diag.hasErrors());
+    }
+    {
+        // str(Optional<int>) 被 Sema 明确拒绝（不得静默输出 true）
+        Aura::DiagnosticEngine diag;
+        analyzeSource(
+            "fun main(io: Io) {"
+            " let ch: channel<int> = channel(10);"
+            " let v = ch.receive(); io.println(str(v)) }",
+            diag);
+        EXPECT_TRUE(diag.hasErrors());
+    }
+}
+
+// ============================================================
 // sync.Channel<T>（跨线程通道）
 // ============================================================
 TEST(SemaChannel, SyncChannelAnnotated) {

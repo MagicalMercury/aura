@@ -431,8 +431,10 @@ private:
             // Io / Path 方法不再硬编码，由 builtins/*.aurai 加载
 
             // --- channel<T> 方法 ---
+            // N-26（2026-12-23）：receive() 返回 Optional<T>（与 sync.Channel 对齐）——
+            //   未关闭且空挂起；关闭且空立即 none()；关闭但缓冲非空继续 some(value)。
             {"channel", "send",    {{"value", "T"}},  ReturnTypeInfo::None()},
-            {"channel", "receive", {},                  ReturnTypeInfo::Generic(0, "channel")},
+            {"channel", "receive", {},                  ReturnTypeInfo::Optional("T")},
             {"channel", "close",   {},                  ReturnTypeInfo::None()},
 
             // --- RWMutex 方法：r()/w() 返回锁视图（无参数）---

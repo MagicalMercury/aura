@@ -5,9 +5,11 @@
 // Channel<T> 是有缓冲的协程通道，用于协程间传递数据。
 //   - channel(cap: int) 创建容量为 cap 的通道
 //   - ch.send(value: T) 发送值（缓冲区满时挂起）
-//   - ch.receive() -> T 接收值（缓冲区空时挂起）
+//   - ch.receive() -> Optional<T> 接收值：
+//       未关闭且缓冲空 ⇒ 挂起等待；未关闭且有数据 ⇒ some(value)；
+//       已关闭但缓冲非空 ⇒ 继续返回 some(value)（排空）；已关闭且空 ⇒ 立即返回 none()。
 //   - ch.close() 关闭通道，通知接收方不再有数据
-//   - for val in ch { ... } 迭代接收，直到通道关闭且缓冲为空
+//   - for val in ch { ... } 迭代接收（逐个产出 T），直到通道关闭且缓冲为空
 //
 // C++: template<typename T> struct aura_rt::Channel
 //
@@ -17,7 +19,7 @@
 type channel<T>
 
 fun (self channel<T>) send(value: T) ...
-fun (self channel<T>) receive() -> T ...
+fun (self channel<T>) receive() -> Optional<T> ...
 fun (self channel<T>) close() ...
 
 // ──────────────────────────────────────────────────────────

@@ -28,7 +28,7 @@ const char* kR2HeavySrc =
     "    let ch: channel<int> = channel(1)\n"
     "    sync {\n"
     "        spawn (ch: channel<int>, io: Io) {\n"
-    "            let v = ch.receive()\n"
+    "            let v = ch.receive().unwrap()\n"
     "            io.println(\"consumer_resumed v=\" + str(v))\n"
     "            let keep: [string] = []\n"
     "            let i = 0\n"

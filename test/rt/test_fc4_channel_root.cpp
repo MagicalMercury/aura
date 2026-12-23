@@ -151,7 +151,9 @@ TEST(Fc4ChannelRoot, TryFlushSurvivesNestedResumeCompact) {
     ASSERT_TRUE(after != nullptr);
     auto r = after->receive();
     ASSERT_TRUE(r.await_ready());
-    GcString* v = r.await_resume();
+    Optional<GcString*>* o = r.await_resume();
+    ASSERT_TRUE(o != nullptr && !o->is_none());
+    GcString* v = o->unwrap();
     ASSERT_TRUE(v != nullptr);
     EXPECT_EQ(std::string(v->view()), std::string("tf_payload"));
 }
@@ -182,7 +184,9 @@ TEST(Fc4ChannelRoot, TryFlushPairingPathSurvivesNestedCompact) {
     ASSERT_EQ(after->len_, size_t(1));
     auto r = after->receive();
     ASSERT_TRUE(r.await_ready());
-    EXPECT_EQ(r.await_resume(), 7);
+    Optional<int>* o = r.await_resume();
+    ASSERT_TRUE(o != nullptr && !o->is_none());
+    EXPECT_EQ(o->unwrap(), 7);
 }
 
 // ============================================================
@@ -229,14 +233,18 @@ TEST(Fc4ChannelRoot, RecvResultRootedAcrossTryFlushCompact) {
     ASSERT_TRUE(r.await_ready());
     Channel<GcString*>* before = hold.get();
     const size_t tbase = threadRootCount();
-    GcString* v = r.await_resume();   // pop 'first' → try_flush 嵌套 resume evil → compact
+    Optional<GcString*>* o1 = r.await_resume();   // pop 'first' → try_flush 嵌套 resume evil → compact
     EXPECT_NE(hold.get(), before);    // ★ 搬移确实发生
     EXPECT_EQ(threadRootCount(), tbase);   // resultRoot 已注销，无泄漏
+    ASSERT_TRUE(o1 != nullptr && !o1->is_none());
+    GcString* v = o1->unwrap();
     ASSERT_TRUE(v != nullptr);
     EXPECT_EQ(std::string(v->view()), std::string("first"));
     auto r2 = hold.get()->receive();
     ASSERT_TRUE(r2.await_ready());
-    GcString* v2 = r2.await_resume();
+    Optional<GcString*>* o2 = r2.await_resume();
+    ASSERT_TRUE(o2 != nullptr && !o2->is_none());
+    GcString* v2 = o2->unwrap();
     ASSERT_TRUE(v2 != nullptr);
     EXPECT_EQ(std::string(v2->view()), std::string("second"));
 }
@@ -262,8 +270,10 @@ TEST(Fc4ChannelRoot, RecvResultIfaceViewRootedAcrossTryFlushCompact) {
     auto r = hold.get()->receive();
     ASSERT_TRUE(r.await_ready());
     Channel<TestView>* before = hold.get();
-    TestView got = r.await_resume();
+    Optional<TestView>* o = r.await_resume();
     EXPECT_NE(hold.get(), before);
+    ASSERT_TRUE(o != nullptr && !o->is_none());
+    TestView got = o->unwrap();
     ASSERT_TRUE(got.self != nullptr);
     EXPECT_NE(got.self, origFirst);   // ★ self 被 Ref 根原地更新为搬移后地址
     EXPECT_EQ(std::string(static_cast<GcString*>(got.self)->view()), std::string("view_first"));
@@ -290,8 +300,10 @@ TEST(Fc4ChannelRoot, RecvResultAnyRootedAcrossTryFlushCompact) {
     auto r = hold.get()->receive();
     ASSERT_TRUE(r.await_ready());
     Channel<reflect::Any>* before = hold.get();
-    reflect::Any got = r.await_resume();
+    Optional<reflect::Any>* o = r.await_resume();
     EXPECT_NE(hold.get(), before);
+    ASSERT_TRUE(o != nullptr && !o->is_none());
+    reflect::Any got = o->unwrap();
     ASSERT_TRUE(got.v.p != nullptr);
     EXPECT_NE(got.v.p, origFirst);    // ★ v.p 被 Ref 根原地更新为搬移后地址
     EXPECT_EQ(std::string(static_cast<GcString*>(got.v.p)->view()), std::string("any_first"));

@@ -722,10 +722,11 @@ void CgStmtEmitter::genForStmt(std::ostream& cpp, const ForStmt& stmt,
         // sync.ThreadChannel.receive() 返回 Optional<T>，关闭且空时返回 None
         if (c.inSyncThreadBlock) {
             // bug-11 方向④：协程 channel 的 receive() 返回 recv_awaiter（须 co_await 的
-            // awaitable），同步阻塞 receive 不存在；sync thread 块体（isCoroutine=false，
+            // awaitable；N-26 起 await_resume 返回 Optional<T>*，仍不可同步阻塞调用），
+            // 同步阻塞 receive 不存在；sync thread 块体（isCoroutine=false，
             // StmtSync.cpp genSyncThreadStmt）与 spawn 闭包体（ctx().inSyncThreadBlock 恒 true，
             // genSpawnAsThread 不改标志）内无法 co_await → 干净报错，避免生成
-            // `_opt->is_none()` 坏 C++（recv_awaiter 无该方法）。sync.Channel 保持阻塞路径。
+            // co_await 于非协程上下文坏 C++。sync.Channel 保持阻塞路径。
             if (!C.exprs->isSyncChannelType(stmt.iterable->inferredType, varName)) {
                 C.error(*stmt.iterable,
                       "cannot iterate coroutine channel in sync thread block; "
@@ -767,11 +768,16 @@ void CgStmtEmitter::genForStmt(std::ostream& cpp, const ForStmt& stmt,
             cleanupChanElem();
             return;
         }
-        // 协程 channel<T>（原有）：co_await receive
+        // 协程 channel<T>（N-26）：receive() 返回 Optional<T>（co_await 后为 Optional<T>*）——
+        //   与 sync.Channel 分支同构：none ⇒ break；some ⇒ unwrap() 取元素。
+        //   `_opt` 只用于 is_none()/unwrap() 两步（两步之间与之后不插 GC 点/挂起）；接口视图元素
+        //   沿用 emitRecvDecl 的 var_raw + ViewRoot（N-08 成立）；非视图元素在循环体内的根化是
+        //   N-26 前既有缺口，本批不扩展（见 plan §2.8）。
         cpp << C.indentStr() << "while (true) {\n";
         C.out.indentLevel_++;
-        C.writeLine(cpp, "if (" + chName + "->is_done()) break;");
-        emitRecvDecl("co_await " + chName + "->receive()");
+        C.writeLine(cpp, "auto _opt = co_await " + chName + "->receive();");
+        C.writeLine(cpp, "if (_opt->is_none()) break;");
+        emitRecvDecl("_opt->unwrap()");
         if (stmt.body) genBlock(cpp, *stmt.body, isCoroutine, c, /*opensScope=*/true);
         C.writeLine(cpp, "aura_rt::gc_safepoint();");  // L2 safepoint
         C.out.indentLevel_--;

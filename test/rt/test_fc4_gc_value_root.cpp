@@ -237,9 +237,11 @@ TEST(Fc4GcValueRoot, ChannelBufAndRecvResultTwoGcFieldsSurviveCompact) {
     ASSERT_TRUE(r.await_ready());
     Channel<TwoGcValue>* before = hold.get();
     const size_t tbase = threadRootCount();
-    TwoGcValue v1 = r.await_resume();   // pop 'first' → result 根化 → try_flush 嵌套 compact
+    Optional<TwoGcValue>* o1 = r.await_resume();   // pop 'first' → result 根化 → try_flush 嵌套 compact
     EXPECT_NE(hold.get(), before);      // ★ Channel 被搬移
     EXPECT_EQ(threadRootCount(), tbase);   // result RootFrame 已析构，无泄漏
+    ASSERT_TRUE(o1 != nullptr && !o1->is_none());
+    TwoGcValue v1 = o1->unwrap();
     ASSERT_TRUE(v1.s != nullptr && v1.o != nullptr);
     EXPECT_NE(static_cast<GcObject*>(v1.s), origS1);   // ★ 两个字段都被更新（不是只更新第 0 个）
     EXPECT_NE(v1.o, origO1);
@@ -249,7 +251,9 @@ TEST(Fc4GcValueRoot, ChannelBufAndRecvResultTwoGcFieldsSurviveCompact) {
     // 第二个元素仅由 ChannelBuf 持有跨过 compact：其两字段也必须被扫描/更新
     auto r2 = hold.get()->receive();
     ASSERT_TRUE(r2.await_ready());
-    TwoGcValue v2 = r2.await_resume();
+    Optional<TwoGcValue>* o2 = r2.await_resume();
+    ASSERT_TRUE(o2 != nullptr && !o2->is_none());
+    TwoGcValue v2 = o2->unwrap();
     ASSERT_TRUE(v2.s != nullptr && v2.o != nullptr);
     EXPECT_NE(static_cast<GcObject*>(v2.s), origS2);
     EXPECT_NE(v2.o, origO2);

@@ -191,7 +191,7 @@ let y: string | None = None         // 等价 none()
 
 全值类型（`int` / `float` / `bool`）不折叠，走 `Variant<T, NoneType>*` 封装（见上表）。
 
-**方式三：函数 / 方法返回**（如 `sync.Channel<T>.receive()`，见 [§11.7.3](11-concurrency.md#1173-optionalt--receive-的返回类型)）
+**方式三：函数 / 方法返回**（如协程 `channel<T>.receive()` 与 `sync.Channel<T>.receive()`，见 [§11.7.3](11-concurrency.md#1173-optionalt--receive-的返回类型)）
 
 ```aura
 let m = ch.receive()                // Optional<T>：空时阻塞；关闭且空时返回 None

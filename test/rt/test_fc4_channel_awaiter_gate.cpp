@@ -245,7 +245,10 @@ TEST(Fc4ChannelAwaiterGate, GlobalHandleReadsNewChannelAddressAfterCompactInt) {
     EXPECT_TRUE(s.await_ready());
     auto r = after->receive();
     ASSERT_TRUE(r.await_ready());
-    EXPECT_EQ(r.await_resume(), 42);
+    Optional<int>* o = r.await_resume();
+    ASSERT_TRUE(o != nullptr);
+    EXPECT_FALSE(o->is_none());
+    EXPECT_EQ(o->unwrap(), 42);
 
     // 再搬一次：同一句柄继续跟随新地址
     settleForCompact();
@@ -291,12 +294,16 @@ TEST(Fc4ChannelAwaiterGate, GlobalHandleReadsNewChannelAddressAfterCompactString
     {
         auto r1 = after->receive();
         ASSERT_TRUE(r1.await_ready());
-        GcString* v1 = r1.await_resume();
+        Optional<GcString*>* o1 = r1.await_resume();
+        ASSERT_TRUE(o1 != nullptr && !o1->is_none());
+        GcString* v1 = o1->unwrap();
         ASSERT_TRUE(v1 != nullptr);
         EXPECT_EQ(std::string(v1->view()), std::string("gate_hello"));
         auto r2 = after->receive();
         ASSERT_TRUE(r2.await_ready());
-        GcString* v2 = r2.await_resume();
+        Optional<GcString*>* o2 = r2.await_resume();
+        ASSERT_TRUE(o2 != nullptr && !o2->is_none());
+        GcString* v2 = o2->unwrap();
         ASSERT_TRUE(v2 != nullptr);
         EXPECT_EQ(std::string(v2->view()), std::string("gate_world"));
     }
@@ -308,7 +315,9 @@ TEST(Fc4ChannelAwaiterGate, GlobalHandleReadsNewChannelAddressAfterCompactString
         EXPECT_TRUE(s3.await_ready());
         auto r3 = hold.get()->receive();
         ASSERT_TRUE(r3.await_ready());
-        GcString* v3 = r3.await_resume();
+        Optional<GcString*>* o3 = r3.await_resume();
+        ASSERT_TRUE(o3 != nullptr && !o3->is_none());
+        GcString* v3 = o3->unwrap();
         ASSERT_TRUE(v3 != nullptr);
         EXPECT_EQ(std::string(v3->view()), std::string("gate_after"));
     }
@@ -341,7 +350,9 @@ TEST(Fc4ChannelAwaiterGate, MovedTargetStillTracksCompactAfterSourceDestructed) 
         EXPECT_TRUE(s.await_ready());
         auto r = target->get()->receive();
         ASSERT_TRUE(r.await_ready());
-        EXPECT_EQ(r.await_resume(), 9);
+        Optional<int>* o = r.await_resume();
+        ASSERT_TRUE(o != nullptr && !o->is_none());
+        EXPECT_EQ(o->unwrap(), 9);
     }
 
     target.reset();
@@ -423,7 +434,9 @@ TEST(Fc4ChannelAwaiterGate, RootedAwaiterInCoroutineFrameSurvivesCompactInt) {
         EXPECT_EQ(globalRootCount(), base + 1);        // ★ 无根泄漏：只剩 hold
         auto r = hold.get()->receive();
         ASSERT_TRUE(r.await_ready());
-        EXPECT_EQ(r.await_resume(), 5);                // 值确实进了（新地址的）channel
+        Optional<int>* o = r.await_resume();
+        ASSERT_TRUE(o != nullptr && !o->is_none());
+        EXPECT_EQ(o->unwrap(), 5);                     // 值确实进了（新地址的）channel
     }
     EXPECT_EQ(globalRootCount(), base);                // hold 析构后归位
 }
@@ -466,7 +479,9 @@ TEST(Fc4ChannelAwaiterGate, RootedAwaiterInCoroutineFrameSurvivesCompactString) 
 
         auto r = hold.get()->receive();
         ASSERT_TRUE(r.await_ready());
-        GcString* v = r.await_resume();
+        Optional<GcString*>* o = r.await_resume();
+        ASSERT_TRUE(o != nullptr && !o->is_none());
+        GcString* v = o->unwrap();
         ASSERT_TRUE(v != nullptr);
         EXPECT_EQ(std::string(v->view()), std::string("gate_coro_string"));
     }

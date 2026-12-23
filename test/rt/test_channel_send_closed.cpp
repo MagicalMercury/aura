@@ -80,15 +80,24 @@ TEST(ChannelSendClosed, BufferStillDrainsAfterClose) {
     EXPECT_TRUE(ch->send(20).await_ready());
     ch->close();
 
-    // close 后缓冲仍可排空（10 / 20），且排空后 receive 不挂起（await_ready = closed）
+    // close 后缓冲仍可排空（10 / 20），且排空后 receive 不挂起（await_ready = closed）；
+    // N-26：receive 返回 Optional<T>*（排空 some→some→none）
     auto r1 = ch->receive();
     EXPECT_TRUE(r1.await_ready());
-    EXPECT_EQ(r1.await_resume(), 10);
+    Optional<int>* o1 = r1.await_resume();
+    ASSERT_TRUE(o1 != nullptr);
+    EXPECT_FALSE(o1->is_none());
+    EXPECT_EQ(o1->unwrap(), 10);
     auto r2 = ch->receive();
     EXPECT_TRUE(r2.await_ready());
-    EXPECT_EQ(r2.await_resume(), 20);
-    auto r3 = ch->receive();                 // 关闭且空 → 不挂起（for-in 正常结束的前提）
+    Optional<int>* o2 = r2.await_resume();
+    ASSERT_TRUE(o2 != nullptr);
+    EXPECT_FALSE(o2->is_none());
+    EXPECT_EQ(o2->unwrap(), 20);
+    auto r3 = ch->receive();                 // 关闭且空 → 不挂起，返回 none
     EXPECT_TRUE(r3.await_ready());
-    EXPECT_EQ(r3.await_resume(), 0);
+    Optional<int>* o3 = r3.await_resume();
+    ASSERT_TRUE(o3 != nullptr);
+    EXPECT_TRUE(o3->is_none());
     EXPECT_TRUE(sendAwaitReady(ch, 30).threw);             // 已关闭 → 再 send 必抛
 }

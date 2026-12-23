@@ -1533,7 +1533,7 @@ TEST(CodeGen, Bug78ClosureChannelOnlySuspensionIsCoro) {
         " let c: fun() -> string = fun() -> string {"
         "   let got = ch.receive()"
         "   gc_force()"
-        "   return tag + \"|\" + str(got) }"
+        "   return tag + \"|\" + str(got.unwrap()) }"
         " sync { ch.send(42); let t = c(); io.println(\"r=\" + t) }"
         " io.println(\"PASSED\") }",
         diag);

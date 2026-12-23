@@ -30,6 +30,8 @@
 #include "../coro_snapshot.h"    // feature-18 P4b-2（B4/B5）：挂起面快照 + 同步唤醒路径的 scoped 恢复
 #include "../task.h"             // FC4-1d：复用协程形参根判据 detail::isCoroutineParam*（GC 指针/视图/Any）
 #include "error.h"               // 批 D（D3，2026-12-14）：send 到已关闭通道抛 make_runtime_error
+#include "optional.h"            // N-26（2026-12-23）：receive() 返回 Optional<T>*（自包含：
+                                 //   aura_rt.h 的 channel.h 早于 optional.h；optional.h 无环）
 
 namespace aura_rt {
 
@@ -364,41 +366,82 @@ struct Channel : GcObject {
             for (const auto& r : ch.get()->receivers_) if (r == h) return true;   // 仍待收 ⇒ 挂起
             return false;                                                         // 已配对 ⇒ 不挂起
         }
-        T await_resume() {
+        // N-26（2026-12-23）：return Optional<T>*。
+        //   语义：len_ > 0（含已关闭但仍有缓冲）⇒ some(pop_buffer())；len_ == 0 && closed_
+        //   ⇒ none()（不挂起，await_ready() 在 closed_ 时即 true）；len_ == 0 && !closed_
+        //   不会到达本函数（await_suspend 保持挂起直到被 send/close 唤醒）。
+        Optional<T>* await_resume() {
             if (ch.get()->len_ > 0) {
                 result = ch.get()->pop_buffer();
-                // FC4-1d（2026-12-22）：`try_flush` 会嵌套 resume 其他协程（配对/唤醒），被恢复
-                //   的协程可能触发 GC/compact。`result` 是 awaiter 成员（协程帧、GC 不扫描），
-                //   pop_buffer 取出后元素对象只由它持有 ⇒ try_flush 期间必须根住（判据同
-                //   send_awaiter::await_suspend，复用 task.h detail::isCoroutineParam*）：
-                //     ① GC 指针 T → Value 根，try_flush 后回写 result；
-                //     ② 接口视图 T → Ref 根 result.self（原地更新）；③ Any T → Ref 根 result.v.p；
-                //     ④ 纯值 T 零开销。
-                //   无 guard 后此窗口实测会崩（scripts/fc4_1d_result.md 红证据）。
+                // FC4-1d（2026-12-22）+ N-26（2026-12-23）：`result` 是 awaiter 成员（协程帧、
+                //   GC 不扫描），pop_buffer 取出后元素对象只由它持有。本函数有**两个** GC 窗口：
+                //   ① `ch.get()->try_flush()` 嵌套 resume 其他协程（可能 GC/compact）；
+                //   ② 随后显式 `GcHeap::instance().alloc(sizeof(Optional<T>), ...)` 本身是
+                //      safepoint/GC/compact 触发点（alloc 可能 safepoint）。
+                //   ⇒ 按 T 形态把根同时覆盖两个窗口，alloc 之后才写 o->has_value_/o->value_。
+                //   不调用 optional.h 的按值 `make_optional(T v)`：其形参副本不被 compact 更新
+                //   （compact 跳过 stackRoots 保守扫描），会写入悬垂地址（见 thread_channel.h
+                //   的先例：先根住 out → alloc → 写 o->value_）。
+                //   形态判据复用 task.h detail::isCoroutineParam*（与 send_awaiter 同源）。
+                Optional<T>* o = nullptr;
                 if constexpr (detail::isCoroutineParamGcPtr<T>()) {
+                    // ① GC 指针 T：Value 根（ThreadLocal，本同步作用域），alloc 后取根更新值。
                     GcRootHandle<T> resultRoot(result, GcRootScope::ThreadLocal);
                     ch.get()->try_flush();
-                    result = resultRoot.get();
+                    o = static_cast<Optional<T>*>(GcHeap::instance().alloc(
+                        sizeof(Optional<T>), &Optional<T>::desc()));
+                    o->has_value_ = true;
+                    o->value_ = resultRoot.get();
                 } else if constexpr (detail::isCoroutineParamIfaceView<T>::value) {
+                    // ② 接口视图 T：Ref 根 result.self（compact 原地更新该成员）。
                     GcRootHandle<GcObject*> resultRoot(result.self);
                     ch.get()->try_flush();
+                    o = static_cast<Optional<T>*>(GcHeap::instance().alloc(
+                        sizeof(Optional<T>), &Optional<T>::desc()));
+                    o->has_value_ = true;
+                    o->value_ = result;
                 } else if constexpr (detail::isCoroutineParamAny<T>::value) {
-                    GcRootHandle<GcObject*> resultRoot(result.v.p);
+                    // ③ Any T：仅 kind == Ptr 时登记 &result.v.p（I64/F64/Nonev 的 v.p 是位
+                    //   模式，绝不当作指针扫描/重写）。用依赖写法 T::Kind::Ptr，不 include
+                    //   reflect.h（避免 aura_rt.h 包含环/未声明 Any 名）。
+                    RootFrame resultRoot;
+                    if (result.kind == T::Kind::Ptr)
+                        resultRoot.add(reinterpret_cast<GcObject**>(&result.v.p));
                     ch.get()->try_flush();
+                    o = static_cast<Optional<T>*>(GcHeap::instance().alloc(
+                        sizeof(Optional<T>), &Optional<T>::desc()));
+                    o->has_value_ = true;
+                    o->value_ = result;
                 } else if constexpr (detail::isCoroutineParamGcValue<T>()) {
-                    // FC4-3 Part B：值类型内含多个 GC 指针 —— try_flush 嵌套 resume 期间
-                    //   对 result 的每个偏移槽做局部根（compact 原地更新各字段）。
+                    // ④ 值类型内含多个 GC 指针 —— 按 GcPtrLayout 偏移逐槽登记（compact 原地
+                    //   更新 result 各字段）。
                     RootFrame resultRoots;
                     char* resultBase = reinterpret_cast<char*>(&result);
                     for (size_t i = 0; i < GcPtrLayout<T>::count; ++i)
                         resultRoots.add(reinterpret_cast<GcObject**>(
                             resultBase + GcPtrLayout<T>::offsets()[i]));
                     ch.get()->try_flush();
+                    o = static_cast<Optional<T>*>(GcHeap::instance().alloc(
+                        sizeof(Optional<T>), &Optional<T>::desc()));
+                    o->has_value_ = true;
+                    o->value_ = std::move(result);
                 } else {
+                    // ⑤ 纯值 T：无 GC 根开销。
                     ch.get()->try_flush();
+                    o = static_cast<Optional<T>*>(GcHeap::instance().alloc(
+                        sizeof(Optional<T>), &Optional<T>::desc()));
+                    o->has_value_ = true;
+                    o->value_ = std::move(result);
                 }
+                // 返回前所有根句柄/RootFrame 均已析构注销；o 返回后到调用方放入帧槽/临时根化
+                // 之间没有 GC 点。
+                return o;
             }
-            return std::move(result);
+            // len_ == 0：await_ready() 仅在 len_ > 0 || closed_ 时返回 true；await_suspend
+            //   在「未关闭且空」时保持挂起，只有配对/关闭唤醒才返回 false。因此到达这里只应
+            //   是「已关闭且缓冲空」⇒ 返回 none()（不挂起）。若未来引入 spurious wake，不应
+            //   静默把未关闭空通道转成 none —— 需重新审查本不变量。
+            return make_none<T>();
         }
     };
 

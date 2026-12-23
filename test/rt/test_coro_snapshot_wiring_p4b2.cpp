@@ -60,7 +60,8 @@ bool          g_recvResumed     = false;
 task<void> receiverCoro() {
     FrameGuard g(9000u, 1u);                    // 体内一帧（模拟注入的 FrameGuard）
     g_recvDepthBefore = static_cast<int>(g_lsDepth);
-    int v = co_await g_ch->receive();           // 空且未关闭 ⇒ 挂起（★ B4 快照点）
+    Optional<int>* opt = co_await g_ch->receive();   // 空且未关闭 ⇒ 挂起（★ B4 快照点）
+    int v = (opt != nullptr && !opt->is_none()) ? opt->unwrap() : -1;
     g_recvResumed     = true;
     g_recvDepthAfter  = static_cast<int>(g_lsDepth);
     (void)v;
