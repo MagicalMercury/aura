@@ -212,12 +212,13 @@ def main():
     ap.add_argument('--apply', action='store_true')
     ap.add_argument('--include-fixed', action='store_true')
     ap.add_argument('--close-all', action='store_true')
-    ap.add_argument('--only', default=None, help='只处理指定 aura-id（如 bug-191）')
+    ap.add_argument('--only', default=None, help='只处理指定 aura-id（如 bug-191；可用逗号分隔多个）')
     args = ap.parse_args()
 
     items = collect()
     if args.only:
-        items = [it for it in items if it['aura_id'] == args.only]
+        wanted_ids = {s.strip() for s in args.only.split(',') if s.strip()}
+        items = [it for it in items if it['aura_id'] in wanted_ids]
     wanted, skipped = [], []
     for it in items:
         st = set(it['status'])
@@ -291,8 +292,11 @@ def main():
             num = (r.stdout or '').strip().rsplit('/', 1)[-1]
             print('  CREATED %-12s #%s' % (it['aura_id'], num))
             if it['want'] == 'CLOSED':
-                run_gh(['issue', 'close', num, '--reason', 'completed'])
-                print('          closed #%s' % num)
+                cr = run_gh(['issue', 'close', num, '--reason', 'completed'])
+                if cr.returncode == 0:
+                    print('          closed #%s' % num)
+                else:
+                    print('          CLOSE-FAIL %s %s' % (it['aura_id'], (cr.stderr or '')[:160]))
         else:
             num = str(ex['number'])
             # ⚠️ `gh issue edit` **不支持** `--label`（只有 create 支持），
@@ -322,8 +326,11 @@ def main():
                 continue
             print('  UPDATED %-12s #%s' % (it['aura_id'], num))
             if it['want'] == 'CLOSED' and ex['state'] != 'CLOSED':
-                run_gh(['issue', 'close', num, '--reason', 'completed'])
-                print('          closed #%s' % num)
+                cr = run_gh(['issue', 'close', num, '--reason', 'completed'])
+                if cr.returncode == 0:
+                    print('          closed #%s' % num)
+                else:
+                    print('          CLOSE-FAIL %s %s' % (it['aura_id'], (cr.stderr or '')[:160]))
 
     if args.close_all:
         for aid, ex in sorted(existing.items()):
