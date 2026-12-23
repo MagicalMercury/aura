@@ -19,6 +19,7 @@
 #include "gc/handles.h"         // GcRootHandle<T>
 #include "framework/test_framework.h"
 
+#include <limits>
 #include <string>
 
 using aura_rt::GcRootHandle;
@@ -115,7 +116,25 @@ TEST(RtStringFormat, DistinctDoublesDistinctText) {
 }
 
 // ------------------------------------------------------------
-// ④ `s += float`（append(double)）与 str(float) 同源
+// ④ FC4-7a（N-28）：NaN 归一为不带符号的 "nan"；±inf 保留符号区别
+// ------------------------------------------------------------
+TEST(RtStringFormat, NanNormalizedAndInfSignKept) {
+    const double nan = std::numeric_limits<double>::quiet_NaN();
+    const FmtResult posNan = fmtAndBack(nan);
+    EXPECT_EQ(posNan.text, std::string("nan"));
+    const FmtResult negNan = fmtAndBack(-nan);
+    EXPECT_EQ(negNan.text, std::string("nan"));
+    // 0.0/0.0 的 NaN 位模式（libstdc++ 曾输出 "-nan"）
+    const FmtResult zeroDiv = fmtAndBack(0.0 / 0.0);
+    EXPECT_EQ(zeroDiv.text, std::string("nan"));
+    const FmtResult posInf = fmtAndBack(std::numeric_limits<double>::infinity());
+    EXPECT_EQ(posInf.text, std::string("inf"));
+    const FmtResult negInf = fmtAndBack(-std::numeric_limits<double>::infinity());
+    EXPECT_EQ(negInf.text, std::string("-inf"));
+}
+
+// ------------------------------------------------------------
+// ⑤ `s += float`（append(double)）与 str(float) 同源
 // ------------------------------------------------------------
 TEST(RtStringFormat, AppendDoubleMatchesFrom) {
     const double v = 0.1 + 0.2;

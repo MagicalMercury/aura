@@ -11,7 +11,10 @@
 #include "MetaEmit.h"
 #include <algorithm>
 #include <filesystem>
+#include <functional>
+#include <set>
 #include <sstream>
+#include <unordered_map>
 
 namespace Aura {
 
@@ -429,6 +432,131 @@ CompileUnit CodeGenerator::Impl::generate(const Program& program, const Generate
     for (auto& i : BuiltinRegistry::get().auraiInterfaces())
         C.decls->genInterfaceDecl(header, *i);
 
+    // FC4-7b（N-36）：类型前向引用的 C++ 前向声明（**按需发射，既有产物零漂移**）。
+    //   Sema 两遍类型收集已允许「字段/别名/函数签名引用声明在其后的本模块 record」；
+    //   C++ 侧 record struct 按声明序输出（第三遍 A），前向引用需先有 `struct Name;`。
+    //   仅当引用目标确实是**声明在其后**的本模块堆 record 才发射；既有合法源码不存在这种
+    //   前向引用 ⇒ fwdRecords 为空、不写任何字节（档 A 零漂移）。
+    //   泛型 record 输出模板前向声明（参数列表取自 typeAliasTemplateParams_，与
+    //   emitIfaceRecordForwardDecls 同口径）。别名/enum 不能只靠前向声明（using 别名与值
+    //   语义 enum 壳需要完整定义）⇒ 被前向引用的后置别名/enum 整段提前发射（依赖优先），
+    //   原 A 遍位置跳过（preEmittedTypeNames）。
+    std::set<std::string> preEmittedTypeNames;
+    {
+        std::unordered_map<std::string, size_t> typeDeclOrder;
+        std::unordered_map<std::string, const TypeDecl*> typeDeclByName;
+        for (size_t i = 0; i < program.decls.size(); ++i) {
+            auto* t = dynamic_cast<const TypeDecl*>(program.decls[i].get());
+            if (!t) continue;
+            typeDeclOrder.emplace(t->name, i);
+            typeDeclByName.emplace(t->name, t);
+        }
+        auto collectRefs = [](const TypeExpr* te, std::set<std::string>& out, auto&& self) -> void {
+            if (!te) return;
+            if (auto* n = dynamic_cast<const NamedType*>(te)) {
+                if (n->namespacePrefix.empty()) out.insert(n->name);
+                for (auto& a : n->typeArgs)
+                    if (a) self(a.get(), out, self);
+                return;
+            }
+            if (auto* l = dynamic_cast<const ListType*>(te)) {
+                self(l->elementType.get(), out, self);
+                return;
+            }
+            if (auto* r = dynamic_cast<const RecordType*>(te)) {
+                for (auto& f : r->fields)
+                    if (f.type) self(f.type.get(), out, self);
+                return;
+            }
+            if (auto* u = dynamic_cast<const UnionType*>(te)) {
+                for (auto& v : u->types)
+                    if (v) self(v.get(), out, self);
+                return;
+            }
+            if (auto* fnT = dynamic_cast<const FunctionType*>(te)) {
+                for (auto& p : fnT->paramTypes)
+                    if (p) self(p.get(), out, self);
+                if (fnT->returnType) self(fnT->returnType.get(), out, self);
+                return;
+            }
+            if (auto* tp = dynamic_cast<const TupleTypeExpr*>(te)) {
+                for (auto& e : tp->elementTypes)
+                    if (e) self(e.get(), out, self);
+                return;
+            }
+            if (auto* en = dynamic_cast<const EnumTypeExpr*>(te)) {
+                for (auto& b : en->bindingTypes)
+                    if (b) self(b.get(), out, self);
+            }
+        };
+        std::set<std::string> fwdRecords;
+        std::set<std::string> earlyTypeNames;   // 后置的别名/enum：整段提前发射
+        for (size_t i = 0; i < program.decls.size(); ++i) {
+            const Decl* d = program.decls[i].get();
+            if (!d || isComptimeDecl(*d)) continue;
+            std::set<std::string> refs;
+            if (auto* t = dynamic_cast<const TypeDecl*>(d)) {
+                if (t->type) collectRefs(t->type.get(), refs, collectRefs);
+            } else if (auto* f = dynamic_cast<const FunDecl*>(d)) {
+                for (auto& p : f->params)
+                    if (p.type) collectRefs(p.type.get(), refs, collectRefs);
+                if (f->returnType) collectRefs(f->returnType.get(), refs, collectRefs);
+            }
+            for (auto& name : refs) {
+                auto it = typeDeclOrder.find(name);
+                if (it == typeDeclOrder.end() || it->second <= i) continue;
+                auto* target = typeDeclByName[name];
+                if (!target || !target->type) continue;
+                if (dynamic_cast<const RecordType*>(target->type.get())) {
+                    auto rt = C.types.registeredTypes_.find(name);
+                    if (rt != C.types.registeredTypes_.end() && rt->second)
+                        fwdRecords.insert(name);
+                } else {
+                    // 别名 / enum 不能靠前向声明（using 别名与值语义 enum 壳都需要完整定义）
+                    earlyTypeNames.insert(name);
+                }
+            }
+        }
+        if (!fwdRecords.empty()) {
+            for (auto& name : fwdRecords) {
+                auto tp = C.types.typeAliasTemplateParams_.find(name);
+                if (tp != C.types.typeAliasTemplateParams_.end() && !tp->second.empty()) {
+                    header << "template<";
+                    for (size_t k = 0; k < tp->second.size(); ++k) {
+                        if (k) header << ", ";
+                        header << "typename " << tp->second[k];
+                    }
+                    header << ">\n";
+                }
+                header << "struct " << name << ";\n";
+            }
+            header << "\n";
+        }
+        // 提前发射被前向引用的别名/enum（依赖的非 record TypeDecl 一并提前，DFS 依赖优先）。
+        std::set<std::string> emittedEarly;
+        std::function<void(const TypeDecl*)> emitEarly = [&](const TypeDecl* t) {
+            if (!t || !t->type || emittedEarly.contains(t->name)) return;
+            emittedEarly.insert(t->name);   // 防环（循环别名本身非法，不重复发射）
+            std::set<std::string> refs;
+            collectRefs(t->type.get(), refs, collectRefs);
+            for (auto& rn : refs) {
+                auto it = typeDeclByName.find(rn);
+                if (it == typeDeclByName.end() || !it->second || !it->second->type) continue;
+                const TypeDecl* dep = it->second;
+                if (dynamic_cast<const RecordType*>(dep->type.get())) continue;
+                emitEarly(dep);
+            }
+            C.decls->genTypeDecl(header, impl, *t);
+        };
+        for (auto& d : program.decls) {
+            auto* t = dynamic_cast<const TypeDecl*>(d.get());
+            if (!t || isComptimeDecl(*d)) continue;
+            if (!earlyTypeNames.contains(t->name)) continue;
+            emitEarly(t);
+        }
+        preEmittedTypeNames = emittedEarly;
+    }
+
     // feature-12 批次 1（方案 F）：泛型闭包 struct 的 header 插入点——
     // 这里已经过“类型/接口声明”且命名空间已打开、函数声明/定义
     // 尚未写入。闭包 struct 必须落在【函数定义之前】（否则
@@ -448,6 +576,9 @@ CompileUnit CodeGenerator::Impl::generate(const Program& program, const Generate
     for (auto& d : program.decls) {
         if (!d) continue;
         if (C.diag.errorCount() > 10) break;  // 错误过多，停止生成
+        // FC4-7b（N-36）：被前向引用的别名/enum 已在前向声明块提前发射，原位置跳过
+        if (auto* t = dynamic_cast<const TypeDecl*>(d.get());
+            t && preEmittedTypeNames.contains(t->name)) continue;
         C.decls->genDecl(header, impl, *d, unit, true);
     }
 

@@ -319,8 +319,9 @@ TEST(CodeGenFc4Xfail, Xfail_N30_DescInvokeName) {
 // ============================================================
 // N-28（G7）：str(float) 把 NaN 打成 -nan
 //   修后：nan=nan、sqrt=nan、inf=inf（保留 -inf/inf 区别）。
+// FC4-7a（2026-12-23）：runtime formatDoubleShortest NaN→"nan" 归一等修复后转正（断言不改）。
 // ============================================================
-TEST_XFAIL(CodeGenFc4Xfail, Xfail_N28_NanSign) {
+TEST(CodeGenFc4Xfail, Xfail_N28_NanSign) {
     const char* src =
         "import math\n"
         "fun main(io: Io) {\n"

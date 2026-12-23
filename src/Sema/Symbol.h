@@ -48,6 +48,10 @@ struct Symbol {
     // ——— 仅 TypeAlias ———
     // type 字段存储展开后的类型
     std::vector<std::string> typeParams; // 泛型参数名列表（如 type Stack<T> 的 {"T"}）
+    // FC4-7b（N-36）：两遍类型收集的前向占位标记 —— 真（占位尚未解析）时
+    //   resolveNamedType 返回 GenericSemType{name} 占位（不报 undefined type、不 clone
+    //   占位 ErrorSemType）；TypeDecl 开始解析字段时清除。复用符号表本身，不另造身份表。
+    bool forwardPending = false;
 
     // 构造函数信息（当 fun (self T) T(...) 与 type T = ... 同名时填充）
     std::vector<SymParam> ctorParams;

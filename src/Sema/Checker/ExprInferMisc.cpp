@@ -93,8 +93,21 @@ std::unique_ptr<SemType> SemAnalyzer::inferMemberAccess(const MemberAccessExpr& 
                 return ErrorSemType::make();
             }
             if (cands.size() > 1) {
-                error(e, "builtin function '" + fq + "' is overloaded; its value form is "
-                         "not supported — call it directly");
+                // FC4-7a（N-18）：`let ch = sync.Channel<int>(4)` 这种「带类型实参的构造调用」
+                //   在 Parser 侧只有 Identifier 形态才支持显式类型实参（ExprParser.cpp 的
+                //   `B<int>(...)` 分支），MemberAccess 形态 `sync.Channel<int>(4)` 会被拆成
+                //   比较链 `(sync.Channel < int) > (4)`，Sema 先在此把它当作「内置函数作为值」
+                //   拦下。对 `sync.Channel` 特判给出用户想要的写法提示（只改诊断，不改语义；
+                //   合法调用 `sync.Channel(cap)` 与 `let ch: sync.Channel<int> = sync.Channel(cap)`
+                //   不经过本分支）。
+                if (fq == "sync.Channel") {
+                    error(e, "builtin function 'sync.Channel' is overloaded; its value form is "
+                             "not supported — write 'let ch: sync.Channel<int> = sync.Channel(cap)' "
+                             "(put type arguments on the annotation and call it directly)");
+                } else {
+                    error(e, "builtin function '" + fq + "' is overloaded; its value form is "
+                             "not supported — call it directly");
+                }
                 return ErrorSemType::make();
             }
             const auto* fn = cands.front();

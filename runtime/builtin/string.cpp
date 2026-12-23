@@ -33,6 +33,14 @@ namespace {
 //   `str(float)` 输出纯最短文本（`str(1.0)` = `"1"`），不补 `.0`。
 //   旧实现 `%.6g` 只有 6 位有效数字（0.1+0.2 与 0.3 都打印 "0.3"）。
 size_t formatDoubleShortest(double val, char* buf, size_t cap) {
+    // FC4-7a（N-28）：NaN 归一为不带符号的 "nan"（保留 ±inf 的 "inf"/"-inf" 区别）。
+    //   libstdc++ 的 std::to_chars 对 quiet NaN 输出 "-nan"（符号位来自 0.0/0.0 或
+    //   math.sqrt(-1.0) 的 NaN 位模式）；NaN 无符号语义，统一输出 "nan"。
+    if (std::isnan(val)) {
+        if (cap < 3) return 0;
+        buf[0] = 'n'; buf[1] = 'a'; buf[2] = 'n';
+        return 3;
+    }
     auto res = std::to_chars(buf, buf + cap, val);
     if (res.ec == std::errc()) {
         return static_cast<size_t>(res.ptr - buf);

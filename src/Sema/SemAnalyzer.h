@@ -383,6 +383,23 @@ private:
     // ============ 声明注册（第 1 遍） ============
     void declareTopLevel(const Program& program);
     void declareDecl(const Decl& decl);
+    // FC4-7b（N-36）：两遍类型收集 —— 先为全部 TypeDecl（含 enum/泛型参数）登记前向占位
+    //   （复用符号表：TypeAlias + forwardPending），再按原顺序解析字段/类型；解析结束后
+    //   resolveForwardTypeRefs 二次解析被前向引用影响的 TypeDecl / 函数符号并封口残留占位。
+    void declareTypeForwardDecls(const Program& program);
+    void resolveForwardTypeRefs(const Program& program);
+    // excludeName 非空时忽略该名字的未封口占位（用于判断「除自引用回边外还有前向占位」）
+    [[nodiscard]] bool hasUnsealedForwardPlaceholder(const SemType& t,
+                                                     const std::string& excludeName = "") const;
+    // 把残留的未封口前向占位封口为目标的 C++ 名（resolvedName；环路回边用）
+    void sealForwardPlaceholders(SemType& node);
+    // 当前正在解析字段的 TypeDecl 名（空 = 非 TypeDecl 解析上下文）；用于记录哪些 TypeDecl
+    // 实际消费了前向占位（供 resolveForwardTypeRefs 精确二次解析）。
+    std::string currentDeclTypeName_;
+    std::set<std::string> predeclaredTypeNames_;
+    // resolveNamedType 是 const（只读解析入口）；消费前向占位时记录正在解析的 TypeDecl
+    // 属于解析期记账副作用（不影响解析结果），故 mutable。
+    mutable std::set<std::string> forwardRefTypeDecls_;
     // enum 声明的注册与校验（§4.4-④ 改动 4）：形态 1/2 走独立路径；形态 3（`<T>` 绑定）
     // 在此明确报错（v1 不支持，不留半实现）
     void declareEnumDecl(const TypeDecl& t);

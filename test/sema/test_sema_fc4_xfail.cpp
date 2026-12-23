@@ -55,8 +55,9 @@ TEST(SemaFc4Xfail, Xfail_N19_IntLiteralOverflowRejected) {
 // N-18（G7/诊断）：`let ch = sync.Channel<int>(4)` 值形态构造当前报
 //   「builtin function 'sync.Channel' is overloaded; its value form is not supported — call it directly」；
 //   修后特判该写法并提示 `let ch: sync.Channel<int> = sync.Channel(cap)`（只改诊断，语义不变）。
+// FC4-7a（2026-12-23）：inferMemberAccess 对 sync.Channel 特判诊断后转正（断言不改）。
 // ============================================================
-TEST_XFAIL(SemaFc4Xfail, Xfail_N18_SyncChannelCtorHint) {
+TEST(SemaFc4Xfail, Xfail_N18_SyncChannelCtorHint) {
     Aura::DiagnosticEngine diag;
     analyzeSource(
         "fun main(io: Io) {\n"

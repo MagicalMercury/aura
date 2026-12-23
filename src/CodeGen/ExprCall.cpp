@@ -510,6 +510,23 @@ std::string CgExprEmitter::genCallExpr(const CallExpr& e, bool isCoroutine,
                 }
             }
         }
+        // FC4-7b（N-16）：int(float) / float(int) 数值转换重载（按实参类型分派，与 Sema
+        //   CallInfer 的实参白名单单源对齐：仅单参形态且实参为对应数值类型）。
+        //   int(float)：向零截断 = static_cast<int32_t>(double)；
+        //   float(int)：转 double = static_cast<double>(int32_t)。不 throws，值类型无需 GC 根化。
+        //   字符串解析分支保持下方 aura_rt::string_to_int / string_to_float 不变。
+        if (e.args.size() == 1 && e.args[0] && e.args[0]->inferredType) {
+            const SemType* at = e.args[0]->inferredType;
+            if (calleeName == "int") {
+                if (auto* p = dynamic_cast<const PrimSemType*>(at);
+                    p && p->kind == PrimSemType::Float)
+                    return "static_cast<int32_t>(" + argExprs[0] + ")";
+            } else if (calleeName == "float") {
+                if (auto* p = dynamic_cast<const PrimSemType*>(at);
+                    p && p->kind == PrimSemType::Int)
+                    return "static_cast<double>(" + argExprs[0] + ")";
+            }
+        }
         // 内置默认参数补齐：int 的 base=10（defaultCount 驱动，v1 生成字面量）
         if (auto* fn = BuiltinRegistry::get().findFunction(calleeName, static_cast<int>(e.args.size()))) {
             for (size_t i = argExprs.size(); i < fn->params.size(); ++i)

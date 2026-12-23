@@ -534,8 +534,13 @@ std::unique_ptr<SemType> SemAnalyzer::resolveNamedType(const std::string& name) 
     auto* sym = symtab_.lookup(name);
     if (sym && sym->kind == SymKind::TypeAlias) {
         // 自引用检测：该类型正在解析中（如 Tree<T> = {..., children: [Tree<T>]}）
-        if (resolvingTypes_.count(name)) {
-            // 返回占位符类型，打破无限递归
+        // FC4-7b（N-36）：前向引用占位（两遍类型收集）—— 被引用类型声明在其后，其符号
+        //   由 declareTypeForwardDecls 预注册为 forwardPending 占位：返回 GenericSemType
+        //   占位（不 clone 占位 ErrorSemType，不报 undefined type），并记录正在解析的
+        //   TypeDecl 名供 resolveForwardTypeRefs 精确二次解析（字段类型补成完整类型）。
+        if (resolvingTypes_.count(name) || sym->forwardPending) {
+            if (!resolvingTypes_.count(name) && !currentDeclTypeName_.empty())
+                forwardRefTypeDecls_.insert(currentDeclTypeName_);
             auto g = std::make_unique<GenericSemType>();
             g->name = name;
             return g;

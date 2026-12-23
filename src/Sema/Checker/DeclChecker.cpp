@@ -482,9 +482,18 @@ void SemAnalyzer::declareTopLevel(const Program& program) {
     // 用户 decls 可引用内置接口（如 impl Comparable<Point>）
     for (auto& i : BuiltinRegistry::get().auraiInterfaces())
         declareInterface(*i);
+    // FC4-7b（N-36）：两遍类型收集（第 1 遍前置）—— 先给所有 TypeDecl（含 enum / 泛型参数）
+    //   在符号表登记前向占位（复用 Symbol::forwardPending，不造第二套身份表），再按原
+    //   声明顺序解析字段；被后置类型引用的字段先拿 GenericSemType 占位。
+    declareTypeForwardDecls(program);
     for (auto& d : program.decls) {
         if (d) declareDecl(*d);
     }
+    // FC4-7b（N-36）：第 1 遍解析结束后，对实际消费了前向占位的 TypeDecl 做二次解析
+    //   （此时所有类型已注册 → 字段/类型拿到完整 SemType），并封口互引环路中的残留占位。
+    //   须在 finalizeInterfaceSignatures（接口签名二次解析）/ buildTypeMethods（按已解析
+    //   类型建方法表）之前。
+    resolveForwardTypeRefs(program);
     // 接口方法签名二次解析 + 前向引用校验（problem.txt「接口声明中引用后置类型」）：
     // 接口方法签名引用后置 record/别名/泛型 record 时第一遍做前向占位注册，此处
     // 所有类型已声明 → 占位覆盖为完整类型；真 undefined 在此报错。须在
@@ -515,6 +524,285 @@ void SemAnalyzer::declareTopLevel(const Program& program) {
     }
     // 显式 impl 完整性验证：record 声明 impl 接口 → 接口所有非默认方法必须已实现
     verifyImplCompleteness(program);
+}
+
+// ============================================================
+// FC4-7b（N-36）：类型前向引用 —— 两遍类型收集（复用符号表，不造第二套身份表）
+// ------------------------------------------------------------
+// 方案选择依据（元数据表评估结论见 scripts/fc4_7_result.md）：
+//   · ModuleSummary 只在 Sema 成功之后由 SemAnalyzer 构建（main.cpp 的
+//     `if (!diag.hasErrors()) sema.buildSummary(*program)`，builder 直接读 sema.symtab_），
+//     不可能在字段解析阶段提供类型名；
+//   · DeclSymbols（collectDeclSymbols）是 Sema 之前的 AST 声明索引（只有名字/类别，无
+//     已解析的 SemType / 字段事实），且 Sema 的 resolveType 不消费它；
+//   ⇒ 采用 (a) 两遍类型收集：第 1 遍前置在现有符号表里给全部 TypeDecl 登记前向占位
+//     （Symbol::forwardPending = true，复用 TypeAlias 条目），第 1 遍按声明序解析时被引用
+//     的后置类型返回 GenericSemType{name} 占位（不报 undefined）；第 1 遍结束后对真正
+//     消费了前向占位的 TypeDecl / 函数/方法/构造器符号做二次解析（此时全部类型已注册 →
+//     完整 SemType），互引环路中的回边由 sealForwardPlaceholders 封口为 resolvedName。
+// ============================================================
+
+// 第 1 遍前置：为所有顶层 TypeDecl 登记前向占位。
+//   · 非 enum 先注册泛型参数 GenericParam（与 declareDecl 旧循环同款）；
+//   · record / 别名 / enum 统一占位 TypeAlias{type=ErrorSemType, forwardPending=true}；
+//   · 同名已有符号（导入符号/同名重复声明）时 defineGlobal 失败 → 不占位（保持旧遮蔽/
+//     报错行为，不覆盖导入符号）。
+void SemAnalyzer::declareTypeForwardDecls(const Program& program) {
+    for (auto& d : program.decls) {
+        if (!d || isComptimeDecl(*d)) continue;
+        auto* t = dynamic_cast<const TypeDecl*>(d.get());
+        if (!t) continue;
+        const bool isEnum = t->type && dynamic_cast<const EnumTypeExpr*>(t->type.get()) != nullptr;
+        if (!isEnum) {
+            for (auto& tp : t->typeParams) {
+                Symbol tpSym;
+                tpSym.kind = SymKind::GenericParam;
+                tpSym.name = tp;
+                symtab_.defineGlobal(std::move(tpSym));
+            }
+        }
+        Symbol fwd;
+        fwd.kind = SymKind::TypeAlias;
+        fwd.name = t->name;
+        fwd.isPublic = t->isPublic;
+        if (!isEnum) {
+            fwd.typeParams = t->typeParams;
+            fwd.where = t->where.get();
+        }
+        fwd.type = ErrorSemType::make();
+        fwd.forwardPending = true;
+        if (symtab_.defineGlobal(std::move(fwd)))
+            predeclaredTypeNames_.insert(t->name);
+    }
+}
+
+// 递归判定：类型树里是否残留「未封口」的前向占位（GenericSemType 且 resolvedName 为空、
+// 名字属于本项目预注册的 TypeDecl）。excludeName 非空时忽略该名字（自引用回边）。
+bool SemAnalyzer::hasUnsealedForwardPlaceholder(const SemType& t,
+                                                const std::string& excludeName) const {
+    if (auto* g = dynamic_cast<const GenericSemType*>(&t))
+        return g->resolvedName.empty() && predeclaredTypeNames_.contains(g->name)
+               && g->name != excludeName;
+    if (auto* r = dynamic_cast<const RecordSemType*>(&t)) {
+        for (auto& f : r->fields)
+            if (f.type && hasUnsealedForwardPlaceholder(*f.type, excludeName)) return true;
+        return false;
+    }
+    if (auto* l = dynamic_cast<const ListSemType*>(&t))
+        return l->elementType && hasUnsealedForwardPlaceholder(*l->elementType, excludeName);
+    if (auto* u = dynamic_cast<const UnionSemType*>(&t)) {
+        for (auto& v : u->variants)
+            if (v && hasUnsealedForwardPlaceholder(*v, excludeName)) return true;
+        return false;
+    }
+    if (auto* o = dynamic_cast<const OptionalSemType*>(&t))
+        return o->elementType && hasUnsealedForwardPlaceholder(*o->elementType, excludeName);
+    if (auto* f = dynamic_cast<const FuncSemType*>(&t)) {
+        for (auto& p : f->paramTypes)
+            if (p && hasUnsealedForwardPlaceholder(*p, excludeName)) return true;
+        return f->returnType && hasUnsealedForwardPlaceholder(*f->returnType, excludeName);
+    }
+    if (auto* it = dynamic_cast<const IterSemType*>(&t))
+        return it->elementType && hasUnsealedForwardPlaceholder(*it->elementType, excludeName);
+    if (auto* a = dynamic_cast<const AnySemType*>(&t))
+        return a->inner && hasUnsealedForwardPlaceholder(*a->inner, excludeName);
+    return false;
+}
+
+// 把残留未封口的前向占位封口为目标的 C++ 名（resolvedName）。用于互引环路/克隆深拷贝的
+// 回边：CodeGen mapSemType 对带 resolvedName 的 GenericSemType 能生成正确 C++ 类型名
+// （record → `Name*`），而不是未绑定泛型回退的 `auto`。
+void SemAnalyzer::sealForwardPlaceholders(SemType& node) {
+    if (auto* g = dynamic_cast<GenericSemType*>(&node)) {
+        if (!g->resolvedName.empty() || !predeclaredTypeNames_.contains(g->name)) return;
+        std::string sealed = g->name;
+        if (auto* sym = symtab_.lookupGlobal(g->name); sym && sym->type) {
+            if (auto* rec = dynamic_cast<const RecordSemType*>(sym->type.get());
+                rec && !rec->canonicalName.empty())
+                sealed = rec->canonicalName;
+            else if (auto* en = dynamic_cast<const EnumSemType*>(sym->type.get());
+                     en && !en->canonicalName.empty())
+                sealed = en->canonicalName;
+            else if (auto* gs = dynamic_cast<const GenericSemType*>(sym->type.get());
+                     gs && !gs->resolvedName.empty())
+                sealed = gs->resolvedName;
+        }
+        g->resolvedName = sealed;
+        return;
+    }
+    if (auto* r = dynamic_cast<RecordSemType*>(&node)) {
+        for (auto& f : r->fields)
+            if (f.type) sealForwardPlaceholders(*f.type);
+        return;
+    }
+    if (auto* l = dynamic_cast<const ListSemType*>(&node)) {
+        if (l->elementType) sealForwardPlaceholders(*l->elementType);
+        return;
+    }
+    if (auto* u = dynamic_cast<UnionSemType*>(&node)) {
+        for (auto& v : u->variants)
+            if (v) sealForwardPlaceholders(*v);
+        return;
+    }
+    if (auto* o = dynamic_cast<OptionalSemType*>(&node)) {
+        if (o->elementType) sealForwardPlaceholders(*o->elementType);
+        return;
+    }
+    if (auto* f = dynamic_cast<FuncSemType*>(&node)) {
+        for (auto& p : f->paramTypes)
+            if (p) sealForwardPlaceholders(*p);
+        if (f->returnType) sealForwardPlaceholders(*f->returnType);
+        return;
+    }
+    if (auto* it = dynamic_cast<IterSemType*>(&node)) {
+        if (it->elementType) sealForwardPlaceholders(*it->elementType);
+        return;
+    }
+    if (auto* a = dynamic_cast<AnySemType*>(&node)) {
+        if (a->inner) sealForwardPlaceholders(*a->inner);
+        return;
+    }
+}
+
+// 第 1 遍结束后二次解析：所有 TypeDecl/函数/方法/构造器符号此时都在符号表里。
+//   (1) TypeDecl：实际消费了前向占位（forwardRefTypeDecls_）或含「非自身」未封口占位的
+//       类型，按 AST 重新 resolveType（完整类型）；记录类型重新 sealSelfRefs /
+//       foldSelfRefOptionalUnions（与 declareDecl 首次解析同款）。
+//   (2) 封口 TypeDecl 类型树中残留的环路回边占位（互引 / 克隆自其它类型）。
+//   (3) 函数 / 方法 / 构造器签名引用后置类型：按 AST 重新解析符号签名类型。
+//   (4) 封口上述签名类型树中残留的环路回边占位。
+void SemAnalyzer::resolveForwardTypeRefs(const Program& program) {
+    // ---- (1) TypeDecl 二次解析 ----
+    for (auto& d : program.decls) {
+        if (!d || isComptimeDecl(*d)) continue;
+        auto* t = dynamic_cast<const TypeDecl*>(d.get());
+        if (!t || !t->type) continue;
+        if (dynamic_cast<const EnumTypeExpr*>(t->type.get())) continue;
+        auto* sym = symtab_.lookupGlobal(t->name);
+        if (!sym || sym->kind != SymKind::TypeAlias || !sym->type) continue;
+        const bool consumed = forwardRefTypeDecls_.contains(t->name);
+        const bool residual = hasUnsealedForwardPlaceholder(*sym->type, t->name);
+        if (!consumed && !residual) continue;
+        resolvingTypes_.insert(t->name);
+        const std::string savedDeclType = currentDeclTypeName_;
+        currentDeclTypeName_ = t->name;
+        auto resolved = resolveType(*t->type);
+        currentDeclTypeName_ = savedDeclType;
+        resolvingTypes_.erase(t->name);
+        if (auto* rec = dynamic_cast<RecordSemType*>(resolved.get())) {
+            if (dynamic_cast<const RecordType*>(t->type.get()))
+                rec->canonicalName = t->name;
+            if (t->typeParams.empty()) {
+                sealSelfRefs(resolved, t->name, t->name);
+                foldSelfRefOptionalUnions(resolved);
+            }
+        }
+        sym->type = std::move(resolved);
+    }
+    // ---- (2) 封口 TypeDecl 残留占位 ----
+    for (auto& d : program.decls) {
+        if (!d || isComptimeDecl(*d)) continue;
+        auto* t = dynamic_cast<const TypeDecl*>(d.get());
+        if (!t) continue;
+        auto* sym = symtab_.lookupGlobal(t->name);
+        if (sym && sym->kind == SymKind::TypeAlias && sym->type)
+            sealForwardPlaceholders(*sym->type);
+    }
+    // ---- (3) 函数 / 方法 / 构造器签名二次解析 ----
+    for (auto& d : program.decls) {
+        if (!d || isComptimeDecl(*d)) continue;
+        if (auto* f = dynamic_cast<const FunDecl*>(d.get())) {
+            auto* sym = symtab_.lookupGlobal(f->name);
+            if (!sym || sym->kind != SymKind::Function) continue;
+            bool need = sym->type && hasUnsealedForwardPlaceholder(*sym->type);
+            for (auto& sp : sym->params)
+                if (!need && sp.type && hasUnsealedForwardPlaceholder(*sp.type)) need = true;
+            if (!need) continue;
+            symtab_.enterScope(ScopeKind::Function);
+            for (const std::string& tp : f->typeParams) {
+                Symbol g;
+                g.kind = SymKind::GenericParam;
+                g.name = tp;
+                symtab_.define(std::move(g));
+            }
+            for (auto& p : f->params) {
+                if (p.type) registerTypeGenerics(symtab_, *p.type);
+                if (p.type) registerFuncTypeGenerics(symtab_, *p.type);
+            }
+            if (f->returnType) registerTypeGenerics(symtab_, *f->returnType);
+            if (f->returnType) registerFuncTypeGenerics(symtab_, *f->returnType);
+            for (size_t i = 0; i < f->params.size() && i < sym->params.size(); ++i) {
+                if (f->params[i].type)
+                    sym->params[i].type = resolveType(*f->params[i].type);
+            }
+            sym->type = f->returnType ? resolveType(*f->returnType) : nullptr;
+            symtab_.exitScope();
+        } else if (auto* m = dynamic_cast<const MethodDecl*>(d.get())) {
+            // 构造器签名挂在 TypeAlias 符号的 ctorParams/ctorReturnType 上（Scope::define 合并）；
+            // 非构造器方法签名挂在 Method 符号上（同名方法只保留首个）。方法表/接口匹配用的
+            // typeMethods_ 由本函数之后运行的 buildTypeMethods 按 AST 重新 resolve（已完整）。
+            auto* sym = symtab_.lookupGlobal(m->name);
+            if (!sym) continue;
+            auto reResolveParams = [&](std::vector<SymParam>& dst) {
+                symtab_.enterScope(ScopeKind::Function);
+                for (const std::string& tp : m->typeParams) {
+                    Symbol g;
+                    g.kind = SymKind::GenericParam;
+                    g.name = tp;
+                    symtab_.define(std::move(g));
+                }
+                if (m->returnType) registerFuncTypeGenerics(symtab_, *m->returnType);
+                for (auto& p : m->params)
+                    if (p.type) registerFuncTypeGenerics(symtab_, *p.type);
+                for (size_t i = 0; i < m->params.size() && i < dst.size(); ++i)
+                    if (m->params[i].type) dst[i].type = resolveType(*m->params[i].type);
+                auto ret = m->returnType ? resolveType(*m->returnType) : nullptr;
+                symtab_.exitScope();
+                return ret;
+            };
+            if (m->isConstructor) {
+                if (sym->kind != SymKind::TypeAlias || !sym->ctorDeclared) continue;
+                bool need = sym->ctorReturnType &&
+                            hasUnsealedForwardPlaceholder(*sym->ctorReturnType);
+                for (auto& sp : sym->ctorParams)
+                    if (!need && sp.type && hasUnsealedForwardPlaceholder(*sp.type)) need = true;
+                if (!need) continue;
+                sym->ctorReturnType = reResolveParams(sym->ctorParams);
+            } else {
+                if (sym->kind != SymKind::Method) continue;
+                bool need = sym->type && hasUnsealedForwardPlaceholder(*sym->type);
+                for (auto& sp : sym->params)
+                    if (!need && sp.type && hasUnsealedForwardPlaceholder(*sp.type)) need = true;
+                if (!need) continue;
+                sym->type = reResolveParams(sym->params);
+            }
+        }
+    }
+    // ---- (4) 封口签名类型残留占位 ----
+    for (auto& d : program.decls) {
+        if (!d || isComptimeDecl(*d)) continue;
+        if (auto* f = dynamic_cast<const FunDecl*>(d.get())) {
+            if (auto* sym = symtab_.lookupGlobal(f->name);
+                sym && sym->kind == SymKind::Function) {
+                for (auto& sp : sym->params)
+                    if (sp.type) sealForwardPlaceholders(*sp.type);
+                if (sym->type) sealForwardPlaceholders(*sym->type);
+            }
+        } else if (auto* m = dynamic_cast<const MethodDecl*>(d.get())) {
+            auto* sym = symtab_.lookupGlobal(m->name);
+            if (!sym) continue;
+            if (m->isConstructor && sym->kind == SymKind::TypeAlias && sym->ctorDeclared) {
+                for (auto& sp : sym->ctorParams)
+                    if (sp.type) sealForwardPlaceholders(*sp.type);
+                if (sym->ctorReturnType) sealForwardPlaceholders(*sym->ctorReturnType);
+            } else if (!m->isConstructor && sym->kind == SymKind::Method) {
+                for (auto& sp : sym->params)
+                    if (sp.type) sealForwardPlaceholders(*sp.type);
+                if (sym->type) sealForwardPlaceholders(*sym->type);
+            }
+        }
+    }
+    forwardRefTypeDecls_.clear();
 }
 
 // ============================================================
@@ -634,16 +922,23 @@ void SemAnalyzer::declareDecl(const Decl& decl) {
             symtab_.defineGlobal(std::move(tpSym));
         }
 
-        // 先注册前向声明（解决自引用类型如 Tree<T> = {..., children: [Tree<T>]}）
-        Symbol fwd;
-        fwd.kind = SymKind::TypeAlias;
-        fwd.name = t->name;
-        fwd.isPublic = t->isPublic;  // Phase B
-        fwd.typeParams = t->typeParams;    // 泛型参数名列表
-        fwd.type = ErrorSemType::make();  // 占位符，resolveType 完成后覆盖
-        fwd.where = t->where.get();       // feature-21 Phase 7：泛型约束载体
-        symtab_.defineGlobal(std::move(fwd));
+        // FC4-7b（N-36）：前向占位已在 declareTypeForwardDecls 预注册（同一全局符号，
+        //   复用符号表、不另造身份表）—— 此处复用并清除 forwardPending 标记。
+        //   若同名符号是导入符号/既有声明（预注册 defineGlobal 失败、未写占位），保持旧行为
+        //   （旧代码此处 defineGlobal 同样失败）。自引用类型（如 Tree<T>）由 resolvingTypes_
+        //   标记打破无限递归，仍有效。
+        if (auto* fwdSym = symtab_.lookupGlobal(t->name);
+            fwdSym && fwdSym->kind == SymKind::TypeAlias && fwdSym->forwardPending) {
+            fwdSym->forwardPending = false;
+            fwdSym->isPublic = t->isPublic;
+            fwdSym->typeParams = t->typeParams;
+            fwdSym->where = t->where.get();
+        }
         resolvingTypes_.insert(t->name);
+        // 当前正在解析字段的 TypeDecl（resolveNamedType 在此上下文消费前向占位时记入
+        // forwardRefTypeDecls_，供 declareTopLevel 末尾精确二次解析）
+        const std::string savedDeclType = currentDeclTypeName_;
+        currentDeclTypeName_ = t->name;
 
         if (t->type) {
             // 检查类型表达式中使用的泛型参数是否都已声明
@@ -707,6 +1002,7 @@ void SemAnalyzer::declareDecl(const Decl& decl) {
         }
 
         resolvingTypes_.erase(t->name);
+        currentDeclTypeName_ = savedDeclType;
         return;
     }
     if (auto* i = dynamic_cast<const InterfaceDecl*>(&decl)) {
@@ -872,6 +1168,13 @@ void SemAnalyzer::declareDecl(const Decl& decl) {
 void SemAnalyzer::declareEnumDecl(const TypeDecl& t) {
     const auto* et = dynamic_cast<const EnumTypeExpr*>(t.type.get());
     if (!et) return;
+    // FC4-7b（N-36）：前向占位已在 declareTypeForwardDecls 预注册；进入 enum 解析即清除
+    //   forwardPending（绑定类型解析期不把它当作待解析占位——旧行为下绑定类型只能引用
+    //   已声明类型）。占位符号本身在下方 (2) 回填为 EnumSemType（或错误路径保留）。
+    if (auto* pre = symtab_.lookupGlobal(t.name);
+        pre && pre->kind == SymKind::TypeAlias && pre->forwardPending) {
+        pre->forwardPending = false;
+    }
 
     // ---- (0) 形态 3（泛型绑定）拦截：v1 不做，不留半实现 ----
     if (et->bindingTypes.size() > 1) {

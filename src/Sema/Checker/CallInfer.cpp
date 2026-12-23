@@ -59,7 +59,14 @@ std::unique_ptr<SemType> SemAnalyzer::inferCall(const CallExpr& e,
     if (!sym) {
         // 不在符号表中 → 查 BuiltinRegistry 全局函数
         if (auto* fn = BuiltinRegistry::get().findFunction(callee->name, (int)e.args.size())) {
-            checkThrowsContext(e, callee->name, fn->throws);
+            // FC4-7b（N-16）：`int`/`float` 新增数值转换重载（int(float) / float(int)，不 throws）。
+            //   判据须按实参类型（见下方 numericConversion），而 findFunction 只按名字+实参个数
+            //   选第一个注册条目（仍是 string 重载，throws=true）⇒ 这里把 throws 检查推迟到实参
+            //   推断之后做，避免把数值转换误报为「cannot call throwing function」。
+            const bool numericConvArity = (fn->name == "int" || fn->name == "float")
+                && e.args.size() == 1 && e.args[0];
+            if (!numericConvArity)
+                checkThrowsContext(e, callee->name, fn->throws);
             // #1（决策 A）：some(record) 的 record 实参需期望类型才能解析。从 some()
             // 的 expected（OptionalSemType / GenericSemType{Optional}）提取元素类型
             // 传为期望，否则匿名 record 无上下文报错（let o: Optional<Point> =
@@ -99,6 +106,17 @@ std::unique_ptr<SemType> SemAnalyzer::inferCall(const CallExpr& e,
             }
             // 与 inferMethodCall 对齐：推断参数类型（CodeGen GcRootHandle 依赖 inferredType）
             for (auto& arg : e.args) if (arg) (void)inferExpr(*arg, elemExpected);
+            // FC4-7b（N-16）：数值转换重载判定 —— int(float) / float(int) 不 throws；
+            //   字符串解析重载保持既有 throws 语义（见 builtins/builtin.aurai）。
+            bool numericConversion = false;
+            if (numericConvArity && e.args[0]->inferredType) {
+                if (auto* p = dynamic_cast<const PrimSemType*>(e.args[0]->inferredType)) {
+                    numericConversion = (fn->name == "int" && p->kind == PrimSemType::Float)
+                                     || (fn->name == "float" && p->kind == PrimSemType::Int);
+                }
+            }
+            if (numericConvArity)
+                checkThrowsContext(e, callee->name, numericConversion ? false : fn->throws);
             // ============================================================
             // bug-119（B2）：`str(x)` 实参白名单校验（否则静默输出 `true`）
             // ------------------------------------------------------------
@@ -164,18 +182,21 @@ std::unique_ptr<SemType> SemAnalyzer::inferCall(const CallExpr& e,
                 }
             }
             // ============================================================
-            // 批 B（B2，2026-12-14）：`int()` / `float()` 的**实参只收 string**。
+            // 批 B（B2，2026-12-14）+ FC4-7b（N-16）：`int()` / `float()` 实参白名单。
             // ------------------------------------------------------------
             // 此前本分支对内置函数**零实参类型校验** ⇒ `int(42)` 零诊断通过，
             // CodeGen 发 `aura_rt::string_to_int(42, 10)` ⇒ **g++ 坏 C++**
             // （不是运行期错）：`invalid conversion from 'int' to 'GcString*'`。
-            // 形参（builtins/builtin.aurai:16-17）：
+            // 形参（builtins/builtin.aurai）：
             //   int(s: string, base: int = 10) throws -> int
             //   float(s: string) throws -> float
+            //   int(x: float) -> int / float(x: int) -> float      （FC4-7b 数值转换重载）
             // 放行清单（与 str 校验同口径，防误伤泛型体）：
             //   · ErrorSemType —— 已有诊断不叠加
             //   · 无 inferredType —— 防御（推断失败不级联）
             //   · 未绑定 GenericSemType{resolvedName=""} —— 泛型体内的 T 实例化后才知
+            //   · int(float) / float(int)：仅单参形态（args.size()==1；带 base 的 int
+            //     只能接字符串）；CodeGen 侧按同一实参类型分派生成 static_cast
             // `int(s, base)` 的 **base 位（args[1]）不查**：那是进制，不是被转换值。
             // ============================================================
             if ((fn->name == "int" || fn->name == "float") && !e.args.empty() && e.args[0]
@@ -185,14 +206,19 @@ std::unique_ptr<SemType> SemAnalyzer::inferCall(const CallExpr& e,
                 if (dynamic_cast<const ErrorSemType*>(argT)) {
                     accepts = true;
                 } else if (auto* p = dynamic_cast<const PrimSemType*>(argT)) {
-                    accepts = (p->kind == PrimSemType::String);
+                    const bool numericArg =
+                        e.args.size() == 1
+                        && ((fn->name == "int" && p->kind == PrimSemType::Float)
+                            || (fn->name == "float" && p->kind == PrimSemType::Int));
+                    accepts = (p->kind == PrimSemType::String) || numericArg;
                 } else if (auto* g = dynamic_cast<const GenericSemType*>(argT)) {
                     accepts = g->resolvedName.empty();
                 }
                 if (!accepts) {
                     error(*e.args[0],
-                          "'" + fn->name + "' expects a 'string' argument (got '"
-                              + argT->toString() + "')");
+                          "'" + fn->name + "' expects a 'string'"
+                              + (fn->name == "int" ? " or 'float'" : " or 'int'")
+                              + " argument (got '" + argT->toString() + "')");
                 }
             }
             // some(v)/none()：Optional 构造（T 从实参 / 未知，返回 Optional）
