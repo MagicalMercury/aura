@@ -1,7 +1,9 @@
 // ============================================================
 // test_main.cpp — Aura 编译器单元测试入口
 //
-// 运行所有 TEST() 用例，输出汇总结果，失败时返回非零退出码（供 CTest 使用）。
+// 运行所有 TEST() / TEST_XFAIL() 用例，输出汇总结果，失败时返回非零退出码（供 CTest 使用）。
+// 常驻能力：每用例耗时输出 + 末尾 SLOWEST Top5；普通模式对 compile-heavy 套件使用 4 线程池；
+// xfail 失败计 xfailed（不影响退出码），xpass 计 xpassed 并视为失败。
 // 启动时切换到项目根目录（builtins/ 所在目录），保证内置模块可被加载。
 //
 // CLion 集成（2026-12-16）：
@@ -288,7 +290,7 @@ int runGtest(const std::string& filter) {
                 plural(suiteCount, "test suite", "test suites").c_str(), totalMs);
     std::printf("[  PASSED  ] %d %s.\n", passed,
                 plural(passed, "test", "tests").c_str());
-    // FC4-0：xfailed / xpassed 单列（xpassed 已计入 failed 与失败名单）
+    // 常驻 xfail / xpass 汇总（xpassed 已计入 failed 与失败名单）
     if (xfailed > 0)
         std::printf("[  XFAILED ] %d %s.\n", xfailed,
                     plural(xfailed, "test", "tests").c_str());
@@ -456,7 +458,7 @@ int main(int argc, char* argv[]) {
         }
     }
 
-    // FC4-0：汇总行保持原前缀，追加 xfailed/xpassed（xpassed 已计入 failed）
+    // 汇总行保持原前缀，追加常驻 xfailed/xpassed（xpassed 已计入 failed）
     std::printf("\n[==========] %d tests, %d passed, %d failed, %d xfailed, %d xpassed\n",
                 (int)tests.size(), passed, failed, xfailed, xpassed);
     // 并行模式下 total 为墙钟时间（各 test 的 (N ms) 仍为各自起止耗时，含等待共享 fixture）
