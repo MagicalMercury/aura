@@ -442,3 +442,16 @@
 - **合并（commit `0ba95be`）**：`f24-b6-scout` 将其余单文件 compile+run 用例合并（g1 14.1→9.4s、g2 7.5→1.3s、g4 4.5→1.5s、runtime_safety 4.4→1.4s、n01 2.4→1.5s、path_arg 2.5→1.3s、spawn_let 6.4→2.3s、xfail 19.6→11.0s；b35/spawn_call 全多文件或断言局部生成码故未合并，只改临时目录复用），Lead 独立全量复验：**2455/2453/0/2/0，EXIT=0，total 195.9s**（244.1s→约 −19.8%）。另清理 `scripts/_tmp`：9.8GB→约 592MB（保留 `fc4_b1b_ab/`、`fc4_b6_ab/`、顶层脚本）。
 - **4 线程并行（本轮）**：`test/framework/test_main.cpp` 普通运行模式对 16 个 compile-heavy 套件（`CodeGenB35/CrossModule/Meta/SpawnCall/SpawnLetCoro/SyncThread/PathArgLifetime/Fc4G1/G2/G3/G4/G6/Xfail/RuntimeSafety/N01/ChannelRoot`）使用 4 工作线程池（`std::thread` + atomic 取下一个 test），其他 test 仍在主线程串行；结果按原注册顺序打印；`total elapsed` 改输出墙钟时间（各 test 的 `(N ms)` 为自身耗时，含等待共享 fixture）。`failures()` 改为 `thread_local`；各测试临时目录 helper 加 `thread id` 后缀并改为 `thread_local`（`fc4_proc.h`、b35/cross_module/enum_import/concurrency_gc/meta/frames/path/spawn_call/spawn_let/sync_thread）；gtest/CLion 模式仍串行。
 - **踩坑**：首轮并行因若干 helper 的 `static const std::string dirStr` 不是 `thread_local`（另一线程拿到同一路径）触发 `Permission denied`；改为 `static thread_local` 后通过。并行全量 **2455/2453/0/2/0，EXIT=0，wall 75.9s**（195.9s 串行 → 约 −61%；相对最初 290.1s 约 −74%）；`scripts/_tmp` 无残留 work 目录。
+
+---
+
+## 17. 补记（2026-12-23）：FC4-7 收尾（FC4 全部完成）
+
+- 提交 `b11a43a`；结果记录 `scripts/fc4_7_result.md`。转正最后 2 个 xfail（N-18/N-28，xfailed 2→0）；新增 `SemaFc4G7`（6 TEST）、`CodeGenFc4G7`（1 TEST）、`RtStringFormat.NanNormalizedAndInfSignKept`。
+- **N-18**：`ExprInferMisc.cpp:95-112` 对 `sync.Channel` 特判，报错含 `let ch: sync.Channel<int> = sync.Channel(cap)` 提示（只改诊断）；探针仍有 Parser 侧两条级联（语法层 MemberAccess 显式类型实参不支持）。
+- **N-28**：`runtime/builtin/string.cpp:35-43` `formatDoubleShortest` 对 NaN 统一输出 `"nan"`，±inf 保持 `inf`/`-inf`；READMEs/03 补说明。
+- **legacy 94/95**：逐条核对 READMEs/17（metadata 返回 List）与 READMEs/02（`|>` 拒绝说明）均与实现一致，零改动。
+- **N-16**：`builtins/builtin.aurai` 新增 `int(x: float)->int` / `float(x: int)->float` 非 throws 重载；`CallInfer.cpp` 按实参类型延迟 throws 判定与白名单；`ExprCall.cpp:512-527` 生成 `static_cast<int32_t>` / `static_cast<double>`（向零截断/转 double；string 解析不变）；READMEs/03 补语义。
+- **N-36**：元数据表评估结论：`ModuleSummary` 仅 Sema 成功后构建（`ModuleSummaryBuilder` 读 `sema.symtab_`），`DeclSymbols` 无已解析类型/字段且 Sema 不消费 ⇒ 不能单源；“元数据表贯穿”需在解析前先登记，按裁定落地 **(a) 两遍类型收集**：`declareTypeForwardDecls` 预注册、`resolveForwardTypeRefs` 二次解析/封口（`Symbol::forwardPending`，复用 SymbolTable）；CodeGen `CgPipeline.cpp` 按需发 `struct Name;` 与后置别名/enum 依赖优先提前发射（既有源码零漂移）。探针 f1/f2 均输出 `ok`。
+- **验证（Lead 独立复验）**：探针 18 首错含新提示、28 `nan=nan`/`sqrt=nan`/`inf=inf`、16 `3`、36f1/36f2 `ok`；全量 **2463 tests / 2463 passed / 0 failed / 0 xfailed / 0 xpassed，EXIT=0，wall 68.3s**；used 6/6；`example/test.aura` 源 md5 `5f1760a5a360f4139d176434775abddd` 不变；A/B vs `fc4_b6_ab` **0 差异**、vs `fc4_b1b_ab` 17 差异（与 FC4-6 记录一致）；新基线产物 `scripts/_tmp/fc4_7_ab/`。
+- **FC4 收尾**：N-01/N-02/N-03/N-05/N-06/N-07/N-08/N-09/N-10/N-11/N-13/N-14/N-15/N-16/N-18/N-19/N-20/N-21/N-22/N-23/N-25/N-27/N-28/N-29/N-30/N-31/N-32/N-33/N-34/N-35/N-36 与 legacy 90/91/92/94/95/96 已处理；剩余另行立项：N-26（FC4 结束后另立 feature：receive 返回 Optional<T>）、N-12（等 feature-19）、N-24→bug-225（variadic 后续 feature）、N-17→bug-226（等待设计）。
